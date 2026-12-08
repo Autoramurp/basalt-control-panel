@@ -1,0 +1,266 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using BasaltLauncher;
+
+internal static class RuntimeChecks
+{
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+
+    private static void Configs(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = Path.Combine(root, "models", "sample.basalt");
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "sample") == 7, "Generate all seven presets");
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "sample") == 0, "Existing presets preserved");
+        var tuning = new EngineTuning { Prefill = "8192", VramReserveMib = 1280, RamReserveMib = 2560, Spec = 12, SuffixDraft = 4 };
+        Assert(tuning.Save(root) == 7 && EngineTuning.Load(root).Prefill == "8192", "Numeric prefill round trip");
+        tuning.Prefill = "auto";
+        tuning.Save(root);
+        for (int i = 0; i < SetupWizardForm.ContextConfigs.Length; i++)
+        {
+            var doc = LauncherConfig.Read(Path.Combine(root, SetupWizardForm.ContextConfigs[i]));
+            var entry = (Dictionary<string, object>)((IList)doc["models"])[0];
+            var engine = LauncherConfig.Section(doc, "engine");
+            Assert(Convert.ToInt64(entry["max-context"]) == SetupWizardForm.ContextTokens[i], "Preset context");
+            Assert(Equals(engine["prefill"], "auto") && Equals(engine["vram-reserve-mib"], 1280)
+                && Equals(engine["ram-reserve-mib"], 2560) && Equals(engine["spec"], 12)
+                && Equals(engine["suffix-draft"], 4), "Effective tuning " + i);
+        }
+        string first = Path.Combine(root, SetupWizardForm.ContextConfigs[0]);
+        string old = File.ReadAllText(first);
+        File.WriteAllText(Path.Combine(root, SetupWizardForm.ContextConfigs[6]), "{");
+        bool failed = false;
+        try { tuning.Save(root); } catch { failed = true; }
+        Assert(failed && File.ReadAllText(first) == old, "Malformed preset leaves others intact");
+    }
+
+    private static void ModelProfiles(string root)
+    {
+        Directory.CreateDirectory(root);
+        string qwen = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        Assert(BasaltModelInspector.Inspect(qwen).Valid, "Inspect qwen header");
+        Assert(SetupWizardForm.EnsureConfigs(root, qwen, "qwen") == 7, "Generate qwen presets");
+        var doc = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
+        var entry = (Dictionary<string, object>)((IList)doc["models"])[0];
+        var engine = LauncherConfig.Section(doc, "engine");
+        Assert(Convert.ToInt64(entry["max-context"]) == 262144, "Context clamped to model limit");
+        Assert(Equals(entry["kv"], "int8") && Equals(entry["vision"], "dynamic"), "Qwen KV and vision");
+        Assert(Equals(engine["resident-experts"], true) && Equals(engine["kv-resident"], 32768)
+            && Equals(engine["spec"], 8) && Equals(engine["ple-io"], "direct"), "Qwen engine profile");
+
+        string launch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen");
+        var launched = LauncherConfig.Read(launch);
+        var launchedEntry = (Dictionary<string, object>)((IList)launched["models"])[0];
+        var launchedServer = LauncherConfig.Section(launched, "server");
+        Assert(Convert.ToInt64(launchedEntry["max-context"]) == 262144, "Launch clamps stale context");
+        Assert(Convert.ToInt32(launchedServer["port"]) == 8081 &&
+            Convert.ToBoolean(launchedServer["open"]) == false,
+            "Launch forces local 8081 without opening a second browser tab");
+
+        string deep = CreateModel(Path.Combine(root, "models", "deep.basalt"),
+            "deepseek41", 131072, false, true, false);
+        string deepLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", deep, "deep");
+        var deepDoc = LauncherConfig.Read(deepLaunch);
+        var deepEntry = (Dictionary<string, object>)((IList)deepDoc["models"])[0];
+        var deepEngine = LauncherConfig.Section(deepDoc, "engine");
+        Assert(Equals(deepEntry["kv"], "fp8"), "DeepSeek gets fp8, not int8");
+        Assert(Equals(deepEntry["vision"], "off"), "Text-only model disables vision");
+        Assert(Convert.ToInt64(deepEntry["max-context"]) == 131072, "DeepSeek context clamped");
+        Assert(!deepEngine.ContainsKey("kv-resident") && !deepEngine.ContainsKey("resident-experts") &&
+            !deepEngine.ContainsKey("spec"), "Flash-only flags removed for DeepSeek");
+        Assert(Equals(deepEngine["ple-io"], "direct"), "DeepSeek keeps its n-gram table mode");
+
+        string q35root = Path.Combine(root, "q35");
+        Directory.CreateDirectory(q35root);
+        string q35 = CreateModel(Path.Combine(q35root, "models", "q35.basalt"),
+            "qwen35", 131072, false, false, true);
+        Assert(SetupWizardForm.EnsureConfigs(q35root, q35, "q35") == 7, "Generate qwen35 presets");
+        var q35doc = LauncherConfig.Read(Path.Combine(q35root, "basalt_config.json"));
+        var q35entry = (Dictionary<string, object>)((IList)q35doc["models"])[0];
+        var q35engine = LauncherConfig.Section(q35doc, "engine");
+        Assert(Equals(q35entry["kv"], "fp16") && Equals(q35engine["kv-resident"], 32768),
+            "Qwen35 defaults to fp16 with resident KV");
+        new EngineTuning { Kv = "int8", Prefill = "auto", VramReserveMib = 1024, RamReserveMib = 2048,
+            Spec = 8, SuffixDraft = 3 }.Save(q35root);
+        q35doc = LauncherConfig.Read(Path.Combine(q35root, "basalt_config.json"));
+        q35entry = (Dictionary<string, object>)((IList)q35doc["models"])[0];
+        q35engine = LauncherConfig.Section(q35doc, "engine");
+        Assert(Equals(q35entry["kv"], "int8") && !q35engine.ContainsKey("kv-resident"),
+            "Qwen35 int8 must not keep resident KV");
+
+        File.WriteAllText(Path.Combine(root, "basalt_config_128k.json"), "{");
+        Assert(SetupWizardForm.EnsureConfigs(root, qwen, "qwen") == 1, "Broken config is rebuilt");
+        string ignored;
+        Assert(LauncherConfig.IsUsableConfig(Path.Combine(root, "basalt_config_128k.json"), out ignored),
+            "Rebuilt config is valid");
+        Assert(Directory.GetFiles(root, "basalt_config_128k.json.invalid-*").Length == 1,
+            "Broken config is backed up");
+
+        string switchRoot = Path.Combine(root, "switch");
+        Directory.CreateDirectory(switchRoot);
+        string switchQwen = CreateModel(Path.Combine(switchRoot, "models", "qwen.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        string switchDeep = CreateModel(Path.Combine(switchRoot, "models", "deep.basalt"),
+            "deepseek41", 131072, false, true, false);
+        Assert(SetupWizardForm.EnsureConfigs(switchRoot, switchQwen, "qwen") == 7,
+            "Generate first model presets");
+        Assert(SetupWizardForm.EnsureConfigs(switchRoot, switchDeep, "deep") == 7,
+            "Changed model rebuilds presets");
+        var switchDoc = LauncherConfig.Read(Path.Combine(switchRoot, "basalt_config.json"));
+        var switchEntry = (Dictionary<string, object>)((IList)switchDoc["models"])[0];
+        Assert(Convert.ToString(switchEntry["model"]).EndsWith("deep.basalt", StringComparison.OrdinalIgnoreCase),
+            "Rebuilt preset points at the new model");
+        Assert(SetupWizardForm.EnsureConfigs(switchRoot, switchDeep, "deep") == 0,
+            "Same model presets are preserved");
+    }
+
+    private static string CreateModel(string path, string architecture, long context,
+        bool vision, bool experts, bool drafter)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        string meta = "{\"gguf_kv\":{\"general.architecture\":\"" + architecture +
+            "\",\"" + architecture + ".context_length\":" + context + "},\"padding\":\"" +
+            new string(' ', 2048) + "\"}";
+        byte[] metaBytes = Encoding.UTF8.GetBytes(meta);
+        var sections = new List<string> { "meta", "gguf", "tokenizer/tokenizer.json" };
+        if (vision) sections.Add("vision/mmproj");
+        if (experts) sections.Add("experts");
+        if (drafter) sections.Add("mtp/dense");
+        long offset = 65536;
+        var offsets = new Dictionary<string, long[]>();
+        offsets["meta"] = new[] { offset, (long)metaBytes.Length };
+        offset += metaBytes.Length;
+        foreach (string name in sections)
+        {
+            if (name == "meta") continue;
+            long size = name == "gguf" ? 1024 * 1024 + 1 : 1;
+            offsets[name] = new[] { offset, size };
+            offset += size;
+        }
+        long length = Math.Max(offset, 2L * 1024 * 1024);
+        using (var stream = new FileStream(path, FileMode.Create, FileAccess.Write))
+        {
+            var header = new byte[65536];
+            Encoding.ASCII.GetBytes("BASALTMF").CopyTo(header, 0);
+            BitConverter.GetBytes(2).CopyTo(header, 8);
+            BitConverter.GetBytes(sections.Count).CopyTo(header, 12);
+            BitConverter.GetBytes(sections.Count).CopyTo(header, 16);
+            for (int i = 0; i < sections.Count; i++)
+            {
+                int position = 64 + i * 128;
+                byte[] name = Encoding.ASCII.GetBytes(sections[i]);
+                Array.Copy(name, 0, header, position, Math.Min(name.Length, 63));
+                BitConverter.GetBytes(offsets[sections[i]][0]).CopyTo(header, position + 64);
+                BitConverter.GetBytes(offsets[sections[i]][1]).CopyTo(header, position + 72);
+            }
+            stream.Write(header, 0, header.Length);
+            stream.Write(metaBytes, 0, metaBytes.Length);
+            stream.SetLength(length);
+        }
+        return path;
+    }
+
+    private static void RuntimeFallback(string root)
+    {
+        Directory.CreateDirectory(root);
+        string venv = Path.Combine(root, ".venv", "Scripts", "python.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(venv));
+        File.WriteAllText(venv, "fixture");
+        File.WriteAllText(Path.Combine(root, "requirements.txt"), "fixture");
+        Assert(string.Equals(Path.GetFullPath(RuntimeEnvironment.Python(root)),
+            Path.GetFullPath(venv), StringComparison.OrdinalIgnoreCase),
+            "Broken managed runtime falls back to .venv");
+        string layout = Path.Combine(root, "layout");
+        Directory.CreateDirectory(layout);
+        string models = RuntimeEnvironment.EnsureModelsFolder(layout);
+        Assert(Directory.Exists(models) &&
+            string.Equals(Path.GetFileName(models), "models", StringComparison.OrdinalIgnoreCase),
+            "Environment setup creates the models folder");
+    }
+
+    private static void Update(string root)
+    {
+        string pkg = Path.Combine(root, "package");
+        Directory.CreateDirectory(Path.Combine(pkg, "bin"));
+        Directory.CreateDirectory(Path.Combine(pkg, "serve"));
+        Directory.CreateDirectory(Path.Combine(pkg, "data"));
+        File.WriteAllText(Path.Combine(pkg, "data", "new-data"), "new");
+        Directory.CreateDirectory(Path.Combine(root, "bin"));
+        Directory.CreateDirectory(Path.Combine(root, "data", "profiles"));
+        File.WriteAllText(Path.Combine(root, "data", "profiles", "user.json"), "custom");
+        File.WriteAllText(Path.Combine(pkg, "bin", "new"), "new");
+        File.WriteAllText(Path.Combine(root, "bin", "old"), "old");
+        string sentinel = Path.Combine(root, "models", "user-file");
+        Directory.CreateDirectory(Path.GetDirectoryName(sentinel));
+        File.WriteAllText(sentinel, "keep");
+        var update = new BasaltPreparedUpdate { PackageDirectory = pkg, Tag = "fixture", Sha256 = "fixture" };
+        bool failed = false;
+        try
+        {
+            BasaltUpdater.Install(update, root, message =>
+            {
+                if (message.EndsWith("serve", StringComparison.Ordinal)) throw new IOException("fixture interruption");
+            });
+        }
+        catch (IOException) { failed = true; }
+        Assert(failed && File.Exists(Path.Combine(root, "bin", "old")) &&
+            !File.Exists(Path.Combine(root, "bin", "new")), "Rollback restores exact directory contents");
+        BasaltUpdater.Install(update, root, null);
+        Assert(File.Exists(Path.Combine(root, "bin", "new")) && !File.Exists(Path.Combine(root, "bin", "old"))
+            && File.ReadAllText(sentinel) == "keep", "Retry updates engine and preserves user files");
+        Assert(File.ReadAllText(Path.Combine(root, "data", "profiles", "user.json")) == "custom" &&
+            File.Exists(Path.Combine(root, "data", "new-data")), "Update merges new data without deleting profiles");
+        BasaltUpdater.Install(update, root, null);
+        Assert(Directory.GetDirectories(Path.Combine(root, "updates"), "backup-*").Length <= 2,
+            "Old update backups are pruned");
+    }
+
+    static int Main(string[] args)
+    {
+        if (args.Length >= 4 && args[0] == "launch")
+        {
+            Console.WriteLine(LauncherConfig.ForLaunch(args[1], args[2], args[3], "real"));
+            return 0;
+        }
+        if (args.Length >= 3 && args[0] == "configs")
+        {
+            Directory.CreateDirectory(args[1]);
+            Console.WriteLine("written=" + SetupWizardForm.EnsureConfigs(args[1], args[2], "real"));
+            return 0;
+        }
+        if (args.Length > 0)
+        {
+            var info = BasaltModelInspector.Inspect(args[0]);
+            Console.WriteLine("valid=" + info.Valid + " arch=" + info.Architecture +
+                " context=" + info.ContextLength + " vision=" + info.HasVision +
+                " experts=" + info.HasExperts + " drafter=" + info.HasDrafter +
+                " length=" + info.Length);
+            return info.Valid ? 0 : 2;
+        }
+        string root = Path.Combine(Path.GetTempPath(), "basalt-check-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            Configs(Path.Combine(root, "configs"));
+            ModelProfiles(Path.Combine(root, "profiles"));
+            RuntimeFallback(Path.Combine(root, "runtime"));
+            Update(Path.Combine(root, "update"));
+            Console.WriteLine("PASS model profiles, tuning, repair, rollback and retry");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("FAIL " + ex.GetType().FullName + ": " + ex.Message);
+            Console.WriteLine(ex.StackTrace);
+            throw;
+        }
+        finally { Directory.Delete(root, true); }
+    }
+}

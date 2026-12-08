@@ -1,0 +1,49 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build launcher
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Test presets and update rollback
+        shell: pwsh
+        run: ./tests/check.ps1
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: ./build-installer.ps1
+
+      - name: Upload launcher
+        uses: actions/upload-artifact@v4
+        with:
+          name: BasaltConsole
+          path: Basalt控制台.exe
+          if-no-files-found: error
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: BasaltConsoleInstaller
+          path: |
+            dist/BasaltControlPanel-Setup-*.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error

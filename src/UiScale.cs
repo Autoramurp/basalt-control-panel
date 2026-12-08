@@ -1,0 +1,319 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace BasaltLauncher
+{
+    internal static class UiScale
+    {
+        internal static float Fit(int dpi, Size design, Size available)
+        {
+            float requested = dpi / 96f;
+            return Math.Min(requested, Math.Min(
+                Math.Max(1, available.Width) / (float)design.Width,
+                Math.Max(1, available.Height) / (float)design.Height));
+        }
+
+        internal static float For(Control control)
+        {
+            var form = control.FindForm() as ScaledForm;
+            return form == null ? 1f : form.EffectiveScale;
+        }
+
+        internal static Font FontFor(Control control, Font designFont)
+        {
+            var form = control.FindForm() as ScaledForm;
+            return form == null ? designFont : form.ScaledFont(designFont);
+        }
+
+        internal static Font CreateFont(string family, float points, FontStyle style, float scale)
+        {
+            return new Font(family, points * (96f / 72f) * scale, style, GraphicsUnit.Pixel);
+        }
+
+        internal static int Dpi(Control control)
+        {
+            try
+            {
+                int dpi = GetDpiForWindow(control.Handle);
+                if (dpi > 0)
+                {
+                    return dpi;
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+            }
+            return Math.Max(96, control.DeviceDpi);
+        }
+
+        [DllImport("user32.dll")]
+        private static extern int GetDpiForWindow(IntPtr hwnd);
+    }
+
+    internal abstract class ScaledForm : Form
+    {
+        private readonly List<ControlLayout> layouts = new List<ControlLayout>();
+        private Dictionary<Font, Font> fonts = new Dictionary<Font, Font>();
+        private Size designSize;
+        private Font designFont;
+        private bool refreshQueued;
+        private bool fitPositionOnRefresh;
+        private bool applyingScale;
+        internal float EffectiveScale { get; private set; }
+
+        protected ScaledForm()
+        {
+            EffectiveScale = 1f;
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            if (designFont == null)
+            {
+                designSize = ClientSize;
+                designFont = Font;
+                CaptureLayout(this);
+                ApplyUiScale(Owner ?? this, true, null, null);
+            }
+            base.OnLoad(e);
+        }
+
+        internal Font ScaledFont(Font source)
+        {
+            if (designFont == null)
+            {
+                return source;
+            }
+
+            Font result;
+            if (!fonts.TryGetValue(source, out result))
+            {
+                result = UiScale.CreateFont(source.Name, source.SizeInPoints, source.Style, EffectiveScale);
+                fonts.Add(source, result);
+            }
+            return result;
+        }
+
+        private void CaptureLayout(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                layouts.Add(new ControlLayout(child, child.Font.Equals(parent.Font) ? null : child.Font));
+                if (!(child is SetupInput))
+                {
+                    CaptureLayout(child);
+                }
+            }
+        }
+
+        internal void RefreshUiScale()
+        {
+            RefreshUiScale(false);
+        }
+
+        private void RefreshUiScale(bool fitPosition)
+        {
+            if (designFont != null && IsHandleCreated && WindowState != FormWindowState.Minimized)
+            {
+                ApplyUiScale(this, false, null, fitPosition ? (Point?)Location : null);
+            }
+        }
+
+        private void ApplyUiScale(Control monitorSource, bool initial, int? newDpi, Point? suggestedLocation)
+        {
+            Rectangle work = Screen.FromControl(monitorSource).WorkingArea;
+            Size chrome = SizeFromClientSize(Size.Empty);
+            var available = new Size(work.Width - chrome.Width - 12, work.Height - chrome.Height - 12);
+            float scale = UiScale.Fit(newDpi ?? UiScale.Dpi(monitorSource), designSize, available);
+            bool sizeChanged = initial || Math.Abs(scale - EffectiveScale) > 0.0001f;
+            if (!sizeChanged && !suggestedLocation.HasValue)
+            {
+                return;
+            }
+
+            applyingScale = true;
+            try
+            {
+                if (sizeChanged)
+                {
+                    RescaleControls(scale);
+                }
+
+                if (initial)
+                {
+                    if (Owner != null)
+                    {
+                        CenterToParent();
+                    }
+                    else
+                    {
+                        CenterToScreen();
+                    }
+                }
+
+                Point origin = suggestedLocation ?? Location;
+                Location = new Point(
+                    Math.Max(work.Left, Math.Min(origin.X, work.Right - Width)),
+                    Math.Max(work.Top, Math.Min(origin.Y, work.Bottom - Height)));
+            }
+            finally
+            {
+                applyingScale = false;
+            }
+        }
+
+        private void RescaleControls(float scale)
+        {
+            var previousFonts = fonts;
+            fonts = new Dictionary<Font, Font>();
+            EffectiveScale = scale;
+            SuspendLayout();
+            foreach (ControlLayout layout in layouts)
+            {
+                layout.Control.SuspendLayout();
+            }
+            try
+            {
+                Font = ScaledFont(designFont);
+                ClientSize = new Size(Pixels(designSize.Width, scale), Pixels(designSize.Height, scale));
+                foreach (ControlLayout layout in layouts)
+                {
+                    layout.Apply(this, scale);
+                }
+            }
+            finally
+            {
+                for (int i = layouts.Count - 1; i >= 0; i--)
+                {
+                    layouts[i].Control.ResumeLayout(true);
+                }
+                ResumeLayout(true);
+                DisposeFonts(previousFonts);
+            }
+            Invalidate(true);
+        }
+
+        protected override void OnLocationChanged(EventArgs e)
+        {
+            base.OnLocationChanged(e);
+            QueueScaleRefresh(false);
+        }
+
+        private void QueueScaleRefresh(bool fitPosition)
+        {
+            if (applyingScale || designFont == null || !IsHandleCreated || IsDisposed)
+            {
+                return;
+            }
+            fitPositionOnRefresh |= fitPosition;
+            if (refreshQueued)
+            {
+                return;
+            }
+            refreshQueued = true;
+            BeginInvoke(new Action(delegate
+            {
+                bool fit = fitPositionOnRefresh;
+                fitPositionOnRefresh = false;
+                refreshQueued = false;
+                RefreshUiScale(fit);
+            }));
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            const int dpiChanged = 0x02E0;
+            const int displayChanged = 0x007E;
+            const int settingChanged = 0x001A;
+            if (message.Msg == dpiChanged && designFont != null && !applyingScale &&
+                WindowState != FormWindowState.Minimized)
+            {
+                int dpi = (int)(message.WParam.ToInt64() & 0xffff);
+                Point location = new Point(Marshal.ReadInt32(message.LParam), Marshal.ReadInt32(message.LParam, 4));
+                ApplyUiScale(this, false, dpi, location);
+                QueueScaleRefresh(false);
+                message.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref message);
+            if (message.Msg == displayChanged || message.Msg == settingChanged)
+            {
+                QueueScaleRefresh(true);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                DisposeFonts(fonts);
+            }
+        }
+
+        private static void DisposeFonts(Dictionary<Font, Font> cachedFonts)
+        {
+            foreach (Font font in cachedFonts.Values)
+            {
+                font.Dispose();
+            }
+            cachedFonts.Clear();
+        }
+
+        private static int Pixels(int value, float scale)
+        {
+            return (int)Math.Round(value * scale);
+        }
+
+        private sealed class ControlLayout
+        {
+            internal readonly Control Control;
+            private readonly Rectangle bounds;
+            private readonly Padding margin;
+            private readonly Font font;
+            private readonly int radius;
+
+            internal ControlLayout(Control control, Font font)
+            {
+                Control = control;
+                bounds = control.Bounds;
+                margin = control.Margin;
+                this.font = font;
+                var card = control as CardPanel;
+                radius = card == null ? 0 : card.Radius;
+            }
+
+            internal void Apply(ScaledForm form, float scale)
+            {
+                if (font != null)
+                {
+                    Control.Font = form.ScaledFont(font);
+                }
+                Control.Margin = new Padding(Pixels(margin.Left, scale), Pixels(margin.Top, scale),
+                    Pixels(margin.Right, scale), Pixels(margin.Bottom, scale));
+                var card = Control as CardPanel;
+                if (card != null)
+                {
+                    card.Radius = Math.Max(1, Pixels(radius, scale));
+                }
+                if (Control.Dock == DockStyle.Top || Control.Dock == DockStyle.Bottom)
+                {
+                    Control.Height = Pixels(bounds.Height, scale);
+                }
+                else if (Control.Dock == DockStyle.None)
+                {
+                    Control.SetBounds(Pixels(bounds.Left, scale), Pixels(bounds.Top, scale),
+                        Pixels(bounds.Width, scale), Pixels(bounds.Height, scale));
+                }
+                var input = Control as SetupInput;
+                if (input != null)
+                {
+                    input.RefreshLayout();
+                }
+            }
+        }
+    }
+}

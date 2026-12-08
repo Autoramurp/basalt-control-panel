@@ -1,0 +1,36 @@
+# Build artifacts
+*.pdb
+*.obj
+*.o
+dist/
+obj/
+bin/
+
+# All compiled binaries are release assets, not source
+*.exe
+
+# Local Basalt runtime and models (never commit these)
+runtime/
+Basalt/
+models/
+cache/
+logs/
+*.basalt
+
+# Local user state and logs
+launcher_paths.ini
+control_prefs.ini
+launcher_run.log
+control_error.log
+
+# IDE / OS
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
+
+# Python virtualenv accidentally created locally
+.venv/
