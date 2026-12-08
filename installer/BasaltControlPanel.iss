@@ -4,10 +4,10 @@
 ; Basalt runtime, Python environment and models are installed by the app wizard.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.0"
+  #define MyAppVersion "3.0.1"
 #endif
 #ifndef MyAppFileVersion
-  #define MyAppFileVersion "3.0.0.0"
+  #define MyAppFileVersion "3.0.1.0"
 #endif
 
 #define MyAppName "Basalt 控制台"
@@ -26,7 +26,7 @@ VersionInfoProductName={#MyAppName}
 VersionInfoCompany=Basalt 控制台
 DefaultDirName={localappdata}\Programs\BasaltControlPanel
 DefaultGroupName={#MyAppName}
-DisableDirPage=yes
+DisableDirPage=no
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
 OutputDir=..\dist
