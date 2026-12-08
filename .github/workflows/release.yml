@@ -27,19 +27,20 @@ jobs:
         shell: pwsh
         run: choco install innosetup --no-progress -y
 
+      - name: Rename portable launcher
+        shell: pwsh
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          if ([string]::IsNullOrWhiteSpace($version)) { $version = '3.0.0' }
+          New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
+          Copy-Item -LiteralPath 'Basalt控制台.exe' -Destination "dist/BasaltControlPanel-$version-portable.exe"
+
       - name: Build installer
         shell: pwsh
         run: |
           $version = '${{ github.ref_name }}'.TrimStart('v')
           if ([string]::IsNullOrWhiteSpace($version)) { $version = '3.0.0' }
           ./build-installer.ps1 -Version $version -FileVersion "$version.0"
-
-      - name: Rename portable launcher
-        shell: pwsh
-        run: |
-          $version = '${{ github.ref_name }}'.TrimStart('v')
-          if ([string]::IsNullOrWhiteSpace($version)) { $version = '3.0.0' }
-          Copy-Item -LiteralPath 'Basalt控制台.exe' -Destination "dist/BasaltControlPanel-$version-portable.exe"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
