@@ -55,6 +55,14 @@ internal static class RuntimeChecks
         Assert(Equals(engine["resident-experts"], true) && Equals(engine["kv-resident"], 32768)
             && Equals(engine["spec"], 8) && Equals(engine["ple-io"], "direct"), "Qwen engine profile");
 
+        var defaults = EngineTuning.CreateDefaults(root);
+        Assert(defaults.Kv == "int8" && defaults.KvResidentAuto && defaults.KvResidentTokens == -1,
+            "Reset defaults keep adaptive KV resident");
+        Assert(defaults.VramReserveMib == 1024 && defaults.RamReserveMib == 2048 &&
+            defaults.Prefill == "auto" && defaults.Spec == 8 && defaults.SuffixDraft == 3 &&
+            defaults.MaxRunning == 1 && defaults.PrefillCpuSharePercent == 0,
+            "Reset defaults match the recommended tuning");
+
         string launch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen");
         var launched = LauncherConfig.Read(launch);
         var launchedEntry = (Dictionary<string, object>)((IList)launched["models"])[0];

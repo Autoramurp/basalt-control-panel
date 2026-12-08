@@ -20,8 +20,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.0.0")]
-[assembly: AssemblyFileVersion("3.1.0.0")]
+[assembly: AssemblyVersion("3.1.1.0")]
+[assembly: AssemblyFileVersion("3.1.1.0")]
 
 namespace BasaltLauncher
 {
@@ -941,7 +941,7 @@ namespace BasaltLauncher
             Color prefillColor = loaded ? activeGold : Color.FromArgb(125, 138, 153);
             phaseReadout.SetReadout(
                 loaded ? FormatRate(state.TokS) : "—",
-                loaded ? FormatRate(state.PrefillTokS) : "—",
+                loaded && state.PrefillAvailable ? FormatRate(state.PrefillTokS) : "—",
                 loaded ? activeGold : color, decodeColor, prefillColor);
             detailLabel.Text = text;
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
@@ -2665,7 +2665,15 @@ namespace BasaltLauncher
                 state.Context = Long(Get(first, "meta"), "n_ctx");
                 state.LiveState = Str(Get(metrics, "live"), "state");
                 state.TokS = Double(Get(metrics, "live"), "tok_s");
-                state.PrefillTokS = Double(Get(metrics, "live"), "prefill_tok_s_mean");
+                // The engine keeps its last prefill mean after decode starts, so a
+                // live value is valid only while reading. Otherwise mirror the web
+                // UI: newest request's newly read tokens / prompt time.
+                double livePrefill = Double(Get(metrics, "live"), "prefill_tok_s_mean");
+                state.PrefillTokS = string.Equals(state.LiveState, "reading", StringComparison.OrdinalIgnoreCase) &&
+                    livePrefill > 0
+                    ? livePrefill
+                    : LastPrefillRate(metrics);
+                state.PrefillAvailable = state.PrefillTokS > 0;
                 state.ExpertSlots = Long(Get(metrics, "engine"), "expert_slots");
                 state.ExpertTotal = Long(Get(metrics, "engine"), "expert_total");
 
@@ -2700,6 +2708,27 @@ namespace BasaltLauncher
                 LogDebug("fetch " + ex);
                 return null;
             }
+        }
+
+        private static double LastPrefillRate(object metrics)
+        {
+            IList requests = AsList(Get(metrics, "requests"));
+            if (requests == null)
+            {
+                return 0;
+            }
+            foreach (object item in requests)
+            {
+                long prompt = Long(item, "prompt_tokens");
+                long reused = Long(item, "reused");
+                long read = prompt - reused;
+                double promptMs = Double(item, "prompt_ms");
+                if (read >= 512 && promptMs > 0)
+                {
+                    return read / (promptMs / 1000.0);
+                }
+            }
+            return 0;
         }
 
         private static Dictionary<string, object> ReadJson(string url)
@@ -3279,6 +3308,7 @@ namespace BasaltLauncher
             public double RamTotal;
             public double TokS;
             public double PrefillTokS;
+            public bool PrefillAvailable;
         }
 
         private sealed class PostResult

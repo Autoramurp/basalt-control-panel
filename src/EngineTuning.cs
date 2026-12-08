@@ -154,6 +154,44 @@ namespace BasaltLauncher
             return tuning;
         }
 
+        public static EngineTuning CreateDefaults(string root)
+        {
+            var tuning = new EngineTuning();
+            string path = FindConfig(root);
+            if (path == null)
+            {
+                return tuning;
+            }
+            var doc = LauncherConfig.Read(path);
+            var models = (IList)doc["models"];
+            if (models == null || models.Count == 0)
+            {
+                return tuning;
+            }
+            var model = (Dictionary<string, object>)models[0];
+            BasaltModelInfo info = BasaltModelInspector.Inspect(
+                ResolveModel(root, Convert.ToString(model["model"])));
+            if (info != null && info.Valid)
+            {
+                string kv = BasaltModelInspector.DefaultKv(info);
+                if (!string.IsNullOrWhiteSpace(kv))
+                {
+                    tuning.Kv = kv;
+                }
+                tuning.SupportsPrefillCpuShare = BasaltModelInspector.IsFlashNext(info);
+                if (!info.HasDrafter)
+                {
+                    tuning.Spec = 0;
+                    tuning.SuffixDraft = 0;
+                }
+            }
+            // The recommended default is adaptive: the card decides how much KV
+            // stays resident, capped per context config when saved.
+            tuning.KvResidentAuto = true;
+            tuning.KvResidentTokens = -1;
+            return tuning;
+        }
+
         public int Save(string root)
         {
             int prefill;
@@ -570,6 +608,10 @@ namespace BasaltLauncher
                     "Written to all 7 context configs; KV capped by max-context. Auto-stop is on the main window."),
                 18, 384, 644, 18, 6.8F, Color.FromArgb(106, 119, 133), false);
 
+            var reset = MakeButton(UiLanguage.T("恢复默认", "Reset"), 18, 416, 112, 32, false);
+            reset.Click += delegate { ResetDefaults(); };
+            Controls.Add(reset);
+
             var cancel = MakeButton(UiLanguage.T("取消", "Cancel"), 492, 416, 80, 32, false);
             cancel.Click += delegate
             {
@@ -586,36 +628,68 @@ namespace BasaltLauncher
             UiLanguage.Apply(this);
         }
 
+        private void ResetDefaults()
+        {
+            EngineTuning defaults = EngineTuning.CreateDefaults(root);
+            kvIndex = IndexOf(KvValues, defaults.Kv);
+            residentIndex = IndexOfResident(defaults.KvResidentTokens, defaults.KvResidentAuto);
+            specIndex = IndexOfSpec(defaults.Spec, defaults.SuffixDraft);
+            prefillIndex = IndexOf(PrefillValues, NormalizePrefill(defaults.Prefill));
+
+            kvSelect.Text = KvLabel(kvIndex);
+            residentSelect.Text = ResidentDisplayLabel(residentIndex);
+            specSelect.Text = SpecLabel(specIndex);
+            prefillSelect.Text = PrefillLabel(prefillIndex);
+            vramInput.Text = defaults.VramReserveMib.ToString(CultureInfo.InvariantCulture);
+            ramInput.Text = defaults.RamReserveMib.ToString(CultureInfo.InvariantCulture);
+            prefillCpuShareInput.Text = defaults.PrefillCpuSharePercent.ToString(CultureInfo.InvariantCulture);
+            prefillCpuShareInput.Enabled = defaults.SupportsPrefillCpuShare;
+            maxRunningInput.Text = defaults.MaxRunning.ToString(CultureInfo.InvariantCulture);
+
+            UpdateKvResidentUi();
+            UpdatePrefillDetail();
+            ShowStatus(UiLanguage.T("已恢复默认值，点击“保存”后生效。",
+                "Defaults restored. Save to apply."), false);
+        }
+
+        private void ShowStatus(string text, bool error)
+        {
+            statusLabel.Text = text;
+            statusLabel.ForeColor = error
+                ? Color.FromArgb(219, 132, 132)
+                : Color.FromArgb(126, 139, 153);
+        }
+
         private void SaveAndClose()
         {
             int vram;
             if (!int.TryParse(vramInput.Text.Trim(), out vram) || vram < 256 || vram > 4096)
             {
-                statusLabel.Text = UiLanguage.T("显存预留请输入 256–4096 MiB。",
-                    "VRAM reserve must be 256–4096 MiB.");
+                ShowStatus(UiLanguage.T("显存预留请输入 256–4096 MiB。",
+                    "VRAM reserve must be 256–4096 MiB."), true);
                 return;
             }
             int ram;
             if (!int.TryParse(ramInput.Text.Trim(), out ram) || ram < 512 || ram > 32768)
             {
-                statusLabel.Text = UiLanguage.T("内存预留请输入 512–32768 MiB。",
-                    "RAM reserve must be 512–32768 MiB.");
+                ShowStatus(UiLanguage.T("内存预留请输入 512–32768 MiB。",
+                    "RAM reserve must be 512–32768 MiB."), true);
                 return;
             }
             int maxRunning;
             if (!int.TryParse(maxRunningInput.Text.Trim(), out maxRunning) ||
                 maxRunning < 1 || maxRunning > 64)
             {
-                statusLabel.Text = UiLanguage.T("最大并发请输入 1–64。",
-                    "Max running must be 1–64.");
+                ShowStatus(UiLanguage.T("最大并发请输入 1–64。",
+                    "Max running must be 1–64."), true);
                 return;
             }
             int prefillCpuShare;
             if (!int.TryParse(prefillCpuShareInput.Text.Trim(), out prefillCpuShare) ||
                 prefillCpuShare < 0 || prefillCpuShare > 100)
             {
-                statusLabel.Text = UiLanguage.T("Prefill CPU 分担请输入 0–100。",
-                    "Prefill CPU share must be 0–100.");
+                ShowStatus(UiLanguage.T("Prefill CPU 分担请输入 0–100。",
+                    "Prefill CPU share must be 0–100."), true);
                 return;
             }
 
@@ -647,8 +721,8 @@ namespace BasaltLauncher
             }
             if (count == 0)
             {
-                statusLabel.Text = UiLanguage.T("没有找到可写入的配置文件，请先保存运行环境。",
-                    "No config file to update. Save the runtime folder first.");
+                ShowStatus(UiLanguage.T("没有找到可写入的配置文件，请先保存运行环境。",
+                    "No config file to update. Save the runtime folder first."), true);
                 return;
             }
             DialogResult = DialogResult.OK;
