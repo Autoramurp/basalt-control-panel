@@ -66,7 +66,6 @@ namespace BasaltLauncher
         private readonly FlatButton openModelsButton;
         private readonly FlatButton langButton;
         private readonly FlatButton tuningButton;
-        private readonly MiniToggle startCheck;
         private List<SetupModelEntry> models = new List<SetupModelEntry>();
         private SetupModelEntry selectedModel;
         private string preferredModel;
@@ -81,7 +80,6 @@ namespace BasaltLauncher
         public string SelectedModelPath { get; private set; }
         public string SelectedModelAlias { get; private set; }
         public int SelectedContextIndex { get; private set; }
-        public bool StartServiceRequested { get; private set; }
         public bool HasModel { get; private set; }
         public int GeneratedConfigCount { get; private set; }
 
@@ -93,7 +91,7 @@ namespace BasaltLauncher
             SelectedContextIndex = initialContext;
 
             Text = "配置 Basalt";
-            ClientSize = new Size(760, 672);
+            ClientSize = new Size(760, 560);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -121,8 +119,6 @@ namespace BasaltLauncher
 
             AddLabel(this, "配置 Basalt", 28, 14, 420, 38, 20F,
                 Color.FromArgb(246, 248, 251), true);
-            AddLabel(this, "按顺序确认运行环境、模型和上下文；完成后即可启动本地服务。", 30, 52, 640, 20,
-                8.3F, Color.FromArgb(136, 148, 162), false);
             AddLabel(this, "BASALT CONTROL PANEL", 430, 22, 180, 18,
                 7.0F, Color.FromArgb(94, 107, 121), true).TextAlign = ContentAlignment.MiddleRight;
 
@@ -131,8 +127,8 @@ namespace BasaltLauncher
             Controls.Add(langButton);
 
             var envCard = new CardPanel();
-            envCard.Location = new Point(28, 84);
-            envCard.Size = new Size(704, 208);
+            envCard.Location = new Point(28, 62);
+            envCard.Size = new Size(704, 184);
             envCard.BackColor = Color.FromArgb(19, 25, 33);
             envCard.BorderColor = Color.FromArgb(40, 51, 63);
             envCard.Radius = 16;
@@ -159,43 +155,43 @@ namespace BasaltLauncher
             browseButton.Click += delegate { BrowseRoot(); };
             envCard.Controls.Add(browseButton);
 
-            exeStatus = AddStatus(envCard, "bin\\basalt.exe", 56, 106, 148);
-            serveStatus = AddStatus(envCard, "serve", 212, 106, 92);
-            venvStatus = AddStatus(envCard, ".venv", 312, 106, 110);
-            configStatus = AddStatus(envCard, "配置文件", 430, 106, 224);
+            exeStatus = AddStatus(envCard, "bin\\basalt.exe", 56, 100, 148);
+            serveStatus = AddStatus(envCard, "serve", 212, 100, 92);
+            venvStatus = AddStatus(envCard, ".venv", 312, 100, 110);
+            configStatus = AddStatus(envCard, "配置文件", 430, 100, 224);
 
-            installButton = MakeButton("立即在线配置", 56, 138, 154, 30, true);
+            installButton = MakeButton("立即在线配置", 56, 128, 154, 30, true);
             installButton.Click += async delegate { await InstallEnvironmentAsync(); };
             envCard.Controls.Add(installButton);
 
-            var checkButton = MakeButton("重新检查", 220, 138, 96, 30, false);
+            var checkButton = MakeButton("重新检查", 220, 128, 96, 30, false);
             checkButton.Click += delegate { RefreshEnvironment(); };
             envCard.Controls.Add(checkButton);
 
-            openRootButton = MakeButton("打开目录", 326, 138, 92, 30, false);
+            openRootButton = MakeButton("打开目录", 326, 128, 92, 30, false);
             openRootButton.Click += delegate { OpenFolder(rootBox.Text.Trim()); };
             envCard.Controls.Add(openRootButton);
 
-            progressLabel = AddLabel(envCard, "", 430, 144, 248, 20,
+            progressLabel = AddLabel(envCard, "", 430, 132, 248, 20,
                 7.2F, Color.FromArgb(106, 119, 133), false);
             progressLabel.TextAlign = ContentAlignment.MiddleRight;
 
             progressBar = new SetupProgressBar();
-            progressBar.Location = new Point(430, 168);
+            progressBar.Location = new Point(430, 158);
             progressBar.Size = new Size(248, 8);
             progressBar.Visible = false;
             envCard.Controls.Add(progressBar);
 
-            AddLabel(envCard, "只替换引擎，不会动 models 和模型。", 56, 176, 236, 18,
+            AddLabel(envCard, "只替换引擎，不会动 models 和模型。", 56, 166, 236, 18,
                 7.1F, Color.FromArgb(96, 109, 123), false);
             var envDownloadLink = AddLabel(envCard, "官方下载：github.com/jesdga95/basalt/releases  ›",
-                300, 176, 360, 18, 7.1F, Color.FromArgb(201, 161, 96), false);
+                300, 166, 360, 18, 7.1F, Color.FromArgb(201, 161, 96), false);
             envDownloadLink.Cursor = Cursors.Hand;
             envDownloadLink.Click += delegate { OpenExternal("https://github.com/jesdga95/basalt/releases"); };
 
             var modelCard = new CardPanel();
-            modelCard.Location = new Point(28, 304);
-            modelCard.Size = new Size(704, 170);
+            modelCard.Location = new Point(28, 256);
+            modelCard.Size = new Size(704, 156);
             modelCard.BackColor = Color.FromArgb(19, 25, 33);
             modelCard.BorderColor = Color.FromArgb(40, 51, 63);
             modelCard.Radius = 16;
@@ -219,26 +215,26 @@ namespace BasaltLauncher
             rescanButton.Click += delegate { RefreshModelChoices(); };
             modelCard.Controls.Add(rescanButton);
 
-            modelStatus = AddLabel(modelCard, "", 56, 102, 640, 34,
+            modelStatus = AddLabel(modelCard, "", 56, 96, 640, 28,
                 7.4F, Color.FromArgb(126, 139, 153), false);
 
-            openModelsButton = MakeButton("打开模型文件夹", 56, 138, 128, 26, false);
+            openModelsButton = MakeButton("打开模型文件夹", 56, 126, 128, 26, false);
             openModelsButton.Click += delegate { OpenModelsFolder(); };
             modelCard.Controls.Add(openModelsButton);
 
-            var downloadLink = AddLabel(modelCard, "Hugging Face  ›", 196, 140, 160, 22,
+            var downloadLink = AddLabel(modelCard, "Hugging Face  ›", 196, 128, 160, 22,
                 7.5F, Color.FromArgb(201, 161, 96), false);
             downloadLink.Cursor = Cursors.Hand;
             downloadLink.Click += async delegate { await DownloadModelAsync(downloadLink); };
 
-            var modelScopeLink = AddLabel(modelCard, "ModelScope  ›", 376, 140, 164, 22,
+            var modelScopeLink = AddLabel(modelCard, "ModelScope  ›", 376, 128, 164, 22,
                 7.5F, Color.FromArgb(201, 161, 96), false);
             modelScopeLink.Cursor = Cursors.Hand;
             modelScopeLink.Click += delegate { OpenExternal("https://www.modelscope.cn/models"); };
 
             var contextCard = new CardPanel();
-            contextCard.Location = new Point(28, 486);
-            contextCard.Size = new Size(704, 92);
+            contextCard.Location = new Point(28, 422);
+            contextCard.Size = new Size(704, 76);
             contextCard.BackColor = Color.FromArgb(19, 25, 33);
             contextCard.BorderColor = Color.FromArgb(40, 51, 63);
             contextCard.Radius = 16;
@@ -267,15 +263,12 @@ namespace BasaltLauncher
             contextSelect.Click += delegate { ShowContextMenu(); };
             contextCard.Controls.Add(contextSelect);
 
-            startCheck = new MiniToggle("完成后立即启动服务");
-            startCheck.Location = new Point(56, 68);
-            startCheck.Size = new Size(260, 22);
-            contextCard.Controls.Add(startCheck);
+            var log = MakeButton("打开日志", 28, 514, 100, 30, false);
+            log.Icon = FlatIcon.Document;
+            log.Click += delegate { OpenLog(); };
+            Controls.Add(log);
 
-            AddLabel(this, "同模型保留调优；换模型会备份旧配置后按新模型重建。", 28, 588, 410, 22,
-                7.2F, Color.FromArgb(96, 109, 123), false);
-
-            var cancel = MakeButton("取消", 482, 624, 80, 30, false);
+            var cancel = MakeButton("取消", 482, 514, 80, 30, false);
             cancel.Click += delegate
             {
                 DialogResult = DialogResult.Cancel;
@@ -283,7 +276,7 @@ namespace BasaltLauncher
             };
             Controls.Add(cancel);
 
-            finishButton = MakeButton("保存配置", 574, 623, 158, 32, true);
+            finishButton = MakeButton("保存配置", 574, 513, 158, 32, true);
             finishButton.Click += delegate
             {
                 try { FinishSetup(); }
@@ -721,7 +714,6 @@ namespace BasaltLauncher
             {
                 SelectedContextIndex = DefaultContextIndex;
             }
-            StartServiceRequested = startCheck.Checked && modelPath != null;
             GeneratedConfigCount = generated;
 
             DialogResult = DialogResult.OK;
@@ -998,7 +990,11 @@ namespace BasaltLauncher
             if (!string.IsNullOrWhiteSpace(kv) &&
                 BasaltModelInspector.CanUseKvResident(info, kv))
             {
-                engineLines.Add("    \"kv-resident\": 32768");
+                long resident = Math.Min(32768L, maxContext);
+                if (resident > 0)
+                {
+                    engineLines.Add("    \"kv-resident\": " + resident);
+                }
             }
             engineLines.Add("    \"conversation-cache-disk-mib\": 4096");
             sb.AppendLine(string.Join(",\r\n", engineLines.ToArray()));
@@ -1316,7 +1312,6 @@ namespace BasaltLauncher
             if (openModelsButton != null) openModelsButton.Enabled = !value;
             if (modelSelect != null) modelSelect.Enabled = !value;
             if (contextSelect != null) contextSelect.Enabled = !value;
-            if (startCheck != null) startCheck.Enabled = !value;
             if (finishButton != null) finishButton.Enabled = !value;
             if (rootBox != null) rootBox.ReadOnly = value;
             if (tuningButton != null) tuningButton.Enabled = !value;
@@ -1427,6 +1422,29 @@ namespace BasaltLauncher
             }
             catch
             {
+            }
+        }
+
+        private void OpenLog()
+        {
+            try
+            {
+                string root = rootBox == null ? "" : rootBox.Text.Trim();
+                string log = Path.Combine(root, "launcher_run.log");
+                if (!string.IsNullOrWhiteSpace(root) && File.Exists(log))
+                {
+                    Process.Start(new ProcessStartInfo(log) { UseShellExecute = true });
+                }
+                else
+                {
+                    MessageBox.Show(this, "还没有生成日志文件。", "Basalt 控制台",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "Basalt 控制台",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 

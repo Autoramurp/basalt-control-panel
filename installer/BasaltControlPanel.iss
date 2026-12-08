@@ -4,10 +4,10 @@
 ; Basalt runtime, Python environment and models are installed by the app wizard.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.1"
+  #define MyAppVersion "3.1.0"
 #endif
 #ifndef MyAppFileVersion
-  #define MyAppFileVersion "3.0.1.0"
+  #define MyAppFileVersion "3.1.0.0"
 #endif
 
 #define MyAppName "Basalt 控制台"
@@ -66,6 +66,7 @@ Source: "..\Basalt控制台.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"

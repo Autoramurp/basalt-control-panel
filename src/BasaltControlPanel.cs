@@ -20,8 +20,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.0.0.0")]
-[assembly: AssemblyFileVersion("3.0.0.0")]
+[assembly: AssemblyVersion("3.1.0.0")]
+[assembly: AssemblyFileVersion("3.1.0.0")]
 
 namespace BasaltLauncher
 {
@@ -145,8 +145,10 @@ namespace BasaltLauncher
         private readonly FlatButton stopButton;
         private readonly FlatButton agentButton;
         private readonly FlatButton openButton;
-        private readonly FlatButton logButton;
+        private readonly FlatButton launcherUpdateButton;
         private readonly FlatButton updateButton;
+        private readonly Label launcherUpdateNotice;
+        private readonly FlatButton autoStopButton;
         private readonly FlatButton setupButton;
         private readonly ContextChip contextChip;
         private readonly FlatButton modelButton;
@@ -154,8 +156,12 @@ namespace BasaltLauncher
         private readonly System.Windows.Forms.Timer pollTimer;
         private string localBasaltVersion;
         private string latestReleaseTag;
+        private LauncherReleaseInfo pendingLauncherUpdate;
         private bool updateCheckRunning;
         private bool updateInProgress;
+        private bool launcherUpdateCheckRunning;
+        private bool launcherUpdateInProgress;
+        private bool launcherUpdateButtonActive;
 
         private bool refreshing;
         private bool busy;
@@ -168,6 +174,8 @@ namespace BasaltLauncher
         private string selectedModelPath;
         private bool openWebOnStart;
         private string selectedModelAlias;
+        private int autoStopMinutes;
+        private DateTime lastServiceActivityUtc;
         private Process serverProcess;
         private ServerState lastState;
         private AgentConfigForm agentDialog;
@@ -183,8 +191,9 @@ namespace BasaltLauncher
             pathsPath = LauncherStorage.PathsWritePath;
             root = ResolveBasaltRoot();
             LoadPreferences();
+            LoadAutoStopPreference();
             Text = "Basalt 控制台";
-            ClientSize = new Size(720, 470);
+            ClientSize = new Size(760, 496);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -210,8 +219,8 @@ namespace BasaltLauncher
             Controls.Add(accent);
 
             var logoBox = new PictureBox();
-            logoBox.Location = new Point(28, 17);
-            logoBox.Size = new Size(64, 64);
+            logoBox.Location = new Point(28, 15);
+            logoBox.Size = new Size(60, 60);
             logoBox.SizeMode = PictureBoxSizeMode.Zoom;
             logoBox.BackColor = Color.Transparent;
             Controls.Add(logoBox);
@@ -233,9 +242,9 @@ namespace BasaltLauncher
 
             var title = new Label();
             title.AutoSize = false;
-            title.Location = new Point(104, 10);
-            title.Size = new Size(420, 40);
-            title.Font = new Font("Microsoft YaHei UI", 19.5F, FontStyle.Bold, GraphicsUnit.Point);
+            title.Location = new Point(104, 8);
+            title.Size = new Size(470, 38);
+            title.Font = new Font("Microsoft YaHei UI", 18.5F, FontStyle.Bold, GraphicsUnit.Point);
             title.ForeColor = Color.FromArgb(246, 248, 251);
             title.BackColor = Color.Transparent;
             title.Text = "Basalt 控制台";
@@ -243,8 +252,8 @@ namespace BasaltLauncher
 
             modelSubtitle = new Label();
             modelSubtitle.AutoSize = false;
-            modelSubtitle.Location = new Point(104, 49);
-            modelSubtitle.Size = new Size(420, 22);
+            modelSubtitle.Location = new Point(104, 46);
+            modelSubtitle.Size = new Size(470, 20);
             modelSubtitle.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular, GraphicsUnit.Point);
             modelSubtitle.ForeColor = Color.FromArgb(136, 148, 162);
             modelSubtitle.BackColor = Color.Transparent;
@@ -256,15 +265,29 @@ namespace BasaltLauncher
             }
             Controls.Add(modelSubtitle);
 
+            launcherUpdateNotice = new Label();
+            launcherUpdateNotice.AutoSize = false;
+            launcherUpdateNotice.AutoEllipsis = true;
+            launcherUpdateNotice.Location = new Point(104, 67);
+            launcherUpdateNotice.Size = new Size(470, 16);
+            launcherUpdateNotice.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular, GraphicsUnit.Point);
+            launcherUpdateNotice.ForeColor = Color.FromArgb(240, 166, 58);
+            launcherUpdateNotice.BackColor = Color.Transparent;
+            launcherUpdateNotice.TextAlign = ContentAlignment.MiddleLeft;
+            launcherUpdateNotice.Cursor = Cursors.Hand;
+            launcherUpdateNotice.Visible = false;
+            launcherUpdateNotice.Click += async delegate { await PromptAndStartLauncherUpdateAsync(); };
+            Controls.Add(launcherUpdateNotice);
+
             var divider = new Panel();
-            divider.Location = new Point(28, 91);
-            divider.Size = new Size(664, 1);
+            divider.Location = new Point(28, 87);
+            divider.Size = new Size(704, 1);
             divider.BackColor = Color.FromArgb(36, 45, 56);
             Controls.Add(divider);
 
             contextChip = new ContextChip();
-            contextChip.Location = new Point(548, 11);
-            contextChip.Size = new Size(144, 45);
+            contextChip.Location = new Point(596, 10);
+            contextChip.Size = new Size(136, 42);
             contextChip.Text = Contexts[selectedContext].Label;
             contextChip.Cursor = Cursors.Hand;
             contextChip.Click += delegate { ShowContextMenu(); };
@@ -273,8 +296,8 @@ namespace BasaltLauncher
 
 
             modelButton = new FlatButton();
-            modelButton.Location = new Point(548, 61);
-            modelButton.Size = new Size(144, 22);
+            modelButton.Location = new Point(596, 57);
+            modelButton.Size = new Size(136, 21);
             modelButton.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Regular, GraphicsUnit.Point);
             modelButton.NormalBack = Color.FromArgb(12, 16, 22);
             modelButton.HoverBack = Color.FromArgb(23, 30, 38);
@@ -287,11 +310,11 @@ namespace BasaltLauncher
             Controls.Add(modelButton);
 
             var card = new CardPanel();
-            card.Location = new Point(28, 104);
-            card.Size = new Size(664, 238);
+            card.Location = new Point(28, 94);
+            card.Size = new Size(704, 270);
             card.BackColor = Color.FromArgb(19, 25, 33);
             card.BorderColor = Color.FromArgb(40, 51, 63);
-            card.Radius = 18;
+            card.Radius = 16;
             Controls.Add(card);
 
             statusDot = new StatusDot();
@@ -301,15 +324,15 @@ namespace BasaltLauncher
             card.Controls.Add(statusDot);
 
             phaseReadout = new PhaseReadout();
-            phaseReadout.Location = new Point(48, 12);
-            phaseReadout.Size = new Size(590, 50);
+            phaseReadout.Location = new Point(48, 7);
+            phaseReadout.Size = new Size(664, 54);
             card.Controls.Add(phaseReadout);
 
             detailLabel = new Label();
             detailLabel.AutoSize = false;
             detailLabel.AutoEllipsis = true;
-            detailLabel.Location = new Point(48, 62);
-            detailLabel.Size = new Size(590, 17);
+            detailLabel.Location = new Point(48, 65);
+            detailLabel.Size = new Size(664, 16);
             detailLabel.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
             detailLabel.BackColor = Color.Transparent;
@@ -317,41 +340,47 @@ namespace BasaltLauncher
             card.Controls.Add(detailLabel);
 
             var cardDivider = new Panel();
-            cardDivider.Location = new Point(24, 82);
-            cardDivider.Size = new Size(616, 1);
+            cardDivider.Location = new Point(24, 84);
+            cardDivider.Size = new Size(656, 1);
             cardDivider.BackColor = Color.FromArgb(34, 44, 55);
             card.Controls.Add(cardDivider);
 
             vramMetric = new MetricTile("显存", "VRAM");
             vramMetric.Location = new Point(24, 92);
+            vramMetric.Size = new Size(216, 68);
             card.Controls.Add(vramMetric);
 
             ramMetric = new MetricTile("内存", "RAM");
-            ramMetric.Location = new Point(24, 150);
+            ramMetric.Location = new Point(24, 168);
+            ramMetric.Size = new Size(216, 68);
             card.Controls.Add(ramMetric);
 
             expertMetric = new MetricTile("专家", "EXPERTS");
-            expertMetric.Location = new Point(234, 92);
+            expertMetric.Location = new Point(248, 92);
+            expertMetric.Size = new Size(216, 68);
             card.Controls.Add(expertMetric);
 
             backgroundMetric = new MetricTile("上下文占用", "CONTEXT USED");
-            backgroundMetric.Location = new Point(234, 150);
+            backgroundMetric.Location = new Point(248, 168);
+            backgroundMetric.Size = new Size(216, 68);
             card.Controls.Add(backgroundMetric);
 
             contextMetric = new MetricTile("上下文窗口", "CONTEXT WINDOW");
             contextMetric.ShowRatio = false;
-            contextMetric.Location = new Point(444, 92);
+            contextMetric.Location = new Point(472, 92);
+            contextMetric.Size = new Size(216, 68);
             card.Controls.Add(contextMetric);
 
             portMetric = new MetricTile("端口", "PORT");
             portMetric.ShowRatio = false;
-            portMetric.Location = new Point(444, 150);
+            portMetric.Location = new Point(472, 168);
+            portMetric.Size = new Size(216, 68);
             card.Controls.Add(portMetric);
 
             var addr = new Label();
             addr.AutoSize = false;
-            addr.Location = new Point(24, 211);
-            addr.Size = new Size(380, 16);
+            addr.Location = new Point(24, 248);
+            addr.Size = new Size(440, 16);
             addr.Font = new Font("Microsoft YaHei UI", 7.4F, FontStyle.Regular, GraphicsUnit.Point);
             addr.ForeColor = Color.FromArgb(91, 103, 117);
             addr.BackColor = Color.Transparent;
@@ -361,8 +390,8 @@ namespace BasaltLauncher
             card.Controls.Add(addr);
 
             openWebToggle = new MiniToggle("启动时打开 Web UI");
-            openWebToggle.Location = new Point(414, 202);
-            openWebToggle.Size = new Size(226, 24);
+            openWebToggle.Location = new Point(480, 240);
+            openWebToggle.Size = new Size(200, 24);
             openWebToggle.Checked = openWebOnStart;
             openWebToggle.CheckedChanged += delegate
             {
@@ -371,66 +400,73 @@ namespace BasaltLauncher
             };
             card.Controls.Add(openWebToggle);
 
-            startButton = MakeButton(UiLanguage.T("启动服务", "Start service"), 28, 356, 148, Color.FromArgb(240, 166, 58), Color.FromArgb(27, 20, 9));
+            startButton = MakeButton(UiLanguage.T("启动服务", "Start service"), 28, 388, 168, Color.FromArgb(240, 166, 58), Color.FromArgb(27, 20, 9));
             startButton.BorderColor = Color.Transparent;
             startButton.Icon = FlatIcon.Play;
             startButton.Click += async delegate { await StartServiceAsync(); };
             Controls.Add(startButton);
 
-            stopButton = MakeButton("停止服务", 186, 356, 148, Color.FromArgb(47, 33, 37), Color.FromArgb(240, 151, 151));
+            stopButton = MakeButton("停止服务", 206, 388, 168, Color.FromArgb(47, 33, 37), Color.FromArgb(240, 151, 151));
             stopButton.BorderColor = Color.FromArgb(84, 53, 60);
             stopButton.Icon = FlatIcon.Stop;
             stopButton.Click += async delegate { await StopServiceAsync(); };
             Controls.Add(stopButton);
 
-            agentButton = MakeButton("Agent 配置", 344, 356, 148, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
+            agentButton = MakeButton("Agent 配置", 384, 388, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
             agentButton.BorderColor = Color.FromArgb(46, 58, 71);
             agentButton.Icon = FlatIcon.Sliders;
             agentButton.Click += async delegate { await ShowAgentConfigAsync(); };
             Controls.Add(agentButton);
 
-            openButton = MakeButton("打开 Web UI", 502, 356, 190, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
+            openButton = MakeButton("打开 Web UI", 562, 388, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
             openButton.BorderColor = Color.FromArgb(46, 58, 71);
             openButton.Icon = FlatIcon.Globe;
             openButton.Click += delegate { Program.OpenBrowser(); };
             Controls.Add(openButton);
 
-            logButton = MakeButton("打开日志", 28, 414, 102, Color.FromArgb(15, 21, 29), Color.FromArgb(130, 142, 156));
-            logButton.BorderColor = Color.Transparent;
-            logButton.Font = new Font("Microsoft YaHei UI", 8.1F, FontStyle.Regular, GraphicsUnit.Point);
-            logButton.Icon = FlatIcon.Document;
-            logButton.Height = 26;
-            logButton.Click += delegate { OpenLog(); };
-            Controls.Add(logButton);
+            launcherUpdateButton = MakeButton(UiLanguage.T("软件更新", "Software update"), 28, 444, 104, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
+            launcherUpdateButton.BorderColor = Color.Transparent;
+            launcherUpdateButton.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
+            launcherUpdateButton.Height = 26;
+            launcherUpdateButton.Click += async delegate { await OnLauncherUpdateButtonClickAsync(); };
+            Controls.Add(launcherUpdateButton);
 
-            updateButton = MakeButton("检查更新", 142, 414, 132, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
+            updateButton = MakeButton(UiLanguage.T("Basalt 检查更新", "Basalt: check updates"), 140, 444, 184, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
             updateButton.BorderColor = Color.Transparent;
-            updateButton.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular, GraphicsUnit.Point);
+            updateButton.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
             updateButton.Height = 26;
             updateButton.Click += async delegate { await OnUpdateButtonClickAsync(); };
             Controls.Add(updateButton);
 
-            setupButton = MakeButton("配置向导", 548, 414, 144, Color.FromArgb(15, 21, 29), Color.FromArgb(201, 161, 96));
-            setupButton.BorderColor = Color.Transparent;
-            setupButton.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular, GraphicsUnit.Point);
-            setupButton.Height = 26;
-            setupButton.Icon = FlatIcon.Sliders;
-            setupButton.Click += async delegate { await ShowSetupWizardAsync(); };
-            Controls.Add(setupButton);
+            autoStopButton = MakeButton("自动停止", 332, 444, 96, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
+            autoStopButton.BorderColor = Color.Transparent;
+            autoStopButton.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
+            autoStopButton.Height = 26;
+            autoStopButton.Click += delegate { ShowAutoStopDialog(); };
+            Controls.Add(autoStopButton);
+            UpdateAutoStopButton();
 
             footerLabel = new Label();
             footerLabel.AutoSize = false;
             footerLabel.AutoEllipsis = true;
-            footerLabel.Location = new Point(286, 414);
-            footerLabel.Size = new Size(246, 26);
-            footerLabel.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
+            footerLabel.Location = new Point(436, 444);
+            footerLabel.Size = new Size(178, 26);
+            footerLabel.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
             footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
             footerLabel.BackColor = Color.FromArgb(15, 21, 29);
             footerLabel.TextAlign = ContentAlignment.MiddleRight;
             footerLabel.Text = UiLanguage.T(
-                "关闭窗口不停止服务 · 释放显存点停止服务",
-                "Closing keeps service · Stop frees VRAM");
+                "关闭窗口不停止服务",
+                "Closing keeps service");
             Controls.Add(footerLabel);
+
+            setupButton = MakeButton("配置向导", 622, 444, 110, Color.FromArgb(15, 21, 29), Color.FromArgb(201, 161, 96));
+            setupButton.BorderColor = Color.Transparent;
+            setupButton.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
+            setupButton.Height = 26;
+            setupButton.Icon = FlatIcon.Sliders;
+            setupButton.Click += async delegate { await ShowSetupWizardAsync(); };
+            Controls.Add(setupButton);
 
             pollTimer = new System.Windows.Forms.Timer();
             pollTimer.Interval = 2000;
@@ -439,6 +475,7 @@ namespace BasaltLauncher
                 if (!busy && !refreshing)
                 {
                     await RefreshAsync(false);
+                    await CheckAutoStopAsync();
                 }
             };
             pollTimer.Start();
@@ -461,6 +498,7 @@ namespace BasaltLauncher
                 }
                 await RefreshAsync(true);
                 await CheckForUpdatesAsync();
+                await CheckLauncherUpdateAsync(false);
             };
         }
 
@@ -577,6 +615,7 @@ namespace BasaltLauncher
                             "把 .basalt 放进 models 文件夹",
                             "Put a .basalt file in the models folder");
                     }
+                    LoadAutoStopPreference();
                     if (!SavePreferences()) throw new IOException("无法保存控制台配置，请检查目录写入权限。");
 
                     UpdateContextSelection();
@@ -598,7 +637,7 @@ namespace BasaltLauncher
                         footerLabel.ForeColor = Color.FromArgb(78, 211, 154);
                     }
 
-                    if ((restart || wizard.StartServiceRequested) && wizard.HasModel)
+                    if (restart && wizard.HasModel)
                     {
                         await StartServiceAsync();
                     }
@@ -607,6 +646,7 @@ namespace BasaltLauncher
             catch (Exception ex) { SetError(ex.Message); }
             finally
             {
+                LoadAutoStopPreference();
                 setupOpen = false;
                 setupButton.Enabled = true;
             }
@@ -711,10 +751,12 @@ namespace BasaltLauncher
                 return;
             }
 
-            if (contextPopup != null && !contextPopup.IsDisposed)
+            if (contextPopup != null && !contextPopup.IsDisposed && contextPopup.Visible)
             {
-                contextPopup.Close();
+                ContextSelectorPopup openPopup = contextPopup;
                 contextPopup = null;
+                openPopup.Close();
+                return;
             }
 
             var items = new List<ContextSelectorItem>();
@@ -803,6 +845,7 @@ namespace BasaltLauncher
                 return;
             }
             refreshing = true;
+            bool wasRunning = running;
             try
             {
                 bool portOpen = await Task.Run(() => PortOpen());
@@ -828,10 +871,15 @@ namespace BasaltLauncher
                 }
 
                 running = true;
+                if (!wasRunning) lastServiceActivityUtc = DateTime.UtcNow;
                 modelId = state.ModelId;
                 lastState = state;
                 loaded = state.Status == "loaded" && !state.Asleep;
                 requestBusy = state.LiveState == "reading" || state.LiveState == "generating";
+                if (requestBusy || state.Status == "loading")
+                {
+                    lastServiceActivityUtc = DateTime.UtcNow;
+                }
 
                 if (!busy && state.Context > 0)
                 {
@@ -888,18 +936,13 @@ namespace BasaltLauncher
         private void SetStatus(string text, Color color, string detail, ServerState state)
         {
             statusDot.DotColor = color;
-            Color decodeColor = loaded
-                ? Color.FromArgb(235, 240, 246)
-                : Color.FromArgb(125, 138, 153);
-            Color prefillColor = loaded
-                ? (state.PrefillTokS > 0
-                    ? Color.FromArgb(240, 188, 116)
-                    : Color.FromArgb(215, 222, 230))
-                : Color.FromArgb(125, 138, 153);
+            Color activeGold = Color.FromArgb(246, 183, 89);
+            Color decodeColor = loaded ? activeGold : Color.FromArgb(125, 138, 153);
+            Color prefillColor = loaded ? activeGold : Color.FromArgb(125, 138, 153);
             phaseReadout.SetReadout(
                 loaded ? FormatRate(state.TokS) : "—",
                 loaded ? FormatRate(state.PrefillTokS) : "—",
-                color, decodeColor, prefillColor);
+                loaded ? activeGold : color, decodeColor, prefillColor);
             detailLabel.Text = text;
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
             if (!string.IsNullOrEmpty(detail) &&
@@ -932,8 +975,8 @@ namespace BasaltLauncher
             contextMetric.Value = Contexts[selectedContext].Label;
             portMetric.Value = "8081";
             footerLabel.Text = UiLanguage.T(
-                "关闭窗口不停止服务 · 释放显存点停止服务",
-                "Closing keeps service · Stop frees VRAM");
+                "关闭窗口不停止服务",
+                "Closing keeps service");
         }
 
         private void SetInitializingState()
@@ -1134,7 +1177,7 @@ namespace BasaltLauncher
                 bool ok = await StartServerInternalAsync();
                 if (!ok)
                 {
-                    SetError("启动失败，请点“打开日志”查看原因。");
+                    SetError("启动失败，请在“配置向导”里点“打开日志”查看原因。");
                 }
                 else if (openWebOnStart)
                 {
@@ -1257,6 +1300,7 @@ namespace BasaltLauncher
                 {
                     throw new InvalidOperationException(gpuError);
                 }
+                lastServiceActivityUtc = DateTime.UtcNow;
                 StartServer();
                 for (int second = 1; second <= 300; second++)
                 {
@@ -1304,6 +1348,30 @@ namespace BasaltLauncher
             }
             catch
             {
+            }
+        }
+
+        private async Task CheckAutoStopAsync()
+        {
+            if (autoStopMinutes <= 0 || !running || busy || refreshing || requestBusy)
+            {
+                return;
+            }
+            if (lastServiceActivityUtc == default(DateTime))
+            {
+                lastServiceActivityUtc = DateTime.UtcNow;
+                return;
+            }
+            if ((DateTime.UtcNow - lastServiceActivityUtc).TotalMinutes < autoStopMinutes)
+            {
+                return;
+            }
+            await StopServiceAsync();
+            if (!running)
+            {
+                footerLabel.Text = UiLanguage.T("已按设置自动停止服务",
+                    "Service stopped automatically");
+                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
             }
         }
 
@@ -1454,7 +1522,7 @@ namespace BasaltLauncher
                 bool started = await StartServerInternalAsync();
                 if (!started)
                 {
-                    SetError("切换到 " + to + " 失败，请点“打开日志”查看原因。");
+                    SetError("切换到 " + to + " 失败，请在“配置向导”里点“打开日志”查看原因。");
                 }
             }
             catch (Exception ex)
@@ -1625,7 +1693,7 @@ namespace BasaltLauncher
                 bool started = await StartServerInternalAsync();
                 if (!started)
                 {
-                    SetError("切换模型失败，请点“打开日志”查看原因。");
+                    SetError("切换模型失败，请在“配置向导”里点“打开日志”查看原因。");
                     return;
                 }
             }
@@ -1690,7 +1758,8 @@ namespace BasaltLauncher
 
         private async Task OnUpdateButtonClickAsync()
         {
-            if (updateCheckRunning || updateInProgress || busy || setupOpen)
+            if (updateCheckRunning || updateInProgress || busy || setupOpen ||
+                launcherUpdateCheckRunning || launcherUpdateInProgress)
             {
                 return;
             }
@@ -1704,6 +1773,347 @@ namespace BasaltLauncher
             await CheckForUpdatesAsync();
         }
 
+        private async Task OnLauncherUpdateButtonClickAsync()
+        {
+            if (launcherUpdateCheckRunning || launcherUpdateInProgress ||
+                updateInProgress || busy || setupOpen)
+            {
+                return;
+            }
+            if (pendingLauncherUpdate != null)
+            {
+                await PromptAndStartLauncherUpdateAsync();
+                return;
+            }
+
+            launcherUpdateButton.Enabled = false;
+            launcherUpdateButton.Text = UiLanguage.T("检查中…", "Checking…");
+            launcherUpdateButton.Invalidate();
+            try
+            {
+                bool found = await CheckLauncherUpdateAsync(true);
+                if (found)
+                {
+                    await PromptAndStartLauncherUpdateAsync();
+                }
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    launcherUpdateButton.Enabled = true;
+                    if (!launcherUpdateButtonActive && !launcherUpdateInProgress)
+                    {
+                        launcherUpdateButton.Text = UiLanguage.T("软件更新", "Software update");
+                        launcherUpdateButton.ForeColor = Color.FromArgb(146, 158, 172);
+                        launcherUpdateButton.BorderColor = Color.Transparent;
+                        launcherUpdateButton.Invalidate();
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Checks the launcher's own public release feed. A newer launcher is
+        /// offered as a browser download; it is never installed silently.
+        /// Returns true when a newer release was found.
+        /// </summary>
+        private async Task<bool> CheckLauncherUpdateAsync(bool manual)
+        {
+            if (launcherUpdateCheckRunning)
+            {
+                return false;
+            }
+
+            launcherUpdateCheckRunning = true;
+            try
+            {
+                LauncherReleaseInfo release = await Task.Run(
+                    () => LauncherUpdateChecker.FetchLatestRelease());
+                int comparison = BasaltUpdateChecker.CompareVersions(
+                    release.Tag, LauncherUpdateChecker.CurrentVersion);
+                if (comparison > 0)
+                {
+                    ShowLauncherUpdateAvailable(release);
+                    if (manual)
+                    {
+                        footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                        footerLabel.Text = UiLanguage.T(
+                            "发现控制台新版本 " + release.Tag,
+                            "Control panel update " + release.Tag + " available");
+                    }
+                    return true;
+                }
+
+                ClearLauncherUpdateAvailable();
+                if (manual)
+                {
+                    footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+                    footerLabel.Text = UiLanguage.T(
+                        "控制台已是最新版本 " + LauncherUpdateChecker.CurrentVersion,
+                        "Control panel is up to date (" + LauncherUpdateChecker.CurrentVersion + ")");
+                }
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("launcher update check failed: " + ex.Message);
+                if (manual)
+                {
+                    footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
+                    footerLabel.Text = UiLanguage.T(
+                        "控制台更新检查失败，请稍后再试",
+                        "Control panel update check failed; try again later");
+                }
+                return false;
+            }
+            finally
+            {
+                launcherUpdateCheckRunning = false;
+            }
+        }
+
+        private void OpenReleasePage(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                return;
+            }
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("open release page failed: " + ex.Message);
+                MessageBox.Show(this, "无法打开下载页面，请手动访问：\n" + url,
+                    "Basalt 控制台 · 检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+
+        private void ShowLauncherUpdateAvailable(LauncherReleaseInfo release)
+        {
+            if (release == null || string.IsNullOrWhiteSpace(release.Tag))
+            {
+                return;
+            }
+            pendingLauncherUpdate = release;
+            launcherUpdateButtonActive = true;
+            if (launcherUpdateNotice != null)
+            {
+                launcherUpdateNotice.Text = UiLanguage.T(
+                    "发现新版本 " + release.Tag + " · 点此更新",
+                    "Update " + release.Tag + " available · click to update");
+                launcherUpdateNotice.Visible = true;
+            }
+            if (launcherUpdateButton != null)
+            {
+                launcherUpdateButton.Text = UiLanguage.T("更新 " + release.Tag, "Update " + release.Tag);
+                launcherUpdateButton.ForeColor = Color.FromArgb(246, 183, 89);
+                launcherUpdateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                launcherUpdateButton.Invalidate();
+            }
+        }
+
+        private void ClearLauncherUpdateAvailable()
+        {
+            pendingLauncherUpdate = null;
+            if (launcherUpdateNotice != null)
+            {
+                launcherUpdateNotice.Visible = false;
+            }
+            if (launcherUpdateButton != null && launcherUpdateButtonActive && !launcherUpdateInProgress)
+            {
+                launcherUpdateButtonActive = false;
+                launcherUpdateButton.Text = UiLanguage.T("软件更新", "Software update");
+                launcherUpdateButton.ForeColor = Color.FromArgb(146, 158, 172);
+                launcherUpdateButton.BorderColor = Color.Transparent;
+                launcherUpdateButton.Invalidate();
+            }
+        }
+
+        private async Task PromptAndStartLauncherUpdateAsync()
+        {
+            LauncherReleaseInfo release = pendingLauncherUpdate;
+            if (release == null || launcherUpdateInProgress || busy || setupOpen || updateCheckRunning)
+            {
+                return;
+            }
+
+            DialogResult answer = MessageBox.Show(this,
+                "发现 Basalt 控制台新版本 " + release.Tag + "。\n" +
+                "当前版本 " + LauncherUpdateChecker.CurrentVersion + "。\n\n" +
+                "是否现在下载并更新？更新会关闭当前控制台。",
+                "Basalt 控制台 · 软件更新",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes)
+            {
+                return;
+            }
+            await RunLauncherUpdateAsync(release);
+        }
+
+        private async Task RunLauncherUpdateAsync(LauncherReleaseInfo release)
+        {
+            if (release == null || launcherUpdateInProgress || updateInProgress || busy || setupOpen)
+            {
+                return;
+            }
+
+            launcherUpdateInProgress = true;
+            bool previousBusy = busy;
+            busy = true;
+            LauncherPreparedUpdate prepared = null;
+            bool exitAfterStart = false;
+            try
+            {
+                bool installedCopy = IsInstalledLauncherCopy();
+                SetUpdateBusy(
+                    UiLanguage.T("正在更新控制台", "Updating control panel"),
+                    UiLanguage.T("正在下载 " + release.Tag + " 更新包…",
+                        "Downloading " + release.Tag + "…"));
+
+                Action<int, long, long> progress = delegate(int percent, long received, long total)
+                {
+                    if (IsDisposed)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (!launcherUpdateInProgress)
+                            {
+                                return;
+                            }
+                            launcherUpdateButton.Text = percent >= 0
+                                ? UiLanguage.T("下载 " + percent + "%", "Download " + percent + "%")
+                                : UiLanguage.T("下载中…", "Downloading…");
+                            footerLabel.Text = UiLanguage.T(
+                                "正在下载控制台 " + release.Tag + " 更新包…",
+                                "Downloading control panel " + release.Tag + "…");
+                            footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                        }));
+                    }
+                    catch
+                    {
+                    }
+                };
+
+                Action<string> status = delegate(string message)
+                {
+                    if (IsDisposed || string.IsNullOrWhiteSpace(message))
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (launcherUpdateInProgress)
+                            {
+                                detailLabel.Text = message;
+                            }
+                        }));
+                    }
+                    catch
+                    {
+                    }
+                };
+
+                prepared = await Task.Run(
+                    () => LauncherUpdater.Prepare(release, installedCopy, progress, status));
+
+                if (prepared.IsInstaller)
+                {
+                    SetUpdateBusy(
+                        UiLanguage.T("正在安装控制台", "Installing control panel"),
+                        UiLanguage.T("即将关闭控制台并运行安装程序…",
+                            "Closing and starting the installer…"));
+                    launcherUpdateButton.Text = UiLanguage.T("安装 " + release.Tag + "…",
+                        "Installing " + release.Tag + "…");
+                    LauncherUpdater.StartInstaller(prepared);
+                }
+                else
+                {
+                    SetUpdateBusy(
+                        UiLanguage.T("正在替换控制台", "Replacing control panel"),
+                        UiLanguage.T("下载完成，正在重启…", "Downloaded; restarting…"));
+                    launcherUpdateButton.Text = UiLanguage.T("重启中…", "Restarting…");
+                    LauncherUpdater.StartPortableSwap(prepared, Application.ExecutablePath);
+                }
+                exitAfterStart = true;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("launcher update failed: " + ex.Message);
+                if (prepared != null)
+                {
+                    prepared.Cleanup();
+                }
+                string reason = DescribeUpdateError(ex);
+                if (string.IsNullOrWhiteSpace(reason) || reason == "无法读取 GitHub 更新信息")
+                {
+                    reason = ex.Message;
+                }
+                launcherUpdateButton.Text = UiLanguage.T("更新失败 · 重试", "Update failed · Retry");
+                launcherUpdateButton.ForeColor = Color.FromArgb(224, 158, 126);
+                launcherUpdateButton.BorderColor = Color.FromArgb(92, 58, 46);
+                footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
+                footerLabel.Text = UiLanguage.English
+                    ? "Control panel update failed: " + reason
+                    : "控制台更新失败：" + reason;
+            }
+            finally
+            {
+                launcherUpdateInProgress = false;
+                busy = previousBusy;
+                if (!exitAfterStart && !IsDisposed)
+                {
+                    launcherUpdateButton.Enabled = true;
+                    launcherUpdateButton.Invalidate();
+                    updateButton.Enabled = true;
+                    updateButton.Invalidate();
+                }
+            }
+
+            if (exitAfterStart)
+            {
+                Application.Exit();
+            }
+            else if (!IsDisposed)
+            {
+                try
+                {
+                    await RefreshAsync(false);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static bool IsInstalledLauncherCopy()
+        {
+            try
+            {
+                string exe = Path.GetFullPath(Application.ExecutablePath);
+                string installedRoot = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Programs",
+                    "BasaltControlPanel");
+                installedRoot = installedRoot.TrimEnd(Path.DirectorySeparatorChar) +
+                    Path.DirectorySeparatorChar;
+                return exe.StartsWith(installedRoot, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private async Task CheckForUpdatesAsync()
         {
             if (updateCheckRunning || updateInProgress || busy || setupOpen)
@@ -1713,7 +2123,7 @@ namespace BasaltLauncher
 
             updateCheckRunning = true;
             updateButton.Enabled = false;
-            updateButton.Text = UiLanguage.T("检查更新中…", "Checking updates…");
+            updateButton.Text = UiLanguage.T("Basalt 检查中…", "Basalt: checking…");
             updateButton.Invalidate();
             try
             {
@@ -1730,7 +2140,7 @@ namespace BasaltLauncher
 
                 if (string.IsNullOrWhiteSpace(local))
                 {
-                    updateButton.Text = release.Tag + UiLanguage.T(" · 在线安装", " · Install");
+                    updateButton.Text = "Basalt " + release.Tag + UiLanguage.T(" · 在线安装", " · Install");
                     updateButton.ForeColor = Color.FromArgb(246, 183, 89);
                     updateButton.BorderColor = Color.FromArgb(92, 68, 35);
                 }
@@ -1739,13 +2149,13 @@ namespace BasaltLauncher
                     int comparison = BasaltUpdateChecker.CompareVersions(release.Tag, local);
                     if (comparison > 0)
                     {
-                        updateButton.Text = "在线更新 " + release.Tag;
+                        updateButton.Text = "Basalt " + release.Tag + UiLanguage.T(" 可更新", " update available");
                         updateButton.ForeColor = Color.FromArgb(246, 183, 89);
                         updateButton.BorderColor = Color.FromArgb(92, 68, 35);
                     }
                     else if (comparison < 0)
                     {
-                        updateButton.Text = local + (UiLanguage.English
+                        updateButton.Text = "Basalt " + local + (UiLanguage.English
                             ? " · Local is newer"
                             : " · 本地较新");
                         updateButton.ForeColor = Color.FromArgb(146, 158, 172);
@@ -1753,7 +2163,7 @@ namespace BasaltLauncher
                     }
                     else
                     {
-                        updateButton.Text = local + (UiLanguage.English
+                        updateButton.Text = "Basalt " + local + (UiLanguage.English
                             ? " · Up to date"
                             : " · 已是最新");
                         updateButton.ForeColor = Color.FromArgb(146, 158, 172);
@@ -1763,21 +2173,21 @@ namespace BasaltLauncher
 
                 footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
                 footerLabel.Text = UiLanguage.T(
-                "关闭窗口不停止服务 · 释放显存点停止服务",
-                "Closing keeps service · Stop frees VRAM");
+                "关闭窗口不停止服务",
+                "Closing keeps service");
             }
             catch (Exception ex)
             {
                 Debug.WriteLine("update check failed: " + ex.Message);
                 string reason = DescribeUpdateError(ex);
-                updateButton.Text = UiLanguage.T("更新检查失败 · 重试",
-                    "Update check failed · Retry");
+                updateButton.Text = UiLanguage.T("Basalt 更新失败 · 重试",
+                    "Basalt update failed · Retry");
                 updateButton.ForeColor = Color.FromArgb(224, 158, 126);
                 updateButton.BorderColor = Color.FromArgb(92, 58, 46);
                 footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
                 footerLabel.Text = UiLanguage.English
                     ? "Update check failed: " + reason + ". Click Check updates to retry."
-                    : "更新检查失败：" + reason + "，点“检查更新”重试";
+                    : "更新检查失败：" + reason + "，点“Basalt 更新”重试";
             }
             finally
             {
@@ -1831,7 +2241,7 @@ namespace BasaltLauncher
             try
             {
                 SetUpdateBusy("正在在线更新", "正在获取官方 " + tag + " 更新包…");
-                updateButton.Text = "准备更新…";
+                updateButton.Text = "Basalt 准备更新…";
 
                 Action<int, long, long> progress = delegate(int percent, long received, long total)
                 {
@@ -1864,7 +2274,7 @@ namespace BasaltLauncher
                         MessageBoxIcon.Question);
                     if (answer != DialogResult.Yes)
                     {
-                        updateButton.Text = "在线更新 " + tag;
+                        updateButton.Text = "Basalt " + tag + " 可更新";
                         updateButton.ForeColor = Color.FromArgb(246, 183, 89);
                         updateButton.BorderColor = Color.FromArgb(92, 68, 35);
                         SetUpdateBusy("已取消更新", "更新包已校验通过，服务没有改动。");
@@ -1886,7 +2296,7 @@ namespace BasaltLauncher
                 }
 
                 SetUpdateBusy("正在安装更新", "正在替换 " + tag + " 引擎文件…");
-                updateButton.Text = "安装 " + tag + "…";
+                updateButton.Text = "Basalt 安装 " + tag + "…";
                 await Task.Run(() => BasaltUpdater.Install(
                     prepared,
                     root,
@@ -1913,7 +2323,7 @@ namespace BasaltLauncher
 
                 localBasaltVersion = BasaltUpdateChecker.ReadLocalVersion(root) ?? tag;
                 latestReleaseTag = tag;
-                updateButton.Text = tag + " · 已更新";
+                updateButton.Text = "Basalt " + tag + " · 已更新";
                 updateButton.ForeColor = Color.FromArgb(78, 211, 154);
                 updateButton.BorderColor = Color.FromArgb(42, 92, 74);
 
@@ -1948,7 +2358,7 @@ namespace BasaltLauncher
                 {
                     reason = ex.Message;
                 }
-                updateButton.Text = "更新失败 · 重试";
+                updateButton.Text = "Basalt 更新失败 · 重试";
                 updateButton.ForeColor = Color.FromArgb(224, 158, 126);
                 updateButton.BorderColor = Color.FromArgb(92, 58, 46);
                 finalFooter = "在线更新失败：" + reason + "";
@@ -1963,6 +2373,7 @@ namespace BasaltLauncher
                 updateInProgress = false;
                 busy = false;
                 updateButton.Enabled = true;
+                launcherUpdateButton.Enabled = true;
             }
 
             try
@@ -1978,6 +2389,7 @@ namespace BasaltLauncher
                 footerLabel.Text = finalFooter;
             }
             updateButton.Enabled = true;
+            launcherUpdateButton.Enabled = true;
             updateButton.Invalidate();
         }
 
@@ -1996,6 +2408,7 @@ namespace BasaltLauncher
             setupButton.Enabled = false;
             openButton.Enabled = false;
             updateButton.Enabled = false;
+            launcherUpdateButton.Enabled = false;
             SetContextButtonsEnabled(false);
         }
 
@@ -2007,14 +2420,14 @@ namespace BasaltLauncher
             }
             if (percent >= 0)
             {
-                updateButton.Text = "下载 " + percent + "%";
+                updateButton.Text = "Basalt 下载 " + percent + "%";
                 detailLabel.Text = "更新包 " +
                     (received / 1048576.0).ToString("0.0") + " / " +
                     (total <= 0 ? "?" : (total / 1048576.0).ToString("0.0")) + " MB";
             }
             else
             {
-                updateButton.Text = "下载中…";
+                updateButton.Text = "Basalt 下载中…";
                 detailLabel.Text = "已下载 " + (received / 1048576.0).ToString("0.0") + " MB";
             }
             footerLabel.Text = "正在下载 " + tag + " 更新包…";
@@ -2741,16 +3154,57 @@ namespace BasaltLauncher
             }
         }
 
+        private void LoadAutoStopPreference()
+        {
+            autoStopMinutes = EngineTuning.LoadAutoStopMinutes();
+            UpdateAutoStopButton();
+        }
+
+        private void UpdateAutoStopButton()
+        {
+            if (autoStopButton == null)
+            {
+                return;
+            }
+            autoStopButton.Text = autoStopMinutes <= 0
+                ? UiLanguage.T("自动停止 关", "Auto-stop off")
+                : UiLanguage.T("自动停止 " + autoStopMinutes + "分",
+                    "Auto-stop " + autoStopMinutes + "m");
+        }
+
+        private void ShowAutoStopDialog()
+        {
+            using (var dialog = new AutoStopForm(autoStopMinutes))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+            }
+            LoadAutoStopPreference();
+            footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+            footerLabel.Text = autoStopMinutes <= 0
+                ? UiLanguage.T("已关闭自动停止", "Auto-stop disabled")
+                : UiLanguage.T("已设置空闲 " + autoStopMinutes + " 分钟后停止服务",
+                    "Stop after " + autoStopMinutes + " idle minutes");
+        }
+
         private bool SavePreferences()
         {
             try
             {
+                string kvResidentMode = LauncherStorage.ReadValue(
+                    LauncherStorage.PrefsReadPath, "kv_resident_mode");
                 LauncherConfig.Write(prefsPath,
                     "open_web_on_start=" + (openWebOnStart ? "1" : "0") + Environment.NewLine +
                     "language=" + (UiLanguage.English ? "en" : "zh") + Environment.NewLine +
                     "selected_context=" + selectedContext + Environment.NewLine +
                     "selected_model=" + GetModelPreferenceValue() + Environment.NewLine +
-                    "selected_model_alias=" + (selectedModelAlias ?? "") + Environment.NewLine);
+                    "selected_model_alias=" + (selectedModelAlias ?? "") + Environment.NewLine +
+                    "auto_stop_minutes=" + autoStopMinutes + Environment.NewLine +
+                    (string.IsNullOrWhiteSpace(kvResidentMode)
+                        ? ""
+                        : "kv_resident_mode=" + kvResidentMode + Environment.NewLine));
                 return true;
             }
             catch
@@ -3468,7 +3922,9 @@ namespace BasaltLauncher
 
     internal sealed class PhaseReadout : Control
     {
-        private readonly Font readoutFont = new Font("Microsoft YaHei UI", 14.6F,
+        private readonly Font labelFont = new Font("Microsoft YaHei UI", 18.5F,
+            FontStyle.Bold, GraphicsUnit.Point);
+        private readonly Font valueFont = new Font("Microsoft YaHei UI", 23.5F,
             FontStyle.Bold, GraphicsUnit.Point);
         private string decodeValue = "—";
         private string prefillValue = "—";
@@ -3534,18 +3990,18 @@ namespace BasaltLauncher
                 TextFormatFlags.Left | TextFormatFlags.NoPrefix |
                 TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
 
-            Size labelSize = TextRenderer.MeasureText(graphics, label, UiScale.FontFor(this, readoutFont),
+            Size labelSize = TextRenderer.MeasureText(graphics, label, UiScale.FontFor(this, labelFont),
                 new Size(int.MaxValue, Height), measureFlags);
             int labelWidth = Math.Max(1, labelSize.Width + S(2));
-            TextRenderer.DrawText(graphics, label, UiScale.FontFor(this, readoutFont),
+            TextRenderer.DrawText(graphics, label, UiScale.FontFor(this, labelFont),
                 new Rectangle(x, 0, labelWidth, Height), labelColor, drawFlags);
 
-            int valueX = x + labelWidth + S(8);
+            int valueX = x + labelWidth + S(10);
             if (valueX >= Width)
             {
                 return;
             }
-            TextRenderer.DrawText(graphics, value, UiScale.FontFor(this, readoutFont),
+            TextRenderer.DrawText(graphics, value, UiScale.FontFor(this, valueFont),
                 new Rectangle(valueX, 0, Width - valueX, Height), valueColor, drawFlags);
         }
 
@@ -5767,6 +6223,14 @@ namespace BasaltLauncher
         }
     }
 }
+
+
+
+
+
+
+
+
 
 
 

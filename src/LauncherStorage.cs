@@ -124,5 +124,39 @@ namespace BasaltLauncher
             }
             return "";
         }
+
+        internal static bool WriteValue(string file, string key, string value)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(file) || string.IsNullOrWhiteSpace(key)) return false;
+                string directory = Path.GetDirectoryName(file);
+                if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+
+                var lines = File.Exists(file)
+                    ? new System.Collections.Generic.List<string>(File.ReadAllLines(file))
+                    : new System.Collections.Generic.List<string>();
+                bool replaced = false;
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    string line = (lines[i] ?? "").Trim();
+                    if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                    int split = line.IndexOf('=');
+                    if (split <= 0) continue;
+                    if (!string.Equals(line.Substring(0, split).Trim(), key,
+                            StringComparison.OrdinalIgnoreCase)) continue;
+                    lines[i] = key + "=" + (value ?? "");
+                    replaced = true;
+                    break;
+                }
+                if (!replaced) lines.Add(key + "=" + (value ?? ""));
+                File.WriteAllLines(file, lines.ToArray());
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
     }
 }

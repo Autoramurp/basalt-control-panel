@@ -74,8 +74,80 @@ internal static class RuntimeChecks
         Assert(Equals(deepEntry["vision"], "off"), "Text-only model disables vision");
         Assert(Convert.ToInt64(deepEntry["max-context"]) == 131072, "DeepSeek context clamped");
         Assert(!deepEngine.ContainsKey("kv-resident") && !deepEngine.ContainsKey("resident-experts") &&
-            !deepEngine.ContainsKey("spec"), "Flash-only flags removed for DeepSeek");
+            !deepEngine.ContainsKey("spec") && !deepEngine.ContainsKey("prefill-cpu-share"),
+            "Flash-only flags removed for DeepSeek");
         Assert(Equals(deepEngine["ple-io"], "direct"), "DeepSeek keeps its n-gram table mode");
+
+        var resident = new EngineTuning
+        {
+            Kv = "int8",
+            KvResidentAuto = false,
+            KvResidentTokens = 524288,
+            Prefill = "auto",
+            VramReserveMib = 1024,
+            RamReserveMib = 2048,
+            Spec = 8,
+            SuffixDraft = 3
+        };
+        Assert(resident.Save(root) == 7, "Write resident KV to all presets");
+        var smallResidentDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_128k.json"));
+        var smallResidentEngine = LauncherConfig.Section(smallResidentDoc, "engine");
+        Assert(Convert.ToInt64(smallResidentEngine["kv-resident"]) == 131072,
+            "Resident KV is capped by the 128K preset");
+        var largeResidentDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
+        var largeResidentEngine = LauncherConfig.Section(largeResidentDoc, "engine");
+        Assert(Convert.ToInt64(largeResidentEngine["kv-resident"]) == 262144,
+            "Resident KV is capped by the model context");
+
+        var concurrency = new EngineTuning
+        {
+            Kv = "int8",
+            KvResidentAuto = false,
+            KvResidentTokens = 32768,
+            Prefill = "auto",
+            VramReserveMib = 1024,
+            RamReserveMib = 2048,
+            Spec = 8,
+            SuffixDraft = 3,
+            MaxRunning = 4,
+            PrefillCpuSharePercent = 60
+        };
+        Assert(concurrency.Save(root) == 7, "Write concurrency and prefill share");
+        var concurrencyDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
+        var concurrencyEntry = (Dictionary<string, object>)((IList)concurrencyDoc["models"])[0];
+        var concurrencyEngine = LauncherConfig.Section(concurrencyDoc, "engine");
+        Assert(Convert.ToInt32(concurrencyEntry["max-running"]) == 4,
+            "max-running is written to the model entry");
+        Assert(Math.Abs(Convert.ToDouble(concurrencyEngine["prefill-cpu-share"]) - 0.6) < 0.001,
+            "prefill-cpu-share is written as a 0..1 fraction");
+        var reloaded = EngineTuning.Load(root);
+        Assert(reloaded.MaxRunning == 4 && reloaded.PrefillCpuSharePercent == 60,
+            "Concurrency and prefill share round trip");
+
+        largeResidentEngine["kv-resident"] = 524288;
+        LauncherConfig.Write(Path.Combine(root, "basalt_config_1m.json"),
+            LauncherConfig.Serialize(largeResidentDoc));
+        string cappedLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen");
+        var cappedLaunchDoc = LauncherConfig.Read(cappedLaunch);
+        var cappedLaunchEngine = LauncherConfig.Section(cappedLaunchDoc, "engine");
+        Assert(Convert.ToInt64(cappedLaunchEngine["kv-resident"]) == 262144,
+            "Launch clamps resident KV to the model context");
+
+        var packed = new EngineTuning
+        {
+            Kv = "nvfp4",
+            KvResidentAuto = false,
+            KvResidentTokens = 65536,
+            Prefill = "auto",
+            VramReserveMib = 1024,
+            RamReserveMib = 2048,
+            Spec = 8,
+            SuffixDraft = 3
+        };
+        Assert(packed.Save(root) == 7, "Write packed KV to all presets");
+        var packedDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_128k.json"));
+        var packedEngine = LauncherConfig.Section(packedDoc, "engine");
+        Assert(!packedEngine.ContainsKey("kv-resident"), "Packed KV disables resident KV");
 
         string q35root = Path.Combine(root, "q35");
         Directory.CreateDirectory(q35root);

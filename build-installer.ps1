@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 param(
-    [string]$Version = '3.0.1',
-    [string]$FileVersion = '3.0.1.0'
+    [string]$Version = '3.1.0',
+    [string]$FileVersion = '3.1.0.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,8 +43,17 @@ if (-not (Test-Path -LiteralPath $output)) {
     throw "安装包没有生成：$output"
 }
 $hash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant()
+$checksumLines = @("$hash  $(Split-Path -Leaf $output)")
+$portable = Join-Path $dist "BasaltControlPanel-$Version-portable.exe"
+if (Test-Path -LiteralPath $portable) {
+    $portableHash = (Get-FileHash -LiteralPath $portable -Algorithm SHA256).Hash.ToLowerInvariant()
+    $checksumLines += "$portableHash  $(Split-Path -Leaf $portable)"
+}
 $checksum = Join-Path $dist 'SHA256SUMS.txt'
-"$hash  $(Split-Path -Leaf $output)" | Set-Content -LiteralPath $checksum -Encoding ascii
+$checksumLines | Set-Content -LiteralPath $checksum -Encoding ascii
 Write-Host "已生成安装包：$output"
 Write-Host "SHA-256：$hash"
+if ($checksumLines.Count -gt 1) {
+    Write-Host "已写入便携版校验值：$portable"
+}
 Write-Host "校验文件：$checksum"

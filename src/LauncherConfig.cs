@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Web.Script.Serialization;
@@ -289,6 +290,45 @@ namespace BasaltLauncher
             {
                 selected.Remove("kv-resident");
                 engine.Remove("kv-resident");
+            }
+            else
+            {
+                object residentValue;
+                bool hasResident = selected.TryGetValue("kv-resident", out residentValue);
+                if (!hasResident)
+                {
+                    hasResident = engine.TryGetValue("kv-resident", out residentValue);
+                }
+                if (hasResident)
+                {
+                    int resident;
+                    if (int.TryParse(Convert.ToString(residentValue), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out resident) && resident > 0)
+                    {
+                        long maxContext = 0;
+                        object contextValue;
+                        if (selected.TryGetValue("max-context", out contextValue))
+                        {
+                            long.TryParse(Convert.ToString(contextValue), NumberStyles.Integer,
+                                CultureInfo.InvariantCulture, out maxContext);
+                        }
+                        if (maxContext <= 0)
+                        {
+                            maxContext = requested;
+                        }
+                        if (maxContext > 0 && resident > maxContext)
+                        {
+                            resident = (int)Math.Min(maxContext, int.MaxValue);
+                        }
+                        engine["kv-resident"] = resident;
+                        selected.Remove("kv-resident");
+                    }
+                    else
+                    {
+                        selected.Remove("kv-resident");
+                        engine.Remove("kv-resident");
+                    }
+                }
             }
         }
     }
