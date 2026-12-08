@@ -11,9 +11,10 @@
 ## 下载安装
 
 1. 打开 [Releases](../../releases/latest)。
-2. 下载 `BasaltControlPanel-Setup-3.0.0.exe`。
-3. 双击安装。安装包只带控制台，不带 Basalt 本体、Python 环境和模型。
-4. 第一次启动会自动打开“配置向导”。
+2. 普通用户下载 `BasaltControlPanel-Setup-3.0.0.exe`，双击安装。
+3. 不想安装的话，下载 `BasaltControlPanel-3.0.0-portable.exe`，双击直接运行。
+4. 安装包只带控制台，不带 Basalt 本体、Python 环境和模型。
+5. 第一次启动会自动打开“配置向导”。
 
 安装包不会安装模型，也不会修改你已有的模型文件。卸载时只删除控制台，不删除 Basalt 目录、模型和配置。
 
