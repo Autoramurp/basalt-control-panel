@@ -151,7 +151,8 @@ namespace BasaltLauncher
             finally { if (File.Exists(tmp)) File.Delete(tmp); }
         }
 
-        internal static string ForLaunch(string root, string preset, string model, string alias)
+        internal static string ForLaunch(string root, string preset, string model, string alias,
+            bool lanShare = false)
         {
             var doc = Read(Path.Combine(root, preset));
             if (string.IsNullOrEmpty(model) || !BasaltModelValidator.IsUsable(model))
@@ -178,12 +179,15 @@ namespace BasaltLauncher
             ApplyModelProfile(preset, selected, engine, Path.GetFullPath(model));
             doc["models"] = new[] { selected };
             var server = Section(doc, "server");
+            string configuredHost = server.ContainsKey("host") ? Convert.ToString(server["host"]).Trim() : "";
+            bool loopbackHost = string.Equals(configuredHost, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(configuredHost, "localhost", StringComparison.OrdinalIgnoreCase);
             if ((server.ContainsKey("port") && Convert.ToInt32(server["port"]) != 8081) ||
-                (server.ContainsKey("host") && !string.Equals(Convert.ToString(server["host"]), "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(Convert.ToString(server["host"]), "localhost", StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidDataException("控制台需要本机 127.0.0.1:8081，请检查所选配置的 server.host 和 port。");
+                (server.ContainsKey("host") && !loopbackHost &&
+                 !(lanShare && string.Equals(configuredHost, "0.0.0.0", StringComparison.Ordinal))))
+                throw new InvalidDataException("控制台需要 127.0.0.1:8081；开启局域网共享时允许 0.0.0.0:8081，请检查所选配置的 server.host 和 port。");
             server["port"] = 8081;
-            server["host"] = "127.0.0.1";
+            server["host"] = lanShare ? "0.0.0.0" : "127.0.0.1";
             server["open"] = false;
             string file = Path.Combine(root, ".basalt-launch.json");
             Write(file, Serialize(doc));

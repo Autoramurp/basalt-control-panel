@@ -85,8 +85,15 @@ internal static class RuntimeChecks
         var launchedServer = LauncherConfig.Section(launched, "server");
         Assert(Convert.ToInt64(launchedEntry["max-context"]) == 262144, "Launch clamps stale context");
         Assert(Convert.ToInt32(launchedServer["port"]) == 8081 &&
-            Convert.ToBoolean(launchedServer["open"]) == false,
+            Convert.ToBoolean(launchedServer["open"]) == false &&
+            Equals(launchedServer["host"], "127.0.0.1"),
             "Launch forces local 8081 without opening a second browser tab");
+
+        string lanLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen", true);
+        var lanServer = LauncherConfig.Section(LauncherConfig.Read(lanLaunch), "server");
+        Assert(Equals(lanServer["host"], "0.0.0.0") &&
+            Convert.ToInt32(lanServer["port"]) == 8081,
+            "LAN launch binds 0.0.0.0 on 8081");
 
         string deep = CreateModel(Path.Combine(root, "models", "deep.basalt"),
             "deepseek41", 131072, false, true, false);
@@ -332,6 +339,28 @@ internal static class RuntimeChecks
             "Old update backups are pruned");
     }
 
+    private static void LanShareChecks()
+    {
+        string key = LanShareNetwork.NewKey();
+        Assert(key.Length == 32, "LAN key is 32 characters");
+        foreach (char c in key)
+        {
+            Assert((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_',
+                "LAN key is URL-safe");
+        }
+        Assert(!string.Equals(key, LanShareNetwork.NewKey(), StringComparison.Ordinal),
+            "LAN keys are random");
+        Assert(LanShareNetwork.ChatPath == "/chat/completions", "LAN chat path");
+        string host = LanShareNetwork.BaseUrl();
+        if (!string.IsNullOrWhiteSpace(host))
+        {
+            Assert(host.StartsWith("http://", StringComparison.Ordinal) &&
+                host.EndsWith(":8081/v1", StringComparison.Ordinal),
+                "LAN base URL shape");
+        }
+    }
+
     static int Main(string[] args)
     {
         if (args.Length >= 4 && args[0] == "launch")
@@ -362,6 +391,7 @@ internal static class RuntimeChecks
             ModelCatalogChecks();
             ModelProfiles(Path.Combine(root, "profiles"));
             NetworkFailures();
+            LanShareChecks();
             RuntimeFallback(Path.Combine(root, "runtime"));
             Update(Path.Combine(root, "update"));
             Console.WriteLine("PASS model profiles, tuning, repair, rollback and retry");

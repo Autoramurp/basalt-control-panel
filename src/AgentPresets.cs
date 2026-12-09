@@ -225,7 +225,7 @@ namespace BasaltLauncher
             }
             Backup(config);
             WriteUtf8(config, updated);
-            EnsureDshCredential();
+            EnsureDshCredential(apiKey);
 
             return new AgentPresetOutcome
             {
@@ -625,24 +625,35 @@ namespace BasaltLauncher
             return text.Length;
         }
 
-        private static void EnsureDshCredential()
+        private static void EnsureDshCredential(string apiKey)
         {
             string root = DshHome;
             string file = Path.Combine(root, ".credentials.yaml");
+            string key = string.IsNullOrWhiteSpace(apiKey) ? "local" : apiKey.Trim();
             if (File.Exists(file))
             {
                 string text = File.ReadAllText(file);
-                if (Regex.IsMatch(text, @"(?m)^\s+BASALT_API_KEY\s*:"))
+                Match existing = Regex.Match(text, @"(?m)^(\s+BASALT_API_KEY\s*:\s*).*$");
+                if (existing.Success)
                 {
+                    string updated = text.Substring(0, existing.Index) +
+                        existing.Groups[1].Value + key +
+                        text.Substring(existing.Index + existing.Length);
+                    if (string.Equals(updated, text, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+                    Backup(file);
+                    WriteUtf8(file, updated);
                     return;
                 }
 
                 Backup(file);
-                string updated;
+                string inserted;
                 Match empty = Regex.Match(text, @"(?m)^refs:\s*\{\}\s*$");
                 if (empty.Success)
                 {
-                    updated = text.Substring(0, empty.Index) + "refs:\n  BASALT_API_KEY: local" +
+                    inserted = text.Substring(0, empty.Index) + "refs:\n  BASALT_API_KEY: " + key +
                               text.Substring(empty.Index + empty.Length);
                 }
                 else
@@ -651,19 +662,19 @@ namespace BasaltLauncher
                     if (refs.Success)
                     {
                         int insert = refs.Index + refs.Length;
-                        updated = text.Substring(0, insert) + "\n  BASALT_API_KEY: local" +
+                        inserted = text.Substring(0, insert) + "\n  BASALT_API_KEY: " + key +
                                   text.Substring(insert);
                     }
                     else
                     {
-                        updated = text.TrimEnd() + "\nrefs:\n  BASALT_API_KEY: local\n";
+                        inserted = text.TrimEnd() + "\nrefs:\n  BASALT_API_KEY: " + key + "\n";
                     }
                 }
-                WriteUtf8(file, updated);
+                WriteUtf8(file, inserted);
                 return;
             }
 
-            WriteUtf8(file, "refs:\n  BASALT_API_KEY: local\n");
+            WriteUtf8(file, "refs:\n  BASALT_API_KEY: " + key + "\n");
         }
 
         private static bool IsBasaltUrl(string url)

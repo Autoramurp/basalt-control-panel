@@ -4,16 +4,16 @@
 
 它负责帮你启动和停止 Basalt、检查运行环境、生成配置、查看运行状态。它**不包含** Basalt 本体、Python 环境或模型文件。
 
-支持 7 档上下文、配置向导、运行监控和 Basalt 在线更新。
+支持 7 档上下文、配置向导、运行监控、局域网共享和 Basalt 在线更新。
 
-> 当前版本 `3.1.5`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
+> 当前版本 `3.1.6`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
 
 ## 下载安装
 
 1. 打开 [Releases](../../releases/latest)。
-2. 普通用户下载 `BasaltControlPanel-Setup-3.1.5.exe`，双击安装。
+2. 普通用户下载 `BasaltControlPanel-Setup-3.1.6.exe`，双击安装。
 3. 安装时可以选择安装目录；默认装在当前用户目录，不需要管理员权限。建议选择 `D:\Apps` 这类当前用户有写权限的目录。
-4. 不想安装的话，下载 `BasaltControlPanel-3.1.5-portable.exe`，双击直接运行。
+4. 不想安装的话，下载 `BasaltControlPanel-3.1.6-portable.exe`，双击直接运行。
 5. 安装包只带控制台，不带 Basalt 本体、Python 环境和模型。
 6. 第一次启动会自动打开“配置向导”。
 

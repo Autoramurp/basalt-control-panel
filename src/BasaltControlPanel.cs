@@ -22,8 +22,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.5.0")]
-[assembly: AssemblyFileVersion("3.1.5.0")]
+[assembly: AssemblyVersion("3.1.6.0")]
+[assembly: AssemblyFileVersion("3.1.6.0")]
 
 namespace BasaltLauncher
 {
@@ -149,6 +149,7 @@ namespace BasaltLauncher
         private readonly MetricTile gpuPowerMetric;
         private readonly MetricTile gpuTempMetric;
         private readonly MiniToggle openWebToggle;
+        private readonly FlatButton lanShareButton;
         private readonly Label footerLabel;
         private readonly Label modelSubtitle;
         private readonly FlatButton startButton;
@@ -184,6 +185,10 @@ namespace BasaltLauncher
         private string modelDisplayName = "Qwen4-35B-A3B-NVFP4";
         private string selectedModelPath;
         private bool openWebOnStart;
+        private bool lanShareEnabled;
+        private string lanApiKey;
+        private string lanKeyFilePath;
+        private bool lanDialogOpening;
         private string selectedModelAlias;
         private int autoStopMinutes;
         private DateTime lastServiceActivityUtc;
@@ -438,6 +443,20 @@ namespace BasaltLauncher
             };
             mainCard.Controls.Add(openWebToggle);
 
+            lanShareButton = new FlatButton();
+            lanShareButton.Location = new Point(356, 240);
+            lanShareButton.Size = new Size(104, 24);
+            lanShareButton.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
+            lanShareButton.NormalBack = Color.FromArgb(25, 33, 42);
+            lanShareButton.HoverBack = Color.FromArgb(35, 45, 57);
+            lanShareButton.PressedBack = Color.FromArgb(20, 27, 35);
+            lanShareButton.BorderColor = Color.FromArgb(45, 57, 71);
+            lanShareButton.ForeColor = Color.FromArgb(166, 178, 191);
+            lanShareButton.Cursor = Cursors.Hand;
+            lanShareButton.Click += async delegate { await ShowLanShareDialogAsync(); };
+            mainCard.Controls.Add(lanShareButton);
+            UpdateLanShareButton();
+
             startButton = MakeButton(UiLanguage.T("启动服务", "Start service"), 28, 388, 168, Color.FromArgb(240, 166, 58), Color.FromArgb(27, 20, 9));
             startButton.BorderColor = Color.Transparent;
             startButton.Icon = FlatIcon.Play;
@@ -604,7 +623,7 @@ namespace BasaltLauncher
 
             int metricGap = Px(12);
             int metricWidth = Math.Max(Px(80), (innerWidth - metricGap * 3) / 4);
-            int metricHeight = Px(72) + extraHeight / 2;
+            int metricHeight = Px(68) + extraHeight / 2;
             int rowOne = Px(92);
             int rowTwo = rowOne + metricHeight + Px(8);
             SetMetricBounds(cpuMetric, innerLeft, rowOne, metricWidth, metricHeight);
@@ -616,9 +635,13 @@ namespace BasaltLauncher
             SetMetricBounds(gpuPowerMetric, innerLeft + (metricWidth + metricGap) * 2, rowTwo, metricWidth, metricHeight);
             SetMetricBounds(expertMetric, innerLeft + (metricWidth + metricGap) * 3, rowTwo, metricWidth, metricHeight);
 
-            addressLabel.SetBounds(innerLeft, cardHeight - Px(20),
-                Math.Max(Px(200), cardWidth - Px(48) - Px(220)), Px(16));
-            openWebToggle.SetBounds(cardWidth - Px(24) - Px(200), cardHeight - Px(32), Px(200), Px(24));
+            addressLabel.SetBounds(innerLeft, cardHeight - Px(18),
+                Math.Max(Px(140), cardWidth - Px(24) - Px(200) - Px(10) - Px(104) - Px(8) - innerLeft),
+                Px(15));
+            lanShareButton.SetBounds(
+                cardWidth - Px(24) - Px(200) - Px(10) - Px(104),
+                cardHeight - Px(28), Px(104), Px(22));
+            openWebToggle.SetBounds(cardWidth - Px(24) - Px(200), cardHeight - Px(28), Px(200), Px(22));
 
             // Action row and footer stay anchored to the bottom edge.
             int actionY = Px(388) + extraHeight;
@@ -645,6 +668,21 @@ namespace BasaltLauncher
             {
                 control.SetBounds(x, y, width, height);
             }
+        }
+
+        private void UpdateLanShareButton()
+        {
+            if (lanShareButton == null)
+            {
+                return;
+            }
+            lanShareButton.Text = lanShareEnabled
+                ? UiLanguage.T("局域网共享 · 开", "LAN share · on")
+                : UiLanguage.T("局域网共享", "LAN share");
+            lanShareButton.ForeColor = lanShareEnabled
+                ? Color.FromArgb(240, 166, 58)
+                : Color.FromArgb(166, 178, 191);
+            lanShareButton.Invalidate();
         }
 
         private bool NeedsSetup()
@@ -1672,6 +1710,7 @@ namespace BasaltLauncher
                     await Task.Delay(200);
                     if (serverProcess != null && serverProcess.HasExited)
                     {
+                        DeleteLanKeyFile();
                         return false;
                     }
 
@@ -1682,6 +1721,7 @@ namespace BasaltLauncher
                         nextPollMs += 1000;
                         if (state != null && (state.Status == "loaded" || state.Status == "unloaded" || state.Asleep))
                         {
+                            DeleteLanKeyFile();
                             ShowStartupProgress(100, "服务已就绪");
                             await Task.Delay(200);
                             await RefreshAsync(false, true);
@@ -1718,6 +1758,27 @@ namespace BasaltLauncher
                     CreateNoWindow = true
                 };
                 using (var stop = Process.Start(psi)) stop.WaitForExit(5000);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                DeleteLanKeyFile();
+            }
+        }
+
+        private void DeleteLanKeyFile()
+        {
+            string path = lanKeyFilePath;
+            lanKeyFilePath = null;
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
             }
             catch
             {
@@ -1790,8 +1851,13 @@ namespace BasaltLauncher
 
         private async Task<bool> StopServerInternalAsync()
         {
+            // The key is already in the running server's memory (it is read
+            // before the listener binds), so the temporary file is no longer
+            // needed on any stop path.
+            DeleteLanKeyFile();
             if (!PortOpen())
             {
+                DeleteLanKeyFile();
                 return true;
             }
 
@@ -1817,17 +1883,28 @@ namespace BasaltLauncher
                         // taskkill can report a non-zero exit code when the
                         // process exits between the port lookup and the kill;
                         // trust the actual listening state in that case.
-                        if (stop.ExitCode != 0) return !PortOpen();
+                        if (stop.ExitCode != 0)
+                        {
+                            bool closed = !PortOpen();
+                            if (closed) DeleteLanKeyFile();
+                            return closed;
+                        }
                     }
                 }
             }
-            catch { return !PortOpen(); }
+            catch
+            {
+                bool closed = !PortOpen();
+                if (closed) DeleteLanKeyFile();
+                return closed;
+            }
 
             for (int i = 0; i < 30; i++)
             {
                 await Task.Delay(200);
                 if (!PortOpen())
                 {
+                    DeleteLanKeyFile();
                     return true;
                 }
             }
@@ -2878,7 +2955,7 @@ namespace BasaltLauncher
                     }
                 }
 
-                string apiKey = "local";
+                string apiKey = lanShareEnabled ? EnsureLanApiKey() : "local";
 
                 using (var dialog = new AgentConfigForm(
                     "http://127.0.0.1:8081/v1",
@@ -2902,6 +2979,163 @@ namespace BasaltLauncher
             }
         }
 
+        private async Task ShowLanShareDialogAsync()
+        {
+            if (busy || lanDialogOpening)
+            {
+                return;
+            }
+
+            lanDialogOpening = true;
+            try
+            {
+                string key = lanShareEnabled ? EnsureLanApiKey() : (lanApiKey ?? "");
+                using (var dialog = new LanShareForm(lanShareEnabled, key, running, modelId))
+                {
+                    if (dialog.ShowDialog(this) != DialogResult.OK)
+                    {
+                        return;
+                    }
+
+                    bool keyChanged = dialog.ShareEnabled &&
+                        !string.IsNullOrWhiteSpace(dialog.ApiKey) &&
+                        !string.Equals(dialog.ApiKey, lanApiKey, StringComparison.Ordinal);
+                    bool changed = dialog.ShareEnabled != lanShareEnabled || keyChanged;
+                    if (!changed)
+                    {
+                        return;
+                    }
+
+                    bool wasRunning = running;
+                    if (wasRunning)
+                    {
+                        string action = dialog.ShareEnabled ? "开启" : "关闭";
+                        var answer = MessageBox.Show(this,
+                            "应用局域网共享设置需要重启 Basalt 服务。\n" +
+                            "当前正在生成的请求会被中断。\n\n" +
+                            "现在" + action + "局域网共享并重启吗？",
+                            "局域网共享", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                        if (answer != DialogResult.Yes)
+                        {
+                            return;
+                        }
+                    }
+
+                    bool previousEnabled = lanShareEnabled;
+                    string previousKey = lanApiKey;
+                    lanShareEnabled = dialog.ShareEnabled;
+                    if (!string.IsNullOrWhiteSpace(dialog.ApiKey))
+                    {
+                        lanApiKey = dialog.ApiKey.Trim();
+                    }
+                    if (!SavePreferences())
+                    {
+                        lanShareEnabled = previousEnabled;
+                        lanApiKey = previousKey;
+                        UpdateLanShareButton();
+                        if (running)
+                        {
+                            footerLabel.Text = "无法保存局域网共享设置，请检查控制台目录写入权限。";
+                            footerLabel.ForeColor = Color.FromArgb(240, 106, 106);
+                        }
+                        else
+                        {
+                            SetError("无法保存局域网共享设置，请检查控制台目录写入权限。");
+                        }
+                        return;
+                    }
+                    UpdateLanShareButton();
+
+                    if (wasRunning)
+                    {
+                        await RestartForLanShareAsync();
+                    }
+                    else
+                    {
+                        footerLabel.Text = lanShareEnabled
+                            ? UiLanguage.T("局域网共享已保存 · 启动服务后生效",
+                                "LAN sharing saved · start the service to apply")
+                            : UiLanguage.T("局域网共享已关闭", "LAN sharing is off");
+                        footerLabel.ForeColor = lanShareEnabled
+                            ? Color.FromArgb(201, 161, 96)
+                            : Color.FromArgb(88, 101, 116);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowActionError("局域网共享设置失败：" + ex.Message);
+            }
+            finally
+            {
+                lanDialogOpening = false;
+            }
+        }
+
+        private async Task RestartForLanShareAsync()
+        {
+            busy = true;
+            try
+            {
+                SetBusy("正在应用局域网共享设置");
+                running = false;
+                loaded = false;
+                requestBusy = false;
+                bool stopped = await StopServerInternalAsync();
+                if (!stopped)
+                {
+                    running = PortOpen();
+                    loaded = false;
+                    SetError("停止服务失败，局域网共享设置未能应用。");
+                    if (running)
+                    {
+                        // The old service is still alive: keep Stop available
+                        // instead of leaving the UI in a false "stopped" state.
+                        startButton.Enabled = false;
+                        stopButton.Enabled = true;
+                        openButton.Enabled = true;
+                        detailLabel.Text = "停止服务失败，旧服务仍在运行；请重试停止。";
+                    }
+                    return;
+                }
+                bool started = await StartServerInternalAsync();
+                if (!started)
+                {
+                    SetError("重启服务失败，请在“配置向导”里点“打开日志”查看原因。");
+                    return;
+                }
+                footerLabel.Text = lanShareEnabled
+                    ? UiLanguage.T("局域网共享已开启 · 其他设备可用共享地址访问",
+                        "LAN sharing is on · other devices can use the shared address")
+                    : UiLanguage.T("局域网共享已关闭", "LAN sharing is off");
+                footerLabel.ForeColor = lanShareEnabled
+                    ? Color.FromArgb(78, 211, 154)
+                    : Color.FromArgb(88, 101, 116);
+            }
+            catch (Exception ex)
+            {
+                ShowActionError("应用局域网共享设置失败：" + ex.Message);
+            }
+            finally
+            {
+                busy = false;
+                SetContextButtonsEnabled(true);
+                UpdateLanShareButton();
+            }
+        }
+
+        private string EnsureLanApiKey()
+        {
+            if (string.IsNullOrWhiteSpace(lanApiKey))
+            {
+                lanApiKey = LanShareNetwork.NewKey();
+                // Keep the generated key across restarts even if the user
+                // starts the service without reopening the sharing dialog.
+                SavePreferences();
+            }
+            return lanApiKey;
+        }
+
         private static void RotateLog(string path)
         {
             try
@@ -2922,15 +3156,29 @@ namespace BasaltLauncher
             if (PortOpen()) throw new InvalidOperationException("8081 已被占用，请先关闭正在监听的服务。");
             string python = RuntimeEnvironment.Python(root);
             if (!File.Exists(python)) throw new InvalidOperationException("缺少 Python 环境，请在配置向导中选择在线修复。");
-            string config = LauncherConfig.ForLaunch(root, Contexts[selectedContext].Config, selectedModelPath, selectedModelAlias);
+            string config = LauncherConfig.ForLaunch(root, Contexts[selectedContext].Config, selectedModelPath, selectedModelAlias, lanShareEnabled);
             RotateLog(Path.Combine(root, "launcher_run.log"));
+            DeleteLanKeyFile();
+            string arguments = "/d /v:off /s /c \"\"%BASALT_CONSOLE_PYTHON%\" -B -m serve.server --engine-bin \"%BASALT_CONSOLE_ENGINE%\" --config \"%BASALT_CONSOLE_CONFIG%\"";
+            if (lanShareEnabled)
+            {
+                lanKeyFilePath = Path.Combine(Path.GetTempPath(),
+                    "basalt-console-key-" + Guid.NewGuid().ToString("N") + ".txt");
+                File.WriteAllText(lanKeyFilePath, EnsureLanApiKey() + Environment.NewLine,
+                    new UTF8Encoding(false));
+                arguments += " --api-key-file \"%BASALT_CONSOLE_API_KEY_FILE%\"";
+            }
+            arguments += " >>\"launcher_run.log\" 2>&1\"";
             // Redirect through cmd so the server can keep its log open after the GUI exits.
             // Only validated paths are passed through environment variables, never model text or shell fragments.
-            var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-                "/d /v:off /s /c \"\"%BASALT_CONSOLE_PYTHON%\" -B -m serve.server --engine-bin \"%BASALT_CONSOLE_ENGINE%\" --config \"%BASALT_CONSOLE_CONFIG%\" >>\"launcher_run.log\" 2>&1\"");
+            var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), arguments);
             psi.EnvironmentVariables["BASALT_CONSOLE_PYTHON"] = python;
             psi.EnvironmentVariables["BASALT_CONSOLE_ENGINE"] = Path.Combine(root, "bin", "basalt.exe");
             psi.EnvironmentVariables["BASALT_CONSOLE_CONFIG"] = config;
+            if (!string.IsNullOrWhiteSpace(lanKeyFilePath))
+            {
+                psi.EnvironmentVariables["BASALT_CONSOLE_API_KEY_FILE"] = lanKeyFilePath;
+            }
             RuntimeEnvironment.SetLibraryPath(psi, python);
             psi.WorkingDirectory = root;
             psi.UseShellExecute = false;
@@ -2997,11 +3245,12 @@ namespace BasaltLauncher
             return 0;
         }
 
-        private static ServerState FetchState()
+        private ServerState FetchState()
         {
             try
             {
-                var models = ReadJson("http://127.0.0.1:8081/v1/models");
+                var models = ReadJson("http://127.0.0.1:8081/v1/models",
+                    lanShareEnabled ? lanApiKey : null);
                 if (models == null)
                 {
                     LogDebug("models null");
@@ -3020,7 +3269,8 @@ namespace BasaltLauncher
                     return null;
                 }
 
-                var metrics = ReadJson("http://127.0.0.1:8081/metrics");
+                var metrics = ReadJson("http://127.0.0.1:8081/metrics",
+                    lanShareEnabled ? lanApiKey : null);
                 if (metrics == null)
                 {
                     LogDebug("metrics null");
@@ -3046,7 +3296,8 @@ namespace BasaltLauncher
                 state.ExpertSlots = Long(Get(metrics, "engine"), "expert_slots");
                 state.ExpertTotal = Long(Get(metrics, "engine"), "expert_total");
 
-                IList slots = ReadJsonList("http://127.0.0.1:8081/slots");
+                IList slots = ReadJsonList("http://127.0.0.1:8081/slots",
+                    lanShareEnabled ? lanApiKey : null);
                 if (slots != null)
                 {
                     foreach (object item in slots)
@@ -3116,7 +3367,7 @@ namespace BasaltLauncher
             return 0;
         }
 
-        private static Dictionary<string, object> ReadJson(string url)
+        private static Dictionary<string, object> ReadJson(string url, string apiKey = null)
         {
             try
             {
@@ -3125,6 +3376,10 @@ namespace BasaltLauncher
                 request.ReadWriteTimeout = 2500;
                 request.Proxy = null;
                 request.KeepAlive = false;
+                if (!string.IsNullOrWhiteSpace(apiKey))
+                {
+                    request.Headers["Authorization"] = "Bearer " + apiKey.Trim();
+                }
                 using (var response = request.GetResponse())
                 using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
                 {
@@ -3139,7 +3394,7 @@ namespace BasaltLauncher
             }
         }
 
-        private static IList ReadJsonList(string url)
+        private static IList ReadJsonList(string url, string apiKey = null)
         {
             try
             {
@@ -3148,6 +3403,10 @@ namespace BasaltLauncher
                 request.ReadWriteTimeout = 2500;
                 request.Proxy = null;
                 request.KeepAlive = false;
+                if (!string.IsNullOrWhiteSpace(apiKey))
+                {
+                    request.Headers["Authorization"] = "Bearer " + apiKey.Trim();
+                }
                 using (var response = request.GetResponse())
                 using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
                 {
@@ -3469,6 +3728,8 @@ namespace BasaltLauncher
         private void LoadPreferences()
         {
             openWebOnStart = false;
+            lanShareEnabled = false;
+            lanApiKey = null;
             UiLanguage.English = false;
             string savedModel = null;
             string savedModelAlias = null;
@@ -3488,6 +3749,16 @@ namespace BasaltLauncher
                         string value = line.Substring("open_web_on_start=".Length).Trim();
                         openWebOnStart = value == "1" ||
                             value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (line.StartsWith("lan_share=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string value = line.Substring("lan_share=".Length).Trim();
+                        lanShareEnabled = value == "1" ||
+                            value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (line.StartsWith("lan_api_key=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        lanApiKey = line.Substring("lan_api_key=".Length).Trim();
                     }
                     else if (line.StartsWith("language=", StringComparison.OrdinalIgnoreCase))
                     {
@@ -3647,6 +3918,8 @@ namespace BasaltLauncher
                     LauncherStorage.PrefsReadPath, "kv_resident_mode");
                 LauncherConfig.Write(prefsPath,
                     "open_web_on_start=" + (openWebOnStart ? "1" : "0") + Environment.NewLine +
+                    "lan_share=" + (lanShareEnabled ? "1" : "0") + Environment.NewLine +
+                    "lan_api_key=" + (lanApiKey ?? "") + Environment.NewLine +
                     "language=" + (UiLanguage.English ? "en" : "zh") + Environment.NewLine +
                     "selected_context=" + selectedContext + Environment.NewLine +
                     "selected_model=" + GetModelPreferenceValue() + Environment.NewLine +
@@ -3667,6 +3940,7 @@ namespace BasaltLauncher
         {
             UiLanguage.Apply(this);
             UpdateAutoStopButton();
+            UpdateLanShareButton();
             if (launcherUpdateButton != null && !launcherUpdateButtonActive &&
                 !launcherUpdateInProgress && !launcherUpdateCheckRunning)
             {
@@ -4108,12 +4382,14 @@ namespace BasaltLauncher
     {
         private readonly Label copyStatus;
         private readonly string currentModel;
+        private readonly string apiKey;
         private readonly Dictionary<AgentPresetKind, Label> presetStates =
             new Dictionary<AgentPresetKind, Label>();
 
         public AgentConfigForm(string baseUrl, string apiKey, string model)
         {
             currentModel = model;
+            this.apiKey = string.IsNullOrWhiteSpace(apiKey) ? "local" : apiKey.Trim();
             Text = "Agent 配置";
             ClientSize = new Size(480, 360);
             StartPosition = FormStartPosition.CenterParent;
@@ -4353,7 +4629,7 @@ namespace BasaltLauncher
             Application.DoEvents();
 
             var outcome = AgentPresets.Configure(kind,
-                "http://127.0.0.1:8081/v1", "local",
+                "http://127.0.0.1:8081/v1", apiKey,
                 GetPresetModelName());
 
             if (outcome.Applied && !AgentPresets.IsBasaltServiceReachable())
