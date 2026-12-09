@@ -1,0 +1,129 @@
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+
+namespace BasaltLauncher
+{
+    /// <summary>
+    /// A model row is drawn as one surface. Using child labels here caused
+    /// opaque rectangles over the rounded card at high DPI, so all row text is
+    /// painted directly on the card instead.
+    /// </summary>
+    internal sealed class ModelLibraryRow : CardPanel
+    {
+        internal readonly ModelCatalogEntry Entry;
+        internal readonly FlatButton Action;
+        internal event EventHandler SourceClicked;
+
+        private string statusText = "";
+        private Color statusColor = Color.FromArgb(142, 156, 171);
+        private RectangleF sourceBounds;
+
+        internal ModelLibraryRow(ModelCatalogEntry entry)
+        {
+            Entry = entry;
+            Size = new Size(650, 74);
+            BackColor = Color.FromArgb(21, 28, 36);
+            FillColor = BackColor;
+            BorderColor = Color.FromArgb(40, 51, 63);
+            Radius = 14;
+
+            Action = new FlatButton();
+            Action.Text = UiLanguage.T("下载", "Download");
+            Action.Location = new Point(494, 44);
+            Action.Size = new Size(138, 27);
+            Action.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            Action.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Regular, GraphicsUnit.Point);
+            Action.NormalBack = Color.FromArgb(29, 37, 46);
+            Action.HoverBack = Color.FromArgb(42, 53, 65);
+            Action.PressedBack = Color.FromArgb(23, 30, 38);
+            Action.BorderColor = Color.FromArgb(44, 55, 68);
+            Action.ForeColor = Color.FromArgb(190, 200, 211);
+            Action.BackColor = Color.Transparent;
+            Action.Cursor = Cursors.Hand;
+            Controls.Add(Action);
+        }
+
+        internal void SetStatus(string text, Color color)
+        {
+            statusText = text ?? "";
+            statusColor = color;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+
+            float scale = Math.Max(1f, UiScale.For(this));
+            float left = 16f * scale;
+            float right = Width - 16f * scale;
+            float nameY = 5f * scale;
+            float descY = 29f * scale;
+            float sourceY = 52f * scale;
+
+            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+            using (Font nameFont = MakeFont(10.2f, FontStyle.Bold, scale))
+            using (Font descFont = MakeFont(7.8f, FontStyle.Regular, scale))
+            using (Font sourceFont = MakeFont(7.4f, FontStyle.Regular, scale))
+            using (Font rightFont = MakeFont(7.5f, FontStyle.Regular, scale))
+            using (var nameBrush = new SolidBrush(Color.FromArgb(245, 248, 251)))
+            using (var descBrush = new SolidBrush(Color.FromArgb(142, 156, 171)))
+            using (var sourceBrush = new SolidBrush(Color.FromArgb(218, 177, 110)))
+            using (var statusBrush = new SolidBrush(statusColor))
+            using (var noteBrush = new SolidBrush(Color.FromArgb(122, 137, 152)))
+            using (var rightFormat = new StringFormat(StringFormatFlags.NoWrap))
+            {
+                rightFormat.Alignment = StringAlignment.Far;
+                rightFormat.LineAlignment = StringAlignment.Near;
+                rightFormat.Trimming = StringTrimming.EllipsisCharacter;
+
+                e.Graphics.DrawString(Entry.DisplayName, nameFont, nameBrush, left, nameY);
+                e.Graphics.DrawString(Entry.Description, descFont, descBrush, left, descY);
+                e.Graphics.DrawString(
+                    UiLanguage.T("来源 · Hugging Face · ", "Source · Hugging Face · ") + Entry.Repository,
+                    sourceFont, sourceBrush, left, sourceY);
+
+                var rightRect = new RectangleF(left + 250f * scale, 4f * scale,
+                    Math.Max(0f, right - left - 250f * scale), 22f * scale);
+                e.Graphics.DrawString(statusText, rightFont, statusBrush, rightRect, rightFormat);
+
+                var noteRect = new RectangleF(left + 250f * scale, 27f * scale,
+                    Math.Max(0f, right - left - 250f * scale), 20f * scale);
+                e.Graphics.DrawString(Entry.FitNote, rightFont, noteBrush, noteRect, rightFormat);
+
+                sourceBounds = new RectangleF(left, sourceY - 2f * scale,
+                    Math.Max(1f, right - left), 22f * scale);
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            Cursor = sourceBounds.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            Cursor = Cursors.Default;
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left && sourceBounds.Contains(e.Location) &&
+                SourceClicked != null)
+            {
+                SourceClicked(this, EventArgs.Empty);
+            }
+        }
+
+        private static Font MakeFont(float points, FontStyle style, float scale)
+        {
+            return new Font("Microsoft YaHei UI", points * (96f / 72f) * scale, style,
+                GraphicsUnit.Pixel);
+        }
+    }
+}

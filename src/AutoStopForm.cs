@@ -12,7 +12,7 @@ namespace BasaltLauncher
 
         public AutoStopForm(int currentMinutes)
         {
-            Text = UiLanguage.T("自动停止", "Auto-stop");
+            Text = UiLanguage.T("自动停止服务", "Auto-stop service");
             ClientSize = new Size(360, 224);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -46,7 +46,7 @@ namespace BasaltLauncher
             title.Font = new Font("Microsoft YaHei UI", 15.5F, FontStyle.Bold, GraphicsUnit.Point);
             title.ForeColor = Color.FromArgb(246, 248, 251);
             title.BackColor = Color.Transparent;
-            title.Text = UiLanguage.T("自动停止", "Auto-stop");
+            title.Text = UiLanguage.T("自动停止服务", "Auto-stop service");
             Controls.Add(title);
 
             var subtitle = new Label();
@@ -102,7 +102,7 @@ namespace BasaltLauncher
             note.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
             note.ForeColor = Color.FromArgb(106, 119, 133);
             note.BackColor = Color.Transparent;
-            note.Text = UiLanguage.T("0 = 不自动停止；范围 0–10080 分钟。",
+            note.Text = UiLanguage.T("0 = 不自动停止服务；范围 0–10080 分钟。",
                 "0 = never; range 0–10080 minutes.");
             card.Controls.Add(note);
 
@@ -142,8 +142,8 @@ namespace BasaltLauncher
                 (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out minutes) ||
                  minutes < 0 || minutes > 10080))
             {
-                statusLabel.Text = UiLanguage.T("请输入 0–10080 分钟；0 表示不自动停止。",
-                    "Enter 0–10080 minutes; 0 means never.");
+                statusLabel.Text = UiLanguage.T("请输入 0–10080 分钟；0 表示不自动停止服务。",
+                    "Enter 0–10080 minutes; 0 disables auto-stop.");
                 return;
             }
 

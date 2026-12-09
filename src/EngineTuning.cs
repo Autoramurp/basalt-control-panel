@@ -604,7 +604,7 @@ namespace BasaltLauncher
             statusLabel = AddLabel(this, "", 18, 364, 644, 18,
                 7.4F, Color.FromArgb(219, 132, 132), false);
             AddLabel(this,
-                UiLanguage.T("写入 7 个上下文配置；KV 驻留按 max-context 封顶；自动停止在主界面。",
+                UiLanguage.T("写入 7 个上下文配置；KV 驻留按 max-context 封顶；自动停止服务在主界面。",
                     "Written to all 7 context configs; KV capped by max-context. Auto-stop is on the main window."),
                 18, 384, 644, 18, 6.8F, Color.FromArgb(106, 119, 133), false);
 
@@ -1310,6 +1310,7 @@ namespace BasaltLauncher
                 readyToClose = true;
                 Activate();
             };
+            UiMotion.FadeInPopup(this);
         }
 
         private int S(int value)

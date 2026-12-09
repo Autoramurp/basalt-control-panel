@@ -53,8 +53,6 @@ namespace BasaltLauncher
         private readonly Label venvStatus;
         private readonly Label configStatus;
         private readonly SetupSelect modelSelect;
-        private readonly SetupSelect contextSelect;
-        private readonly Label contextHint;
         private readonly Label modelStatus;
         private readonly Label progressLabel;
         private readonly SetupProgressBar progressBar;
@@ -63,18 +61,16 @@ namespace BasaltLauncher
         private readonly FlatButton browseButton;
         private readonly FlatButton rescanButton;
         private readonly FlatButton openRootButton;
-        private readonly FlatButton openModelsButton;
         private readonly FlatButton langButton;
         private readonly FlatButton tuningButton;
+        private readonly FlatButton downloadButton;
         private List<SetupModelEntry> models = new List<SetupModelEntry>();
         private SetupModelEntry selectedModel;
         private string preferredModel;
         private int selectedContext;
         private bool installing;
-        private CancellationTokenSource modelDownload;
         public bool TuningChanged { get; private set; }
         private OptionPopup modelMenu;
-        private OptionPopup contextMenu;
 
         public string SelectedRoot { get; private set; }
         public string SelectedModelPath { get; private set; }
@@ -91,7 +87,7 @@ namespace BasaltLauncher
             SelectedContextIndex = initialContext;
 
             Text = "配置 Basalt";
-            ClientSize = new Size(760, 560);
+            ClientSize = new Size(760, 470);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -218,57 +214,39 @@ namespace BasaltLauncher
             modelStatus = AddLabel(modelCard, "", 56, 96, 640, 28,
                 7.4F, Color.FromArgb(126, 139, 153), false);
 
-            openModelsButton = MakeButton("打开模型文件夹", 56, 126, 128, 26, false);
-            openModelsButton.Click += delegate { OpenModelsFolder(); };
-            modelCard.Controls.Add(openModelsButton);
+            downloadButton = MakeButton("模型库", 56, 126, 128, 26, false);
+            downloadButton.Font = new Font("Microsoft YaHei UI", 7.6F, FontStyle.Regular, GraphicsUnit.Point);
+            downloadButton.Click += delegate { ShowModelLibrary(); };
+            modelCard.Controls.Add(downloadButton);
 
-            var downloadLink = AddLabel(modelCard, "Hugging Face  ›", 196, 128, 160, 22,
+            AddLabel(modelCard, "推荐模型下载：", 272, 128, 80, 22,
+                7.5F, Color.FromArgb(126, 139, 153), false);
+
+            var downloadLink = AddLabel(modelCard, "Hugging Face  ›", 360, 128, 86, 22,
                 7.5F, Color.FromArgb(201, 161, 96), false);
             downloadLink.Cursor = Cursors.Hand;
-            downloadLink.Click += async delegate { await DownloadModelAsync(downloadLink); };
+            downloadLink.Click += delegate { OpenExternal("https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"); };
 
-            var modelScopeLink = AddLabel(modelCard, "ModelScope  ›", 376, 128, 164, 22,
+            var modelScopeLink = AddLabel(modelCard, "ModelScope  ›", 454, 128, 80, 22,
                 7.5F, Color.FromArgb(201, 161, 96), false);
             modelScopeLink.Cursor = Cursors.Hand;
             modelScopeLink.Click += delegate { OpenExternal("https://www.modelscope.cn/models"); };
 
-            var contextCard = new CardPanel();
-            contextCard.Location = new Point(28, 422);
-            contextCard.Size = new Size(704, 76);
-            contextCard.BackColor = Color.FromArgb(19, 25, 33);
-            contextCard.BorderColor = Color.FromArgb(40, 51, 63);
-            contextCard.Radius = 16;
-            Controls.Add(contextCard);
-
-            AddStep(contextCard, "3", 22, 12);
-            AddLabel(contextCard, "上下文", 56, 10, 240, 28, 11.5F,
-                Color.FromArgb(239, 243, 247), true);
-            contextHint = AddLabel(contextCard, "128K–1M；512K 推荐；1M 需要更多内存。", 300, 42, 380, 18,
-                7.5F, Color.FromArgb(126, 139, 153), false);
-            tuningButton = MakeButton("性能调优", 534, 10, 144, 26, false);
+            tuningButton = MakeButton("性能调优", 540, 124, 140, 28, false);
             tuningButton.Font = new Font("Microsoft YaHei UI", 7.6F, FontStyle.Regular, GraphicsUnit.Point);
             tuningButton.Click += delegate { ShowEngineTuning(); };
-            contextCard.Controls.Add(tuningButton);
+            modelCard.Controls.Add(tuningButton);
 
             int requestedContext = (initialContext >= 0 && initialContext < ContextLabels.Length)
                 ? initialContext : DefaultContextIndex;
             selectedContext = requestedContext;
 
-            contextSelect = new SetupSelect();
-            contextSelect.Location = new Point(56, 38);
-            contextSelect.Size = new Size(220, 28);
-            contextSelect.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Regular, GraphicsUnit.Point);
-            contextSelect.Text = ContextLabels[selectedContext] + "  ·  " +
-                ContextTokens[selectedContext].ToString("N0") + " tokens";
-            contextSelect.Click += delegate { ShowContextMenu(); };
-            contextCard.Controls.Add(contextSelect);
-
-            var log = MakeButton("打开日志", 28, 514, 100, 30, false);
+            var log = MakeButton("打开日志", 28, 424, 100, 30, false);
             log.Icon = FlatIcon.Document;
             log.Click += delegate { OpenLog(); };
             Controls.Add(log);
 
-            var cancel = MakeButton("取消", 482, 514, 80, 30, false);
+            var cancel = MakeButton("取消", 482, 424, 80, 30, false);
             cancel.Click += delegate
             {
                 DialogResult = DialogResult.Cancel;
@@ -276,7 +254,7 @@ namespace BasaltLauncher
             };
             Controls.Add(cancel);
 
-            finishButton = MakeButton("保存配置", 574, 513, 158, 32, true);
+            finishButton = MakeButton("保存配置", 574, 423, 158, 32, true);
             finishButton.Click += delegate
             {
                 try { FinishSetup(); }
@@ -285,7 +263,7 @@ namespace BasaltLauncher
             Controls.Add(finishButton);
 
             rootBox.TextChanged += delegate { RefreshEnvironment(); RefreshModelChoices(); };
-            FormClosing += delegate(object sender, FormClosingEventArgs e) { if (installing) { e.Cancel = true; if (modelDownload != null) modelDownload.Cancel(); } };
+            FormClosing += delegate(object sender, FormClosingEventArgs e) { if (installing) { e.Cancel = true; } };
 
             RefreshEnvironment();
             RefreshModelChoices();
@@ -444,6 +422,10 @@ namespace BasaltLauncher
                     : UiLanguage.T("修复 / 更新引擎", "Repair / update engine"))
                 : UiLanguage.T("立即在线配置", "Install online");
             finishButton.Enabled = valid && hasServe && hasVenv && !installing;
+            if (downloadButton != null)
+            {
+                downloadButton.Enabled = valid && hasServe && hasVenv && !installing;
+            }
             if (!valid)
             {
                 progressLabel.Text = UiLanguage.T("请选择有效目录，或立即在线配置。",
@@ -585,54 +567,6 @@ namespace BasaltLauncher
             popup.Activate();
         }
 
-        private void ShowContextMenu()
-        {
-            if (installing)
-            {
-                return;
-            }
-            if (contextMenu != null && !contextMenu.IsDisposed)
-            {
-                contextMenu.Close();
-                contextMenu = null;
-                return;
-            }
-
-            string[] labels = new string[ContextLabels.Length];
-            string[] details = new string[ContextLabels.Length];
-            for (int i = 0; i < ContextLabels.Length; i++)
-            {
-                labels[i] = ContextLabels[i];
-                details[i] = ContextTokens[i].ToString("N0") + " tokens";
-            }
-
-            var popup = new OptionPopup(contextSelect, labels, details, selectedContext,
-                delegate(int index) { SelectContext(index); });
-            popup.FormClosed += delegate
-            {
-                if (contextMenu == popup)
-                {
-                    contextMenu = null;
-                }
-            };
-            contextMenu = popup;
-            popup.Show(this);
-            popup.BringToFront();
-            popup.Activate();
-        }
-
-        private void SelectContext(int index)
-        {
-            if (index < 0 || index >= ContextLabels.Length)
-            {
-                return;
-            }
-            selectedContext = index;
-            contextSelect.Text = ContextLabels[selectedContext] + "  ·  " +
-                ContextTokens[selectedContext].ToString("N0") + " tokens";
-            contextSelect.Invalidate();
-        }
-
         private void BrowseRoot()
         {
             using (var dialog = new FolderBrowserDialog())
@@ -700,8 +634,6 @@ namespace BasaltLauncher
             if (contextIndex != selectedContext)
             {
                 selectedContext = contextIndex;
-                contextSelect.Text = ContextLabels[contextIndex] + "  ·  " +
-                    ContextTokens[contextIndex].ToString("N0") + " tokens";
             }
             int generated = modelPath == null ? 0 : EnsureConfigs(root, modelPath, alias);
 
@@ -746,53 +678,40 @@ namespace BasaltLauncher
             catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }
 
-        private async Task DownloadModelAsync(Label link)
+        private void ShowModelLibrary()
         {
-            if (modelDownload != null) { modelDownload.Cancel(); return; }
-            if (installing) return;
             string root = rootBox.Text.Trim();
+            string reason = null;
             if (!IsBasaltRoot(root))
             {
-                MessageBox.Show(this, UiLanguage.T("请先完成上方运行环境安装。", "Install the runtime first."), Text);
+                reason = UiLanguage.T("请先选择有效的 Basalt 运行目录。",
+                    "Choose a valid Basalt runtime folder first.");
+            }
+            else if (!Directory.Exists(Path.Combine(root, "serve")))
+            {
+                reason = UiLanguage.T("运行环境缺少 serve 目录，请先完成在线配置。",
+                    "The runtime is missing the serve folder; finish the online setup first.");
+            }
+            else if (!File.Exists(RuntimeEnvironment.Python(root)))
+            {
+                reason = UiLanguage.T("运行环境缺少 Python 环境，请先完成在线配置。",
+                    "The runtime is missing Python; finish the online setup first.");
+            }
+            if (reason != null)
+            {
+                MessageBox.Show(this, reason + Environment.NewLine +
+                    UiLanguage.T("环境就绪后才能下载模型。",
+                        "Models can be downloaded after the runtime is ready."),
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            string folder = FindModelsFolder(root, true);
-            if (!File.Exists(Path.Combine(folder, ModelDownload.Name)) &&
-                MessageBox.Show(this, UiLanguage.T("从 Hugging Face 下载 " + ModelDownload.DisplayName + "？需要约 34.4 GB 磁盘空间。",
-                    "Download " + ModelDownload.DisplayName + " from Hugging Face? It requires about 34.4 GB of disk space.") +
-                    Environment.NewLine + folder, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 
-            installing = true;
-            SetInstalling(true);
-            modelDownload = new CancellationTokenSource();
-            var token = modelDownload.Token;
-            string label = link.Text;
-            link.Text = UiLanguage.T("暂停下载", "Pause download");
-            var progress = new Progress<int>(p => {
-                modelStatus.Text = p < 0
-                    ? UiLanguage.T("正在校验模型…", "Verifying model…") : p + "%";
-                ShowProgress(p >= 0 ? (int?)p : null);
-            });
-            try
+            string folder = FindModelsFolder(root, true);
+            using (var library = new ModelLibraryForm(folder))
             {
-                preferredModel = await Task.Run(() => ModelDownload.Fetch(folder, token, progress));
-                ShowProgress(100);
-                RefreshModelChoices();
+                library.ShowDialog(this);
             }
-            catch (Exception ex)
-            {
-                modelStatus.Text = token.IsCancellationRequested ? UiLanguage.T("下载已暂停", "Download paused") : ex.Message;
-                if (!token.IsCancellationRequested) MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            finally
-            {
-                modelDownload.Dispose();
-                modelDownload = null;
-                link.Text = label;
-                installing = false;
-                SetInstalling(false);
-                RefreshEnvironment();
-            }
+            RefreshModelChoices();
         }
 
         internal static int EnsureConfigs(string root, string modelPath, string alias)
@@ -1084,7 +1003,7 @@ namespace BasaltLauncher
                 progressLabel.Text = "✓ Python 环境已就绪";
                 progressLabel.ForeColor = Color.FromArgb(78, 211, 154);
                 MessageBox.Show(this,
-                    "Python 环境已就绪。下一步：选择模型和上下文，然后点“保存配置”。",
+                    "Python 环境已就绪。下一步：选择模型，然后点“保存配置”。",
                     "配置 Basalt", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
@@ -1309,9 +1228,8 @@ namespace BasaltLauncher
             if (installButton != null) installButton.Enabled = !value;
             if (rescanButton != null) rescanButton.Enabled = !value;
             if (openRootButton != null) openRootButton.Enabled = !value;
-            if (openModelsButton != null) openModelsButton.Enabled = !value;
             if (modelSelect != null) modelSelect.Enabled = !value;
-            if (contextSelect != null) contextSelect.Enabled = !value;
+            if (downloadButton != null) downloadButton.Enabled = !value;
             if (finishButton != null) finishButton.Enabled = !value;
             if (rootBox != null) rootBox.ReadOnly = value;
             if (tuningButton != null) tuningButton.Enabled = !value;
@@ -1644,8 +1562,9 @@ namespace BasaltLauncher
 
     internal sealed class SetupSelect : Control
     {
-        private bool hover;
         private bool pressed;
+        private float hoverT;
+        private float pressT;
 
         public SetupSelect()
         {
@@ -1663,16 +1582,27 @@ namespace BasaltLauncher
 
         protected override void OnMouseEnter(EventArgs e)
         {
-            hover = true;
-            Invalidate();
+            UiMotion.Animate(this, "select-hover", hoverT, 1f, 140, delegate(float value)
+            {
+                hoverT = value;
+                Invalidate();
+            });
             base.OnMouseEnter(e);
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
-            hover = false;
             pressed = false;
-            Invalidate();
+            UiMotion.Animate(this, "select-hover", hoverT, 0f, 180, delegate(float value)
+            {
+                hoverT = value;
+                Invalidate();
+            });
+            UiMotion.Animate(this, "select-press", pressT, 0f, 110, delegate(float value)
+            {
+                pressT = value;
+                Invalidate();
+            });
             base.OnMouseLeave(e);
         }
 
@@ -1681,7 +1611,11 @@ namespace BasaltLauncher
             if (mevent.Button == MouseButtons.Left)
             {
                 pressed = true;
-                Invalidate();
+                UiMotion.Animate(this, "select-press", pressT, 1f, 80, delegate(float value)
+                {
+                    pressT = value;
+                    Invalidate();
+                });
             }
             base.OnMouseDown(mevent);
         }
@@ -1691,9 +1625,27 @@ namespace BasaltLauncher
             if (mevent.Button == MouseButtons.Left)
             {
                 pressed = false;
-                Invalidate();
+                UiMotion.Animate(this, "select-press", pressT, 0f, 130, delegate(float value)
+                {
+                    pressT = value;
+                    Invalidate();
+                });
             }
             base.OnMouseUp(mevent);
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            if (!Capture && (pressed || pressT > 0.01f))
+            {
+                pressed = false;
+                UiMotion.Animate(this, "select-press", pressT, 0f, 130, delegate(float value)
+                {
+                    pressT = value;
+                    Invalidate();
+                });
+            }
+            base.OnMouseCaptureChanged(e);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1703,14 +1655,28 @@ namespace BasaltLauncher
             float scale = UiScale.For(this);
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
             int radius = Math.Max(7, (int)Math.Round(9 * scale));
-            Color back = !Enabled
-                ? Color.FromArgb(20, 26, 33)
-                : (pressed
-                    ? Color.FromArgb(23, 31, 40)
-                    : (hover ? Color.FromArgb(22, 30, 39) : Color.FromArgb(13, 19, 26)));
-            Color border = !Enabled
-                ? Color.FromArgb(37, 46, 57)
-                : (hover ? Color.FromArgb(74, 92, 111) : Color.FromArgb(48, 61, 75));
+            Color back;
+            Color border;
+            if (!Enabled)
+            {
+                back = Color.FromArgb(20, 26, 33);
+                border = Color.FromArgb(37, 46, 57);
+            }
+            else
+            {
+                back = UiMotion.Blend(Color.FromArgb(13, 19, 26),
+                    Color.FromArgb(22, 30, 39), hoverT);
+                if (pressT > 0f)
+                {
+                    back = UiMotion.Blend(back, Color.FromArgb(23, 31, 40), pressT);
+                }
+                border = UiMotion.Blend(Color.FromArgb(48, 61, 75),
+                    Color.FromArgb(74, 92, 111), hoverT);
+                if (pressT > 0f)
+                {
+                    border = UiMotion.Blend(border, Color.FromArgb(58, 73, 90), pressT);
+                }
+            }
 
             using (GraphicsPath path = CardPanel.RoundRect(rect, radius))
             using (var fill = new SolidBrush(back))
@@ -1748,6 +1714,7 @@ namespace BasaltLauncher
     {
         private readonly System.Windows.Forms.Timer timer;
         private int value;
+        private float displayValue;
         private bool indeterminate;
         private int phase;
 
@@ -1780,7 +1747,12 @@ namespace BasaltLauncher
                     return;
                 }
                 this.value = next;
-                Invalidate();
+                UiMotion.Animate(this, "setup-progress", displayValue, next, 240,
+                    delegate(float progress)
+                    {
+                        displayValue = progress;
+                        Invalidate();
+                    });
             }
         }
 
@@ -1833,7 +1805,7 @@ namespace BasaltLauncher
 
                 int segment = indeterminate
                     ? Math.Max(30, (int)Math.Round(Width * 0.28))
-                    : Math.Max(0, (int)Math.Round(Width * (value / 100f)));
+                    : Math.Max(0, (int)Math.Round(Width * (displayValue / 100f)));
                 int x = indeterminate
                     ? (phase % (Width + segment)) - segment
                     : 1;
@@ -1866,8 +1838,9 @@ namespace BasaltLauncher
     internal sealed class SetupInput : Control
     {
         private static readonly Color InputBack = Color.FromArgb(22, 30, 39);
-        private readonly TextBox textBox;        private bool hover;
-        private bool focused;
+        private readonly TextBox textBox;
+        private float hoverT;
+        private float focusT;
 
         public SetupInput()
         {
@@ -1890,11 +1863,21 @@ namespace BasaltLauncher
             textBox.Font = new Font("Microsoft YaHei UI", 8.8F,
                 FontStyle.Regular, GraphicsUnit.Point);
             textBox.TabStop = true;
-            textBox.GotFocus += delegate { focused = true; Invalidate(); };
+            textBox.GotFocus += delegate
+            {
+                UiMotion.Animate(this, "input-focus", focusT, 1f, 160, delegate(float value)
+                {
+                    focusT = value;
+                    Invalidate();
+                });
+            };
             textBox.LostFocus += delegate
             {
-                focused = false;
-                Invalidate();
+                UiMotion.Animate(this, "input-focus", focusT, 0f, 200, delegate(float value)
+                {
+                    focusT = value;
+                    Invalidate();
+                });
             };
             textBox.TextChanged += delegate { OnTextChanged(EventArgs.Empty); Invalidate(); };
             Controls.Add(textBox);
@@ -1970,15 +1953,21 @@ namespace BasaltLauncher
 
         protected override void OnMouseEnter(EventArgs e)
         {
-            hover = true;
-            Invalidate();
+            UiMotion.Animate(this, "input-hover", hoverT, 1f, 140, delegate(float value)
+            {
+                hoverT = value;
+                Invalidate();
+            });
             base.OnMouseEnter(e);
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
-            hover = false;
-            Invalidate();
+            UiMotion.Animate(this, "input-hover", hoverT, 0f, 180, delegate(float value)
+            {
+                hoverT = value;
+                Invalidate();
+            });
             base.OnMouseLeave(e);
         }
 
@@ -1998,11 +1987,18 @@ namespace BasaltLauncher
             Color back = !Enabled
                 ? Color.FromArgb(20, 26, 33)
                 : InputBack;
-            Color border = !Enabled
-                ? Color.FromArgb(37, 46, 57)
-                : (focused
-                    ? Color.FromArgb(201, 161, 96)
-                    : (hover ? Color.FromArgb(74, 92, 111) : Color.FromArgb(48, 61, 75)));
+            Color border;
+            if (!Enabled)
+            {
+                border = Color.FromArgb(37, 46, 57);
+            }
+            else
+            {
+                border = UiMotion.Blend(Color.FromArgb(48, 61, 75),
+                    Color.FromArgb(74, 92, 111), hoverT);
+                border = UiMotion.Blend(border,
+                    Color.FromArgb(201, 161, 96), focusT);
+            }
 
             using (GraphicsPath path = CardPanel.RoundRect(rect, radius))
             using (var fill = new SolidBrush(back))

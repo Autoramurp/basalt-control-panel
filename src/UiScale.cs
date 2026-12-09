@@ -62,12 +62,48 @@ namespace BasaltLauncher
         private bool refreshQueued;
         private bool fitPositionOnRefresh;
         private bool applyingScale;
+        private bool motionPrepared;
+        internal bool EnableFadeIn = true;
         internal float EffectiveScale { get; private set; }
 
         protected ScaledForm()
         {
             EffectiveScale = 1f;
         }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyDarkTitleBar();
+        }
+
+        private void ApplyDarkTitleBar()
+        {
+            try
+            {
+                int enabled = 1;
+                // Windows 10 20H1+; 19 is the older fallback.
+                if (DwmSetWindowAttribute(Handle, 20, ref enabled, sizeof(int)) != 0)
+                {
+                    DwmSetWindowAttribute(Handle, 19, ref enabled, sizeof(int));
+                }
+
+                // Windows 11: match the non-client caption and text to the
+                // dark app surface so sub-windows do not flash a white bar.
+                int caption = ColorTranslator.ToWin32(Color.FromArgb(12, 16, 22));
+                DwmSetWindowAttribute(Handle, 35, ref caption, sizeof(int));
+                int captionText = ColorTranslator.ToWin32(Color.FromArgb(235, 239, 244));
+                DwmSetWindowAttribute(Handle, 36, ref captionText, sizeof(int));
+                int border = ColorTranslator.ToWin32(Color.FromArgb(32, 40, 50));
+                DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int));
+            }
+            catch
+            {
+            }
+        }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
         protected override void OnLoad(EventArgs e)
         {
@@ -78,7 +114,28 @@ namespace BasaltLauncher
                 CaptureLayout(this);
                 ApplyUiScale(Owner ?? this, true, null, null);
             }
+            if (EnableFadeIn && !DesignMode && !motionPrepared)
+            {
+                motionPrepared = true;
+                Opacity = 0;
+            }
             base.OnLoad(e);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            if (motionPrepared)
+            {
+                motionPrepared = false;
+                UiMotion.Animate(this, "form-opacity", 0f, 1f, 190, delegate(float value)
+                {
+                    if (!IsDisposed)
+                    {
+                        Opacity = Math.Max(0.01f, Math.Min(1f, value));
+                    }
+                });
+            }
+            base.OnShown(e);
         }
 
         internal Font ScaledFont(Font source)

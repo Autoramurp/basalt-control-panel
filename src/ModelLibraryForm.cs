@@ -1,0 +1,610 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace BasaltLauncher
+{
+    internal sealed class ModelLibraryForm : ScaledForm
+    {
+        private readonly string modelsFolder;
+        private readonly List<ModelRow> rows = new List<ModelRow>();
+        private readonly Panel rowsPanel;
+        private readonly SetupProgressBar progressBar;
+        private readonly Label footerStatus;
+        private readonly Label downloadAmount;
+        private readonly Label downloadRate;
+        private readonly FlatButton checkButton;
+        private readonly FlatButton closeButton;
+        private CancellationTokenSource download;
+        private ModelRow activeRow;
+        private bool discardOnCancel;
+        private bool busy;
+
+        public bool InstalledAny { get; private set; }
+
+        public ModelLibraryForm(string modelsFolder)
+        {
+            this.modelsFolder = modelsFolder;
+
+            Text = UiLanguage.T("模型库", "Model library");
+            ClientSize = new Size(700, 468);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            BackColor = Color.FromArgb(12, 16, 22);
+            ForeColor = Color.FromArgb(235, 239, 244);
+            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+            AutoScaleMode = AutoScaleMode.None;
+            DoubleBuffered = true;
+
+            try
+            {
+                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            }
+            catch
+            {
+            }
+
+            var accent = new Panel();
+            accent.Dock = DockStyle.Top;
+            accent.Height = 3;
+            accent.BackColor = Color.FromArgb(240, 166, 58);
+            Controls.Add(accent);
+
+            AddLabel(this, UiLanguage.T("模型库", "Model library"), 24, 8, 360, 36, 19F,
+                Color.FromArgb(246, 248, 251), true);
+            AddLabel(this, UiLanguage.T("从 Hugging Face 下载官方 Basalt 模型到 models 文件夹。",
+                "Download official Basalt models from Hugging Face into the models folder."),
+                24, 45, 580, 20, 8.2F, Color.FromArgb(142, 156, 171), false);
+            AddLabel(this, UiLanguage.T("环境已就绪", "Runtime ready"), 550, 15, 126, 20,
+                7.6F, Color.FromArgb(78, 211, 154), false).TextAlign = ContentAlignment.MiddleRight;
+
+            rowsPanel = new Panel();
+            rowsPanel.Location = new Point(24, 72);
+            rowsPanel.Size = new Size(652, 308);
+            rowsPanel.BackColor = BackColor;
+            rowsPanel.AutoScroll = true;
+            rowsPanel.HorizontalScroll.Enabled = false;
+            rowsPanel.HorizontalScroll.Visible = false;
+            rowsPanel.Resize += delegate { ResizeRows(); };
+            Controls.Add(rowsPanel);
+
+            for (int i = 0; i < ModelCatalog.All.Length; i++)
+            {
+                AddRow(ModelCatalog.All[i], i);
+            }
+
+            footerStatus = AddLabel(this, "", 24, 388, 652, 18, 7.5F,
+                Color.FromArgb(142, 156, 171), false);
+            footerStatus.TextAlign = ContentAlignment.MiddleLeft;
+
+            downloadAmount = AddLabel(this, "", 24, 388, 330, 18, 7.5F,
+                Color.FromArgb(166, 178, 191), false);
+            downloadAmount.TextAlign = ContentAlignment.MiddleLeft;
+            downloadAmount.Visible = false;
+
+            downloadRate = AddLabel(this, "", 366, 388, 310, 18, 7.5F,
+                Color.FromArgb(142, 156, 171), false);
+            downloadRate.TextAlign = ContentAlignment.MiddleRight;
+            downloadRate.Visible = false;
+
+            progressBar = new SetupProgressBar();
+            progressBar.Location = new Point(24, 410);
+            progressBar.Size = new Size(652, 8);
+            progressBar.Visible = false;
+            Controls.Add(progressBar);
+
+            var openFolder = MakeFooterButton(UiLanguage.T("打开模型文件夹", "Open models folder"),
+                24, 432, 140);
+            openFolder.Icon = FlatIcon.Folder;
+            openFolder.Click += delegate { OpenFolder(); };
+            Controls.Add(openFolder);
+
+            checkButton = MakeFooterButton(UiLanguage.T("检查更新", "Check for updates"),
+                176, 432, 116);
+            checkButton.Click += async delegate { await CheckUpdatesAsync(); };
+            Controls.Add(checkButton);
+
+            closeButton = MakeFooterButton(UiLanguage.T("关闭", "Close"), 566, 432, 110);
+            closeButton.Click += delegate
+            {
+                if (download != null)
+                {
+                    CancelActiveDownload(true);
+                }
+                else
+                {
+                    Close();
+                }
+            };
+            Controls.Add(closeButton);
+
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (download != null)
+                {
+                    CancelActiveDownload(false);
+                    e.Cancel = true;
+                }
+            };
+
+            RefreshRows();
+            ResizeRows();
+        }
+
+        private void AddRow(ModelCatalogEntry entry, int index)
+        {
+            var card = new ModelLibraryRow(entry);
+            card.Location = new Point(0, index * 78);
+            card.Size = new Size(650, 74);
+            card.SourceClicked += delegate { OpenExternal(entry.SourceUrl); };
+            var row = new ModelRow(entry, card);
+            card.Action.Click += async delegate
+            {
+                if (busy)
+                {
+                    if (activeRow == row)
+                    {
+                        CancelActiveDownload(false);
+                    }
+                    return;
+                }
+                await DownloadAsync(entry);
+            };
+            rowsPanel.Controls.Add(card);
+            rows.Add(row);
+        }
+
+        private void ResizeRows()
+        {
+            if (rowsPanel == null) return;
+            int width = Math.Max(480, rowsPanel.ClientSize.Width - 2);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                rows[i].Card.Width = width;
+            }
+        }
+
+        private void RefreshRows()
+        {
+            for (int i = 0; i < rows.Count; i++)
+            {
+                ModelRow row = rows[i];
+                bool installed = row.Entry.IsInstalled(modelsFolder);
+                bool sameSize = row.Entry.MatchesInstalledSize(modelsFolder);
+                bool update = installed && (row.Entry.UpdateAvailable || !sameSize);
+                bool partial = !installed && row.Entry.HasPartial(modelsFolder);
+                string status = installed
+                    ? UiLanguage.T("已安装", "Installed") + " · " + row.Entry.SizeText
+                    : partial
+                        ? UiLanguage.T("已暂停", "Paused") + " · " + row.Entry.SizeText
+                        : UiLanguage.T("未安装", "Not installed") + " · " + row.Entry.SizeText;
+                row.Card.SetStatus(status, installed
+                    ? (update ? Color.FromArgb(240, 188, 116) : Color.FromArgb(78, 211, 154))
+                    : partial ? Color.FromArgb(240, 188, 116) : Color.FromArgb(142, 156, 171));
+
+                if (update)
+                {
+                    row.Action.Text = UiLanguage.T("更新", "Update");
+                    row.Action.ForeColor = Color.FromArgb(240, 188, 116);
+                    row.Action.BorderColor = Color.FromArgb(92, 68, 35);
+                    row.Action.Enabled = !busy;
+                }
+                else if (installed)
+                {
+                    row.Action.Text = UiLanguage.T("已安装", "Installed");
+                    row.Action.ForeColor = Color.FromArgb(106, 119, 133);
+                    row.Action.BorderColor = Color.FromArgb(40, 51, 63);
+                    row.Action.Enabled = false;
+                }
+                else if (partial)
+                {
+                    row.Action.Text = UiLanguage.T("继续下载", "Resume download");
+                    row.Action.ForeColor = Color.FromArgb(240, 166, 58);
+                    row.Action.BorderColor = Color.FromArgb(92, 68, 35);
+                    row.Action.Enabled = !busy;
+                }
+                else
+                {
+                    row.Action.Text = UiLanguage.T("下载", "Download");
+                    row.Action.ForeColor = Color.FromArgb(240, 166, 58);
+                    row.Action.BorderColor = Color.FromArgb(92, 68, 35);
+                    row.Action.Enabled = !busy;
+                }
+                row.Card.Invalidate();
+            }
+        }
+
+        private async Task DownloadAsync(ModelCatalogEntry entry)
+        {
+            if (busy || download != null)
+            {
+                return;
+            }
+
+            bool exists = entry.IsInstalled(modelsFolder);
+            if (exists)
+            {
+                DialogResult answer = MessageBox.Show(this,
+                    UiLanguage.T("将重新下载 " + entry.DisplayName + "（" + entry.SizeText + "），旧文件会保留备份。继续？",
+                        "Re-download " + entry.DisplayName + " (" + entry.SizeText + ")? The old file will be kept as a backup."),
+                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (answer != DialogResult.Yes)
+                {
+                    return;
+                }
+            }
+
+            busy = true;
+            discardOnCancel = false;
+            activeRow = FindRow(entry);
+            download = new CancellationTokenSource();
+            if (activeRow != null)
+            {
+                activeRow.Action.Text = UiLanguage.T("暂停", "Pause");
+                activeRow.Action.ForeColor = Color.FromArgb(240, 188, 116);
+                activeRow.Action.BorderColor = Color.FromArgb(92, 68, 35);
+            }
+            SetBusy(true);
+            progressBar.Visible = true;
+            progressBar.Indeterminate = true;
+            footerStatus.ForeColor = Color.FromArgb(142, 156, 171);
+            footerStatus.Text = UiLanguage.T("正在连接 Hugging Face…", "Connecting to Hugging Face…");
+            ShowDownloadStats(false);
+
+            var progress = new Progress<ModelDownloadProgress>(delegate(ModelDownloadProgress info)
+            {
+                if (IsDisposed || download == null || download.IsCancellationRequested) return;
+                if (info.Verifying)
+                {
+                    ShowDownloadStats(false);
+                    progressBar.Indeterminate = true;
+                    footerStatus.Text = UiLanguage.T(entry.DisplayName + " · 正在校验模型…",
+                        entry.DisplayName + " · Verifying model…");
+                    if (activeRow != null)
+                    {
+                        activeRow.Card.SetStatus(UiLanguage.T("校验中…", "Verifying…"),
+                            Color.FromArgb(240, 188, 116));
+                    }
+                }
+                else
+                {
+                    progressBar.Indeterminate = false;
+                    progressBar.Value = Math.Max(0, Math.Min(100, info.Percent));
+                    ShowDownloadStats(true);
+                    downloadAmount.Text = UiLanguage.T("已下载 ", "Downloaded ") +
+                        FormatBytes(info.Received) + " / " + FormatBytes(info.Total);
+                    downloadRate.Text = info.BytesPerSecond > 0
+                        ? FormatBytes((long)info.BytesPerSecond) + "/s   ·   " +
+                            FormatRemaining(info.RemainingSeconds)
+                        : UiLanguage.T("正在测速…", "Measuring speed…");
+                    if (activeRow != null)
+                    {
+                        activeRow.Card.SetStatus(
+                            UiLanguage.T("下载中", "Downloading") + " · " +
+                                FormatPercent(info),
+                            Color.FromArgb(240, 188, 116));
+                    }
+                }
+            });
+
+            try
+            {
+                CancellationToken token = download.Token;
+                await Task.Run(delegate
+                {
+                    ModelDownload.Fetch(entry, modelsFolder, token, progress, true);
+                });
+                InstalledAny = true;
+                progressBar.Value = 100;
+                ShowDownloadStats(false);
+                footerStatus.ForeColor = Color.FromArgb(78, 211, 154);
+                footerStatus.Text = UiLanguage.T("下载完成 · " + entry.DisplayName,
+                    "Downloaded · " + entry.DisplayName);
+            }
+            catch (Exception ex)
+            {
+                ShowDownloadStats(false);
+                bool cancelled = download == null || download.IsCancellationRequested;
+                if (cancelled)
+                {
+                    footerStatus.ForeColor = Color.FromArgb(240, 188, 116);
+                    if (discardOnCancel)
+                    {
+                        ModelDownload.DiscardPartial(entry, modelsFolder);
+                        footerStatus.Text = UiLanguage.T("已取消下载，临时文件已删除。",
+                            "Download cancelled; temporary file removed.");
+                    }
+                    else
+                    {
+                        footerStatus.Text = UiLanguage.T("下载已暂停，可以稍后继续。",
+                            "Download paused; resume later.");
+                    }
+                }
+                else
+                {
+                    bool networkFailure = ModelDownload.LooksLikeNetworkFailure(ex);
+                    string message = networkFailure
+                        ? UiLanguage.T(
+                            "网络不太好，下载没有完成。已下载的部分会保留，请检查网络后继续下载。",
+                            "The network connection is unstable, so the download did not finish. Downloaded data is kept; check your network and resume.")
+                        : ex.Message;
+                    footerStatus.ForeColor = Color.FromArgb(224, 132, 132);
+                    footerStatus.Text = message;
+                    MessageBox.Show(this, message, networkFailure ? "网络连接" : Text,
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            finally
+            {
+                if (download != null)
+                {
+                    download.Dispose();
+                    download = null;
+                }
+                busy = false;
+                activeRow = null;
+                discardOnCancel = false;
+                progressBar.Indeterminate = false;
+                progressBar.Visible = false;
+                ShowDownloadStats(false);
+                SetBusy(false);
+                RefreshRows();
+            }
+        }
+
+        private async Task CheckUpdatesAsync()
+        {
+            if (busy)
+            {
+                return;
+            }
+
+            busy = true;
+            SetBusy(true);
+            progressBar.Visible = true;
+            progressBar.Indeterminate = true;
+            ShowDownloadStats(false);
+            footerStatus.ForeColor = Color.FromArgb(142, 156, 171);
+            footerStatus.Text = UiLanguage.T("正在检查模型仓库…", "Checking model repositories…");
+
+            int updates = 0;
+            int failures = 0;
+            bool networkFailure = false;
+            try
+            {
+                await Task.Run(delegate
+                {
+                    foreach (ModelCatalogEntry entry in ModelCatalog.All)
+                    {
+                        try
+                        {
+                            if (ModelCatalog.RefreshLatest(entry))
+                            {
+                                updates++;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            failures++;
+                            if (ModelDownload.LooksLikeNetworkFailure(ex))
+                            {
+                                networkFailure = true;
+                            }
+                        }
+                    }
+                });
+                if (IsDisposed) return;
+                RefreshRows();
+                if (updates > 0)
+                {
+                    footerStatus.ForeColor = Color.FromArgb(240, 188, 116);
+                    footerStatus.Text = UiLanguage.T(
+                        "检查完成 · " + updates + " 个模型有更新",
+                        "Checked · " + updates + " update(s)");
+                }
+                else if (failures > 0)
+                {
+                    footerStatus.ForeColor = Color.FromArgb(224, 158, 126);
+                    footerStatus.Text = networkFailure
+                        ? UiLanguage.T(
+                            "网络不太好，模型检查没有全部完成，请检查网络后重试。",
+                            "The network connection is unstable; some model checks did not finish. Check your network and try again.")
+                        : UiLanguage.T(
+                            "部分模型检查失败，请稍后重试",
+                            "Some checks failed; try again later");
+                }
+                else
+                {
+                    footerStatus.ForeColor = Color.FromArgb(78, 211, 154);
+                    footerStatus.Text = UiLanguage.T("模型目录已是最新", "Model catalog is up to date");
+                }
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    busy = false;
+                    progressBar.Indeterminate = false;
+                    progressBar.Visible = false;
+                    SetBusy(false);
+                }
+            }
+        }
+
+        private ModelRow FindRow(ModelCatalogEntry entry)
+        {
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (rows[i].Entry == entry)
+                {
+                    return rows[i];
+                }
+            }
+            return null;
+        }
+
+        private void CancelActiveDownload(bool discard)
+        {
+            if (download == null)
+            {
+                return;
+            }
+
+            discardOnCancel = discard;
+            ShowDownloadStats(false);
+            footerStatus.ForeColor = Color.FromArgb(240, 188, 116);
+            footerStatus.Text = discard
+                ? UiLanguage.T("正在取消下载…", "Cancelling download…")
+                : UiLanguage.T("正在暂停下载…", "Pausing download…");
+            if (activeRow != null) activeRow.Action.Enabled = false;
+            download.Cancel();
+        }
+
+        private void SetBusy(bool value)
+        {
+            for (int i = 0; i < rows.Count; i++)
+            {
+                bool active = value && activeRow != null && rows[i] == activeRow;
+                rows[i].Action.Enabled = active ||
+                    (!value && rows[i].Action.Text != UiLanguage.T("已安装", "Installed"));
+            }
+            if (checkButton != null) checkButton.Enabled = !value;
+            if (closeButton != null)
+            {
+                bool downloading = value && activeRow != null;
+                closeButton.Text = downloading
+                    ? UiLanguage.T("取消下载", "Cancel download")
+                    : UiLanguage.T("关闭", "Close");
+                closeButton.ForeColor = downloading
+                    ? Color.FromArgb(224, 132, 132)
+                    : Color.FromArgb(190, 200, 211);
+                closeButton.BorderColor = downloading
+                    ? Color.FromArgb(92, 52, 52)
+                    : Color.FromArgb(44, 55, 68);
+            }
+        }
+
+        private void ShowDownloadStats(bool visible)
+        {
+            if (footerStatus != null) footerStatus.Visible = !visible;
+            if (downloadAmount != null) downloadAmount.Visible = visible;
+            if (downloadRate != null) downloadRate.Visible = visible;
+        }
+
+        private static string FormatPercent(ModelDownloadProgress info)
+        {
+            if (info.PercentExact > 0 && info.PercentExact < 10)
+            {
+                return info.PercentExact.ToString("0.0") + "%";
+            }
+            return info.Percent + "%";
+        }
+
+        private static string FormatBytes(long bytes)
+        {
+            if (bytes < 0) bytes = 0;
+            const double kb = 1024d;
+            const double mb = kb * 1024d;
+            const double gb = mb * 1024d;
+            if (bytes >= gb) return (bytes / gb).ToString("0.#") + " GB";
+            if (bytes >= mb) return (bytes / mb).ToString("0.#") + " MB";
+            if (bytes >= kb) return (bytes / kb).ToString("0.#") + " KB";
+            return bytes + " B";
+        }
+
+        private static string FormatRemaining(double seconds)
+        {
+            if (double.IsNaN(seconds) || seconds < 0) return "剩余时间计算中";
+            if (seconds <= 1) return "即将完成";
+            int total = (int)Math.Ceiling(seconds);
+            int hours = total / 3600;
+            int minutes = (total % 3600) / 60;
+            int secs = total % 60;
+            if (hours > 0) return "剩余 " + hours + " 小时 " + minutes + " 分";
+            if (minutes > 0) return "剩余 " + minutes + " 分 " + secs + " 秒";
+            return "剩余 " + secs + " 秒";
+        }
+
+        private void OpenFolder()
+        {
+            try
+            {
+                Directory.CreateDirectory(modelsFolder);
+                Process.Start(new ProcessStartInfo(modelsFolder) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private static void OpenExternal(string url)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            catch
+            {
+            }
+        }
+
+        private static Label AddLabel(Control parent, string text, int x, int y, int width, int height,
+            float size, Color color, bool bold)
+        {
+            var label = new Label();
+            label.AutoSize = false;
+            label.Location = new Point(x, y);
+            label.Size = new Size(width, height);
+            label.Font = new Font("Microsoft YaHei UI", size,
+                bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
+            label.ForeColor = color;
+            label.BackColor = parent.BackColor;
+            label.Text = text;
+            parent.Controls.Add(label);
+            return label;
+        }
+
+        private static FlatButton MakeFooterButton(string text, int x, int y, int width)
+        {
+            var button = new FlatButton();
+            button.Text = text;
+            button.Location = new Point(x, y);
+            button.Size = new Size(width, 28);
+            button.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Regular, GraphicsUnit.Point);
+            button.NormalBack = Color.FromArgb(29, 37, 46);
+            button.HoverBack = Color.FromArgb(42, 53, 65);
+            button.PressedBack = Color.FromArgb(23, 30, 38);
+            button.BorderColor = Color.FromArgb(44, 55, 68);
+            button.ForeColor = Color.FromArgb(190, 200, 211);
+            button.BackColor = Color.Transparent;
+            button.Cursor = Cursors.Hand;
+            return button;
+        }
+
+        private sealed class ModelRow
+        {
+            internal readonly ModelCatalogEntry Entry;
+            internal readonly ModelLibraryRow Card;
+
+            internal ModelRow(ModelCatalogEntry entry, ModelLibraryRow card)
+            {
+                Entry = entry;
+                Card = card;
+            }
+
+            internal FlatButton Action
+            {
+                get { return Card.Action; }
+            }
+        }
+    }
+}

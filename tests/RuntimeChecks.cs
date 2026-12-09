@@ -2,6 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using BasaltLauncher;
 
@@ -247,6 +249,20 @@ internal static class RuntimeChecks
         return path;
     }
 
+    private static void NetworkFailures()
+    {
+        Assert(ModelDownload.LooksLikeNetworkFailure(
+            new WebException("timeout", WebExceptionStatus.Timeout)), "Web timeout is a network failure");
+        Assert(ModelDownload.LooksLikeNetworkFailure(
+            new WebException("connect", WebExceptionStatus.ConnectFailure)), "Connect failure is a network failure");
+        Assert(ModelDownload.LooksLikeNetworkFailure(
+            new EndOfStreamException("interrupted")), "Truncated download is a network failure");
+        Assert(ModelDownload.LooksLikeNetworkFailure(
+            new IOException("socket", new SocketException(10054))), "Socket IO failure is a network failure");
+        Assert(!ModelDownload.LooksLikeNetworkFailure(
+            new IOException("disk full")), "Local disk failure is not a network failure");
+    }
+
     private static void RuntimeFallback(string root)
     {
         Directory.CreateDirectory(root);
@@ -330,6 +346,7 @@ internal static class RuntimeChecks
         {
             Configs(Path.Combine(root, "configs"));
             ModelProfiles(Path.Combine(root, "profiles"));
+            NetworkFailures();
             RuntimeFallback(Path.Combine(root, "runtime"));
             Update(Path.Combine(root, "update"));
             Console.WriteLine("PASS model profiles, tuning, repair, rollback and retry");
