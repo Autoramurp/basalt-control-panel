@@ -309,7 +309,7 @@ namespace BasaltLauncher
             securityTitle.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Bold, GraphicsUnit.Point);
             securityTitle.ForeColor = Color.FromArgb(240, 166, 58);
             securityTitle.BackColor = Color.Transparent;
-            securityTitle.Text = UiLanguage.T("仅在可信局域网开启", "Use only on a trusted LAN");
+            securityTitle.Text = UiLanguage.T("网络说明", "Network note");
             securityCard.Controls.Add(securityTitle);
 
             var securityText = new Label();
@@ -320,8 +320,8 @@ namespace BasaltLauncher
             securityText.ForeColor = Color.FromArgb(151, 162, 174);
             securityText.BackColor = Color.Transparent;
             securityText.Text = UiLanguage.T(
-                "共享走 HTTP，Key 会明文传输；只在可信局域网开启，防火墙只允许专用网络。",
-                "HTTP only: the key is sent in clear text. Trusted LAN only; allow private networks in Firewall.");
+                "同一局域网内的设备均可访问；共享使用 HTTP，API Key 会明文传输。若被防火墙拦截，请允许 Basalt 通过。",
+                "Any device on this LAN can connect. HTTP only: the API key is sent in clear text. If blocked, allow Basalt through Windows Firewall.");
             securityCard.Controls.Add(securityText);
 
             copyStatus = new Label();
@@ -380,7 +380,7 @@ namespace BasaltLauncher
                 return;
             }
             stateLabel.Text = ShareEnabled
-                ? UiLanguage.T("已开启 · 仅限同一局域网设备", "On · same LAN only")
+                ? UiLanguage.T("已开启 · 局域网设备可访问", "On · available to this LAN")
                 : UiLanguage.T("关闭后仅本机可以访问", "Off: only this PC can connect");
             stateLabel.ForeColor = ShareEnabled
                 ? Color.FromArgb(78, 211, 154)
