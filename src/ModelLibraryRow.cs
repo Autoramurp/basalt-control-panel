@@ -89,23 +89,23 @@ namespace BasaltLauncher
                 e.Graphics.DrawString(Entry.Description, descFont, descBrush, left, descY);
                 string sourceText = UiLanguage.T("来源 · Hugging Face · ",
                     "Source · Hugging Face · ") + Entry.Repository;
-                string updatedText = string.IsNullOrWhiteSpace(Entry.UpdatedAt)
+                string publishedText = string.IsNullOrWhiteSpace(Entry.PublishedAt)
                     ? null
-                    : UiLanguage.T("更新 ", "Updated ") + "· " + Entry.UpdatedAt;
+                    : UiLanguage.T("发布 ", "Published ") + "· " + Entry.PublishedAt;
                 float textRight = Math.Max(left + 80f * scale, Action.Left - 12f * scale);
-                float updateWidth = string.IsNullOrWhiteSpace(updatedText)
+                float publishedWidth = string.IsNullOrWhiteSpace(publishedText)
                     ? 0f
-                    : e.Graphics.MeasureString(updatedText, updateFont).Width;
+                    : e.Graphics.MeasureString(publishedText, updateFont).Width;
                 float sourceWidth = Math.Max(80f * scale,
-                    textRight - left - (updateWidth > 0f ? updateWidth + 16f * scale : 0f));
+                    textRight - left - (publishedWidth > 0f ? publishedWidth + 16f * scale : 0f));
 
                 e.Graphics.DrawString(sourceText, sourceFont, sourceBrush,
                     new RectangleF(left, sourceY, sourceWidth, 22f * scale), leftFormat);
 
-                if (updateWidth > 0f)
+                if (publishedWidth > 0f)
                 {
-                    e.Graphics.DrawString(updatedText, updateFont, updateBrush,
-                        new RectangleF(textRight - updateWidth, sourceY, updateWidth, 22f * scale),
+                    e.Graphics.DrawString(publishedText, updateFont, updateBrush,
+                        new RectangleF(textRight - publishedWidth, sourceY, publishedWidth, 22f * scale),
                         rightFormat);
                 }
 
@@ -151,3 +151,4 @@ namespace BasaltLauncher
         }
     }
 }
+

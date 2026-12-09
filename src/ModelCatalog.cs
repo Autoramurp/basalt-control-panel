@@ -19,14 +19,14 @@ namespace BasaltLauncher
         internal readonly string FitNote;
         internal string Revision;
         internal string Digest;
-        internal string UpdatedAt;
+        internal string PublishedAt;
         internal long Length;
         internal bool UpdateAvailable;
 
         internal ModelCatalogEntry(
             string key, string displayName, string fileName, string repository,
             string revision, long length, string digest, string description, string fitNote,
-            string updatedAt)
+            string publishedAt)
         {
             Key = key;
             DisplayName = displayName;
@@ -37,7 +37,7 @@ namespace BasaltLauncher
             Digest = digest;
             Description = description;
             FitNote = fitNote;
-            UpdatedAt = updatedAt;
+            PublishedAt = publishedAt;
         }
 
         internal string SourceUrl
@@ -125,7 +125,7 @@ namespace BasaltLauncher
                 "28ec70723feaa037942a02f55b9d5e898276f3e62a3b1fa083745f932a041b99",
                 "Inkling 2 Mini · NVFP4-MX8",
                 "NVFP4-MX8",
-                "2026-11-30"),
+                "2026-11-21"),
             new ModelCatalogEntry(
                 "qwen3.6-35b-a3b",
                 "Qwen3.6-35B-A3B",
@@ -136,7 +136,7 @@ namespace BasaltLauncher
                 "57fca1e920fce077e917c5a9d3b9e9f7052a2d94c627d67a8c26ef6472bbd536",
                 "35B MoE · 3B 激活 · NVFP4",
                 "NVFP4 · 4-bit",
-                "2026-11-30"),
+                "2026-11-29"),
             new ModelCatalogEntry(
                 "qwen4-35b-a3b",
                 "Qwen4-35B-A3B · NVFP4",
@@ -147,7 +147,7 @@ namespace BasaltLauncher
                 "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0",
                 "35B MoE · 3B 激活 · NVFP4 · 速度优先",
                 "NVFP4 · 4-bit",
-                "2026-12-09"),
+                "2026-12-04"),
             new ModelCatalogEntry(
                 "qwen4-35b-a3b-mxfp8",
                 "Qwen4-35B-A3B · MXFP8",
@@ -158,7 +158,7 @@ namespace BasaltLauncher
                 "70435cdeaa6df633b8244d4b0ae115926338e8c713f7007f22d8def74e6b73c6",
                 "35B MoE · 3B 激活 · MXFP8 · 质量优先",
                 "MXFP8 · 8-bit",
-                "2026-12-09")
+                "2026-12-04")
         };
 
         internal static string FormatSize(long bytes)
@@ -193,10 +193,10 @@ namespace BasaltLauncher
             string modelJson = GetText("https://huggingface.co/api/models/" + entry.Repository);
             var model = new JavaScriptSerializer().DeserializeObject(modelJson) as Dictionary<string, object>;
             if (model == null) return false;
-            string updatedAt = LocalDateValue(model, "lastModified");
-            if (!string.IsNullOrWhiteSpace(updatedAt))
+            string publishedAt = UtcDateValue(model, "createdAt");
+            if (!string.IsNullOrWhiteSpace(publishedAt))
             {
-                entry.UpdatedAt = updatedAt;
+                entry.PublishedAt = publishedAt;
             }
             string revision = StringValue(model, "sha");
             if (string.IsNullOrWhiteSpace(revision) || revision == entry.Revision)
@@ -260,7 +260,7 @@ namespace BasaltLauncher
                 ? Convert.ToString(value, CultureInfo.InvariantCulture) : null;
         }
 
-        private static string LocalDateValue(Dictionary<string, object> map, string key)
+        private static string UtcDateValue(Dictionary<string, object> map, string key)
         {
             string text = StringValue(map, key);
             DateTime parsed;
@@ -270,7 +270,7 @@ namespace BasaltLauncher
             {
                 return null;
             }
-            return parsed.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            return parsed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         }
 
         private static long LongValue(Dictionary<string, object> map, string key)
@@ -283,3 +283,6 @@ namespace BasaltLauncher
         }
     }
 }
+
+
+

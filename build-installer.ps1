@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 param(
-    [string]$Version = '3.1.3',
-    [string]$FileVersion = '3.1.3.0'
+    [string]$Version = '3.1.5',
+    [string]$FileVersion = '3.1.5.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,4 +57,5 @@ if ($checksumLines.Count -gt 1) {
     Write-Host "已写入便携版校验值：$portable"
 }
 Write-Host "校验文件：$checksum"
+
 
