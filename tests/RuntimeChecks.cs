@@ -42,6 +42,20 @@ internal static class RuntimeChecks
         Assert(failed && File.ReadAllText(first) == old, "Malformed preset leaves others intact");
     }
 
+    private static void ModelCatalogChecks()
+    {
+        var mxfp8 = ModelCatalog.Find("qwen4-35b-a3b-mxfp8");
+        Assert(mxfp8 != null &&
+            mxfp8.FileName == "Qwen4-35B-A3B-MXFP8.basalt" &&
+            mxfp8.Repository == "jesdga/Qwen4-35B-A3B-Basalt" &&
+            mxfp8.Length == 61871688510L &&
+            mxfp8.Digest == "70435cdeaa6df633b8244d4b0ae115926338e8c713f7007f22d8def74e6b73c6",
+            "MXFP8 catalog entry");
+        var nvfp4 = ModelCatalog.Find("qwen4-35b-a3b");
+        Assert(nvfp4 != null && nvfp4.FileName == "Qwen4-35B-A3B-NVFP4.basalt",
+            "NVFP4 catalog entry remains available");
+    }
+
     private static void ModelProfiles(string root)
     {
         Directory.CreateDirectory(root);
@@ -345,6 +359,7 @@ internal static class RuntimeChecks
         try
         {
             Configs(Path.Combine(root, "configs"));
+            ModelCatalogChecks();
             ModelProfiles(Path.Combine(root, "profiles"));
             NetworkFailures();
             RuntimeFallback(Path.Combine(root, "runtime"));

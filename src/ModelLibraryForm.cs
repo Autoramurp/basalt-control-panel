@@ -14,6 +14,7 @@ namespace BasaltLauncher
         private readonly string modelsFolder;
         private readonly List<ModelRow> rows = new List<ModelRow>();
         private readonly Panel rowsPanel;
+        private readonly DarkScrollBar scrollBar;
         private readonly SetupProgressBar progressBar;
         private readonly Label footerStatus;
         private readonly Label downloadAmount;
@@ -24,6 +25,7 @@ namespace BasaltLauncher
         private ModelRow activeRow;
         private bool discardOnCancel;
         private bool busy;
+        private int scrollOffset;
 
         public bool InstalledAny { get; private set; }
 
@@ -68,13 +70,18 @@ namespace BasaltLauncher
 
             rowsPanel = new Panel();
             rowsPanel.Location = new Point(24, 72);
-            rowsPanel.Size = new Size(652, 308);
+            rowsPanel.Size = new Size(640, 308);
             rowsPanel.BackColor = BackColor;
-            rowsPanel.AutoScroll = true;
-            rowsPanel.HorizontalScroll.Enabled = false;
-            rowsPanel.HorizontalScroll.Visible = false;
+            rowsPanel.AutoScroll = false;
             rowsPanel.Resize += delegate { ResizeRows(); };
+            rowsPanel.MouseWheel += RowMouseWheel;
             Controls.Add(rowsPanel);
+
+            scrollBar = new DarkScrollBar();
+            scrollBar.Location = new Point(668, 72);
+            scrollBar.Size = new Size(8, 308);
+            scrollBar.ValueChanged += delegate { ApplyScroll(scrollBar.Value); };
+            Controls.Add(scrollBar);
 
             for (int i = 0; i < ModelCatalog.All.Length; i++)
             {
@@ -139,12 +146,20 @@ namespace BasaltLauncher
             ResizeRows();
         }
 
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            ResizeRows();
+        }
+
         private void AddRow(ModelCatalogEntry entry, int index)
         {
             var card = new ModelLibraryRow(entry);
             card.Location = new Point(0, index * 78);
             card.Size = new Size(650, 74);
             card.SourceClicked += delegate { OpenExternal(entry.SourceUrl); };
+            card.MouseWheel += RowMouseWheel;
+            card.Action.MouseWheel += RowMouseWheel;
             var row = new ModelRow(entry, card);
             card.Action.Click += async delegate
             {
@@ -169,6 +184,89 @@ namespace BasaltLauncher
             for (int i = 0; i < rows.Count; i++)
             {
                 rows[i].Card.Width = width;
+            }
+            UpdateScrollBar();
+        }
+
+        private void UpdateScrollBar()
+        {
+            if (scrollBar == null || rowsPanel == null)
+            {
+                return;
+            }
+
+            int viewport = rowsPanel.ClientSize.Height;
+            scrollBar.Configure(Math.Max(0, ContentHeight() - viewport), viewport, scrollOffset);
+            ApplyScroll(scrollOffset);
+        }
+
+        private int RowPitch()
+        {
+            if (rows.Count > 1)
+            {
+                int pitch = rows[1].Card.Top - rows[0].Card.Top;
+                if (pitch > 0)
+                {
+                    return pitch;
+                }
+            }
+
+            int cardHeight = rows.Count > 0 ? rows[0].Card.Height : 74;
+            return cardHeight + Math.Max(1, (int)Math.Round(4f * Math.Max(1f, UiScale.For(this))));
+        }
+
+        private int ContentHeight()
+        {
+            if (rows.Count == 0)
+            {
+                return 0;
+            }
+
+            int pitch = RowPitch();
+            int bottomMargin = Math.Max(1,
+                (int)Math.Round(4f * Math.Max(1f, UiScale.For(this))));
+            return (rows.Count - 1) * pitch + rows[rows.Count - 1].Card.Height + bottomMargin;
+        }
+
+        private void ApplyScroll(int offset)
+        {
+            if (rowsPanel == null || rows.Count == 0)
+            {
+                return;
+            }
+
+            int maximum = Math.Max(0, ContentHeight() - rowsPanel.ClientSize.Height);
+            int next = Math.Max(0, Math.Min(maximum, offset));
+            scrollOffset = next;
+            int pitch = RowPitch();
+            for (int i = 0; i < rows.Count; i++)
+            {
+                rows[i].Card.Top = i * pitch - scrollOffset;
+            }
+
+            if (scrollBar != null && scrollBar.Value != scrollOffset)
+            {
+                scrollBar.Value = scrollOffset;
+            }
+        }
+
+        private void RowMouseWheel(object sender, MouseEventArgs e)
+        {
+            if (scrollBar == null || !scrollBar.Visible)
+            {
+                return;
+            }
+
+            int lines = SystemInformation.MouseWheelScrollLines;
+            int distance = lines > 0
+                ? Math.Max(24, lines * 24)
+                : Math.Max(24, rowsPanel.ClientSize.Height);
+            ApplyScroll(scrollOffset - Math.Sign(e.Delta) * distance);
+
+            var handled = e as HandledMouseEventArgs;
+            if (handled != null)
+            {
+                handled.Handled = true;
             }
         }
 
@@ -608,3 +706,4 @@ namespace BasaltLauncher
         }
     }
 }
+

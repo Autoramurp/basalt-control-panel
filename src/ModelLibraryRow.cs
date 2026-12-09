@@ -67,23 +67,47 @@ namespace BasaltLauncher
             using (Font nameFont = MakeFont(10.2f, FontStyle.Bold, scale))
             using (Font descFont = MakeFont(7.8f, FontStyle.Regular, scale))
             using (Font sourceFont = MakeFont(7.4f, FontStyle.Regular, scale))
+            using (Font updateFont = MakeFont(7.2f, FontStyle.Regular, scale))
             using (Font rightFont = MakeFont(7.5f, FontStyle.Regular, scale))
             using (var nameBrush = new SolidBrush(Color.FromArgb(245, 248, 251)))
             using (var descBrush = new SolidBrush(Color.FromArgb(142, 156, 171)))
             using (var sourceBrush = new SolidBrush(Color.FromArgb(218, 177, 110)))
+            using (var updateBrush = new SolidBrush(Color.FromArgb(132, 147, 162)))
             using (var statusBrush = new SolidBrush(statusColor))
             using (var noteBrush = new SolidBrush(Color.FromArgb(122, 137, 152)))
             using (var rightFormat = new StringFormat(StringFormatFlags.NoWrap))
+            using (var leftFormat = new StringFormat(StringFormatFlags.NoWrap))
             {
                 rightFormat.Alignment = StringAlignment.Far;
                 rightFormat.LineAlignment = StringAlignment.Near;
                 rightFormat.Trimming = StringTrimming.EllipsisCharacter;
+                leftFormat.Alignment = StringAlignment.Near;
+                leftFormat.LineAlignment = StringAlignment.Near;
+                leftFormat.Trimming = StringTrimming.EllipsisCharacter;
 
                 e.Graphics.DrawString(Entry.DisplayName, nameFont, nameBrush, left, nameY);
                 e.Graphics.DrawString(Entry.Description, descFont, descBrush, left, descY);
-                e.Graphics.DrawString(
-                    UiLanguage.T("来源 · Hugging Face · ", "Source · Hugging Face · ") + Entry.Repository,
-                    sourceFont, sourceBrush, left, sourceY);
+                string sourceText = UiLanguage.T("来源 · Hugging Face · ",
+                    "Source · Hugging Face · ") + Entry.Repository;
+                string updatedText = string.IsNullOrWhiteSpace(Entry.UpdatedAt)
+                    ? null
+                    : UiLanguage.T("更新 ", "Updated ") + "· " + Entry.UpdatedAt;
+                float textRight = Math.Max(left + 80f * scale, Action.Left - 12f * scale);
+                float updateWidth = string.IsNullOrWhiteSpace(updatedText)
+                    ? 0f
+                    : e.Graphics.MeasureString(updatedText, updateFont).Width;
+                float sourceWidth = Math.Max(80f * scale,
+                    textRight - left - (updateWidth > 0f ? updateWidth + 16f * scale : 0f));
+
+                e.Graphics.DrawString(sourceText, sourceFont, sourceBrush,
+                    new RectangleF(left, sourceY, sourceWidth, 22f * scale), leftFormat);
+
+                if (updateWidth > 0f)
+                {
+                    e.Graphics.DrawString(updatedText, updateFont, updateBrush,
+                        new RectangleF(textRight - updateWidth, sourceY, updateWidth, 22f * scale),
+                        rightFormat);
+                }
 
                 var rightRect = new RectangleF(left + 250f * scale, 4f * scale,
                     Math.Max(0f, right - left - 250f * scale), 22f * scale);
@@ -94,7 +118,7 @@ namespace BasaltLauncher
                 e.Graphics.DrawString(Entry.FitNote, rightFont, noteBrush, noteRect, rightFormat);
 
                 sourceBounds = new RectangleF(left, sourceY - 2f * scale,
-                    Math.Max(1f, right - left), 22f * scale);
+                    Math.Max(1f, sourceWidth), 22f * scale);
             }
         }
 

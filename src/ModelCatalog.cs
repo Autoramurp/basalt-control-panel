@@ -19,12 +19,14 @@ namespace BasaltLauncher
         internal readonly string FitNote;
         internal string Revision;
         internal string Digest;
+        internal string UpdatedAt;
         internal long Length;
         internal bool UpdateAvailable;
 
         internal ModelCatalogEntry(
             string key, string displayName, string fileName, string repository,
-            string revision, long length, string digest, string description, string fitNote)
+            string revision, long length, string digest, string description, string fitNote,
+            string updatedAt)
         {
             Key = key;
             DisplayName = displayName;
@@ -35,6 +37,7 @@ namespace BasaltLauncher
             Digest = digest;
             Description = description;
             FitNote = fitNote;
+            UpdatedAt = updatedAt;
         }
 
         internal string SourceUrl
@@ -110,7 +113,8 @@ namespace BasaltLauncher
                 14386134288L,
                 "d6d9f4bcf403670d2de631fb151ddc48d4d4dc3308c34c98248938675188d2b8",
                 "12B · F8 · 单文件 Basalt 模型",
-                "16GB 显存友好"),
+                "F8 · 8-bit",
+                "2026-11-28"),
             new ModelCatalogEntry(
                 "inkling-2-mini",
                 "Inkling 2 Mini",
@@ -120,7 +124,8 @@ namespace BasaltLauncher
                 19606374189L,
                 "28ec70723feaa037942a02f55b9d5e898276f3e62a3b1fa083745f932a041b99",
                 "Inkling 2 Mini · NVFP4-MX8",
-                "轻量 MoE"),
+                "NVFP4-MX8",
+                "2026-11-30"),
             new ModelCatalogEntry(
                 "qwen3.6-35b-a3b",
                 "Qwen3.6-35B-A3B",
@@ -130,17 +135,30 @@ namespace BasaltLauncher
                 22642604981L,
                 "57fca1e920fce077e917c5a9d3b9e9f7052a2d94c627d67a8c26ef6472bbd536",
                 "35B MoE · 3B 激活 · NVFP4",
-                "35B MoE"),
+                "NVFP4 · 4-bit",
+                "2026-11-30"),
             new ModelCatalogEntry(
                 "qwen4-35b-a3b",
-                "Qwen4-35B-A3B",
+                "Qwen4-35B-A3B · NVFP4",
                 "Qwen4-35B-A3B-NVFP4.basalt",
                 "jesdga/Qwen4-35B-A3B-Basalt",
                 "4fb875b2d5464e9e0db9071a43d78f9786720b03",
                 34384266513L,
                 "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0",
-                "35B MoE · 3B 激活 · 1M 上下文 · 多模态",
-                "大模型 · 32GB")
+                "35B MoE · 3B 激活 · NVFP4 · 速度优先",
+                "NVFP4 · 4-bit",
+                "2026-12-09"),
+            new ModelCatalogEntry(
+                "qwen4-35b-a3b-mxfp8",
+                "Qwen4-35B-A3B · MXFP8",
+                "Qwen4-35B-A3B-MXFP8.basalt",
+                "jesdga/Qwen4-35B-A3B-Basalt",
+                "4fb875b2d5464e9e0db9071a43d78f9786720b03",
+                61871688510L,
+                "70435cdeaa6df633b8244d4b0ae115926338e8c713f7007f22d8def74e6b73c6",
+                "35B MoE · 3B 激活 · MXFP8 · 质量优先",
+                "MXFP8 · 8-bit",
+                "2026-12-09")
         };
 
         internal static string FormatSize(long bytes)
@@ -175,6 +193,11 @@ namespace BasaltLauncher
             string modelJson = GetText("https://huggingface.co/api/models/" + entry.Repository);
             var model = new JavaScriptSerializer().DeserializeObject(modelJson) as Dictionary<string, object>;
             if (model == null) return false;
+            string updatedAt = LocalDateValue(model, "lastModified");
+            if (!string.IsNullOrWhiteSpace(updatedAt))
+            {
+                entry.UpdatedAt = updatedAt;
+            }
             string revision = StringValue(model, "sha");
             if (string.IsNullOrWhiteSpace(revision) || revision == entry.Revision)
             {
@@ -235,6 +258,19 @@ namespace BasaltLauncher
             object value;
             return map != null && map.TryGetValue(key, out value) && value != null
                 ? Convert.ToString(value, CultureInfo.InvariantCulture) : null;
+        }
+
+        private static string LocalDateValue(Dictionary<string, object> map, string key)
+        {
+            string text = StringValue(map, key);
+            DateTime parsed;
+            if (string.IsNullOrWhiteSpace(text) ||
+                !DateTime.TryParse(text, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out parsed))
+            {
+                return null;
+            }
+            return parsed.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         }
 
         private static long LongValue(Dictionary<string, object> map, string key)

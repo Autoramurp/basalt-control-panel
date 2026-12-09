@@ -124,6 +124,7 @@ namespace BasaltLauncher
         {
             try
             {
+                model = NormalizeModelForAgent(model);
                 switch (kind)
                 {
                     case AgentPresetKind.DeepSeekHarness:
@@ -210,10 +211,6 @@ namespace BasaltLauncher
             }
 
             string dshModel = model ?? "";
-            if (dshModel.EndsWith("-NVFP4", StringComparison.OrdinalIgnoreCase))
-            {
-                dshModel = dshModel.Substring(0, dshModel.Length - "-NVFP4".Length);
-            }
 
             string original = File.ReadAllText(config);
             string updated = PatchDshDefaultModel(original, dshModel);
@@ -561,6 +558,20 @@ namespace BasaltLauncher
                    field + "  input: [text, image]\n" +
                    field + "  reasoningEfforts:\n" +
                    levels;
+        }
+
+        private static string NormalizeModelForAgent(string model)
+        {
+            string value = model ?? "";
+            if (value.EndsWith("-NVFP4", StringComparison.OrdinalIgnoreCase))
+            {
+                return value.Substring(0, value.Length - "-NVFP4".Length);
+            }
+            if (value.EndsWith("-MXFP8", StringComparison.OrdinalIgnoreCase))
+            {
+                return value.Substring(0, value.Length - "-MXFP8".Length);
+            }
+            return value;
         }
 
         private static bool IsQwen4Model(string model)

@@ -196,7 +196,7 @@ namespace BasaltLauncher
             AddStep(modelCard, "2", 22, 14);
             AddLabel(modelCard, "模型", 56, 12, 240, 28, 11.5F,
                 Color.FromArgb(239, 243, 247), true);
-            AddLabel(modelCard, "支持 Basalt 模型；可下载 Qwen4-35B-A3B-NVFP4.basalt 等文件，放入 models 文件夹。", 56, 40, 640, 18,
+            AddLabel(modelCard, "支持 Basalt 模型；可下载 Qwen4-35B-A3B-NVFP4 / MXFP8 等文件，放入 models 文件夹。", 56, 40, 640, 18,
                 7.7F, Color.FromArgb(126, 139, 153), false);
 
             modelSelect = new SetupSelect();
