@@ -90,8 +90,10 @@ namespace BasaltLauncher
                                      FindShortcut("DeepSeek Harness") != null;
                     info.HasBasalt = IsDshBasaltPresent(config);
                     info.Ready = IsDshConfigured(config);
-                    info.State = info.Ready ? "已配置" : "未配置";
-                    info.Detail = info.Ready ? "已指向本机 Basalt" : "尚未写入 Basalt 配置";
+                    info.State = info.Ready ? "已配置" : (info.HasBasalt ? "待更新" : "未配置");
+                    info.Detail = info.Ready
+                        ? "已指向本机 Basalt"
+                        : (info.HasBasalt ? "Basalt 配置端口待更新" : "尚未写入 Basalt 配置");
                     break;
                 }
                 case AgentPresetKind.Qoder:
@@ -111,8 +113,10 @@ namespace BasaltLauncher
                     bool hasBasalt;
                     info.Ready = IsWorkBuddyConfigured(config, out hasBasalt);
                     info.HasBasalt = hasBasalt;
-                    info.State = info.Ready ? "已配置" : "未配置";
-                    info.Detail = info.Ready ? "已指向本机 Basalt" : "尚未写入 Basalt 模型";
+                    info.State = info.Ready ? "已配置" : (info.HasBasalt ? "待更新" : "未配置");
+                    info.Detail = info.Ready
+                        ? "已指向本机 Basalt"
+                        : (info.HasBasalt ? "Basalt 模型端口待更新" : "尚未写入 Basalt 模型");
                     break;
                 }
             }
@@ -179,7 +183,7 @@ namespace BasaltLauncher
             {
                 using (var client = new TcpClient())
                 {
-                    var task = client.ConnectAsync("127.0.0.1", 8081);
+                    var task = client.ConnectAsync("127.0.0.1", ServerEndpoint.Port);
                     if (!task.Wait(260))
                     {
                         return false;
@@ -190,6 +194,72 @@ namespace BasaltLauncher
             catch
             {
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// Keeps existing Agent configs usable when the console has to move to
+        /// another port. Only local loopback URLs in the pool are rewritten;
+        /// unrelated provider URLs are left untouched.
+        /// </summary>
+        internal static void Retarget(int oldPort, int newPort)
+        {
+            if (oldPort == newPort ||
+                !ServerEndpoint.InPool(oldPort) ||
+                !ServerEndpoint.InPool(newPort))
+            {
+                return;
+            }
+
+            RetargetFile(FindDshConfig(), oldPort, newPort);
+            RetargetWorkBuddy(Path.Combine(Home, ".workbuddy", "models.json"), oldPort, newPort);
+        }
+
+        private static void RetargetWorkBuddy(string file, int oldPort, int newPort)
+        {
+            if (string.IsNullOrWhiteSpace(file) || !File.Exists(file))
+            {
+                return;
+            }
+            try
+            {
+                // models.json is strict JSON. Do not regex-edit a file that no
+                // longer parses: a broken optional config must not be made worse.
+                object parsed = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file));
+                if (!(parsed is IList))
+                {
+                    return;
+                }
+            }
+            catch
+            {
+                return;
+            }
+            RetargetFile(file, oldPort, newPort);
+        }
+
+        private static void RetargetFile(string file, int oldPort, int newPort)
+        {
+            if (string.IsNullOrWhiteSpace(file) || !File.Exists(file))
+            {
+                return;
+            }
+            try
+            {
+                string original = File.ReadAllText(file);
+                string updated = Regex.Replace(original,
+                    @"(?i)(?<host>127\.0\.0\.1|localhost):" + oldPort + @"(?![0-9])",
+                    "${host}:" + newPort);
+                if (string.Equals(original, updated, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                Backup(file);
+                WriteUtf8(file, updated);
+            }
+            catch
+            {
+                // Agent configs are optional; never block the service start.
             }
         }
 
@@ -677,15 +747,38 @@ namespace BasaltLauncher
             WriteUtf8(file, "refs:\n  BASALT_API_KEY: " + key + "\n");
         }
 
-        private static bool IsBasaltUrl(string url)
+        private static int LocalBasaltPort(string url)
         {
             if (string.IsNullOrWhiteSpace(url))
             {
-                return false;
+                return 0;
             }
-            string value = url.ToLowerInvariant();
-            return value.Contains("127.0.0.1:8081") ||
-                   value.Contains("localhost:8081");
+            string value = url.Trim();
+            if (value.IndexOf("://", StringComparison.Ordinal) < 0)
+            {
+                value = "http://" + value;
+            }
+            Uri uri;
+            if (!Uri.TryCreate(value, UriKind.Absolute, out uri))
+            {
+                return 0;
+            }
+            if (!uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+                !uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                return 0;
+            }
+            return ServerEndpoint.InPool(uri.Port) ? uri.Port : 0;
+        }
+
+        private static bool IsBasaltUrl(string url)
+        {
+            return LocalBasaltPort(url) > 0;
+        }
+
+        private static bool IsCurrentBasaltUrl(string url)
+        {
+            return LocalBasaltPort(url) == ServerEndpoint.Port;
         }
 
         private static bool IsDshBasaltPresent(string config)
@@ -736,7 +829,11 @@ namespace BasaltLauncher
                         @"(?m)^\s*input:\s*\[[^\]]*\bimage\b[^\]]*\]\s*$|^\s*-\s*image\s*$");
                 bool hasReasoning = !string.IsNullOrEmpty(provider) &&
                     Regex.IsMatch(provider, @"(?m)^\s*reasoningEfforts:\s*$");
-                return hasBasaltProvider && hasModel && hasImages && hasReasoning;
+                bool hasCurrentUrl = !string.IsNullOrEmpty(provider) &&
+                    Regex.IsMatch(provider,
+                        @"(?im)^\s*baseURL:\s*[""']?https?://(?:127\.0\.0\.1|localhost):" +
+                        ServerEndpoint.Port + @"(?:[/""']|$)");
+                return hasBasaltProvider && hasModel && hasImages && hasReasoning && hasCurrentUrl;
             }
             catch
             {
@@ -1031,6 +1128,13 @@ namespace BasaltLauncher
                         continue;
                     }
                     hasBasalt = true;
+                    if (!IsCurrentBasaltUrl(url))
+                    {
+                        // A config left on an old pool port is still a Basalt
+                        // entry (so Undo can find it), but it is not ready until
+                        // Retarget or a re-apply updates the URL.
+                        continue;
+                    }
                     bool images = false;
                     bool reasoning = false;
                     try

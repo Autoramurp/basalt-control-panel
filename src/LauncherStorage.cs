@@ -127,30 +127,97 @@ namespace BasaltLauncher
 
         internal static bool WriteValue(string file, string key, string value)
         {
+            if (string.IsNullOrWhiteSpace(file) || string.IsNullOrWhiteSpace(key))
+                return false;
+            return UpdateValues(file, new[]
+            {
+                new System.Collections.Generic.KeyValuePair<string, string>(
+                    key, value ?? "")
+            });
+        }
+
+        /// <summary>
+        /// Replaces only the given keys and leaves every other line untouched.
+        /// The old control panel rewrote the whole file, which silently deleted
+        /// the per-model KV resident keys. Writes go through a same-directory
+        /// temp file so a failed save cannot truncate the preferences.
+        /// </summary>
+        internal static bool UpdateValues(string file,
+            System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string, string>> values)
+        {
+            if (string.IsNullOrWhiteSpace(file) || values == null) return false;
             try
             {
-                if (string.IsNullOrWhiteSpace(file) || string.IsNullOrWhiteSpace(key)) return false;
                 string directory = Path.GetDirectoryName(file);
                 if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+
+                var updates = new System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<string, string>>();
+                var remaining = new System.Collections.Generic.Dictionary<string, string>(
+                    StringComparer.OrdinalIgnoreCase);
+                foreach (var pair in values)
+                {
+                    if (string.IsNullOrWhiteSpace(pair.Key)) continue;
+                    string key = pair.Key.Trim();
+                    if (remaining.ContainsKey(key)) continue;
+                    remaining[key] = pair.Value ?? "";
+                    updates.Add(new System.Collections.Generic.KeyValuePair<string, string>(key, pair.Value ?? ""));
+                }
+                if (updates.Count == 0) return true;
 
                 var lines = File.Exists(file)
                     ? new System.Collections.Generic.List<string>(File.ReadAllLines(file))
                     : new System.Collections.Generic.List<string>();
-                bool replaced = false;
                 for (int i = 0; i < lines.Count; i++)
                 {
                     string line = (lines[i] ?? "").Trim();
                     if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
                     int split = line.IndexOf('=');
                     if (split <= 0) continue;
-                    if (!string.Equals(line.Substring(0, split).Trim(), key,
-                            StringComparison.OrdinalIgnoreCase)) continue;
-                    lines[i] = key + "=" + (value ?? "");
-                    replaced = true;
-                    break;
+                    string key = line.Substring(0, split).Trim();
+                    string value;
+                    if (!remaining.TryGetValue(key, out value)) continue;
+                    lines[i] = key + "=" + value;
+                    remaining.Remove(key);
                 }
-                if (!replaced) lines.Add(key + "=" + (value ?? ""));
-                File.WriteAllLines(file, lines.ToArray());
+                foreach (var pair in updates)
+                {
+                    if (remaining.ContainsKey(pair.Key))
+                    {
+                        lines.Add(pair.Key + "=" + pair.Value);
+                        remaining.Remove(pair.Key);
+                    }
+                }
+
+                string tmp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllLines(tmp, lines.ToArray(), new System.Text.UTF8Encoding(false));
+                    if (File.Exists(file))
+                    {
+                        try
+                        {
+                            File.Replace(tmp, file, null);
+                        }
+                        catch (PlatformNotSupportedException)
+                        {
+                            File.Copy(tmp, file, true);
+                            File.Delete(tmp);
+                        }
+                        catch (IOException)
+                        {
+                            File.Copy(tmp, file, true);
+                            File.Delete(tmp);
+                        }
+                    }
+                    else
+                    {
+                        File.Move(tmp, file);
+                    }
+                }
+                finally
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                }
                 return true;
             }
             catch

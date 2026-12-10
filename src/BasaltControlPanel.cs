@@ -22,8 +22,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.6.0")]
-[assembly: AssemblyFileVersion("3.1.6.0")]
+[assembly: AssemblyVersion("3.1.7.0")]
+[assembly: AssemblyFileVersion("3.1.7.0")]
 
 namespace BasaltLauncher
 {
@@ -45,7 +45,12 @@ namespace BasaltLauncher
             }
 
             bool created;
-            using (var mutex = new Mutex(true, "BasaltControlPanel_SingleInstance_v3", out created))
+            string mutexName = "BasaltControlPanel_SingleInstance_v3";
+#if BASALT_GPU_SIMULATION
+            mutexName += "_gpu_sim";
+            GpuInfo.SimulationMode = true;
+#endif
+            using (var mutex = new Mutex(true, mutexName, out created))
             {
                 if (!created)
                 {
@@ -77,7 +82,7 @@ namespace BasaltLauncher
         {
             try
             {
-                var psi = new ProcessStartInfo("http://127.0.0.1:8081/");
+                var psi = new ProcessStartInfo(ServerEndpoint.BaseUrl + "/");
                 psi.UseShellExecute = true;
                 Process.Start(psi);
             }
@@ -132,6 +137,7 @@ namespace BasaltLauncher
         private readonly string prefsPath;
         private readonly string pathsPath;
         private readonly Label detailLabel;
+        private readonly Label prefillNoteLabel;
         private readonly StartupProgressBar startupProgress;
         private readonly PhaseReadout phaseReadout;
         private readonly StatusDot statusDot;
@@ -140,20 +146,22 @@ namespace BasaltLauncher
         private readonly CardPanel mainCard;
         private readonly Panel mainCardDivider;
         private readonly Label addressLabel;
-        private readonly MetricTile vramMetric;
         private readonly MetricTile ramMetric;
         private readonly MetricTile expertMetric;
         private readonly MetricTile backgroundMetric;
         private readonly MetricTile cpuMetric;
+        private readonly MetricTile vramMetric;
         private readonly MetricTile gpuMetric;
         private readonly MetricTile gpuPowerMetric;
         private readonly MetricTile gpuTempMetric;
+        private readonly GpuMonitorTile gpuMonitor;
+        private bool dualGpuView;
         private readonly MiniToggle openWebToggle;
         private readonly FlatButton lanShareButton;
         private readonly Label footerLabel;
         private readonly Label modelSubtitle;
         private readonly FlatButton startButton;
-        private readonly FlatButton stopButton;
+        private readonly FlatButton gpuButton;
         private readonly FlatButton agentButton;
         private readonly FlatButton openButton;
         private readonly FlatButton launcherUpdateButton;
@@ -167,12 +175,18 @@ namespace BasaltLauncher
         private readonly System.Windows.Forms.Timer pollTimer;
         private string localBasaltVersion;
         private string latestReleaseTag;
+        private bool basaltUpdateAvailable;
+        private DateTime lastBasaltUpdateCheckUtc;
+        private static readonly TimeSpan BasaltUpdateCheckInterval = TimeSpan.FromHours(24);
         private LauncherReleaseInfo pendingLauncherUpdate;
         private bool updateCheckRunning;
         private bool updateInProgress;
         private bool launcherUpdateCheckRunning;
         private bool launcherUpdateInProgress;
         private bool launcherUpdateButtonActive;
+        private bool launcherUpdateCheckFailed;
+        private int launcherStatusRevision;
+        private int basaltStatusRevision;
 
         private bool refreshing;
         private bool busy;
@@ -187,6 +201,13 @@ namespace BasaltLauncher
         private bool openWebOnStart;
         private bool lanShareEnabled;
         private string lanApiKey;
+        private string lanCredentialWarning;
+        private bool lanServiceShareEnabled;
+        private string lanServiceApiKey;
+        private bool lanServiceStateKnown;
+        private List<int> gpuCardPreference;
+        private List<string> gpuCardUuidPreference;
+        private string gpuPreferenceWarning = "";
         private string lanKeyFilePath;
         private bool lanDialogOpening;
         private string selectedModelAlias;
@@ -200,6 +221,9 @@ namespace BasaltLauncher
         private bool modelPickerOpening;
         private bool setupOpen;
         private bool mainLayoutReady;
+        private bool serviceDiscoveryDone;
+        private Task initialRefreshTask;
+        private bool initialRefreshComplete;
 
         public ControlForm()
         {
@@ -210,6 +234,9 @@ namespace BasaltLauncher
             LoadPreferences();
             LoadAutoStopPreference();
             Text = "Basalt 控制台";
+#if BASALT_GPU_SIMULATION
+            Text = "Basalt 控制台 · GPU 模拟测试";
+#endif
             ClientSize = new Size(760, 496);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
@@ -265,6 +292,9 @@ namespace BasaltLauncher
             titleLabel.ForeColor = Color.FromArgb(246, 248, 251);
             titleLabel.BackColor = Color.Transparent;
             titleLabel.Text = "Basalt 控制台";
+#if BASALT_GPU_SIMULATION
+            titleLabel.Text = "Basalt 控制台 · GPU 模拟";
+#endif
             Controls.Add(titleLabel);
 
             modelSubtitle = new Label();
@@ -274,11 +304,11 @@ namespace BasaltLauncher
             modelSubtitle.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular, GraphicsUnit.Point);
             modelSubtitle.ForeColor = Color.FromArgb(136, 148, 162);
             modelSubtitle.BackColor = Color.Transparent;
+            modelSubtitle.AutoEllipsis = true;
             modelSubtitle.Text = "Qwen4-35B-A3B   ·   NVFP4   ·   本地推理";
             if (!string.IsNullOrWhiteSpace(selectedModelPath))
             {
-                modelSubtitle.Text = modelDisplayName + "   ·   " +
-                    UiLanguage.T("本地推理", "Local inference");
+                modelSubtitle.Text = ModelSubtitleText();
             }
             Controls.Add(modelSubtitle);
 
@@ -349,12 +379,25 @@ namespace BasaltLauncher
             detailLabel.AutoSize = false;
             detailLabel.AutoEllipsis = true;
             detailLabel.Location = new Point(48, 65);
-            detailLabel.Size = new Size(664, 16);
+            detailLabel.Size = new Size(299, 16);
             detailLabel.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
             detailLabel.BackColor = Color.Transparent;
-            detailLabel.Text = "正在读取 8081 状态…";
+            detailLabel.Text = "正在读取 " + ServerEndpoint.Port + " 状态…";
             mainCard.Controls.Add(detailLabel);
+
+            int prefillLeft = 48 + (int)Math.Round(664 * 280f / 590f) + 16;
+            prefillNoteLabel = new Label();
+            prefillNoteLabel.AutoSize = false;
+            prefillNoteLabel.Location = new Point(prefillLeft, 65);
+            prefillNoteLabel.Size = new Size(48 + 664 - prefillLeft, 16);
+            prefillNoteLabel.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
+            prefillNoteLabel.ForeColor = Color.FromArgb(128, 140, 153);
+            prefillNoteLabel.BackColor = Color.Transparent;
+            prefillNoteLabel.TextAlign = ContentAlignment.MiddleLeft;
+            prefillNoteLabel.Text = "";
+            mainCard.Controls.Add(prefillNoteLabel);
+            prefillNoteLabel.BringToFront();
 
             startupProgress = new StartupProgressBar();
             startupProgress.Location = new Point(48, 82);
@@ -420,6 +463,12 @@ namespace BasaltLauncher
             expertMetric.Size = new Size(155, 72);
             mainCard.Controls.Add(expertMetric);
 
+            gpuMonitor = new GpuMonitorTile();
+            gpuMonitor.Location = new Point(358, 92);
+            gpuMonitor.Size = new Size(310, 148);
+            gpuMonitor.Visible = false;
+            mainCard.Controls.Add(gpuMonitor);
+
             addressLabel = new Label();
             addressLabel.AutoSize = false;
             addressLabel.Location = new Point(24, 252);
@@ -428,8 +477,8 @@ namespace BasaltLauncher
             addressLabel.ForeColor = Color.FromArgb(91, 103, 117);
             addressLabel.BackColor = Color.Transparent;
             addressLabel.Text = UiLanguage.T(
-                "http://127.0.0.1:8081/v1    ·    关闭窗口不会释放模型",
-                "http://127.0.0.1:8081/v1    ·    Closing the window keeps the model loaded");
+                ServerEndpoint.ApiBaseUrl + "    ·    关闭窗口不会释放模型",
+                ServerEndpoint.ApiBaseUrl + "    ·    Closing the window keeps the model loaded");
             mainCard.Controls.Add(addressLabel);
 
             openWebToggle = new MiniToggle("启动时打开 Web UI");
@@ -460,14 +509,14 @@ namespace BasaltLauncher
             startButton = MakeButton(UiLanguage.T("启动服务", "Start service"), 28, 388, 168, Color.FromArgb(240, 166, 58), Color.FromArgb(27, 20, 9));
             startButton.BorderColor = Color.Transparent;
             startButton.Icon = FlatIcon.Play;
-            startButton.Click += async delegate { await StartServiceAsync(); };
+            startButton.Click += async delegate { await ToggleServiceAsync(); };
             Controls.Add(startButton);
 
-            stopButton = MakeButton("停止服务", 206, 388, 168, Color.FromArgb(47, 33, 37), Color.FromArgb(240, 151, 151));
-            stopButton.BorderColor = Color.FromArgb(84, 53, 60);
-            stopButton.Icon = FlatIcon.Stop;
-            stopButton.Click += async delegate { await StopServiceAsync(); };
-            Controls.Add(stopButton);
+            gpuButton = MakeButton("多卡配置", 206, 388, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
+            gpuButton.BorderColor = Color.FromArgb(46, 58, 71);
+            gpuButton.Icon = FlatIcon.Sliders;
+            gpuButton.Click += async delegate { await ShowGpuConfigAsync(); };
+            Controls.Add(gpuButton);
 
             agentButton = MakeButton("Agent 配置", 384, 388, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
             agentButton.BorderColor = Color.FromArgb(46, 58, 71);
@@ -488,7 +537,7 @@ namespace BasaltLauncher
             launcherUpdateButton.Click += async delegate { await OnLauncherUpdateButtonClickAsync(); };
             Controls.Add(launcherUpdateButton);
 
-            updateButton = MakeButton(UiLanguage.T("Basalt 检查更新", "Basalt: check updates"), 196, 444, 160, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
+            updateButton = MakeButton(BasaltVersionLabel(), 196, 444, 160, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
             updateButton.BorderColor = Color.Transparent;
             updateButton.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
             updateButton.Height = 26;
@@ -524,7 +573,9 @@ namespace BasaltLauncher
             Controls.Add(setupButton);
 
             pollTimer = new System.Windows.Forms.Timer();
-            pollTimer.Interval = 2000;
+            // Match the web UI's cadence: about one refreshed frame a second.
+            // The guard below keeps a slow read from overlapping the next tick.
+            pollTimer.Interval = 1000;
             pollTimer.Tick += async delegate
             {
                 if (!busy && !refreshing)
@@ -547,12 +598,25 @@ namespace BasaltLauncher
             SetInitializingState();
             Shown += async delegate
             {
-                if (NeedsSetup())
+                try
                 {
-                    await ShowSetupWizardAsync();
+                    if (NeedsSetup())
+                    {
+                        await ShowSetupWizardAsync();
+                    }
+                    // Local CPU/GPU values do not depend on the service and
+                    // can paint immediately, so the first frame is not a grey
+                    // empty grid while the status request is in flight.
+                    initialRefreshTask = RefreshAsync(true);
+                    UpdateLocalMetricsForFirstFrame();
+                    await initialRefreshTask;
                 }
-                await RefreshAsync(true);
-                await CheckForUpdatesAsync();
+                finally
+                {
+                    initialRefreshComplete = true;
+                }
+                await RefreshLocalBasaltVersionAsync();
+                await CheckForUpdatesAsync(false);
                 await CheckLauncherUpdateAsync(false);
             };
         }
@@ -628,12 +692,32 @@ namespace BasaltLauncher
             int rowTwo = rowOne + metricHeight + Px(8);
             SetMetricBounds(cpuMetric, innerLeft, rowOne, metricWidth, metricHeight);
             SetMetricBounds(ramMetric, innerLeft + metricWidth + metricGap, rowOne, metricWidth, metricHeight);
-            SetMetricBounds(gpuTempMetric, innerLeft + (metricWidth + metricGap) * 2, rowOne, metricWidth, metricHeight);
-            SetMetricBounds(backgroundMetric, innerLeft + (metricWidth + metricGap) * 3, rowOne, metricWidth, metricHeight);
-            SetMetricBounds(gpuMetric, innerLeft, rowTwo, metricWidth, metricHeight);
-            SetMetricBounds(vramMetric, innerLeft + metricWidth + metricGap, rowTwo, metricWidth, metricHeight);
-            SetMetricBounds(gpuPowerMetric, innerLeft + (metricWidth + metricGap) * 2, rowTwo, metricWidth, metricHeight);
-            SetMetricBounds(expertMetric, innerLeft + (metricWidth + metricGap) * 3, rowTwo, metricWidth, metricHeight);
+            if (dualGpuView)
+            {
+                SetMetricBounds(backgroundMetric, innerLeft, rowTwo, metricWidth, metricHeight);
+                SetMetricBounds(expertMetric, innerLeft + metricWidth + metricGap, rowTwo, metricWidth, metricHeight);
+                SetMetricBounds(gpuMonitor, innerLeft + (metricWidth + metricGap) * 2, rowOne,
+                    metricWidth * 2 + metricGap, metricHeight * 2 + metricGap);
+            }
+            else
+            {
+                SetMetricBounds(gpuTempMetric, innerLeft + (metricWidth + metricGap) * 2, rowOne,
+                    metricWidth, metricHeight);
+                SetMetricBounds(backgroundMetric, innerLeft + (metricWidth + metricGap) * 3, rowOne,
+                    metricWidth, metricHeight);
+                SetMetricBounds(gpuMetric, innerLeft, rowTwo, metricWidth, metricHeight);
+                SetMetricBounds(vramMetric, innerLeft + metricWidth + metricGap, rowTwo,
+                    metricWidth, metricHeight);
+                SetMetricBounds(gpuPowerMetric, innerLeft + (metricWidth + metricGap) * 2, rowTwo,
+                    metricWidth, metricHeight);
+                SetMetricBounds(expertMetric, innerLeft + (metricWidth + metricGap) * 3, rowTwo,
+                    metricWidth, metricHeight);
+            }
+            gpuMonitor.Visible = dualGpuView;
+            gpuTempMetric.Visible = !dualGpuView;
+            gpuMetric.Visible = !dualGpuView;
+            gpuPowerMetric.Visible = !dualGpuView;
+            vramMetric.Visible = !dualGpuView;
 
             addressLabel.SetBounds(innerLeft, cardHeight - Px(18),
                 Math.Max(Px(140), cardWidth - Px(24) - Px(200) - Px(10) - Px(104) - Px(8) - innerLeft),
@@ -648,7 +732,7 @@ namespace BasaltLauncher
             int actionGap = Px(10);
             int actionWidth = Math.Max(Px(100), (contentWidth - actionGap * 3) / 4);
             startButton.SetBounds(left, actionY, actionWidth, Px(38));
-            stopButton.SetBounds(left + actionWidth + actionGap, actionY, actionWidth, Px(38));
+            gpuButton.SetBounds(left + actionWidth + actionGap, actionY, actionWidth, Px(38));
             agentButton.SetBounds(left + (actionWidth + actionGap) * 2, actionY, actionWidth, Px(38));
             openButton.SetBounds(left + (actionWidth + actionGap) * 3, actionY, actionWidth, Px(38));
 
@@ -676,10 +760,18 @@ namespace BasaltLauncher
             {
                 return;
             }
-            lanShareButton.Text = lanShareEnabled
-                ? UiLanguage.T("局域网共享 · 开", "LAN share · on")
-                : UiLanguage.T("局域网共享", "LAN share");
-            lanShareButton.ForeColor = lanShareEnabled
+            bool known = running && lanServiceStateKnown;
+            bool effective = known && lanServiceShareEnabled;
+            bool pending = lanShareEnabled &&
+                (!known || lanServiceShareEnabled != lanShareEnabled);
+            lanShareButton.Text = effective
+                ? (pending
+                    ? UiLanguage.T("局域网共享 · 开（待应用）", "LAN share · on (pending)")
+                    : UiLanguage.T("局域网共享 · 开", "LAN share · on"))
+                : (pending
+                    ? UiLanguage.T("局域网共享 · 待生效", "LAN share · pending")
+                    : UiLanguage.T("局域网共享", "LAN share"));
+            lanShareButton.ForeColor = effective || pending
                 ? Color.FromArgb(240, 166, 58)
                 : Color.FromArgb(166, 178, 191);
             lanShareButton.Invalidate();
@@ -717,7 +809,8 @@ namespace BasaltLauncher
             setupButton.Enabled = false;
             try
             {
-                using (var wizard = new SetupWizardForm(root, selectedContext, selectedModelPath))
+                using (var wizard = new SetupWizardForm(root, selectedContext,
+                    selectedModelPath, selectedModelAlias))
                 {
                     if (wizard.ShowDialog(this) != DialogResult.OK)
                     {
@@ -733,7 +826,9 @@ namespace BasaltLauncher
 
                     bool change = !string.Equals(Path.GetFullPath(root), newRoot, StringComparison.OrdinalIgnoreCase) ||
                         selectedContext != wizard.SelectedContextIndex ||
-                        !string.Equals(selectedModelPath, wizard.SelectedModelPath, StringComparison.OrdinalIgnoreCase);
+                        !string.Equals(selectedModelPath, wizard.SelectedModelPath, StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(selectedModelAlias ?? "", wizard.SelectedModelAlias ?? "",
+                            StringComparison.OrdinalIgnoreCase);
                     bool restart = running && (change || wizard.TuningChanged);
                     if (restart)
                     {
@@ -743,7 +838,7 @@ namespace BasaltLauncher
                         if (!stopped)
                         {
                             MessageBox.Show(this,
-                                "无法停止当前 8081 服务，配置没有切换。请先点“停止服务”再试。",
+                                "无法停止当前 " + ServerEndpoint.Port + " 服务，配置没有切换。请先点“停止服务”再试。",
                                 "配置向导", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                             return;
                         }
@@ -783,20 +878,11 @@ namespace BasaltLauncher
 
                     if (!string.IsNullOrWhiteSpace(selectedModelPath))
                     {
-                        modelDisplayName = Path.GetFileNameWithoutExtension(selectedModelPath);
-                        modelId = string.IsNullOrWhiteSpace(selectedModelAlias)
-                            ? modelDisplayName
-                            : selectedModelAlias;
-                        modelSubtitle.Text = modelDisplayName + "  ·  " +
-                            UiLanguage.T("本地推理", "Local inference");
+                        ApplyModelSelection(selectedModelPath, selectedModelAlias);
                     }
                     else
                     {
-                        modelDisplayName = UiLanguage.T("未选择模型", "No model selected");
-                        modelId = modelDisplayName;
-                        modelSubtitle.Text = UiLanguage.T(
-                            "把 .basalt 放进 models 文件夹",
-                            "Put a .basalt file in the models folder");
+                        ApplyModelSelection(null, null);
                     }
                     LoadAutoStopPreference();
                     if (!SavePreferences()) throw new IOException("无法保存控制台配置，请检查目录写入权限。");
@@ -961,7 +1047,10 @@ namespace BasaltLauncher
             {
                 await OnContextClickedAsync(index);
             };
-            popup.FormClosed += delegate { contextPopup = null; };
+            popup.FormClosed += delegate
+            {
+                if (contextPopup == popup) contextPopup = null;
+            };
             contextPopup = popup;
 
             int gap = (int)Math.Round(8 * scale);
@@ -1035,6 +1124,22 @@ namespace BasaltLauncher
             bool wasRunning = running;
             try
             {
+                if (initial && !serviceDiscoveryDone)
+                {
+                    serviceDiscoveryDone = true;
+                    int discovered = await Task.Run(() => DiscoverServicePort());
+                    if (discovered > 0)
+                    {
+                        if (discovered != ServerEndpoint.Port)
+                        {
+                            int previousPort = ServerEndpoint.Port;
+                            ServerEndpoint.Use(discovered);
+                            await Task.Run(() => AgentPresets.Retarget(previousPort, discovered));
+                            UpdateEndpointText();
+                        }
+                        SavePreferences();
+                    }
+                }
                 bool portOpen = await Task.Run(() => PortOpen());
                 if (busy && !force)
                 {
@@ -1046,6 +1151,9 @@ namespace BasaltLauncher
                     loaded = false;
                     requestBusy = false;
                     lastState = null;
+                    lanServiceShareEnabled = false;
+                    lanServiceApiKey = null;
+                    lanServiceStateKnown = false;
                     if (wasRunning || !idleMetricsInitialized || restoreUi || !startButton.Enabled)
                     {
                         SetStopped();
@@ -1066,12 +1174,22 @@ namespace BasaltLauncher
                     loaded = false;
                     requestBusy = false;
                     lastState = null;
-                    SetError("8081 已被其他程序占用，或 Basalt 没有正常响应。");
+                    ClearActualLanState();
+                    // A listener that is not Basalt looks identical to a hung
+                    // Basalt at the socket level. Keep the console in a clean
+                    // stopped state either way; Start will skip the busy port.
+                    SetStopped();
+                    detailLabel.Text = UiLanguage.T(
+                        "已停止 · " + ServerEndpoint.Port + " 被占用或 Basalt 未响应，启动时会自动换端口。",
+                        "Stopped · " + ServerEndpoint.Port + " is busy or Basalt is not responding; a free port will be picked on start.");
                     return;
                 }
 
                 running = true;
                 idleMetricsInitialized = false;
+                lanServiceStateKnown = true;
+                lanServiceShareEnabled = ListeningOnAnyAddress(ServerEndpoint.Port);
+                lanServiceApiKey = lanServiceShareEnabled ? lanApiKey : null;
                 if (!wasRunning) lastServiceActivityUtc = DateTime.UtcNow;
                 modelId = state.ModelId;
                 lastState = state;
@@ -1096,8 +1214,8 @@ namespace BasaltLauncher
                 {
                     SetStatus(UiLanguage.T("模型加载中…", "Loading model…"),
                         Color.FromArgb(240, 166, 58),
-                        UiLanguage.T("正在加载 ", "Loading ") + modelId +
-                        UiLanguage.T("，首次通常需要 6–10 秒。", ", first load usually takes 6–10 s."),
+                        UiLanguage.T("首次加载通常需要 6–10 秒。",
+                            "First load usually takes 6–10 s."),
                         state);
                 }
                 else if (!loaded)
@@ -1118,10 +1236,9 @@ namespace BasaltLauncher
                         Color.FromArgb(78, 211, 154), "", state);
                 }
 
-                startButton.Enabled = false;
-                startButton.Text = UiLanguage.T("服务已启动", "Service running");
-                startButton.Icon = FlatIcon.Check;
-                stopButton.Enabled = true;
+                ApplyServiceButton(true, true, UiLanguage.T("停止服务", "Stop service"));
+                UpdateLanShareButton();
+                gpuButton.Enabled = true;
                 openButton.Enabled = true;
                 agentButton.Enabled = true;
                 setupButton.Enabled = true;
@@ -1131,6 +1248,17 @@ namespace BasaltLauncher
             finally
             {
                 refreshing = false;
+            }
+        }
+
+        private async void UpdateLocalMetricsForFirstFrame()
+        {
+            try
+            {
+                await UpdateLocalMetricsAsync();
+            }
+            catch
+            {
             }
         }
 
@@ -1144,10 +1272,7 @@ namespace BasaltLauncher
                 return local;
             });
             UpdateSparkMetric(cpuMetric, sample.CpuPercent, FormatPercent(sample.CpuPercent), 100);
-            UpdateSparkMetric(gpuMetric, sample.GpuPercent, FormatPercent(sample.GpuPercent), 100);
-            UpdateSparkMetric(gpuPowerMetric, sample.GpuPower, FormatPower(sample.GpuPower),
-                sample.GpuPowerLimit);
-            UpdateSparkMetric(gpuTempMetric, sample.GpuTemp, FormatTemp(sample.GpuTemp), 100);
+            UpdateGpuMetrics(sample);
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -1213,74 +1338,72 @@ namespace BasaltLauncher
 
         private static void ReadLocalGpuMetrics(ServerState state)
         {
-            try
+            List<GpuReading> gpus = GpuInfo.Read();
+            state.Gpus = gpus;
+            if (gpus.Count == 0)
             {
-                var psi = new ProcessStartInfo(
-                    "nvidia-smi",
-                    "--query-gpu=utilization.gpu,power.draw,temperature.gpu,power.limit " +
-                    "--format=csv,noheader,nounits")
-                {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    CreateNoWindow = true
-                };
-                using (Process process = Process.Start(psi))
-                {
-                    if (process == null)
-                    {
-                        return;
-                    }
-                    if (!process.WaitForExit(2500))
-                    {
-                        try
-                        {
-                            process.Kill();
-                        }
-                        catch
-                        {
-                        }
-                        return;
-                    }
-
-                    string output = process.StandardOutput.ReadToEnd();
-                    string[] lines = output.Split(new[] { '\r', '\n' },
-                        StringSplitOptions.RemoveEmptyEntries);
-                    if (lines.Length == 0)
-                    {
-                        return;
-                    }
-                    string[] parts = lines[0].Split(',');
-                    if (parts.Length < 4)
-                    {
-                        return;
-                    }
-
-                    double value;
-                    if (double.TryParse(parts[0].Trim(), NumberStyles.Float,
-                            CultureInfo.InvariantCulture, out value))
-                    {
-                        state.GpuPercent = value;
-                    }
-                    if (double.TryParse(parts[1].Trim(), NumberStyles.Float,
-                            CultureInfo.InvariantCulture, out value))
-                    {
-                        state.GpuPower = value;
-                    }
-                    if (double.TryParse(parts[2].Trim(), NumberStyles.Float,
-                            CultureInfo.InvariantCulture, out value))
-                    {
-                        state.GpuTemp = value;
-                    }
-                    if (double.TryParse(parts[3].Trim(), NumberStyles.Float,
-                            CultureInfo.InvariantCulture, out value) && value > 0)
-                    {
-                        state.GpuPowerLimit = value;
-                    }
-                }
+                return;
             }
-            catch
+            GpuReading gpu = gpus[0];
+            state.GpuPercent = gpu.Utilization;
+            state.GpuPower = gpu.Power;
+            state.GpuTemp = gpu.Temperature;
+            if (gpu.PowerLimit > 0)
             {
+                state.GpuPowerLimit = gpu.PowerLimit;
             }
+        }
+
+        private void UpdateGpuMetrics(ServerState state)
+        {
+            List<GpuReading> gpus = state != null ? state.Gpus : null;
+            bool dual = gpus != null && gpus.Count >= 2;
+            SetDualGpuView(dual);
+
+            if (dual)
+            {
+                gpuMonitor.UpdateReadings(gpus);
+                return;
+            }
+
+            GpuReading gpu = gpus != null && gpus.Count > 0 ? gpus[0] : null;
+            if (gpu == null)
+            {
+                gpuMetric.Value = "—";
+                gpuMetric.Ratio = 0;
+                gpuTempMetric.Value = "—";
+                gpuTempMetric.Ratio = 0;
+                gpuPowerMetric.Value = "—";
+                gpuPowerMetric.Ratio = 0;
+                vramMetric.Value = "—";
+                vramMetric.Ratio = 0;
+                return;
+            }
+
+            UpdateSparkMetric(gpuMetric, gpu.Utilization, FormatPercent(gpu.Utilization), 100);
+            UpdateSparkMetric(gpuTempMetric, gpu.Temperature, FormatTemp(gpu.Temperature), 100);
+            UpdateSparkMetric(gpuPowerMetric, gpu.Power, FormatPower(gpu.Power),
+                gpu.PowerLimit > 0 ? gpu.PowerLimit : 300);
+            vramMetric.Value = gpu.MemoryTotalMib > 0
+                ? GpuInfo.FormatGiB(gpu.MemoryUsedMib) + " / " + GpuInfo.FormatGiB(gpu.MemoryTotalMib)
+                : "—";
+            vramMetric.Ratio = gpu.MemoryTotalMib > 0
+                ? Math.Max(0, Math.Min(1, gpu.MemoryUsedMib / gpu.MemoryTotalMib))
+                : 0;
+        }
+
+        private void SetDualGpuView(bool dual)
+        {
+            if (dualGpuView == dual)
+            {
+                return;
+            }
+            dualGpuView = dual;
+            if (mainLayoutReady && IsHandleCreated)
+            {
+                ApplyResponsiveLayout();
+            }
+            Invalidate(true);
         }
 
         private void SetStatus(string text, Color color, string detail, ServerState state)
@@ -1288,12 +1411,37 @@ namespace BasaltLauncher
             HideStartupProgress();
             statusDot.DotColor = color;
             Color activeGold = Color.FromArgb(246, 183, 89);
-            Color decodeColor = loaded ? activeGold : Color.FromArgb(125, 138, 153);
-            Color prefillColor = loaded ? activeGold : Color.FromArgb(125, 138, 153);
+            Color idleValue = Color.FromArgb(226, 232, 240);
+            Color dimValue = Color.FromArgb(125, 138, 153);
+            double decodeTokS = state.DecodeLive ? state.TokS : state.LastDecodeTokS;
+            Color decodeColor = !loaded
+                ? dimValue
+                : (state.DecodeLive
+                    ? activeGold
+                    : (state.LastDecodeTokS > 0 ? idleValue : dimValue));
+            Color prefillColor = !loaded
+                ? dimValue
+                : (state.PrefillLive
+                    ? activeGold
+                    : (state.PrefillAvailable ? idleValue : dimValue));
+            Color decodeLabel = !loaded
+                ? dimValue
+                : (state.DecodeLive ? activeGold : idleValue);
+            Color prefillLabel = !loaded
+                ? dimValue
+                : (state.PrefillLive ? activeGold : idleValue);
+            int promptCachePercent = state.LastPromptTokens > 0
+                ? (int)Math.Round(100.0 * state.LastPromptReused / state.LastPromptTokens)
+                : -1;
             phaseReadout.SetReadout(
-                loaded ? FormatRate(state.TokS) : "—",
+                loaded ? FormatRate1(decodeTokS) : "—",
                 loaded && state.PrefillAvailable ? FormatRate(state.PrefillTokS) : "—",
-                loaded ? activeGold : color, decodeColor, prefillColor);
+                decodeLabel, prefillLabel, decodeColor, prefillColor);
+            prefillNoteLabel.Text = loaded && state.LastPromptTokens > 0
+                ? "最后提示 " + state.LastPromptTokens.ToString("N0") + " token · "
+                    + (state.LastPromptMs / 1000.0).ToString("F2") + " 秒"
+                    + (promptCachePercent >= 0 ? " · " + promptCachePercent + "% 缓存" : "")
+                : "";
             detailLabel.Text = text;
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
             if (!string.IsNullOrEmpty(detail) &&
@@ -1307,19 +1455,16 @@ namespace BasaltLauncher
             if (text.IndexOf("运行中", StringComparison.Ordinal) >= 0 ||
                 text.IndexOf("Running", StringComparison.Ordinal) >= 0)
             {
-                detailLabel.Text += UiLanguage.T("  ·  端口 8081", "  ·  Port 8081");
+                detailLabel.Text += UiLanguage.T("  ·  端口 " + ServerEndpoint.Port,
+                    "  ·  Port " + ServerEndpoint.Port);
             }
 
-            vramMetric.Value = state.VramTotal > 0
-                ? FormatGiB(state.VramUsed) + " / " + FormatGiB(state.VramTotal) + "G"
-                : "—";
-            vramMetric.Ratio = state.VramTotal > 0 ? state.VramUsed / state.VramTotal : 0;
             ramMetric.Value = state.RamTotal > 0
                 ? FormatGiB(state.RamUsed) + " / " + FormatGiB(state.RamTotal) + "G"
                 : "—";
             ramMetric.Ratio = state.RamTotal > 0 ? state.RamUsed / state.RamTotal : 0;
             expertMetric.Value = loaded
-                ? FormatCompact(state.ExpertSlots) + " / " + FormatCompact(state.ExpertTotal)
+                ? state.ExpertSlots.ToString("N0") + " / " + state.ExpertTotal.ToString("N0")
                 : "—";
             expertMetric.Ratio = loaded && state.ExpertTotal > 0
                 ? (double)state.ExpertSlots / state.ExpertTotal
@@ -1328,14 +1473,12 @@ namespace BasaltLauncher
             long contextUsed = loaded ? Math.Max(0, state.ContextUsed) : 0;
             double contextRatio = contextMax > 0 ? (double)contextUsed / contextMax : 0;
             backgroundMetric.Value = loaded
-                ? FormatCompact(contextUsed) + " · " + Math.Round(contextRatio * 100) + "%"
+                ? FormatCompact(contextUsed) + " / " + FormatContextSize(contextMax)
+                    + " · " + Math.Round(contextRatio * 100) + "%"
                 : "—";
             backgroundMetric.Ratio = loaded ? contextRatio : 0;
             UpdateSparkMetric(cpuMetric, state.CpuPercent, FormatPercent(state.CpuPercent), 100);
-            UpdateSparkMetric(gpuMetric, state.GpuPercent, FormatPercent(state.GpuPercent), 100);
-            UpdateSparkMetric(gpuPowerMetric, state.GpuPower, FormatPower(state.GpuPower),
-                state.GpuPowerLimit);
-            UpdateSparkMetric(gpuTempMetric, state.GpuTemp, FormatTemp(state.GpuTemp), 100);
+            UpdateGpuMetrics(state);
             footerLabel.Text = "";
         }
 
@@ -1352,15 +1495,13 @@ namespace BasaltLauncher
                 "Checking Basalt service…");
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
             ClearMetrics();
-            footerLabel.Text = UiLanguage.T(
-                "正在读取运行状态，请稍候…",
-                "Reading runtime status, please wait…");
-            startButton.Enabled = false;
-            stopButton.Enabled = false;
-            agentButton.Enabled = false;
+            footerLabel.Text = "";
+            ApplyServiceButton(false, true, UiLanguage.T("启动服务", "Start service"));
+            gpuButton.Enabled = true;
+            agentButton.Enabled = true;
             openButton.Enabled = false;
-            setupButton.Enabled = false;
-            SetContextButtonsEnabled(false);
+            setupButton.Enabled = true;
+            SetContextButtonsEnabled(true);
             UpdateContextSelection();
         }
 
@@ -1373,19 +1514,18 @@ namespace BasaltLauncher
                 Color.FromArgb(125, 138, 153),
                 Color.FromArgb(125, 138, 153));
             detailLabel.Text = UiLanguage.T(
-                "已停止 · 8081 未监听。",
-                "Stopped · 8081 is not listening.");
+                "已停止 · " + ServerEndpoint.Port + " 未监听。",
+                "Stopped · " + ServerEndpoint.Port + " is not listening.");
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
             ClearMetrics();
-            startButton.Enabled = true;
-            startButton.Text = UiLanguage.T("启动服务", "Start service");
-            startButton.Icon = FlatIcon.Play;
-            stopButton.Enabled = false;
+            ApplyServiceButton(false, true, UiLanguage.T("启动服务", "Start service"));
+            gpuButton.Enabled = true;
             agentButton.Enabled = true;
             setupButton.Enabled = true;
             openButton.Enabled = false;
             SetContextButtonsEnabled(true);
             UpdateContextSelection();
+            UpdateLanShareButton();
         }
 
         private void SetError(string message)
@@ -1399,14 +1539,13 @@ namespace BasaltLauncher
             detailLabel.Text = message;
             ClearMetrics();
             detailLabel.ForeColor = Color.FromArgb(219, 132, 132);
-            startButton.Enabled = true;
-            startButton.Text = UiLanguage.T("启动服务", "Start service");
-            startButton.Icon = FlatIcon.Play;
-            stopButton.Enabled = false;
+            ApplyServiceButton(false, true, UiLanguage.T("启动服务", "Start service"));
+            gpuButton.Enabled = true;
             agentButton.Enabled = true;
             setupButton.Enabled = true;
             openButton.Enabled = false;
             SetContextButtonsEnabled(true);
+            UpdateLanShareButton();
         }
 
         private void ShowActionError(string message)
@@ -1432,20 +1571,46 @@ namespace BasaltLauncher
                 Color.FromArgb(125, 138, 153),
                 Color.FromArgb(125, 138, 153));
             ClearMetrics();
-            detailLabel.Text = text + " · 请稍候，正在与 8081 通信。";
+            detailLabel.Text = text + " · 请稍候，正在与 " + ServerEndpoint.Port + " 通信。";
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
             startButton.Enabled = false;
-            stopButton.Enabled = false;
+            gpuButton.Enabled = false;
             agentButton.Enabled = false;
             setupButton.Enabled = false;
             openButton.Enabled = false;
             SetContextButtonsEnabled(false);
         }
 
+        private void ApplyServiceButton(bool serviceRunning, bool enabled, string text)
+        {
+            if (startButton == null)
+            {
+                return;
+            }
+            startButton.Enabled = enabled;
+            startButton.Text = text;
+            startButton.Icon = serviceRunning ? FlatIcon.Stop : FlatIcon.Play;
+            if (serviceRunning)
+            {
+                startButton.NormalBack = Color.FromArgb(47, 33, 37);
+                startButton.HoverBack = Color.FromArgb(62, 43, 48);
+                startButton.PressedBack = Color.FromArgb(39, 27, 31);
+                startButton.ForeColor = Color.FromArgb(240, 151, 151);
+                startButton.BorderColor = Color.FromArgb(84, 53, 60);
+            }
+            else
+            {
+                startButton.NormalBack = Color.FromArgb(240, 166, 58);
+                startButton.HoverBack = Color.FromArgb(247, 183, 89);
+                startButton.PressedBack = Color.FromArgb(219, 148, 46);
+                startButton.ForeColor = Color.FromArgb(27, 20, 9);
+                startButton.BorderColor = Color.Transparent;
+            }
+            startButton.Invalidate();
+        }
+
         private void ClearMetrics()
         {
-            vramMetric.Value = "—";
-            vramMetric.Ratio = 0;
             ramMetric.Value = "—";
             ramMetric.Ratio = 0;
             expertMetric.Value = "—";
@@ -1458,12 +1623,15 @@ namespace BasaltLauncher
             gpuMetric.Value = "—";
             gpuMetric.Ratio = 0;
             gpuMetric.ClearHistory();
-            gpuPowerMetric.Value = "—";
-            gpuPowerMetric.Ratio = 0;
-            gpuPowerMetric.ClearHistory();
             gpuTempMetric.Value = "—";
             gpuTempMetric.Ratio = 0;
             gpuTempMetric.ClearHistory();
+            gpuPowerMetric.Value = "—";
+            gpuPowerMetric.Ratio = 0;
+            gpuPowerMetric.ClearHistory();
+            vramMetric.Value = "—";
+            vramMetric.Ratio = 0;
+            gpuMonitor.Clear();
             phaseReadout.ClearValues();
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
         }
@@ -1503,11 +1671,473 @@ namespace BasaltLauncher
             }
         }
 
+        private string GpuCardsPreferenceText()
+        {
+            if (gpuCardPreference == null || gpuCardPreference.Count == 0)
+            {
+                return "";
+            }
+            var parts = new List<string>();
+            foreach (int card in gpuCardPreference)
+            {
+                if (card >= 0)
+                {
+                    parts.Add(card.ToString(CultureInfo.InvariantCulture));
+                }
+            }
+            return string.Join(",", parts.ToArray());
+        }
+
+        private string GpuCardsUuidPreferenceText()
+        {
+            if (gpuCardPreference == null || gpuCardPreference.Count == 0)
+            {
+                return "";
+            }
+            if (gpuCardUuidPreference != null &&
+                gpuCardUuidPreference.Count == gpuCardPreference.Count)
+            {
+                return JoinUuids(gpuCardUuidPreference);
+            }
+            var matched = new List<string>();
+            List<GpuReading> available = GpuInfo.Read();
+            foreach (int card in gpuCardPreference)
+            {
+                foreach (GpuReading gpu in available)
+                {
+                    if (gpu.Index == card && !string.IsNullOrWhiteSpace(gpu.Uuid) &&
+                        !matched.Contains(gpu.Uuid))
+                    {
+                        matched.Add(gpu.Uuid);
+                        break;
+                    }
+                }
+            }
+            return JoinUuids(matched);
+        }
+
+        private static string JoinUuids(IList<string> uuids)
+        {
+            if (uuids == null || uuids.Count == 0)
+            {
+                return "";
+            }
+            var parts = new List<string>();
+            foreach (string uuid in uuids)
+            {
+                if (!string.IsNullOrWhiteSpace(uuid))
+                {
+                    parts.Add(uuid.Trim());
+                }
+            }
+            return string.Join(",", parts.ToArray());
+        }
+
+        /// <summary>
+        /// Resolve the saved identity list against the cards visible now. UUIDs
+        /// survive a driver renumber or a slot swap; the legacy index list is
+        /// only a fallback for preferences written by older builds.
+        /// </summary>
+        private List<int> ResolveGpuCards(BasaltModelInfo info, IList<GpuReading> known = null,
+            GpuDeviceView deviceView = null)
+        {
+            gpuPreferenceWarning = "";
+            List<GpuReading> all = known == null
+                ? GpuInfo.Read()
+                : new List<GpuReading>(known);
+            GpuDeviceView view = deviceView ?? GpuDeviceView.FromEnvironment(all);
+            List<GpuReading> available = view.Visible;
+            if (available.Count == 0)
+            {
+                if (view.NoDevices)
+                {
+                    gpuPreferenceWarning = UiLanguage.T(
+                        "当前 CUDA_VISIBLE_DEVICES 看不到任何显卡；请移除 -1 或修正环境变量。",
+                        "CUDA_VISIBLE_DEVICES exposes no GPU; remove -1 or fix the environment.");
+                }
+                return new List<int>();
+            }
+            int limit = GpuInfo.SelectionLimit(info);
+            if (limit <= 0)
+            {
+                return new List<int>();
+            }
+
+            bool hadUuidPreference = gpuCardUuidPreference != null &&
+                gpuCardUuidPreference.Count > 0;
+            bool hadIndexPreference = gpuCardPreference != null &&
+                gpuCardPreference.Count > 0;
+            if (!hadUuidPreference && !hadIndexPreference)
+            {
+                return GpuInfo.AutomaticCards(info, available);
+            }
+
+            var matched = new List<GpuReading>();
+            int missing = 0;
+            if (hadUuidPreference)
+            {
+                foreach (string uuid in gpuCardUuidPreference)
+                {
+                    bool found = false;
+                    foreach (GpuReading gpu in available)
+                    {
+                        if (string.Equals(gpu.Uuid, uuid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!ContainsReading(matched, gpu.Index))
+                            {
+                                matched.Add(gpu);
+                            }
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found)
+                    {
+                        missing++;
+                    }
+                }
+            }
+            else
+            {
+                foreach (int wanted in gpuCardPreference)
+                {
+                    foreach (GpuReading gpu in available)
+                    {
+                        if (gpu.Index == wanted)
+                        {
+                            if (!ContainsReading(matched, gpu.Index))
+                            {
+                                matched.Add(gpu);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (matched.Count == 0)
+            {
+                List<int> auto = GpuInfo.AutomaticCards(info, available);
+                String fallback = DescribeCards(auto, all);
+                gpuPreferenceWarning = missing > 0
+                    ? UiLanguage.T(
+                        "已保存的显卡未检测到；将自动使用：" + fallback,
+                        "The saved GPU is no longer present; using: " + fallback)
+                    : UiLanguage.T(
+                        "已保存的显卡配置不可用；将自动使用：" + fallback,
+                        "The saved GPU selection is unusable; using: " + fallback);
+                return auto;
+            }
+
+            List<int> resolved = ClampResolvedCards(info, matched, available, limit);
+            if (missing > 0)
+            {
+                gpuPreferenceWarning = UiLanguage.T(
+                    "有 " + missing + " 张已保存的显卡未检测到；将使用：" +
+                    DescribeCards(resolved, all),
+                    missing + " saved GPU(s) are no longer present; using: " +
+                    DescribeCards(resolved, all));
+            }
+            else if (matched.Count > resolved.Count)
+            {
+                gpuPreferenceWarning = UiLanguage.T(
+                    "当前模型最多使用 " + limit + " 张显卡；将使用：" +
+                    DescribeCards(resolved, all),
+                    "This model uses at most " + limit + " card(s); using: " +
+                    DescribeCards(resolved, all));
+            }
+            return resolved;
+        }
+
+        private static bool ContainsReading(IList<GpuReading> rows, int index)
+        {
+            foreach (GpuReading gpu in rows)
+            {
+                if (gpu.Index == index) return true;
+            }
+            return false;
+        }
+
+        private static List<int> ClampResolvedCards(BasaltModelInfo info,
+            IList<GpuReading> matched, IList<GpuReading> available, int limit)
+        {
+            var usable = new List<GpuReading>();
+            foreach (GpuReading gpu in matched)
+            {
+                if (GpuInfo.CanBePeer(gpu, info))
+                {
+                    usable.Add(gpu);
+                }
+            }
+            if (usable.Count == 0)
+            {
+                return GpuInfo.AutomaticCards(info, available);
+            }
+
+            GpuReading main = null;
+            for (int i = 0; i < usable.Count; i++)
+            {
+                if (GpuInfo.CanBeMain(usable[i]))
+                {
+                    main = usable[i];
+                    break;
+                }
+            }
+            if (main == null)
+            {
+                // Every matched card is a peer-only Ada card. The engine
+                // preflight has nothing to run on, so do not silently keep a
+                // peer-only launch.
+                return GpuInfo.AutomaticCards(info, available);
+            }
+
+            var ordered = new List<GpuReading>();
+            ordered.Add(main);
+            foreach (GpuReading gpu in usable)
+            {
+                if (gpu != main && ordered.Count < limit)
+                {
+                    ordered.Add(gpu);
+                }
+            }
+            var result = new List<int>();
+            foreach (GpuReading gpu in ordered)
+            {
+                if (result.Count < limit && !result.Contains(gpu.Index))
+                {
+                    result.Add(gpu.Index);
+                }
+            }
+            return result;
+        }
+
+        private static string DescribeCards(IList<int> cards, IList<GpuReading> available)
+        {
+            if (cards == null || cards.Count == 0)
+            {
+                return UiLanguage.T("无可用显卡", "no usable GPU");
+            }
+            var parts = new List<string>();
+            foreach (int index in cards)
+            {
+                string label = "GPU " + index.ToString(CultureInfo.InvariantCulture);
+                foreach (GpuReading gpu in available)
+                {
+                    if (gpu.Index == index)
+                    {
+                        label = "GPU " + GpuInfo.DisplayNumber(gpu).ToString(
+                            CultureInfo.InvariantCulture);
+                        break;
+                    }
+                }
+                parts.Add(label);
+            }
+            return string.Join(" + ", parts.ToArray());
+        }
+
+        private async Task ShowGpuConfigAsync()
+        {
+            if (busy)
+            {
+                return;
+            }
+            GpuInfo.Invalidate();
+            List<GpuReading> gpus = GpuInfo.Read();
+            GpuDeviceView view = GpuDeviceView.FromEnvironment(gpus);
+#if BASALT_GPU_SIMULATION
+            // The simulated card has no CUDA identity. Treat the test build as
+            // an unrestricted environment so both cards stay selectable.
+            view = GpuDeviceView.Create(gpus, "");
+#endif
+            BasaltModelInfo info = BasaltModelInspector.Inspect(selectedModelPath);
+            List<int> current = ResolveGpuCards(info, gpus, view);
+            if (current.Count == 0 && !string.IsNullOrWhiteSpace(gpuPreferenceWarning))
+            {
+                footerLabel.Text = gpuPreferenceWarning;
+                footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                MessageBox.Show(this, gpuPreferenceWarning,
+                    UiLanguage.T("显卡配置不可用", "GPU configuration unavailable"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else if (!string.IsNullOrWhiteSpace(gpuPreferenceWarning))
+            {
+                footerLabel.Text = gpuPreferenceWarning;
+                footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                MessageBox.Show(this, gpuPreferenceWarning,
+                    UiLanguage.T("显卡配置已变化", "GPU configuration changed"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+
+            List<int> dialogSelection = current;
+#if BASALT_GPU_SIMULATION
+            if (gpus.Count >= 2)
+            {
+                dialogSelection = new List<int> { gpus[0].Index, gpus[1].Index };
+            }
+#endif
+            while (true)
+            {
+                using (var dialog = new GpuConfigForm(gpus, dialogSelection, info, view))
+                {
+                    if (dialog.ShowDialog(this) != DialogResult.OK)
+                    {
+                        return;
+                    }
+#if BASALT_GPU_SIMULATION
+                    MessageBox.Show(this,
+                        "GPU 模拟测试模式：角色按钮和布局可以手动操作，但不会写入配置，也不会启动或调用 Basalt 引擎。",
+                        "GPU 模拟测试",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+#endif
+                    List<int> proposed = dialog.SelectedCards;
+                    List<string> proposedUuids = dialog.SelectedUuids;
+                    var launchCards = new List<int>();
+                    bool mapped = proposed.Count > 0;
+                    foreach (int card in proposed)
+                    {
+                        int ordinal = view.OrdinalOf(card);
+                        if (ordinal < 0)
+                        {
+                            mapped = false;
+                            break;
+                        }
+                        launchCards.Add(ordinal);
+                    }
+                    if (!mapped)
+                    {
+                        string unavailable = UiLanguage.T(
+                            "所选显卡在当前 CUDA 环境中不可见。请移除 CUDA_VISIBLE_DEVICES=-1，或重新选择可见的卡。",
+                            "The selected GPU is not visible in this CUDA environment. Remove CUDA_VISIBLE_DEVICES=-1 or choose a visible card.");
+                        MessageBox.Show(this, unavailable,
+                            UiLanguage.T("显卡不可见", "GPU not visible"),
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        dialogSelection = proposed;
+                        continue;
+                    }
+
+                    footerLabel.Text = UiLanguage.T("正在用实际引擎验证显卡组合…",
+                        "Validating the GPU combination with the engine…");
+                    footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                    var check = await Task.Run(delegate
+                    {
+                        try
+                        {
+                            Dictionary<string, object> launchDoc = LauncherConfig.DocumentForLaunch(
+                                root, Contexts[selectedContext].Config, selectedModelPath,
+                                selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards);
+                            string message;
+                            bool ready = CheckGpuReady(info, proposed, launchCards, launchDoc, out message);
+                            return Tuple.Create(ready, message);
+                        }
+                        catch (Exception ex)
+                        {
+                            return Tuple.Create(false, ex.Message);
+                        }
+                    });
+                    if (!check.Item1)
+                    {
+                        string reason = string.IsNullOrWhiteSpace(check.Item2)
+                            ? UiLanguage.T("引擎拒绝了这组显卡配置。", "The engine rejected this GPU combination.")
+                            : check.Item2;
+                        footerLabel.Text = UiLanguage.T("显卡组合未通过验证。",
+                            "The GPU combination did not pass validation.");
+                        footerLabel.ForeColor = Color.FromArgb(240, 151, 151);
+                        MessageBox.Show(this, reason,
+                            UiLanguage.T("显卡配置验证失败", "GPU validation failed"),
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        dialogSelection = proposed;
+                        continue;
+                    }
+
+                    List<int> previous = gpuCardPreference;
+                    List<string> previousUuids = gpuCardUuidPreference;
+                    gpuCardPreference = proposed;
+                    gpuCardUuidPreference = proposedUuids;
+                    if (!SavePreferences())
+                    {
+                        gpuCardPreference = previous;
+                        gpuCardUuidPreference = previousUuids;
+                        footerLabel.Text = UiLanguage.T("多卡配置保存失败。",
+                            "Could not save multi-GPU settings.");
+                        footerLabel.ForeColor = Color.FromArgb(240, 151, 151);
+                        return;
+                    }
+                    footerLabel.Text = UiLanguage.T(
+                        "多卡配置已验证并保存" + (running ? " · 重启服务后生效" : ""),
+                        "Multi-GPU settings validated and saved" + (running ? " · restart to apply" : ""));
+                    footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+
+                    if (running)
+                    {
+                        var answer = MessageBox.Show(this,
+                            "多卡配置需要重启 Basalt 服务后生效。\n" +
+                            "当前正在生成的请求会被中断。\n\n现在重启服务吗？",
+                            "多卡配置", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                        if (answer == DialogResult.Yes)
+                        {
+                            await StopServiceAsync();
+                            if (!running)
+                            {
+                                await StartServiceAsync();
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        private async Task ToggleServiceAsync()
+        {
+            if (busy)
+            {
+                return;
+            }
+            if (running)
+            {
+                await StopServiceAsync();
+            }
+            else
+            {
+                await StartServiceAsync();
+            }
+        }
+
         private async Task StartServiceAsync()
         {
+#if BASALT_GPU_SIMULATION
+            if (GpuInfo.SimulationMode)
+            {
+                footerLabel.Text = "GPU 模拟测试：不会启动 Basalt 服务";
+                footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                MessageBox.Show(this,
+                    "当前是 GPU 模拟测试版本。第二张 RTX 5060 Ti 只用于界面验证，不会启动真实服务。",
+                    "GPU 模拟测试", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+#endif
             if (busy || running)
             {
                 return;
+            }
+
+            // The main window is usable immediately, but the first service
+            // probe may still be in flight. Let that probe finish before
+            // deciding whether Start should create a process.
+            if (!initialRefreshComplete && initialRefreshTask != null)
+            {
+                try
+                {
+                    await initialRefreshTask;
+                }
+                catch
+                {
+                }
+                if (running || busy)
+                {
+                    return;
+                }
             }
 
             if (!File.Exists(Path.Combine(root, "bin", "basalt.exe")))
@@ -1526,8 +2156,15 @@ namespace BasaltLauncher
                 SetError("缺少 Python 环境。请打开“配置向导”，点“安装 Python 环境”。");
                 return;
             }
-            if (string.IsNullOrWhiteSpace(selectedModelPath) ||
+            if (!string.IsNullOrWhiteSpace(selectedModelPath) &&
                 !BasaltModelValidator.IsUsable(selectedModelPath))
+            {
+                // The user picked this model; do not silently start whatever
+                // other file happens to be in models instead.
+                SetError("所选模型不可用，文件可能已被移动或删除；请重新选择模型。");
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(selectedModelPath))
             {
                 EnsureModelFallback();
             }
@@ -1587,7 +2224,8 @@ namespace BasaltLauncher
             }
         }
 
-        private bool CheckGpuReady(out string message)
+        private bool CheckGpuReady(BasaltModelInfo info, IList<int> physicalCards,
+            IList<int> launchCards, Dictionary<string, object> launchDoc, out string message)
         {
             message = null;
             string engine = Path.Combine(root, "bin", "basalt.exe");
@@ -1596,10 +2234,75 @@ namespace BasaltLauncher
                 message = "缺少 bin\\basalt.exe，请先通过配置向导安装或修复 Basalt 运行时。";
                 return false;
             }
+            if (physicalCards == null || physicalCards.Count == 0 ||
+                launchCards == null || launchCards.Count == 0)
+            {
+                message = "没有可用的显卡。请确认 NVIDIA 驱动正常，或打开“多卡配置”重新选择。";
+                return false;
+            }
+            if (physicalCards.Count != launchCards.Count)
+            {
+                message = "显卡映射不完整，请重新打开“多卡配置”。";
+                return false;
+            }
+            if (physicalCards.Count > 2)
+            {
+                message = "控制台最多使用 2 张显卡，请重新打开“多卡配置”选择主卡和副卡。";
+                return false;
+            }
+            int allowed = GpuInfo.SelectionLimit(info);
+            if (allowed <= 0)
+            {
+                message = "当前模型无法确定可用的显卡数量，请重新载入模型后再启动。";
+                return false;
+            }
+            if (physicalCards.Count > allowed)
+            {
+                message = "当前模型最多使用 " + allowed +
+                    " 张显卡，请重新打开“多卡配置”调整选择。";
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(selectedModelPath))
+            {
+                message = "没有可用的模型文件，无法进行 GPU 预检。";
+                return false;
+            }
+
+            int maxOrdinal = -1;
+            for (int i = 0; i < launchCards.Count; i++)
+            {
+                if (launchCards[i] < 0)
+                {
+                    message = "显卡编号无效，请重新打开“多卡配置”。";
+                    return false;
+                }
+                maxOrdinal = Math.Max(maxOrdinal, launchCards[i]);
+            }
+
+            var argument = new StringBuilder();
+            argument.Append("--gpu-plan --model ");
+            argument.Append(RuntimeEnvironment.Quote(Path.GetFullPath(selectedModelPath)));
+            AppendPlanFlags(argument, launchDoc);
+            if (launchDoc == null)
+            {
+                argument.Append(" --max-context ");
+                argument.Append(Contexts[selectedContext].Tokens.ToString(
+                    CultureInfo.InvariantCulture));
+            }
+            argument.Append(" --gpu ");
+            for (int i = 0; i < launchCards.Count; i++)
+            {
+                if (i > 0) argument.Append(",");
+                argument.Append(launchCards[i].ToString(CultureInfo.InvariantCulture));
+            }
+            if (launchCards.Count >= 2)
+            {
+                argument.Append(" --gpu-mode peer");
+            }
 
             try
             {
-                var psi = new ProcessStartInfo(engine, "--gpu-plan")
+                var psi = new ProcessStartInfo(engine, argument.ToString())
                 {
                     WorkingDirectory = root,
                     UseShellExecute = false,
@@ -1607,29 +2310,55 @@ namespace BasaltLauncher
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
+                // Do not overwrite CUDA_VISIBLE_DEVICES here. The service's
+                // plan_of runs model_plan in the environment the service
+                // inherits; the console must rehearse that same environment.
+                // The launch config uses ordinals into this visible view.
                 RuntimeEnvironment.SetLibraryPath(psi, RuntimeEnvironment.Python(root));
                 using (var process = Process.Start(psi))
                 {
                     if (process == null)
                     {
-                        message = "无法启动引擎 GPU 检测，请检查 bin\\basalt.exe 是否完整。";
+                        message = "无法启动引擎 GPU 预检，请检查 bin\\basalt.exe 是否完整。";
                         return false;
                     }
-                    if (!process.WaitForExit(15000))
+                    // Drain both pipes while the engine runs. An invalid flag
+                    // makes basalt print its full help text; waiting before
+                    // reading would fill the pipe and look like a timeout.
+                    string output = "";
+                    string error = "";
+                    var outputThread = new Thread(delegate()
+                    {
+                        try { output = process.StandardOutput.ReadToEnd(); }
+                        catch { }
+                    });
+                    var errorThread = new Thread(delegate()
+                    {
+                        try { error = process.StandardError.ReadToEnd(); }
+                        catch { }
+                    });
+                    outputThread.IsBackground = true;
+                    errorThread.IsBackground = true;
+                    outputThread.Start();
+                    errorThread.Start();
+                    if (!process.WaitForExit(20000))
                     {
                         try { process.Kill(); } catch { }
-                        message = "GPU 检测超时。请确认显卡驱动正常，且没有其他程序占满显卡。";
+                        try { outputThread.Join(1000); } catch { }
+                        try { errorThread.Join(1000); } catch { }
+                        message = "GPU 预检超时。请确认显卡驱动正常，且没有其他程序占满显卡。";
                         return false;
                     }
+                    outputThread.Join(2000);
+                    errorThread.Join(2000);
 
-                    string output = process.StandardOutput.ReadToEnd();
-                    string error = process.StandardError.ReadToEnd();
                     string detail = (output + " " + error).Trim();
-                    if (detail.Length > 500) detail = detail.Substring(0, 500) + "…";
+                    if (detail.Length > 900) detail = detail.Substring(0, 900) + "…";
                     bool failed = process.ExitCode != 0;
                     string gpuError = "";
-                    int visible = 1;
-                    if (!failed)
+                    int visibleCount = -1;
+                    IList cards = null;
+                    if (!string.IsNullOrWhiteSpace(output))
                     {
                         try
                         {
@@ -1640,10 +2369,14 @@ namespace BasaltLauncher
                                 var json = new JavaScriptSerializer();
                                 var doc = json.Deserialize<Dictionary<string, object>>(
                                     output.Substring(start, end - start + 1));
-                                gpuError = Convert.ToString(doc.ContainsKey("error") ? doc["error"] : "");
+                                gpuError = Convert.ToString(doc.ContainsKey("error")
+                                    ? doc["error"] : "");
                                 object count;
                                 if (doc.TryGetValue("visible_count", out count))
-                                    visible = Convert.ToInt32(count);
+                                    visibleCount = Convert.ToInt32(count);
+                                object cardList;
+                                if (doc.TryGetValue("cards", out cardList))
+                                    cards = cardList as IList;
                             }
                             else
                             {
@@ -1655,52 +2388,318 @@ namespace BasaltLauncher
                             failed = true;
                         }
                     }
-                    if (!failed && string.IsNullOrWhiteSpace(gpuError) && visible > 0)
+
+                    string mappingError = "";
+                    if (!failed && string.IsNullOrWhiteSpace(gpuError))
+                    {
+                        if (visibleCount >= 0 && visibleCount <= maxOrdinal)
+                        {
+                            failed = true;
+                            mappingError = UiLanguage.T(
+                                "引擎只看到 " + visibleCount + " 张卡，但需要设备序号 " + maxOrdinal + "。",
+                                "The engine sees " + visibleCount + " card(s) but needs ordinal " + maxOrdinal + ".");
+                        }
+                        else if (cards == null || cards.Count < launchCards.Count)
+                        {
+                            failed = true;
+                            mappingError = UiLanguage.T(
+                                "引擎返回的显卡计划缺少所选设备。",
+                                "The engine plan is missing the selected device.");
+                        }
+                        else
+                        {
+                            for (int i = 0; i < launchCards.Count; i++)
+                            {
+                                int smi = CardSmi(cards[i]);
+                                if (smi >= 0 && smi != physicalCards[i])
+                                {
+                                    failed = true;
+                                    mappingError = UiLanguage.T(
+                                        "设备序号 " + launchCards[i] + " 对应 GPU " + smi +
+                                        "，与所选 GPU " + physicalCards[i] + " 不一致。",
+                                        "Ordinal " + launchCards[i] + " maps to GPU " + smi +
+                                        ", not the selected GPU " + physicalCards[i] + ".");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!failed && string.IsNullOrWhiteSpace(gpuError))
                     {
                         return true;
                     }
 
-                    string hint = "NVIDIA 显卡驱动/GPU 不可用";
-                    string all = (gpuError + " " + detail).ToLowerInvariant();
-                    if (all.Contains("cudart") || all.Contains("cublas") ||
-                        all.Contains("cuda") && all.Contains("dll"))
+                    string hint = "GPU 预检失败";
+                    string all = (gpuError + " " + mappingError + " " + detail).ToLowerInvariant();
+                    if (all.Contains("mxfp8"))
+                    {
+                        hint = "MXFP8 专家包仅支持单卡，不能使用 peer 副卡";
+                    }
+                    else if (all.Contains("would hold nothing") ||
+                        all.Contains("no work") ||
+                        all.Contains("does not fit"))
+                    {
+                        hint = "副卡没有可分担当的工作，或所选卡放不下该模型";
+                    }
+                    else if (all.Contains("out of memory") || all.Contains("vram") ||
+                        all.Contains("memory"))
+                    {
+                        hint = "所选显卡的显存不足以承载该模型";
+                    }
+                    else if (all.Contains("sm_") || all.Contains("blackwell") ||
+                        all.Contains("main card") || all.Contains("ada") ||
+                        all.Contains("architecture"))
+                    {
+                        hint = "主卡架构不支持：主卡必须是 Blackwell (sm_120)";
+                    }
+                    else if (all.Contains("visible") || all.Contains("cuda") ||
+                        all.Contains("no gpu") || all.Contains("device") ||
+                        all.Contains("ordinal"))
+                    {
+                        hint = "CUDA 可见显卡不足、设备序号不一致或驱动不可用";
+                    }
+                    else if (all.Contains("does not run") || all.Contains("gpu-mode") ||
+                        all.Contains("gpu names") || all.Contains("refused") ||
+                        all.Contains("peer"))
+                    {
+                        hint = "当前引擎构建或模型拒绝副卡/该显卡模式";
+                    }
+                    else if (all.Contains("cudart") || all.Contains("cublas") ||
+                        all.Contains("dll"))
                     {
                         hint = "CUDA 运行库缺失或无法加载";
                     }
-                    message = "GPU 检测失败：" + hint + "。\n\n" +
-                        "请先安装/更新 NVIDIA 显卡驱动，并在命令行确认 `nvidia-smi` 能识别显卡。" +
-                        "如果提示缺少 cudart/cublas，请打开配置向导点“安装 Python 环境”，" +
-                        "managed 环境会自动安装 CUDA 运行库；不需要单独安装 CUDA Toolkit。\n\n" +
+                    string selected = DescribeCards(physicalCards, GpuInfo.Read());
+                    message = "GPU 预检失败：" + hint + "。\n\n" +
+                        "将使用：" + selected + "\n" +
+                        "请打开“多卡配置”重新选择主卡/副卡，或降低上下文与显存占用。\n\n" +
                         "引擎输出：" + (string.IsNullOrWhiteSpace(detail) ? "（无）" : detail);
                     return false;
                 }
             }
             catch (Exception ex)
             {
-                message = "GPU 检测失败：" + ex.Message +
+                message = "GPU 预检失败：" + ex.Message +
                     "\n\n请确认已安装 NVIDIA 显卡驱动；Python 和 CUDA 运行库由配置向导安装。";
                 return false;
             }
         }
 
-        private async Task<bool> StartServerInternalAsync()
+        private static int CardSmi(object card)
         {
+            var entry = card as Dictionary<string, object>;
+            if (entry == null) return -1;
+            object value;
+            if (!entry.TryGetValue("smi", out value)) return -1;
+            int smi;
+            return int.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture),
+                NumberStyles.Integer, CultureInfo.InvariantCulture, out smi)
+                ? smi
+                : -1;
+        }
+
+        private static void AppendPlanFlags(StringBuilder argument,
+            Dictionary<string, object> launchDoc)
+        {
+            if (launchDoc == null) return;
+            var models = launchDoc.ContainsKey("models") ? launchDoc["models"] as IList : null;
+            if (models == null || models.Count == 0) return;
+            var selected = models[0] as Dictionary<string, object>;
+            if (selected != null)
+            {
+                AppendPlanFlags(argument, selected, null);
+            }
+            object engineValue;
+            if (launchDoc.TryGetValue("engine", out engineValue))
+            {
+                var engine = engineValue as Dictionary<string, object>;
+                if (engine != null)
+                {
+                    AppendPlanFlags(argument, engine, selected);
+                }
+            }
+        }
+
+        private static void AppendPlanFlags(StringBuilder argument,
+            Dictionary<string, object> values, Dictionary<string, object> shadowed)
+        {
+            foreach (KeyValuePair<string, object> pair in values)
+            {
+                string name = pair.Key.Trim().ToLowerInvariant().Replace('_', '-');
+                if (!IsPlanFlag(name)) continue;
+                if (shadowed != null && shadowed.ContainsKey(pair.Key)) continue;
+                object value = pair.Value;
+                if (value is bool)
+                {
+                    if ((bool)value)
+                    {
+                        argument.Append(" --").Append(name);
+                    }
+                    continue;
+                }
+                var list = value as IList;
+                if (list != null)
+                {
+                    foreach (object item in list)
+                    {
+                        AppendPlanValue(argument, name, item);
+                    }
+                    continue;
+                }
+                AppendPlanValue(argument, name, value);
+            }
+        }
+
+        private static void AppendPlanValue(StringBuilder argument, string name, object value)
+        {
+            if (value == null) return;
+            string text = Convert.ToString(value, CultureInfo.InvariantCulture);
+            if (string.IsNullOrWhiteSpace(text)) return;
+            argument.Append(" --").Append(name).Append(" ");
+            argument.Append(RuntimeEnvironment.Quote(text));
+        }
+
+        private static bool IsPlanFlag(string name)
+        {
+            switch (name)
+            {
+                case "max-context":
+                case "kv":
+                case "mmap-experts":
+                case "resident-experts":
+                case "resident-cpu-experts":
+                case "adapt-swaps":
+                case "peer-adapt-swaps":
+                case "resident-budget-gib":
+                case "spec":
+                case "suffix-draft":
+                case "kv-resident":
+                case "prefill":
+                case "prefill-cpu-share":
+                case "ple-io":
+                case "conversation-cache-disk-mib":
+                case "ram-reserve-mib":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private async Task<bool> StartServerInternalAsync(bool savePreferencesOnReady = true)
+        {
+#if BASALT_GPU_SIMULATION
+            if (GpuInfo.SimulationMode)
+            {
+                footerLabel.Text = "GPU 模拟测试：不会启动 Basalt 服务";
+                footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                MessageBox.Show(this,
+                    "当前是 GPU 模拟测试版本。第二张 RTX 5060 Ti 只用于界面验证，不会启动真实服务。",
+                    "GPU 模拟测试", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return false;
+            }
+#endif
+            int previousPort = ServerEndpoint.Port;
             try
             {
-                ShowStartupProgress(6, "正在检查运行环境");
-                var gpu = await Task.Run(delegate
+                ShowStartupProgress(6, "正在检查显卡与模型兼容性");
+                var plan = await Task.Run(delegate
                 {
-                    string message;
-                    bool ready = CheckGpuReady(out message);
-                    return Tuple.Create(ready, message);
+                    BasaltModelInfo launchInfo = BasaltModelInspector.Inspect(selectedModelPath);
+                    List<GpuReading> all = GpuInfo.Read();
+                    GpuDeviceView view = GpuDeviceView.FromEnvironment(all);
+                    List<int> cards = ResolveGpuCards(launchInfo, all, view);
+                    var launchCards = new List<int>();
+                    string message = null;
+                    bool mapped = cards.Count > 0;
+                    foreach (int card in cards)
+                    {
+                        int ordinal = view.OrdinalOf(card);
+                        if (ordinal < 0)
+                        {
+                            mapped = false;
+                            break;
+                        }
+                        launchCards.Add(ordinal);
+                    }
+                    bool ready = false;
+                    if (!mapped)
+                    {
+                        message = view.NoDevices
+                            ? "当前 CUDA_VISIBLE_DEVICES 看不到任何显卡；请移除 -1 或修正环境变量。"
+                            : "所选显卡在当前 CUDA 环境中不可见，请打开“多卡配置”重新选择。";
+                    }
+                    else if (launchCards.Count == 0)
+                    {
+                        message = "没有可用的显卡。请打开“多卡配置”重新选择。";
+                    }
+                    else
+                    {
+                        try
+                        {
+                            Dictionary<string, object> launchDoc = LauncherConfig.DocumentForLaunch(
+                                root, Contexts[selectedContext].Config, selectedModelPath,
+                                selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards);
+                            ready = CheckGpuReady(launchInfo, cards, launchCards, launchDoc, out message);
+                        }
+                        catch (Exception ex)
+                        {
+                            message = "无法生成启动配置：" + ex.Message;
+                        }
+                    }
+                    if (!ready && string.IsNullOrWhiteSpace(message))
+                    {
+                        message = "GPU 预检失败。";
+                    }
+                    return Tuple.Create(launchInfo, cards, launchCards, ready, message);
                 });
-                if (!gpu.Item1)
+                if (!plan.Item4)
                 {
-                    throw new InvalidOperationException(gpu.Item2);
+                    throw new InvalidOperationException(plan.Item5);
+                }
+                if (plan.Item2.Count == 0)
+                {
+                    throw new InvalidOperationException(
+                        "没有可用的显卡。请打开“多卡配置”重新选择。");
+                }
+                if (!string.IsNullOrWhiteSpace(gpuPreferenceWarning))
+                {
+                    detailLabel.Text = gpuPreferenceWarning;
+                    detailLabel.ForeColor = Color.FromArgb(240, 166, 58);
                 }
                 ShowStartupProgress(20, "显卡检查完成，正在启动引擎");
                 lastServiceActivityUtc = DateTime.UtcNow;
-                StartServer();
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    int startPort = ServerEndpoint.FirstFree(ServerEndpoint.Port);
+                    if (startPort == 0)
+                    {
+                        throw new InvalidOperationException(
+                            ServerEndpoint.PoolLabel + "端口都被占用");
+                    }
+                    if (startPort != ServerEndpoint.Port)
+                    {
+                        ServerEndpoint.Use(startPort);
+                        UpdateEndpointText();
+                    }
+                    try
+                    {
+                        StartServer(plan.Item1, plan.Item3, savePreferencesOnReady);
+                        break;
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        if (attempt >= 2 ||
+                            ex.Message.IndexOf("已被占用", StringComparison.Ordinal) < 0)
+                        {
+                            throw;
+                        }
+                        // Another process took the port between the probe and the
+                        // bind. Treat that port as busy and try the next one.
+                    }
+                }
+                // The port is written to the launch config before the process starts.
+                // Remember it only after the service responds, so closing the app
+                // during a failed/slow load cannot strand Agent configs on a new port.
                 ShowStartupProgress(30, "正在等待服务响应");
                 var startupClock = Stopwatch.StartNew();
                 ServerState state = null;
@@ -1711,6 +2710,7 @@ namespace BasaltLauncher
                     if (serverProcess != null && serverProcess.HasExited)
                     {
                         DeleteLanKeyFile();
+                        RestoreEndpointPort(previousPort, savePreferencesOnReady);
                         return false;
                     }
 
@@ -1725,6 +2725,17 @@ namespace BasaltLauncher
                             ShowStartupProgress(100, "服务已就绪");
                             await Task.Delay(200);
                             await RefreshAsync(false, true);
+                            int readyPort = ServerEndpoint.Port;
+                            if (readyPort != previousPort)
+                            {
+                                await Task.Run(() => AgentPresets.Retarget(previousPort, readyPort));
+                            }
+                            if (savePreferencesOnReady) SavePreferences();
+                            if (!string.IsNullOrWhiteSpace(gpuPreferenceWarning))
+                            {
+                                footerLabel.Text = gpuPreferenceWarning;
+                                footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                            }
                             return true;
                         }
                     }
@@ -1736,12 +2747,32 @@ namespace BasaltLauncher
                     ShowStartupProgress(Math.Min(92, percent), stage);
                 }
                 KillServerProcess();
+                RestoreEndpointPort(previousPort, savePreferencesOnReady);
                 return false;
             }
             catch
             {
                 KillServerProcess();
+                RestoreEndpointPort(previousPort, savePreferencesOnReady);
                 throw;
+            }
+        }
+
+        private void RestoreEndpointPort(int previousPort, bool savePreferences = true)
+        {
+            if (previousPort <= 0 || ServerEndpoint.Port == previousPort)
+            {
+                return;
+            }
+            try
+            {
+                ServerEndpoint.Use(previousPort);
+                UpdateEndpointText();
+                if (savePreferences) SavePreferences();
+            }
+            catch
+            {
+                // Never mask the original startup failure with a UI/prefs error.
             }
         }
 
@@ -1831,10 +2862,12 @@ namespace BasaltLauncher
             try
             {
                 SetBusy("正在停止服务");
+                startButton.Text = UiLanguage.T("停止中…", "Stopping…");
+                startButton.Icon = FlatIcon.Stop;
                 bool stopped = await StopServerInternalAsync();
                 if (!stopped)
                 {
-                    SetError("停止失败：8081 仍在监听。");
+                    SetError("停止失败：" + ServerEndpoint.Port + " 仍在监听。");
                     return;
                 }
                 running = false;
@@ -1849,6 +2882,13 @@ namespace BasaltLauncher
             }
         }
 
+        private void ClearActualLanState()
+        {
+            lanServiceStateKnown = false;
+            lanServiceShareEnabled = false;
+            lanServiceApiKey = null;
+        }
+
         private async Task<bool> StopServerInternalAsync()
         {
             // The key is already in the running server's memory (it is read
@@ -1858,6 +2898,7 @@ namespace BasaltLauncher
             if (!PortOpen())
             {
                 DeleteLanKeyFile();
+                ClearActualLanState();
                 return true;
             }
 
@@ -1886,7 +2927,11 @@ namespace BasaltLauncher
                         if (stop.ExitCode != 0)
                         {
                             bool closed = !PortOpen();
-                            if (closed) DeleteLanKeyFile();
+                            if (closed)
+                            {
+                                DeleteLanKeyFile();
+                                ClearActualLanState();
+                            }
                             return closed;
                         }
                     }
@@ -1895,7 +2940,11 @@ namespace BasaltLauncher
             catch
             {
                 bool closed = !PortOpen();
-                if (closed) DeleteLanKeyFile();
+                if (closed)
+                {
+                    DeleteLanKeyFile();
+                    ClearActualLanState();
+                }
                 return closed;
             }
 
@@ -1905,6 +2954,7 @@ namespace BasaltLauncher
                 if (!PortOpen())
                 {
                     DeleteLanKeyFile();
+                    ClearActualLanState();
                     return true;
                 }
             }
@@ -1930,8 +2980,15 @@ namespace BasaltLauncher
 
             if (!running)
             {
+                int previousContext = selectedContext;
                 selectedContext = index;
-                SavePreferences();
+                if (!SavePreferences())
+                {
+                    selectedContext = previousContext;
+                    UpdateContextSelection();
+                    SetError("无法保存控制台配置，上下文没有切换。");
+                    return;
+                }
                 SetStopped();
                 return;
             }
@@ -1960,8 +3017,16 @@ namespace BasaltLauncher
                     return;
                 }
 
+                int previousContext = selectedContext;
                 selectedContext = index;
-                SavePreferences();
+                if (!SavePreferences())
+                {
+                    selectedContext = previousContext;
+                    UpdateContextSelection();
+                    SetError("无法保存控制台配置，正在恢复原上下文。");
+                    await StartServerInternalAsync();
+                    return;
+                }
                 UpdateContextSelection();
                 phaseReadout.SetReadout("—", "—",
                     Color.FromArgb(240, 166, 58),
@@ -2067,10 +3132,107 @@ namespace BasaltLauncher
             return null;
         }
 
+        internal sealed class PresetSnapshot
+        {
+            internal string Path;
+            internal bool Exists;
+            internal byte[] Bytes;
+        }
+
+        private sealed class ModelRestoreOutcome
+        {
+            internal bool ConfigsRestored;
+            internal bool PreferencesSaved;
+            internal bool ServiceRestored;
+            internal string Error = "";
+            internal bool Complete
+            {
+                get { return ConfigsRestored && PreferencesSaved && ServiceRestored; }
+            }
+        }
+
+        internal static List<PresetSnapshot> CapturePresetSnapshots(string root)
+        {
+            var snapshots = new List<PresetSnapshot>();
+            foreach (string name in SetupWizardForm.ContextConfigs)
+            {
+                string path = Path.Combine(root, name);
+                snapshots.Add(new PresetSnapshot
+                {
+                    Path = path,
+                    Exists = File.Exists(path),
+                    Bytes = File.Exists(path) ? File.ReadAllBytes(path) : null
+                });
+            }
+            return snapshots;
+        }
+
+        internal static bool RestorePresetSnapshots(IList<PresetSnapshot> snapshots,
+            out string error)
+        {
+            error = "";
+            if (snapshots == null)
+            {
+                error = "没有可用的预设快照";
+                return false;
+            }
+            bool ok = true;
+            foreach (PresetSnapshot snapshot in snapshots)
+            {
+                try
+                {
+                    if (!snapshot.Exists)
+                    {
+                        if (File.Exists(snapshot.Path)) File.Delete(snapshot.Path);
+                        continue;
+                    }
+                    string directory = Path.GetDirectoryName(snapshot.Path);
+                    if (!string.IsNullOrWhiteSpace(directory))
+                    {
+                        Directory.CreateDirectory(directory);
+                    }
+                    string temp = snapshot.Path + ".restore-" + Guid.NewGuid().ToString("N");
+                    File.WriteAllBytes(temp, snapshot.Bytes ?? new byte[0]);
+                    if (File.Exists(snapshot.Path))
+                    {
+                        try
+                        {
+                            File.Replace(temp, snapshot.Path, null);
+                        }
+                        catch
+                        {
+                            File.Copy(temp, snapshot.Path, true);
+                            File.Delete(temp);
+                        }
+                    }
+                    else
+                    {
+                        File.Move(temp, snapshot.Path);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ok = false;
+                    if (error.Length > 0) error += "；";
+                    error += snapshot.Path + "：" + ex.Message;
+                }
+            }
+            return ok;
+        }
+
         private async Task SwitchModelAsync(string path, string alias)
         {
             if (busy || string.IsNullOrWhiteSpace(path))
             {
+                return;
+            }
+            try
+            {
+                path = Path.GetFullPath(path);
+            }
+            catch
+            {
+                SetError("模型路径无效，无法切换。");
                 return;
             }
             if (!BasaltModelValidator.IsUsable(path))
@@ -2078,23 +3240,42 @@ namespace BasaltLauncher
                 SetError("模型文件不可用，无法切换。");
                 return;
             }
-            if (string.IsNullOrWhiteSpace(alias))
-            {
-                alias = Path.GetFileNameWithoutExtension(path);
-            }
+            alias = string.IsNullOrWhiteSpace(alias)
+                ? Path.GetFileNameWithoutExtension(path)
+                : alias.Trim();
+
+            BasaltModelInfo info;
             try
             {
-                // Rebuild the disk presets for the new architecture before
-                // touching a running service; a failed generation leaves the
-                // current service untouched.
-                SetupWizardForm.EnsureConfigs(root, path, alias);
+                info = BasaltModelInspector.Inspect(path);
             }
-            catch (Exception ex)
+            catch
             {
-                SetError("切换模型失败：无法生成新模型配置：" + ex.Message);
+                info = null;
+            }
+            if (info == null || !info.Valid)
+            {
+                SetError("模型文件未通过 Basalt v2 校验，无法切换。");
                 return;
             }
 
+            bool sameSelection = !string.IsNullOrWhiteSpace(selectedModelPath) &&
+                string.Equals(Path.GetFullPath(selectedModelPath), path,
+                    StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(string.IsNullOrWhiteSpace(selectedModelAlias)
+                        ? Path.GetFileNameWithoutExtension(selectedModelPath)
+                        : selectedModelAlias,
+                    alias, StringComparison.OrdinalIgnoreCase);
+            if (sameSelection)
+            {
+                footerLabel.Text = UiLanguage.T("已经是当前模型",
+                    "This model is already selected");
+                footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+                return;
+            }
+
+            // Ask before touching anything. Cancel must leave the presets,
+            // preferences and the running service exactly as they were.
             if (running)
             {
                 var answer = MessageBox.Show(this,
@@ -2107,55 +3288,212 @@ namespace BasaltLauncher
                 }
             }
 
-            busy = true;
+            string previousPath = selectedModelPath;
+            string previousAlias = selectedModelAlias;
+            int previousContext = selectedContext;
             bool wasRunning = running;
+            List<PresetSnapshot> presets;
             try
             {
-                SetBusy("正在切换到 " + alias);
-                if (running)
-                {
-                    bool stopped = await StopServerInternalAsync();
-                    if (!stopped)
-                    {
-                        SetError("切换模型失败：旧服务没有完全停止。");
-                        return;
-                    }
-                }
-
-                selectedModelPath = path;
-                selectedModelAlias = alias;
-                modelDisplayName = Path.GetFileNameWithoutExtension(path);
-                modelId = alias;
-                modelSubtitle.Text = modelDisplayName + "  ·  " +
-                    UiLanguage.T("本地推理", "Local inference");
-                SavePreferences();
-                if (!wasRunning)
-                {
-                    running = false;
-                    SetStopped();
-                    footerLabel.Text = UiLanguage.T("已切换模型 · 点“启动服务”后生效",
-                        "Model switched · start the service to apply");
-                    footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
-                    return;
-                }
-                running = false;
-
-                bool started = await StartServerInternalAsync();
-                if (!started)
-                {
-                    SetError("切换模型失败，请在“配置向导”里点“打开日志”查看原因。");
-                    return;
-                }
+                // The snapshot is taken before the first preset write. A later
+                // failure, including a failed read in EnsureConfigs, restores
+                // these exact bytes rather than regenerating defaults.
+                presets = CapturePresetSnapshots(root);
             }
             catch (Exception ex)
             {
-                ShowActionError("切换模型失败：" + ex.Message);
+                SetError("切换模型失败：无法读取当前预设，未修改任何文件。" + ex.Message);
+                return;
+            }
+
+            bool unexpectedShown = false;
+            Exception unexpected = null;
+            busy = true;
+            try
+            {
+                SetBusy("正在切换到 " + alias);
+                try
+                {
+                    if (running)
+                    {
+                        bool stopped = await StopServerInternalAsync();
+                        if (!stopped)
+                        {
+                            // No preset or preference has been written yet: A
+                            // is still selectable and restartable.
+                            SetError("切换模型失败：旧服务没有完全停止。");
+                            return;
+                        }
+                        running = false;
+                    }
+
+                    Exception configError = null;
+                    try
+                    {
+                        // Transactional: all seven presets are rebuilt in memory
+                        // first; a failure restores the previous bytes.
+                        SetupWizardForm.EnsureConfigs(root, path, alias);
+                    }
+                    catch (Exception ex)
+                    {
+                        configError = ex;
+                    }
+                    if (configError != null)
+                    {
+                        ModelRestoreOutcome result = await RestorePreviousModelAsync(
+                            previousPath, previousAlias, wasRunning, previousContext, presets);
+                        SetError(result.Complete
+                            ? "切换模型失败：无法生成新模型配置，已恢复原模型。" + configError.Message
+                            : RestoreFailureText("无法生成新模型配置", result, configError.Message));
+                        return;
+                    }
+
+                    ApplyModelSelection(path, alias);
+                    if (!wasRunning)
+                    {
+                        if (!SavePreferences())
+                        {
+                            ModelRestoreOutcome result = await RestorePreviousModelAsync(
+                                previousPath, previousAlias, false, previousContext, presets);
+                            SetError(result.Complete
+                                ? "切换模型失败：无法保存控制台配置，已恢复原模型。"
+                                : RestoreFailureText("无法保存控制台配置", result, ""));
+                            return;
+                        }
+                        running = false;
+                        SetStopped();
+                        footerLabel.Text = UiLanguage.T("已切换模型 · 点“启动服务”后生效",
+                            "Model switched · start the service to apply");
+                        footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                        return;
+                    }
+
+                    // The running case commits the selection only after the new
+                    // service is ready. Saving is suppressed inside start so a
+                    // failed start cannot leave B in control_prefs.ini.
+                    running = false;
+                    bool started = await StartServerInternalAsync(false);
+                    if (!started)
+                    {
+                        ModelRestoreOutcome result = await RestorePreviousModelAsync(
+                            previousPath, previousAlias, true, previousContext, presets);
+                        SetError(result.Complete
+                            ? "新模型启动失败，已恢复原模型。请在“配置向导”里点“打开日志”查看原因。"
+                            : RestoreFailureText("新模型启动失败", result,
+                                "请在“配置向导”里查看日志。"));
+                        return;
+                    }
+                    if (!SavePreferences() || !PreferencesPointTo(path, alias))
+                    {
+                        bool stoppedNew = await StopServerInternalAsync();
+                        if (!stoppedNew)
+                        {
+                            // Never label the old model as restored while the
+                            // new process is still serving. Keep the actual
+                            // new selection visible and report both failures.
+                            running = PortOpen();
+                            SetError("新模型正在运行，但偏好保存失败，且新服务未能完全停止；" +
+                                "未恢复旧服务，请手动停止后重试。");
+                            if (running)
+                            {
+                                ApplyServiceButton(true, true,
+                                    UiLanguage.T("停止服务", "Stop service"));
+                                detailLabel.Text = "新服务仍在运行；请手动停止后重试切换。";
+                            }
+                            return;
+                        }
+                        ModelRestoreOutcome result = await RestorePreviousModelAsync(
+                            previousPath, previousAlias, true, previousContext, presets);
+                        SetError(result.Complete
+                            ? "新模型已启动，但控制台偏好保存失败；已停止新服务并恢复原模型。"
+                            : RestoreFailureText("控制台偏好保存失败", result,
+                                "新服务已停止。"));
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    unexpected = ex;
+                }
+                if (unexpected != null)
+                {
+                    ModelRestoreOutcome result = await RestorePreviousModelAsync(
+                        previousPath, previousAlias, wasRunning, previousContext, presets);
+                    ShowActionError(result.Complete
+                        ? "切换模型失败，已恢复原模型：" + unexpected.Message
+                        : RestoreFailureText("切换模型失败", result, unexpected.Message));
+                    unexpectedShown = true;
+                }
             }
             finally
             {
+                // Keep the serial lock until any restoration has completed.
                 busy = false;
                 SetContextButtonsEnabled(true);
             }
+            if (unexpected != null && !unexpectedShown)
+            {
+                ShowActionError("切换模型失败：" + unexpected.Message);
+            }
+        }
+
+        private string RestoreFailureText(string prefix, ModelRestoreOutcome result,
+            string detail)
+        {
+            var parts = new List<string>();
+            if (!result.ConfigsRestored)
+            {
+                parts.Add("预设未完全恢复" +
+                    (string.IsNullOrWhiteSpace(result.Error) ? "" : "（" + result.Error + "）"));
+            }
+            if (!result.PreferencesSaved) parts.Add("偏好未恢复");
+            if (!result.ServiceRestored) parts.Add("原服务未恢复运行");
+            string message = prefix + "；" + string.Join("、", parts.ToArray()) + "。";
+            if (!string.IsNullOrWhiteSpace(detail)) message += detail;
+            return message;
+        }
+
+        private async Task<ModelRestoreOutcome> RestorePreviousModelAsync(string path,
+            string alias, bool restart, int previousContext, IList<PresetSnapshot> presets)
+        {
+            var outcome = new ModelRestoreOutcome();
+            if (string.IsNullOrWhiteSpace(path) || !BasaltModelValidator.IsUsable(path))
+            {
+                ApplyModelSelection(null, null);
+                outcome.PreferencesSaved = SavePreferences();
+                outcome.ConfigsRestored = RestorePresetSnapshots(presets, out outcome.Error);
+                outcome.ServiceRestored = !restart;
+                running = false;
+                SetStopped();
+                return outcome;
+            }
+            ApplyModelSelection(path, alias);
+            if (previousContext >= 0 && previousContext < Contexts.Count)
+            {
+                selectedContext = previousContext;
+                UpdateContextSelection();
+            }
+            outcome.ConfigsRestored = RestorePresetSnapshots(presets, out outcome.Error);
+            outcome.PreferencesSaved = SavePreferences();
+            if (!restart)
+            {
+                running = false;
+                SetStopped();
+                outcome.ServiceRestored = true;
+                return outcome;
+            }
+            if (!outcome.ConfigsRestored)
+            {
+                // Do not start a service against a half-restored preset set.
+                running = false;
+                SetStopped();
+                return outcome;
+            }
+            // This starts from the restored presets and uses savePreferences:
+            // false so a failed preference write is reported instead of being
+            // silently overwritten while bringing the old model back.
+            outcome.ServiceRestored = await StartServerInternalAsync(false);
+            return outcome;
         }
 
         private async void ShowModelSwitchMenu(Control anchor)
@@ -2179,7 +3517,8 @@ namespace BasaltLauncher
                     return;
                 }
 
-                using (var picker = new ModelPickerForm(GetCurrentModelPath(), modelId, Path.Combine(root, "models")))
+                using (var picker = new ModelPickerForm(GetCurrentModelPath(),
+                    selectedModelAlias ?? modelId, root))
                 {
                     modelPicker = picker;
                     try
@@ -2191,7 +3530,9 @@ namespace BasaltLauncher
                         }
 
                         string path = picker.SelectedModelPath;
-                        string alias = Path.GetFileNameWithoutExtension(path);
+                        string alias = string.IsNullOrWhiteSpace(picker.SelectedModelAlias)
+                            ? Path.GetFileNameWithoutExtension(path)
+                            : picker.SelectedModelAlias;
                         await SwitchModelAsync(path, alias);
                     }
                     finally
@@ -2220,7 +3561,7 @@ namespace BasaltLauncher
                 await RunOnlineUpdateAsync(latestReleaseTag);
                 return;
             }
-            await CheckForUpdatesAsync();
+            await CheckForUpdatesAsync(true);
         }
 
         private async Task OnLauncherUpdateButtonClickAsync()
@@ -2236,12 +3577,15 @@ namespace BasaltLauncher
                 return;
             }
 
+            launcherStatusRevision++;
+            launcherUpdateCheckFailed = false;
             launcherUpdateButton.Enabled = false;
-            launcherUpdateButton.Text = UiLanguage.T("检查中…", "Checking…");
+            launcherUpdateButton.Text = UiLanguage.T("正在检查更新…", "Checking for updates…");
             launcherUpdateButton.Invalidate();
+            bool found = false;
             try
             {
-                bool found = await CheckLauncherUpdateAsync(true);
+                found = await CheckLauncherUpdateAsync(true);
                 if (found)
                 {
                     await PromptAndStartLauncherUpdateAsync();
@@ -2261,6 +3605,11 @@ namespace BasaltLauncher
                     }
                 }
             }
+
+            if (!found && !launcherUpdateCheckFailed && !IsDisposed)
+            {
+                ShowLauncherLatestStatus();
+            }
         }
 
         /// <summary>
@@ -2276,6 +3625,7 @@ namespace BasaltLauncher
             }
 
             launcherUpdateCheckRunning = true;
+            launcherUpdateCheckFailed = false;
             try
             {
                 LauncherReleaseInfo release = await Task.Run(
@@ -2308,6 +3658,7 @@ namespace BasaltLauncher
             catch (Exception ex)
             {
                 Debug.WriteLine("launcher update check failed: " + ex.Message);
+                launcherUpdateCheckFailed = true;
                 if (manual)
                 {
                     footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
@@ -2349,6 +3700,7 @@ namespace BasaltLauncher
             }
             pendingLauncherUpdate = release;
             launcherUpdateButtonActive = true;
+            launcherStatusRevision++;
             if (launcherUpdateNotice != null)
             {
                 launcherUpdateNotice.Text = UiLanguage.T(
@@ -2370,6 +3722,7 @@ namespace BasaltLauncher
         private void ClearLauncherUpdateAvailable()
         {
             pendingLauncherUpdate = null;
+            launcherStatusRevision++;
             if (launcherUpdateNotice != null)
             {
                 launcherUpdateNotice.Visible = false;
@@ -2566,17 +3919,105 @@ namespace BasaltLauncher
             }
         }
 
-        private async Task CheckForUpdatesAsync()
+        private string BasaltVersionLabel()
+        {
+            if (string.IsNullOrWhiteSpace(localBasaltVersion))
+            {
+                return "Basalt";
+            }
+            string version = localBasaltVersion.Trim();
+            if (!version.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            {
+                version = "v" + version;
+            }
+            return "Basalt " + version;
+        }
+
+        private string BasaltLatestVersionLabel()
+        {
+            return BasaltVersionLabel() + UiLanguage.T(" 已是最新版本", " is up to date");
+        }
+
+        private async void ResetBasaltStatusLater(int revision)
+        {
+            try
+            {
+                await Task.Delay(2600);
+            }
+            catch
+            {
+                return;
+            }
+            if (IsDisposed || revision != basaltStatusRevision ||
+                basaltUpdateAvailable || updateInProgress || updateCheckRunning)
+            {
+                return;
+            }
+            updateButton.Text = BasaltVersionLabel();
+            updateButton.ForeColor = Color.FromArgb(146, 158, 172);
+            updateButton.BorderColor = Color.Transparent;
+            updateButton.Invalidate();
+        }
+
+        private void ApplyBasaltVersionLabel()
+        {
+            if (updateButton == null || basaltUpdateAvailable || updateInProgress)
+            {
+                return;
+            }
+            updateButton.Text = BasaltVersionLabel();
+            updateButton.ForeColor = Color.FromArgb(146, 158, 172);
+            updateButton.BorderColor = Color.Transparent;
+            updateButton.Invalidate();
+        }
+
+        private async Task RefreshLocalBasaltVersionAsync()
+        {
+            if (!string.IsNullOrWhiteSpace(localBasaltVersion))
+            {
+                ApplyBasaltVersionLabel();
+                return;
+            }
+            try
+            {
+                string version = await Task.Run(
+                    () => BasaltUpdateChecker.ReadLocalVersion(root));
+                if (!string.IsNullOrWhiteSpace(version))
+                {
+                    localBasaltVersion = version;
+                    ApplyBasaltVersionLabel();
+                    SavePreferences();
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private async Task CheckForUpdatesAsync(bool manual = false)
         {
             if (updateCheckRunning || updateInProgress || busy || setupOpen)
             {
                 return;
             }
 
+            // Do not hit the Basalt release feed on every launch. The console
+            // still checks once a day in the background; the visible update
+            // button remains a manual, always-on-demand entry point.
+            if (!manual &&
+                DateTime.UtcNow - lastBasaltUpdateCheckUtc < BasaltUpdateCheckInterval)
+            {
+                return;
+            }
+
             updateCheckRunning = true;
-            updateButton.Enabled = false;
-            updateButton.Text = UiLanguage.T("Basalt 检查中…", "Basalt: checking…");
-            updateButton.Invalidate();
+            int revision = ++basaltStatusRevision;
+            if (manual)
+            {
+                updateButton.Enabled = false;
+                updateButton.Text = UiLanguage.T("正在检查更新…", "Checking for updates…");
+                updateButton.Invalidate();
+            }
             try
             {
                 string local = localBasaltVersion;
@@ -2585,65 +4026,81 @@ namespace BasaltLauncher
                     local = await Task.Run(() => BasaltUpdateChecker.ReadLocalVersion(root));
                     localBasaltVersion = local;
                 }
+                if (!manual)
+                {
+                    ApplyBasaltVersionLabel();
+                }
 
                 BasaltReleaseInfo release = await Task.Run(
                     () => BasaltUpdateChecker.FetchLatestRelease());
                 latestReleaseTag = release.Tag;
+                lastBasaltUpdateCheckUtc = DateTime.UtcNow;
+                SavePreferences();
 
-                if (string.IsNullOrWhiteSpace(local))
+                bool updateAvailable = string.IsNullOrWhiteSpace(local) ||
+                    BasaltUpdateChecker.CompareVersions(release.Tag, local) > 0;
+                basaltUpdateAvailable = updateAvailable;
+                if (updateAvailable)
                 {
-                    updateButton.Text = "Basalt " + release.Tag + UiLanguage.T(" · 在线安装", " · Install");
+                    updateButton.Text = string.IsNullOrWhiteSpace(local)
+                        ? "Basalt " + release.Tag + UiLanguage.T(" · 在线安装", " · Install")
+                        : BasaltVersionLabel() + " → " + release.Tag;
                     updateButton.ForeColor = Color.FromArgb(246, 183, 89);
                     updateButton.BorderColor = Color.FromArgb(92, 68, 35);
                 }
-                else
+                else if (manual)
                 {
                     int comparison = BasaltUpdateChecker.CompareVersions(release.Tag, local);
-                    if (comparison > 0)
+                    if (comparison < 0)
                     {
-                        updateButton.Text = "Basalt " + release.Tag + UiLanguage.T(" 可更新", " update available");
-                        updateButton.ForeColor = Color.FromArgb(246, 183, 89);
-                        updateButton.BorderColor = Color.FromArgb(92, 68, 35);
-                    }
-                    else if (comparison < 0)
-                    {
-                        updateButton.Text = "Basalt " + local + (UiLanguage.English
+                        updateButton.Text = BasaltVersionLabel() + (UiLanguage.English
                             ? " · Local is newer"
                             : " · 本地较新");
-                        updateButton.ForeColor = Color.FromArgb(146, 158, 172);
-                        updateButton.BorderColor = Color.Transparent;
                     }
                     else
                     {
-                        updateButton.Text = "Basalt " + local + (UiLanguage.English
-                            ? " · Up to date"
-                            : " · 已是最新");
-                        updateButton.ForeColor = Color.FromArgb(146, 158, 172);
-                        updateButton.BorderColor = Color.Transparent;
+                        updateButton.Text = BasaltLatestVersionLabel();
+                        ResetBasaltStatusLater(revision);
                     }
+                    updateButton.ForeColor = Color.FromArgb(146, 158, 172);
+                    updateButton.BorderColor = Color.Transparent;
+                }
+                else
+                {
+                    ApplyBasaltVersionLabel();
                 }
 
-                footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
-                footerLabel.Text = "";
+                if (manual)
+                {
+                    footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+                    footerLabel.Text = "";
+                }
             }
             catch (Exception ex)
             {
                 Debug.WriteLine("update check failed: " + ex.Message);
-                string reason = DescribeUpdateError(ex);
-                updateButton.Text = UiLanguage.T("Basalt 更新失败 · 重试",
-                    "Basalt update failed · Retry");
-                updateButton.ForeColor = Color.FromArgb(224, 158, 126);
-                updateButton.BorderColor = Color.FromArgb(92, 58, 46);
-                footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
-                footerLabel.Text = UiLanguage.English
-                    ? "Update check failed: " + reason + ". Click Check updates to retry."
-                    : "更新检查失败：" + reason + "，点“Basalt 更新”重试";
+                if (manual)
+                {
+                    string reason = DescribeUpdateError(ex);
+                    updateButton.Text = UiLanguage.T("Basalt 更新失败 · 重试",
+                        "Basalt update failed · Retry");
+                    updateButton.ForeColor = Color.FromArgb(224, 158, 126);
+                    updateButton.BorderColor = Color.FromArgb(92, 58, 46);
+                    footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
+                    footerLabel.Text = UiLanguage.English
+                        ? "Update check failed: " + reason + ". Click Check updates to retry."
+                        : "更新检查失败：" + reason + "，点“Basalt 更新”重试";
+                }
             }
             finally
             {
                 updateButton.Enabled = true;
-                updateButton.Invalidate();
                 updateCheckRunning = false;
+                if (!manual && !basaltUpdateAvailable)
+                {
+                    ApplyBasaltVersionLabel();
+                }
+                updateButton.Invalidate();
             }
         }
 
@@ -2737,7 +4194,7 @@ namespace BasaltLauncher
                     if (!stopped)
                     {
                         throw new InvalidOperationException(
-                            "无法停止 8081 上的旧服务，更新已取消");
+                            "无法停止 " + ServerEndpoint.Port + " 上的旧服务，更新已取消");
                     }
                     running = false;
                     loaded = false;
@@ -2840,6 +4297,8 @@ namespace BasaltLauncher
             }
             updateButton.Enabled = true;
             launcherUpdateButton.Enabled = true;
+            basaltUpdateAvailable = false;
+            ApplyBasaltVersionLabel();
             updateButton.Invalidate();
         }
 
@@ -2853,7 +4312,7 @@ namespace BasaltLauncher
             detailLabel.Text = status + " · " + detail;
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
             startButton.Enabled = false;
-            stopButton.Enabled = false;
+            gpuButton.Enabled = false;
             agentButton.Enabled = false;
             setupButton.Enabled = false;
             openButton.Enabled = false;
@@ -2955,10 +4414,19 @@ namespace BasaltLauncher
                     }
                 }
 
-                string apiKey = lanShareEnabled ? EnsureLanApiKey() : "local";
+                bool lanActive = running && lanServiceStateKnown
+                    ? lanServiceShareEnabled
+                    : lanShareEnabled;
+                string apiKey = lanActive
+                    ? ((running && lanServiceStateKnown && lanServiceShareEnabled)
+                        ? (string.IsNullOrWhiteSpace(lanServiceApiKey)
+                            ? (string.IsNullOrWhiteSpace(lanApiKey) ? "local" : lanApiKey)
+                            : lanServiceApiKey)
+                        : EnsureLanApiKey())
+                    : "local";
 
                 using (var dialog = new AgentConfigForm(
-                    "http://127.0.0.1:8081/v1",
+                    ServerEndpoint.ApiBaseUrl,
                     apiKey,
                     string.IsNullOrWhiteSpace(modelId) ? "Qwen4-35B-A3B" : modelId))
                 {
@@ -2989,21 +4457,43 @@ namespace BasaltLauncher
             lanDialogOpening = true;
             try
             {
-                string key = lanShareEnabled ? EnsureLanApiKey() : (lanApiKey ?? "");
-                using (var dialog = new LanShareForm(lanShareEnabled, key, running, modelId))
+                if (!string.IsNullOrWhiteSpace(lanCredentialWarning))
+                {
+                    MessageBox.Show(this, lanCredentialWarning, "API Key 保护",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                bool actualKnown = running && lanServiceStateKnown;
+                bool initialShare = actualKnown ? lanServiceShareEnabled : lanShareEnabled;
+                string key = actualKnown && lanServiceShareEnabled
+                    ? (lanServiceApiKey ?? "")
+                    : (lanShareEnabled ? (lanApiKey ?? "") : (lanApiKey ?? ""));
+                if (initialShare && string.IsNullOrWhiteSpace(key))
+                {
+                    key = EnsureLanApiKey();
+                }
+                using (var dialog = new LanShareForm(initialShare, key, running, modelId,
+                           ServerEndpoint.Port, actualKnown && lanServiceShareEnabled,
+                           actualKnown))
                 {
                     if (dialog.ShowDialog(this) != DialogResult.OK)
                     {
                         return;
                     }
 
+                    string pendingKey = string.IsNullOrWhiteSpace(dialog.ApiKey)
+                        ? (lanApiKey ?? "")
+                        : dialog.ApiKey.Trim();
                     bool keyChanged = dialog.ShareEnabled &&
-                        !string.IsNullOrWhiteSpace(dialog.ApiKey) &&
-                        !string.Equals(dialog.ApiKey, lanApiKey, StringComparison.Ordinal);
-                    bool changed = dialog.ShareEnabled != lanShareEnabled || keyChanged;
+                        !string.IsNullOrWhiteSpace(pendingKey) &&
+                        !string.Equals(pendingKey, lanApiKey, StringComparison.Ordinal);
+                    bool changed = dialog.ShareEnabled != initialShare || keyChanged;
                     if (!changed)
                     {
                         return;
+                    }
+                    if (dialog.ShareEnabled && string.IsNullOrWhiteSpace(pendingKey))
+                    {
+                        pendingKey = LanShareNetwork.NewKey();
                     }
 
                     bool wasRunning = running;
@@ -3023,35 +4513,28 @@ namespace BasaltLauncher
 
                     bool previousEnabled = lanShareEnabled;
                     string previousKey = lanApiKey;
-                    lanShareEnabled = dialog.ShareEnabled;
-                    if (!string.IsNullOrWhiteSpace(dialog.ApiKey))
-                    {
-                        lanApiKey = dialog.ApiKey.Trim();
-                    }
-                    if (!SavePreferences())
-                    {
-                        lanShareEnabled = previousEnabled;
-                        lanApiKey = previousKey;
-                        UpdateLanShareButton();
-                        if (running)
-                        {
-                            footerLabel.Text = "无法保存局域网共享设置，请检查控制台目录写入权限。";
-                            footerLabel.ForeColor = Color.FromArgb(240, 106, 106);
-                        }
-                        else
-                        {
-                            SetError("无法保存局域网共享设置，请检查控制台目录写入权限。");
-                        }
-                        return;
-                    }
-                    UpdateLanShareButton();
+                    bool previousServiceKnown = lanServiceStateKnown;
+                    bool previousServiceEnabled = lanServiceShareEnabled;
+                    string previousServiceKey = lanServiceApiKey;
 
-                    if (wasRunning)
+                    if (!wasRunning)
                     {
-                        await RestartForLanShareAsync();
-                    }
-                    else
-                    {
+                        // No service to restart: commit the saved startup choice,
+                        // but never claim it is already reachable.
+                        lanShareEnabled = dialog.ShareEnabled;
+                        lanApiKey = pendingKey;
+                        if (!SavePreferences())
+                        {
+                            lanShareEnabled = previousEnabled;
+                            lanApiKey = previousKey;
+                            UpdateLanShareButton();
+                            SetError("无法保存局域网共享设置，请检查控制台目录写入权限。");
+                            return;
+                        }
+                        lanServiceStateKnown = false;
+                        lanServiceShareEnabled = false;
+                        lanServiceApiKey = null;
+                        UpdateLanShareButton();
                         footerLabel.Text = lanShareEnabled
                             ? UiLanguage.T("局域网共享已保存 · 启动服务后生效",
                                 "LAN sharing saved · start the service to apply")
@@ -3059,6 +4542,127 @@ namespace BasaltLauncher
                         footerLabel.ForeColor = lanShareEnabled
                             ? Color.FromArgb(201, 161, 96)
                             : Color.FromArgb(88, 101, 116);
+                        if (keyChanged || dialog.ShareEnabled != previousEnabled)
+                        {
+                            await PromptAgentCredentialUpdateAsync();
+                        }
+                        return;
+                    }
+
+                    busy = true;
+                    try
+                    {
+                        SetBusy("正在应用局域网共享设置");
+                        bool stopped = await StopServerInternalAsync();
+                        if (!stopped)
+                        {
+                            // The old service is still listening. Do not persist
+                            // the pending switch/key; keep the old service's
+                            // actual identity for polling and UI status.
+                            running = PortOpen();
+                            loaded = false;
+                            requestBusy = false;
+                            lanServiceStateKnown = previousServiceKnown && running;
+                            lanServiceShareEnabled = previousServiceEnabled;
+                            lanServiceApiKey = previousServiceKey;
+                            UpdateLanShareButton();
+                            SetError("停止服务失败，局域网共享设置未应用。旧服务仍在运行，当前共享状态" +
+                                (lanServiceStateKnown
+                                    ? (lanServiceShareEnabled ? "为已开启。" : "为关闭。")
+                                    : "未知。"));
+                            if (running)
+                            {
+                                ApplyServiceButton(true, true,
+                                    UiLanguage.T("停止服务", "Stop service"));
+                                gpuButton.Enabled = true;
+                                openButton.Enabled = true;
+                                detailLabel.Text =
+                                    "停止服务失败，旧服务仍在运行；设置未保存，请重试停止。";
+                            }
+                            return;
+                        }
+                        running = false;
+                        loaded = false;
+                        requestBusy = false;
+                        lanServiceStateKnown = false;
+                        lanServiceShareEnabled = false;
+                        lanServiceApiKey = null;
+
+                        // Apply the pending values in memory only. They are not
+                        // written to control_prefs.ini until a correctly bound
+                        // and authenticated service has started.
+                        lanShareEnabled = dialog.ShareEnabled;
+                        lanApiKey = pendingKey;
+                        bool started = await StartServerInternalAsync(false);
+                        bool verified = started &&
+                            VerifyLanShareState(dialog.ShareEnabled, pendingKey,
+                                ServerEndpoint.Port);
+                        if (!verified)
+                        {
+                            if (PortOpen())
+                            {
+                                await StopServerInternalAsync();
+                            }
+                            running = false;
+                            loaded = false;
+                            lanShareEnabled = previousEnabled;
+                            lanApiKey = previousKey;
+                            lanServiceStateKnown = false;
+                            lanServiceShareEnabled = false;
+                            lanServiceApiKey = null;
+                            bool restored = await RestoreLanServiceAfterFailureAsync(
+                                previousEnabled, previousKey, true);
+                            UpdateLanShareButton();
+                            SetError("局域网共享服务未能按请求启动或未通过监听/鉴权检查，设置未保存。" +
+                                (restored
+                                    ? "已按旧设置恢复服务。"
+                                    : "旧服务也未能恢复，请检查日志后手动启动。"));
+                            return;
+                        }
+
+                        if (!SavePreferences())
+                        {
+                            bool stoppedNew = await StopServerInternalAsync();
+                            running = false;
+                            loaded = false;
+                            lanShareEnabled = previousEnabled;
+                            lanApiKey = previousKey;
+                            lanServiceStateKnown = false;
+                            lanServiceShareEnabled = false;
+                            lanServiceApiKey = null;
+                            bool restored = stoppedNew &&
+                                await RestoreLanServiceAfterFailureAsync(
+                                    previousEnabled, previousKey, true);
+                            UpdateLanShareButton();
+                            SetError("新共享服务已启动，但控制台偏好保存失败。" +
+                                (stoppedNew
+                                    ? (restored ? "已停止新服务并恢复旧服务。"
+                                        : "已停止新服务，但旧服务未能恢复。")
+                                    : "新服务未能完全停止，未尝试覆盖旧服务；请手动停止。"));
+                            return;
+                        }
+
+                        lanServiceStateKnown = true;
+                        lanServiceShareEnabled = dialog.ShareEnabled;
+                        lanServiceApiKey = dialog.ShareEnabled ? pendingKey : null;
+                        UpdateLanShareButton();
+                        footerLabel.Text = dialog.ShareEnabled
+                            ? UiLanguage.T("局域网共享已开启 · 已通过监听与鉴权检查",
+                                "LAN sharing is on · listener and auth verified")
+                            : UiLanguage.T("局域网共享已关闭 · 服务仅本机可访问",
+                                "LAN sharing is off · service is local-only");
+                        footerLabel.ForeColor = dialog.ShareEnabled
+                            ? Color.FromArgb(78, 211, 154)
+                            : Color.FromArgb(88, 101, 116);
+                    }
+                    finally
+                    {
+                        busy = false;
+                        SetContextButtonsEnabled(true);
+                    }
+                    if (keyChanged || dialog.ShareEnabled != previousEnabled)
+                    {
+                        await PromptAgentCredentialUpdateAsync();
                     }
                 }
             }
@@ -3069,69 +4673,54 @@ namespace BasaltLauncher
             finally
             {
                 lanDialogOpening = false;
-            }
-        }
-
-        private async Task RestartForLanShareAsync()
-        {
-            busy = true;
-            try
-            {
-                SetBusy("正在应用局域网共享设置");
-                running = false;
-                loaded = false;
-                requestBusy = false;
-                bool stopped = await StopServerInternalAsync();
-                if (!stopped)
-                {
-                    running = PortOpen();
-                    loaded = false;
-                    SetError("停止服务失败，局域网共享设置未能应用。");
-                    if (running)
-                    {
-                        // The old service is still alive: keep Stop available
-                        // instead of leaving the UI in a false "stopped" state.
-                        startButton.Enabled = false;
-                        stopButton.Enabled = true;
-                        openButton.Enabled = true;
-                        detailLabel.Text = "停止服务失败，旧服务仍在运行；请重试停止。";
-                    }
-                    return;
-                }
-                bool started = await StartServerInternalAsync();
-                if (!started)
-                {
-                    SetError("重启服务失败，请在“配置向导”里点“打开日志”查看原因。");
-                    return;
-                }
-                footerLabel.Text = lanShareEnabled
-                    ? UiLanguage.T("局域网共享已开启 · 其他设备可用共享地址访问",
-                        "LAN sharing is on · other devices can use the shared address")
-                    : UiLanguage.T("局域网共享已关闭", "LAN sharing is off");
-                footerLabel.ForeColor = lanShareEnabled
-                    ? Color.FromArgb(78, 211, 154)
-                    : Color.FromArgb(88, 101, 116);
-            }
-            catch (Exception ex)
-            {
-                ShowActionError("应用局域网共享设置失败：" + ex.Message);
-            }
-            finally
-            {
-                busy = false;
-                SetContextButtonsEnabled(true);
                 UpdateLanShareButton();
             }
         }
 
-        private string EnsureLanApiKey()
+        private async Task<bool> RestoreLanServiceAfterFailureAsync(bool enabled, string key,
+            bool restart)
+        {
+            lanShareEnabled = enabled;
+            lanApiKey = key;
+            lanServiceStateKnown = false;
+            lanServiceShareEnabled = false;
+            lanServiceApiKey = null;
+            if (!restart) return true;
+            bool started = await StartServerInternalAsync(false);
+            if (!started) return false;
+            return VerifyLanShareState(enabled, key, ServerEndpoint.Port);
+        }
+
+        private async Task PromptAgentCredentialUpdateAsync()
+        {
+            string message = lanShareEnabled
+                ? "局域网共享或 API Key 已变更。\n\n" +
+                  "已经接入本服务的 Agent 客户端（例如 DSH、WorkBuddy）仍在使用旧凭据，" +
+                  "需要更新为当前共享地址和 API Key 后才能继续连接。\n\n" +
+                  "现在打开“Agent 配置”查看并复制最新凭据吗？"
+                : "局域网共享已关闭。\n\n使用旧共享 API Key 的客户端将无法再连接；" +
+                  "本机客户端请改用 local 访问地址。\n\n现在打开“Agent 配置”查看吗？";
+            if (MessageBox.Show(this, message, "更新 Agent 凭据",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+            {
+                await ShowAgentConfigAsync();
+            }
+        }
+
+        private string EnsureLanApiKey(bool persist = true)
         {
             if (string.IsNullOrWhiteSpace(lanApiKey))
             {
-                lanApiKey = LanShareNetwork.NewKey();
+                string generated = LanShareNetwork.NewKey();
+                lanApiKey = generated;
                 // Keep the generated key across restarts even if the user
                 // starts the service without reopening the sharing dialog.
-                SavePreferences();
+                if (persist && !SavePreferences())
+                {
+                    lanApiKey = null;
+                    throw new InvalidOperationException(
+                        "无法保存局域网 API Key，请检查控制台目录写入权限。");
+                }
             }
             return lanApiKey;
         }
@@ -3151,12 +4740,20 @@ namespace BasaltLauncher
             }
         }
 
-        private void StartServer()
+        private void StartServer(BasaltModelInfo launchInfo, IList<int> launchCards,
+            bool persistLanKey = true)
         {
-            if (PortOpen()) throw new InvalidOperationException("8081 已被占用，请先关闭正在监听的服务。");
+            if (PortOpen(ServerEndpoint.Port))
+                throw new InvalidOperationException(ServerEndpoint.Port + " 已被占用，请先关闭正在监听的服务。");
             string python = RuntimeEnvironment.Python(root);
             if (!File.Exists(python)) throw new InvalidOperationException("缺少 Python 环境，请在配置向导中选择在线修复。");
-            string config = LauncherConfig.ForLaunch(root, Contexts[selectedContext].Config, selectedModelPath, selectedModelAlias, lanShareEnabled);
+            if (launchInfo == null || !launchInfo.Valid)
+                throw new InvalidOperationException("模型文件不可用，无法启动。");
+            // launchCards are ordinals in the CUDA view the service inherits,
+            // not physical nvidia-smi indexes. The service runs model_plan in
+            // that same inherited environment before it narrows the child.
+            string config = LauncherConfig.ForLaunch(root, Contexts[selectedContext].Config,
+                selectedModelPath, selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards);
             RotateLog(Path.Combine(root, "launcher_run.log"));
             DeleteLanKeyFile();
             string arguments = "/d /v:off /s /c \"\"%BASALT_CONSOLE_PYTHON%\" -B -m serve.server --engine-bin \"%BASALT_CONSOLE_ENGINE%\" --config \"%BASALT_CONSOLE_CONFIG%\"";
@@ -3164,8 +4761,14 @@ namespace BasaltLauncher
             {
                 lanKeyFilePath = Path.Combine(Path.GetTempPath(),
                     "basalt-console-key-" + Guid.NewGuid().ToString("N") + ".txt");
-                File.WriteAllText(lanKeyFilePath, EnsureLanApiKey() + Environment.NewLine,
+                File.WriteAllText(lanKeyFilePath, EnsureLanApiKey(persistLanKey) + Environment.NewLine,
                     new UTF8Encoding(false));
+                if (!LanCredentials.RestrictFileToCurrentUser(lanKeyFilePath))
+                {
+                    DeleteLanKeyFile();
+                    throw new InvalidOperationException(
+                        "无法限制局域网 API Key 临时文件的访问权限，已拒绝启动共享。");
+                }
                 arguments += " --api-key-file \"%BASALT_CONSOLE_API_KEY_FILE%\"";
             }
             arguments += " >>\"launcher_run.log\" 2>&1\"";
@@ -3189,12 +4792,22 @@ namespace BasaltLauncher
 
         private static bool PortOpen()
         {
+            return PortOpen(ServerEndpoint.Port, 700);
+        }
+
+        private static bool PortOpen(int port)
+        {
+            return PortOpen(port, 700);
+        }
+
+        private static bool PortOpen(int port, int timeoutMs)
+        {
             try
             {
                 using (var client = new TcpClient())
                 {
-                    var ar = client.BeginConnect("127.0.0.1", 8081, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(700))
+                    var ar = client.BeginConnect("127.0.0.1", port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
                     {
                         return false;
                     }
@@ -3208,7 +4821,122 @@ namespace BasaltLauncher
             }
         }
 
+        private static bool ListeningOnAnyAddress(int port)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("netstat.exe", "-ano")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true
+                };
+                using (Process process = Process.Start(psi))
+                {
+                    if (process == null) return false;
+                    string output = process.StandardOutput.ReadToEnd();
+                    process.WaitForExit(2500);
+                    string marker = ":" + port;
+                    foreach (string raw in output.Split(new[] { '\r', '\n' },
+                                 StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        string line = raw.Trim();
+                        if (line.IndexOf("LISTEN", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            continue;
+                        }
+                        string[] columns = line.Split(new[] { ' ', '\t' },
+                            StringSplitOptions.RemoveEmptyEntries);
+                        if (columns.Length < 2) continue;
+                        string local = columns[1];
+                        if (!local.EndsWith(marker, StringComparison.Ordinal)) continue;
+                        string address = local.Substring(0, local.Length - marker.Length);
+                        if (address == "0.0.0.0" || address == "[::]" || address == "::" ||
+                            address == "*")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static int HttpStatus(string url, string key, int timeoutMs)
+        {
+            try
+            {
+                var request = (HttpWebRequest)WebRequest.Create(url);
+                request.Method = "GET";
+                request.Timeout = timeoutMs;
+                request.ReadWriteTimeout = timeoutMs;
+                if (!string.IsNullOrWhiteSpace(key))
+                {
+                    request.Headers["Authorization"] = "Bearer " + key;
+                }
+                using (var response = (HttpWebResponse)request.GetResponse())
+                {
+                    return (int)response.StatusCode;
+                }
+            }
+            catch (WebException ex)
+            {
+                var response = ex.Response as HttpWebResponse;
+                return response == null ? 0 : (int)response.StatusCode;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private static bool VerifyLanShareState(bool enabled, string key, int port)
+        {
+            if (!PortOpen(port)) return false;
+            bool listensOnAny = ListeningOnAnyAddress(port);
+            string baseUrl = ServerEndpoint.BaseUrlFor(port);
+            if (!enabled)
+            {
+                // localhost-only plus no API key is the expected private mode.
+                return !listensOnAny &&
+                    HttpStatus(baseUrl + "/v1/models", null, 1500) == 200;
+            }
+            if (!listensOnAny) return false;
+            // Verify both sides of the boundary: without the key the engine
+            // must reject the request, with the key the console must be able to
+            // read the same model list it will poll.
+            return HttpStatus(baseUrl + "/v1/models", null, 1500) == 401 &&
+                HttpStatus(baseUrl + "/v1/models", key, 1500) == 200 &&
+                FetchStateForVerification(port, key) != null;
+        }
+
+        private static ServerState FetchStateForVerification(int port, string key)
+        {
+            try
+            {
+                string baseUrl = ServerEndpoint.BaseUrlFor(port);
+                var models = ReadJson(baseUrl + "/v1/models", key, 1800);
+                var data = models == null ? null : AsList(Get(models, "data"));
+                if (data == null || data.Count == 0) return null;
+                var first = data[0] as Dictionary<string, object>;
+                if (first == null) return null;
+                return new ServerState { ModelId = Str(first, "id") };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static int FindPidByPort()
+        {
+            return FindPidByPort(ServerEndpoint.Port);
+        }
+
+        private static int FindPidByPort(int port)
         {
             try
             {
@@ -3220,6 +4948,7 @@ namespace BasaltLauncher
                 {
                     string text = process.StandardOutput.ReadToEnd();
                     process.WaitForExit(3000);
+                    string suffix = ":" + port;
                     foreach (string raw in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                     {
                         if (raw.IndexOf("LISTENING", StringComparison.OrdinalIgnoreCase) < 0)
@@ -3227,7 +4956,7 @@ namespace BasaltLauncher
                             continue;
                         }
                         string[] parts = raw.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        if (parts.Length < 5 || !parts[1].EndsWith(":8081", StringComparison.Ordinal))
+                        if (parts.Length < 5 || !parts[1].EndsWith(suffix, StringComparison.Ordinal))
                         {
                             continue;
                         }
@@ -3245,12 +4974,78 @@ namespace BasaltLauncher
             return 0;
         }
 
+        private int DiscoverServicePort()
+        {
+            int preferred = ServerEndpoint.Port;
+            if (!PortOpen(preferred, 200))
+            {
+                // The remembered port can be free while an older Basalt instance
+                // is still alive on another pool port (for example if a prefs write
+                // failed). Attach to it instead of starting a second model.
+                for (int candidate = ServerEndpoint.DefaultPort; candidate <= ServerEndpoint.LastPort; candidate++)
+                {
+                    if (candidate == preferred)
+                    {
+                        continue;
+                    }
+                    if (!PortOpen(candidate, 120))
+                    {
+                        continue;
+                    }
+                    if (FetchState(candidate, 1200) != null)
+                    {
+                        return candidate;
+                    }
+                }
+                return preferred;
+            }
+            if (FetchState(preferred, 1200) != null)
+            {
+                return preferred;
+            }
+            for (int candidate = ServerEndpoint.DefaultPort; candidate <= ServerEndpoint.LastPort; candidate++)
+            {
+                if (candidate == preferred)
+                {
+                    continue;
+                }
+                if (!PortOpen(candidate, 120))
+                {
+                    continue;
+                }
+                if (FetchState(candidate, 1200) != null)
+                {
+                    return candidate;
+                }
+            }
+            return 0;
+        }
+
+        private string PollingApiKey()
+        {
+            if (running && lanServiceStateKnown)
+            {
+                return lanServiceShareEnabled ? lanServiceApiKey : null;
+            }
+            if (!string.IsNullOrWhiteSpace(lanApiKey))
+            {
+                return lanShareEnabled || running ? lanApiKey : null;
+            }
+            return null;
+        }
+
         private ServerState FetchState()
+        {
+            return FetchState(ServerEndpoint.Port, 2500);
+        }
+
+        private ServerState FetchState(int port, int timeoutMs)
         {
             try
             {
-                var models = ReadJson("http://127.0.0.1:8081/v1/models",
-                    lanShareEnabled ? lanApiKey : null);
+                string baseUrl = ServerEndpoint.BaseUrlFor(port);
+                var models = ReadJson(baseUrl + "/v1/models",
+                    PollingApiKey(), timeoutMs);
                 if (models == null)
                 {
                     LogDebug("models null");
@@ -3269,8 +5064,8 @@ namespace BasaltLauncher
                     return null;
                 }
 
-                var metrics = ReadJson("http://127.0.0.1:8081/metrics",
-                    lanShareEnabled ? lanApiKey : null);
+                var metrics = ReadJson(baseUrl + "/metrics",
+                    PollingApiKey(), timeoutMs);
                 if (metrics == null)
                 {
                     LogDebug("metrics null");
@@ -3284,20 +5079,32 @@ namespace BasaltLauncher
                 state.Context = Long(Get(first, "meta"), "n_ctx");
                 state.LiveState = Str(Get(metrics, "live"), "state");
                 state.TokS = Double(Get(metrics, "live"), "tok_s");
+                // The web UI keeps the newest finished request's decode rate when
+                // the engine is idle; live tok_s is only meaningful while generating.
+                state.LastDecodeTokS = LastDecodeRate(metrics);
+                state.DecodeLive = string.Equals(state.LiveState, "generating",
+                    StringComparison.OrdinalIgnoreCase) && state.TokS > 0;
+                IList recent = AsList(Get(metrics, "requests"));
+                if (recent != null && recent.Count > 0)
+                {
+                    object newest = recent[0];
+                    state.LastPromptTokens = Long(newest, "prompt_tokens");
+                    state.LastPromptReused = Long(newest, "reused");
+                    state.LastPromptMs = Double(newest, "prompt_ms");
+                }
                 // The engine keeps its last prefill mean after decode starts, so a
                 // live value is valid only while reading. Otherwise mirror the web
                 // UI: newest request's newly read tokens / prompt time.
                 double livePrefill = Double(Get(metrics, "live"), "prefill_tok_s_mean");
-                state.PrefillTokS = string.Equals(state.LiveState, "reading", StringComparison.OrdinalIgnoreCase) &&
-                    livePrefill > 0
-                    ? livePrefill
-                    : LastPrefillRate(metrics);
+                state.PrefillLive = string.Equals(state.LiveState, "reading",
+                    StringComparison.OrdinalIgnoreCase) && livePrefill > 0;
+                state.PrefillTokS = state.PrefillLive ? livePrefill : LastPrefillRate(metrics);
                 state.PrefillAvailable = state.PrefillTokS > 0;
                 state.ExpertSlots = Long(Get(metrics, "engine"), "expert_slots");
                 state.ExpertTotal = Long(Get(metrics, "engine"), "expert_total");
 
-                IList slots = ReadJsonList("http://127.0.0.1:8081/slots",
-                    lanShareEnabled ? lanApiKey : null);
+                IList slots = ReadJsonList(baseUrl + "/slots",
+                    PollingApiKey(), timeoutMs);
                 if (slots != null)
                 {
                     foreach (object item in slots)
@@ -3320,6 +5127,25 @@ namespace BasaltLauncher
                     bool firstGpu = true;
                     foreach (object item in gpus)
                     {
+                        var reading = new GpuReading
+                        {
+                            Index = (int)Math.Max(0, Long(item, "index")),
+                            Name = Str(item, "name"),
+                            Utilization = Get(item, "util") != null ? Double(item, "util") : -1,
+                            Temperature = Get(item, "temp") != null ? Double(item, "temp") : -1,
+                            Power = Get(item, "power") != null ? Double(item, "power") : -1,
+                            PowerLimit = Get(item, "power_limit") != null
+                                ? Double(item, "power_limit") : -1
+                        };
+                        if (Get(item, "mem_used") != null)
+                        {
+                            reading.MemoryUsedMib = Double(item, "mem_used") / (1024.0 * 1024.0);
+                        }
+                        if (Get(item, "mem_total") != null)
+                        {
+                            reading.MemoryTotalMib = Double(item, "mem_total") / (1024.0 * 1024.0);
+                        }
+                        state.Gpus.Add(reading);
                         state.VramUsed += Double(item, "mem_used");
                         state.VramTotal += Double(item, "mem_total");
                         if (firstGpu)
@@ -3335,6 +5161,10 @@ namespace BasaltLauncher
                         }
                     }
                 }
+                if (state.Gpus.Count == 0)
+                {
+                    state.Gpus = GpuInfo.Read();
+                }
                 state.RamUsed = Double(hardware, "ram_used");
                 state.RamTotal = Double(hardware, "ram_total");
                 return state;
@@ -3344,6 +5174,24 @@ namespace BasaltLauncher
                 LogDebug("fetch " + ex);
                 return null;
             }
+        }
+
+        private static double LastDecodeRate(object metrics)
+        {
+            IList requests = AsList(Get(metrics, "requests"));
+            if (requests == null)
+            {
+                return 0;
+            }
+            foreach (object item in requests)
+            {
+                double rate = Double(item, "decode_tok_s");
+                if (rate > 0)
+                {
+                    return rate;
+                }
+            }
+            return 0;
         }
 
         private static double LastPrefillRate(object metrics)
@@ -3367,13 +5215,13 @@ namespace BasaltLauncher
             return 0;
         }
 
-        private static Dictionary<string, object> ReadJson(string url, string apiKey = null)
+        private static Dictionary<string, object> ReadJson(string url, string apiKey = null, int timeoutMs = 2500)
         {
             try
             {
                 var request = (HttpWebRequest)WebRequest.Create(url);
-                request.Timeout = 2500;
-                request.ReadWriteTimeout = 2500;
+                request.Timeout = timeoutMs;
+                request.ReadWriteTimeout = timeoutMs;
                 request.Proxy = null;
                 request.KeepAlive = false;
                 if (!string.IsNullOrWhiteSpace(apiKey))
@@ -3394,13 +5242,13 @@ namespace BasaltLauncher
             }
         }
 
-        private static IList ReadJsonList(string url, string apiKey = null)
+        private static IList ReadJsonList(string url, string apiKey = null, int timeoutMs = 2500)
         {
             try
             {
                 var request = (HttpWebRequest)WebRequest.Create(url);
-                request.Timeout = 2500;
-                request.ReadWriteTimeout = 2500;
+                request.Timeout = timeoutMs;
+                request.ReadWriteTimeout = timeoutMs;
                 request.Proxy = null;
                 request.KeepAlive = false;
                 if (!string.IsNullOrWhiteSpace(apiKey))
@@ -3438,7 +5286,7 @@ namespace BasaltLauncher
             var result = new PostResult();
             try
             {
-                var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:8081" + path);
+                var request = (HttpWebRequest)WebRequest.Create(ServerEndpoint.BaseUrl + path);
                 request.Method = "POST";
                 request.ContentType = "application/json";
                 request.Timeout = 10000;
@@ -3557,6 +5405,11 @@ namespace BasaltLauncher
             return value > 0 ? value.ToString("F0") + " tok/s" : "0 tok/s";
         }
 
+        private static string FormatRate1(double value)
+        {
+            return value > 0 ? value.ToString("F1") + " tok/s" : "0.0 tok/s";
+        }
+
         private static string FormatPercent(double value)
         {
             return value >= 0 ? Math.Round(value).ToString("F0") + "%" : "—";
@@ -3595,6 +5448,29 @@ namespace BasaltLauncher
             if (value >= 1000000)
             {
                 return (value / 1000000d).ToString("0.#") + "M";
+            }
+            if (value >= 1000)
+            {
+                return (value / 1000d).ToString("0.#") + "K";
+            }
+            return value.ToString("N0");
+        }
+
+        private static string FormatContextSize(long value)
+        {
+            // The web UI's context figures: a whole number of K once past 100K
+            // (524288 reads 524K, not 524.3K), one decimal below that.
+            if (value <= 0)
+            {
+                return "0";
+            }
+            if (value >= 1000000)
+            {
+                return (value / 1000000d).ToString("0.#") + "M";
+            }
+            if (value >= 100000)
+            {
+                return Math.Round(value / 1000d).ToString("0") + "K";
             }
             if (value >= 1000)
             {
@@ -3730,7 +5606,15 @@ namespace BasaltLauncher
             openWebOnStart = false;
             lanShareEnabled = false;
             lanApiKey = null;
+            lanCredentialWarning = "";
+            lanServiceShareEnabled = false;
+            lanServiceApiKey = null;
+            lanServiceStateKnown = false;
+            gpuCardPreference = null;
+            gpuCardUuidPreference = null;
+            gpuPreferenceWarning = "";
             UiLanguage.English = false;
+            ServerEndpoint.Use(ServerEndpoint.DefaultPort);
             string savedModel = null;
             string savedModelAlias = null;
             try
@@ -3760,10 +5644,56 @@ namespace BasaltLauncher
                     {
                         lanApiKey = line.Substring("lan_api_key=".Length).Trim();
                     }
+                    else if (line.StartsWith("gpu_cards=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var cards = new List<int>();
+                        foreach (string part in line.Substring("gpu_cards=".Length)
+                                     .Split(new[] { ',', ' ', ';' },
+                                         StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            int card;
+                            if (int.TryParse(part.Trim(), out card) && card >= 0 &&
+                                !cards.Contains(card))
+                            {
+                                cards.Add(card);
+                            }
+                        }
+                        if (cards.Count > 0)
+                        {
+                            gpuCardPreference = cards;
+                        }
+                    }
+                    else if (line.StartsWith("gpu_cards_uuid=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var uuids = new List<string>();
+                        foreach (string part in line.Substring("gpu_cards_uuid=".Length)
+                                     .Split(new[] { ',', ' ', ';' },
+                                         StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            string uuid = part.Trim();
+                            if (uuid.Length >= 8 && !uuids.Contains(uuid))
+                            {
+                                uuids.Add(uuid);
+                            }
+                        }
+                        if (uuids.Count > 0)
+                        {
+                            gpuCardUuidPreference = uuids;
+                        }
+                    }
                     else if (line.StartsWith("language=", StringComparison.OrdinalIgnoreCase))
                     {
                         string value = line.Substring("language=".Length).Trim();
                         UiLanguage.English = value.Equals("en", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (line.StartsWith("server_port=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int savedPort;
+                        if (int.TryParse(line.Substring("server_port=".Length).Trim(), out savedPort) &&
+                            ServerEndpoint.InPool(savedPort))
+                        {
+                            ServerEndpoint.Use(savedPort);
+                        }
                     }
                     else if (line.StartsWith("selected_context=", StringComparison.OrdinalIgnoreCase))
                     {
@@ -3783,6 +5713,29 @@ namespace BasaltLauncher
                     {
                         savedModelAlias = line.Substring("selected_model_alias=".Length).Trim();
                     }
+                    else if (line.StartsWith("last_basalt_update_check=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string value = line.Substring("last_basalt_update_check=".Length).Trim();
+                        DateTime parsed;
+                        if (DateTime.TryParse(value, CultureInfo.InvariantCulture,
+                                DateTimeStyles.RoundtripKind, out parsed))
+                        {
+                            lastBasaltUpdateCheckUtc = parsed.ToUniversalTime();
+                        }
+                    }
+                    else if (line.StartsWith("local_basalt_version=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        localBasaltVersion = line.Substring("local_basalt_version=".Length).Trim();
+                    }
+                }
+
+                string credentialWarning;
+                lanApiKey = LanCredentials.LoadFromPreferences(
+                    LauncherStorage.PrefsReadPath, LauncherStorage.PrefsWritePath,
+                    out credentialWarning);
+                if (!string.IsNullOrWhiteSpace(credentialWarning))
+                {
+                    lanCredentialWarning = credentialWarning;
                 }
 
                 if (!string.IsNullOrWhiteSpace(savedModel))
@@ -3797,11 +5750,24 @@ namespace BasaltLauncher
                     if (BasaltModelValidator.IsUsable(candidate))
                     {
                         selectedModelPath = Path.GetFullPath(candidate);
-                        selectedModelAlias = savedModelAlias;
+                        string savedAlias = savedModelAlias == null
+                            ? ""
+                            : savedModelAlias.Trim();
+                        if (string.IsNullOrWhiteSpace(savedAlias) ||
+                            !SetupWizardForm.HasAliasForModel(root,
+                                selectedModelPath, savedAlias))
+                        {
+                            // The remembered alias is gone (or was never
+                            // written): use the alias the presets actually
+                            // carry instead of inventing a second identity.
+                            savedAlias = SetupWizardForm.FindAliasForModel(root,
+                                selectedModelPath);
+                        }
+                        selectedModelAlias = string.IsNullOrWhiteSpace(savedAlias)
+                            ? Path.GetFileNameWithoutExtension(selectedModelPath)
+                            : savedAlias;
                         modelDisplayName = Path.GetFileNameWithoutExtension(selectedModelPath);
-                        modelId = string.IsNullOrWhiteSpace(selectedModelAlias)
-                            ? modelDisplayName
-                            : selectedModelAlias;
+                        modelId = selectedModelAlias;
                     }
                 }
             }
@@ -3823,26 +5789,59 @@ namespace BasaltLauncher
             selectedModelAlias = null;
             try
             {
-                string folder = Path.Combine(root, "models");
-                if (!Directory.Exists(folder))
+                List<SetupModelEntry> models = SetupWizardForm.ScanModels(root);
+                if (models.Count == 0)
                 {
                     return;
                 }
-                string[] files = Directory.GetFiles(folder, "*.basalt");
-                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
-                foreach (string file in files)
-                {
-                    if (!BasaltModelValidator.IsUsable(file)) continue;
-                    selectedModelPath = Path.GetFullPath(file);
-                    modelDisplayName = Path.GetFileNameWithoutExtension(selectedModelPath);
-                    selectedModelAlias = modelDisplayName;
-                    modelId = modelDisplayName;
-                    return;
-                }
+                SetupModelEntry first = models[0];
+                // Prefer the alias the presets already use for this file so a
+                // fallback does not create a second cache identity.
+                string alias = SetupWizardForm.FindAliasForModel(root, first.Path);
+                if (string.IsNullOrWhiteSpace(alias)) alias = first.Alias;
+                selectedModelPath = Path.GetFullPath(first.Path);
+                modelDisplayName = Path.GetFileNameWithoutExtension(selectedModelPath);
+                selectedModelAlias = alias;
+                modelId = alias;
             }
             catch
             {
             }
+        }
+
+        private void ApplyModelSelection(string path, string alias)
+        {
+            selectedModelPath = path;
+            selectedModelAlias = string.IsNullOrWhiteSpace(alias)
+                ? (string.IsNullOrWhiteSpace(path) ? null : Path.GetFileNameWithoutExtension(path))
+                : alias.Trim();
+            modelDisplayName = string.IsNullOrWhiteSpace(path)
+                ? ""
+                : Path.GetFileNameWithoutExtension(path);
+            modelId = string.IsNullOrWhiteSpace(selectedModelAlias)
+                ? modelDisplayName
+                : selectedModelAlias;
+            if (modelSubtitle != null)
+            {
+                modelSubtitle.Text = ModelSubtitleText();
+            }
+        }
+
+        private string ModelSubtitleText()
+        {
+            if (string.IsNullOrWhiteSpace(selectedModelPath))
+            {
+                return UiLanguage.T("未选择模型 · 把 .basalt 放进 models 文件夹",
+                    "No model · put a .basalt file in models");
+            }
+            string text = modelDisplayName;
+            if (!string.IsNullOrWhiteSpace(selectedModelAlias) &&
+                !string.Equals(selectedModelAlias, modelDisplayName,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                text += "   ·   " + selectedModelAlias;
+            }
+            return text + "   ·   " + UiLanguage.T("本地推理", "Local inference");
         }
 
         private string GetModelPreferenceValue()
@@ -3893,6 +5892,51 @@ namespace BasaltLauncher
                 "Console v" + LauncherUpdateChecker.CurrentVersion);
         }
 
+        private static string LauncherLatestVersionLabel()
+        {
+            return UiLanguage.T(
+                "控制台 v" + LauncherUpdateChecker.CurrentVersion + " 已是最新版本",
+                "Console v" + LauncherUpdateChecker.CurrentVersion + " is up to date");
+        }
+
+        private void ShowLauncherLatestStatus()
+        {
+            if (launcherUpdateButton == null || IsDisposed ||
+                launcherUpdateButtonActive || launcherUpdateInProgress ||
+                launcherUpdateCheckRunning || pendingLauncherUpdate != null)
+            {
+                return;
+            }
+            int revision = ++launcherStatusRevision;
+            launcherUpdateButton.Text = LauncherLatestVersionLabel();
+            launcherUpdateButton.ForeColor = Color.FromArgb(146, 158, 172);
+            launcherUpdateButton.BorderColor = Color.Transparent;
+            launcherUpdateButton.Invalidate();
+            ResetLauncherStatusLater(revision);
+        }
+
+        private async void ResetLauncherStatusLater(int revision)
+        {
+            try
+            {
+                await Task.Delay(2600);
+            }
+            catch
+            {
+                return;
+            }
+            if (IsDisposed || revision != launcherStatusRevision ||
+                launcherUpdateButtonActive || launcherUpdateInProgress ||
+                launcherUpdateCheckRunning || pendingLauncherUpdate != null)
+            {
+                return;
+            }
+            launcherUpdateButton.Text = LauncherUpdateLabel();
+            launcherUpdateButton.ForeColor = Color.FromArgb(146, 158, 172);
+            launcherUpdateButton.BorderColor = Color.Transparent;
+            launcherUpdateButton.Invalidate();
+        }
+
         private void ShowAutoStopDialog()
         {
             using (var dialog = new AutoStopForm(autoStopMinutes))
@@ -3910,25 +5954,33 @@ namespace BasaltLauncher
                     "Stop after " + autoStopMinutes + " idle minutes");
         }
 
-        private bool SavePreferences()
+        private bool PreferencesPointTo(string path, string alias)
         {
+            if (string.IsNullOrWhiteSpace(path)) return false;
             try
             {
-                string kvResidentMode = LauncherStorage.ReadValue(
-                    LauncherStorage.PrefsReadPath, "kv_resident_mode");
-                LauncherConfig.Write(prefsPath,
-                    "open_web_on_start=" + (openWebOnStart ? "1" : "0") + Environment.NewLine +
-                    "lan_share=" + (lanShareEnabled ? "1" : "0") + Environment.NewLine +
-                    "lan_api_key=" + (lanApiKey ?? "") + Environment.NewLine +
-                    "language=" + (UiLanguage.English ? "en" : "zh") + Environment.NewLine +
-                    "selected_context=" + selectedContext + Environment.NewLine +
-                    "selected_model=" + GetModelPreferenceValue() + Environment.NewLine +
-                    "selected_model_alias=" + (selectedModelAlias ?? "") + Environment.NewLine +
-                    "auto_stop_minutes=" + autoStopMinutes + Environment.NewLine +
-                    (string.IsNullOrWhiteSpace(kvResidentMode)
-                        ? ""
-                        : "kv_resident_mode=" + kvResidentMode + Environment.NewLine));
-                return true;
+                string saved = LauncherStorage.ReadValue(prefsPath,
+                    "selected_model").Trim();
+                if (string.IsNullOrWhiteSpace(saved)) return false;
+                string savedPath = Path.IsPathRooted(saved)
+                    ? Path.GetFullPath(saved)
+                    : Path.GetFullPath(Path.Combine(root, saved));
+                if (!string.Equals(savedPath, Path.GetFullPath(path),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                string expected = string.IsNullOrWhiteSpace(alias)
+                    ? Path.GetFileNameWithoutExtension(path)
+                    : alias.Trim();
+                string savedAlias = LauncherStorage.ReadValue(prefsPath,
+                    "selected_model_alias").Trim();
+                if (string.IsNullOrWhiteSpace(savedAlias))
+                {
+                    savedAlias = Path.GetFileNameWithoutExtension(savedPath);
+                }
+                return string.Equals(savedAlias, expected,
+                    StringComparison.OrdinalIgnoreCase);
             }
             catch
             {
@@ -3936,16 +5988,101 @@ namespace BasaltLauncher
             }
         }
 
+        private bool SavePreferences()
+        {
+            try
+            {
+                string protectedKey;
+                string protectError;
+                if (!LanCredentials.TryProtect(lanApiKey ?? "", out protectedKey,
+                        out protectError))
+                {
+                    lanCredentialWarning = protectError;
+                    return false;
+                }
+                var values = new List<KeyValuePair<string, string>>();
+                values.Add(new KeyValuePair<string, string>("open_web_on_start",
+                    openWebOnStart ? "1" : "0"));
+                values.Add(new KeyValuePair<string, string>("lan_share",
+                    lanShareEnabled ? "1" : "0"));
+                // Never write the long-lived key in plaintext. lan_api_key is
+                // explicitly blanked so a file migrated from an older build
+                // cannot keep both a protected and a readable copy.
+                values.Add(new KeyValuePair<string, string>("lan_api_key", ""));
+                values.Add(new KeyValuePair<string, string>(LanCredentials.ProtectedKey,
+                    protectedKey));
+                values.Add(new KeyValuePair<string, string>("language",
+                    UiLanguage.English ? "en" : "zh"));
+                values.Add(new KeyValuePair<string, string>("server_port",
+                    ServerEndpoint.Port.ToString(CultureInfo.InvariantCulture)));
+                values.Add(new KeyValuePair<string, string>("gpu_cards",
+                    GpuCardsPreferenceText()));
+                values.Add(new KeyValuePair<string, string>("gpu_cards_uuid",
+                    GpuCardsUuidPreferenceText()));
+                values.Add(new KeyValuePair<string, string>("selected_context",
+                    selectedContext.ToString(CultureInfo.InvariantCulture)));
+                values.Add(new KeyValuePair<string, string>("selected_model",
+                    GetModelPreferenceValue()));
+                values.Add(new KeyValuePair<string, string>("selected_model_alias",
+                    selectedModelAlias ?? ""));
+                values.Add(new KeyValuePair<string, string>("auto_stop_minutes",
+                    autoStopMinutes.ToString(CultureInfo.InvariantCulture)));
+                values.Add(new KeyValuePair<string, string>("local_basalt_version",
+                    localBasaltVersion ?? ""));
+                values.Add(new KeyValuePair<string, string>("last_basalt_update_check",
+                    lastBasaltUpdateCheckUtc == DateTime.MinValue
+                        ? ""
+                        : lastBasaltUpdateCheckUtc.ToString("o", CultureInfo.InvariantCulture)));
+                // Keep the legacy global KV mode, and leave every scoped
+                // kv_resident_* key in the file untouched.
+                string kvResidentMode = LauncherStorage.ReadValue(
+                    LauncherStorage.PrefsReadPath, "kv_resident_mode");
+                if (!string.IsNullOrWhiteSpace(kvResidentMode))
+                {
+                    values.Add(new KeyValuePair<string, string>("kv_resident_mode",
+                        kvResidentMode));
+                }
+                return LauncherStorage.UpdateValues(prefsPath, values);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void UpdateEndpointText()
+        {
+            if (addressLabel == null)
+            {
+                return;
+            }
+            addressLabel.Text = UiLanguage.T(
+                ServerEndpoint.ApiBaseUrl + "    ·    关闭窗口不会释放模型",
+                ServerEndpoint.ApiBaseUrl + "    ·    Closing the window keeps the model loaded");
+        }
+
         private void ApplyLanguage()
         {
             UiLanguage.Apply(this);
+            UpdateEndpointText();
             UpdateAutoStopButton();
             UpdateLanShareButton();
+            if (gpuButton != null)
+            {
+                gpuButton.Text = UiLanguage.T("多卡配置", "Multi-GPU");
+            }
+            if (startButton != null && !busy)
+            {
+                ApplyServiceButton(running, true, running
+                    ? UiLanguage.T("停止服务", "Stop service")
+                    : UiLanguage.T("启动服务", "Start service"));
+            }
             if (launcherUpdateButton != null && !launcherUpdateButtonActive &&
                 !launcherUpdateInProgress && !launcherUpdateCheckRunning)
             {
                 launcherUpdateButton.Text = LauncherUpdateLabel();
             }
+            ApplyBasaltVersionLabel();
             if (phaseReadout != null)
             {
                 phaseReadout.Invalidate();
@@ -4008,9 +6145,16 @@ namespace BasaltLauncher
             public double RamUsed;
             public double RamTotal;
             public double TokS;
+            public double LastDecodeTokS;
+            public bool DecodeLive;
+            public long LastPromptTokens;
+            public long LastPromptReused;
+            public double LastPromptMs;
             public double PrefillTokS;
+            public bool PrefillLive;
             public bool PrefillAvailable;
             public double CpuPercent = -1;
+            public List<GpuReading> Gpus = new List<GpuReading>();
             public double GpuPercent = -1;
             public double GpuTemp = -1;
             public double GpuPower = -1;
@@ -4145,7 +6289,6 @@ namespace BasaltLauncher
                 readyToClose = true;
                 Activate();
             };
-            UiMotion.FadeInPopup(this);
         }
 
         protected override CreateParams CreateParams
@@ -4182,6 +6325,12 @@ namespace BasaltLauncher
             {
                 return false;
             }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            UiMotion.DisableWindowTransitions(Handle);
         }
 
         protected override void OnResize(EventArgs e)
@@ -4629,7 +6778,7 @@ namespace BasaltLauncher
             Application.DoEvents();
 
             var outcome = AgentPresets.Configure(kind,
-                "http://127.0.0.1:8081/v1", apiKey,
+                ServerEndpoint.ApiBaseUrl, apiKey,
                 GetPresetModelName());
 
             if (outcome.Applied && !AgentPresets.IsBasaltServiceReachable())
@@ -4784,6 +6933,7 @@ namespace BasaltLauncher
     {
         private Color dotColor = Color.FromArgb(142, 154, 168);
         private Color shownColor = Color.FromArgb(142, 154, 168);
+        private bool colorInitialized;
 
         public Color DotColor
         {
@@ -4795,8 +6945,16 @@ namespace BasaltLauncher
                     return;
                 }
                 dotColor = value;
+                if (!colorInitialized)
+                {
+                    colorInitialized = true;
+                    shownColor = value;
+                    Invalidate();
+                    return;
+                }
                 Color from = shownColor;
                 Color to = value;
+                UiMotion.Stop(this, "status-dot");
                 UiMotion.Animate(this, "status-dot", 0f, 1f, 320, delegate(float progress)
                 {
                     shownColor = UiMotion.Blend(from, to, progress);
@@ -4920,16 +7078,22 @@ namespace BasaltLauncher
             BackColor = Color.Transparent;
         }
 
-        public void SetReadout(string decode, string prefill, Color labelColor,
+        public void SetReadout(string decode, string prefill, Color decodeLabel, Color prefillLabel,
             Color decodeColor, Color prefillColor)
         {
             decodeValue = string.IsNullOrEmpty(decode) ? "—" : decode;
             prefillValue = string.IsNullOrEmpty(prefill) ? "—" : prefill;
-            decodeLabelColor = labelColor;
-            prefillLabelColor = labelColor;
+            decodeLabelColor = decodeLabel;
+            prefillLabelColor = prefillLabel;
             decodeValueColor = decodeColor;
             prefillValueColor = prefillColor;
             Invalidate();
+        }
+
+        public void SetReadout(string decode, string prefill, Color labelColor,
+            Color decodeColor, Color prefillColor)
+        {
+            SetReadout(decode, prefill, labelColor, labelColor, decodeColor, prefillColor);
         }
 
         public void ClearValues()
@@ -4968,7 +7132,7 @@ namespace BasaltLauncher
                 TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
 
             Size labelSize = TextRenderer.MeasureText(graphics, label, UiScale.FontFor(this, labelFont),
-                new Size(int.MaxValue, Height), measureFlags);
+                new Size(10000, Math.Max(1, Height)), measureFlags);
             int labelWidth = Math.Max(1, labelSize.Width + S(2));
             TextRenderer.DrawText(graphics, label, UiScale.FontFor(this, labelFont),
                 new Rectangle(x, 0, labelWidth, Height), labelColor, drawFlags);
@@ -4978,8 +7142,25 @@ namespace BasaltLauncher
             {
                 return;
             }
-            TextRenderer.DrawText(graphics, value, UiScale.FontFor(this, valueFont),
-                new Rectangle(valueX, 0, Width - valueX, Height), valueColor, drawFlags);
+            int available = Width - valueX;
+            Font valueFace = UiScale.FontFor(this, valueFont);
+            Size needed = TextRenderer.MeasureText(graphics, value, valueFace,
+                new Size(10000, Math.Max(1, Height)), measureFlags);
+            if (needed.Width > available)
+            {
+                float fit = Math.Max(0.78f, available / (float)needed.Width);
+                using (var compact = new Font(valueFace.FontFamily,
+                    valueFace.Size * fit, valueFace.Style, valueFace.Unit))
+                {
+                    TextRenderer.DrawText(graphics, value, compact,
+                        new Rectangle(valueX, 0, available, Height), valueColor, drawFlags);
+                }
+            }
+            else
+            {
+                TextRenderer.DrawText(graphics, value, valueFace,
+                    new Rectangle(valueX, 0, available, Height), valueColor, drawFlags);
+            }
         }
 
         private int S(float value)
@@ -5039,6 +7220,7 @@ namespace BasaltLauncher
             base.OnMouseDown(e);
             if (e.Button == MouseButtons.Left)
             {
+                if (CanFocus) Focus();
                 Checked = !Checked;
             }
         }
@@ -5050,6 +7232,7 @@ namespace BasaltLauncher
             {
                 Checked = !Checked;
                 e.Handled = true;
+                e.SuppressKeyPress = true;
             }
         }
 
@@ -5137,6 +7320,7 @@ namespace BasaltLauncher
         private string value = "—";
         private double ratio;
         private float shownRatio;
+        private bool ratioInitialized;
         private const int MaxHistory = 40;
 
         public bool ShowRatio = true;
@@ -5192,6 +7376,22 @@ namespace BasaltLauncher
                 if (Math.Abs(ratio - next) > 0.0005)
                 {
                     ratio = next;
+                    // The first real sample fills the bar in one frame. The
+                    // initial "—" state must not make every card animate from
+                    // zero on every launch.
+                    if (!ratioInitialized && next > 0.0001)
+                    {
+                        ratioInitialized = true;
+                        shownRatio = (float)next;
+                        Invalidate();
+                        return;
+                    }
+                    if (!ratioInitialized)
+                    {
+                        shownRatio = 0f;
+                        Invalidate();
+                        return;
+                    }
                     UiMotion.Animate(this, "metric-ratio", shownRatio, (float)next, 260,
                         delegate(float progress)
                         {
@@ -5242,11 +7442,27 @@ namespace BasaltLauncher
                 new Rectangle(pad, S(6), Width - pad * 2, S(14)),
                 Color.FromArgb(132, 145, 159),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(e.Graphics, value, UiScale.FontFor(this, valueFont),
-                new Rectangle(pad, S(21), Width - pad * 2, S(22)),
-                Color.FromArgb(235, 240, 246),
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            Font face = UiScale.FontFor(this, valueFont);
+            Rectangle valueRect = new Rectangle(pad, S(21), Width - pad * 2, S(22));
+            const TextFormatFlags valueFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                                               TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            Size needed = TextRenderer.MeasureText(value, face, new Size(10000, Math.Max(1, valueRect.Height)),
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            if (needed.Width > valueRect.Width)
+            {
+                // A longer figure (used / total · percent) shrinks a little instead of losing its tail.
+                float fit = Math.Max(0.75f, valueRect.Width / (float)needed.Width);
+                using (var compact = new Font(face.FontFamily, face.Size * fit, face.Style, face.Unit))
+                {
+                    TextRenderer.DrawText(e.Graphics, value, compact, valueRect,
+                        Color.FromArgb(235, 240, 246), valueFlags);
+                }
+            }
+            else
+            {
+                TextRenderer.DrawText(e.Graphics, value, face, valueRect,
+                    Color.FromArgb(235, 240, 246), valueFlags);
+            }
 
             if (ShowSparkline)
             {
@@ -5452,6 +7668,8 @@ namespace BasaltLauncher
         {
             if (!Enabled)
             {
+                UiMotion.Stop(this, "context-hover");
+                UiMotion.Stop(this, "context-press");
                 hoverT = 0f;
                 pressT = 0f;
                 pressed = false;
@@ -6564,7 +8782,9 @@ namespace BasaltLauncher
     {
         public readonly string ModelPath;
         public readonly string ModelName;
+        public readonly string Alias;
         public readonly string SizeText;
+        public readonly bool IsCurrent;
         public event EventHandler Activated;
 
         private readonly Font nameFont;
@@ -6585,11 +8805,14 @@ namespace BasaltLauncher
             }
         }
 
-        public ModelRow(string path, string name, string sizeText)
+        public ModelRow(string path, string name, string alias, string sizeText,
+            bool isCurrent)
         {
             ModelPath = path;
             ModelName = name;
+            Alias = alias;
             SizeText = sizeText;
+            IsCurrent = isCurrent;
             SetStyle(ControlStyles.UserPaint |
                      ControlStyles.AllPaintingInWmPaint |
                      ControlStyles.OptimizedDoubleBuffer |
@@ -6662,7 +8885,14 @@ namespace BasaltLauncher
                 }
             }
 
-            TextRenderer.DrawText(e.Graphics, ModelName, UiScale.FontFor(this, nameFont),
+            string title = ModelName;
+            if (!string.IsNullOrWhiteSpace(Alias) &&
+                !string.Equals(Alias, ModelName, StringComparison.OrdinalIgnoreCase))
+            {
+                title += "   ·   " + Alias;
+            }
+            if (IsCurrent) title += "   ·   " + UiLanguage.T("当前", "current");
+            TextRenderer.DrawText(e.Graphics, title, UiScale.FontFor(this, nameFont),
                 new Rectangle(pad, (int)Math.Round(6 * scale), Width - pad * 2 - (int)Math.Round(52 * scale), (int)Math.Round(21 * scale)),
                 Color.FromArgb(236, 241, 247),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
@@ -6716,8 +8946,11 @@ namespace BasaltLauncher
     internal sealed class ModelPickerForm : ScaledForm
     {
         public string SelectedModelPath { get; private set; }
+        public string SelectedModelAlias { get; private set; }
 
         private readonly string currentModelPath;
+        private readonly string currentModelAlias;
+        private readonly string root;
         private readonly string modelsFolder;
         private readonly Label folderLabel;
         private readonly Label statusLabel;
@@ -6726,10 +8959,12 @@ namespace BasaltLauncher
         private readonly FlatButton loadButton;
         private ModelRow selectedRow;
 
-        public ModelPickerForm(string currentPath, string currentAlias, string modelsFolder)
+        public ModelPickerForm(string currentPath, string currentAlias, string root)
         {
             currentModelPath = currentPath;
-            this.modelsFolder = modelsFolder;
+            currentModelAlias = currentAlias;
+            this.root = root;
+            modelsFolder = SetupWizardForm.FindModelsFolder(root, false);
             Text = "切换模型";
             ClientSize = new Size(520, 392);
             StartPosition = FormStartPosition.CenterParent;
@@ -6775,7 +9010,7 @@ namespace BasaltLauncher
             subtitle.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Regular, GraphicsUnit.Point);
             subtitle.ForeColor = Color.FromArgb(136, 148, 162);
             subtitle.BackColor = Color.Transparent;
-            subtitle.Text = "默认读取 models 文件夹；只显示可用的 Basalt v2 模型";
+            subtitle.Text = "只扫描运行目录下 models 第一层；只显示通过文件头校验的模型";
             Controls.Add(subtitle);
 
             var folderCard = new CardPanel();
@@ -6793,7 +9028,7 @@ namespace BasaltLauncher
             folderCaption.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Bold, GraphicsUnit.Point);
             folderCaption.ForeColor = Color.FromArgb(126, 139, 153);
             folderCaption.BackColor = Color.Transparent;
-            folderCaption.Text = "模型目录（固定）";
+            folderCaption.Text = "模型目录（固定 · 仅第一层）";
             folderCard.Controls.Add(folderCaption);
 
             folderLabel = new Label();
@@ -6822,7 +9057,7 @@ namespace BasaltLauncher
             listCaption.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Bold, GraphicsUnit.Point);
             listCaption.ForeColor = Color.FromArgb(126, 139, 153);
             listCaption.BackColor = Color.Transparent;
-            listCaption.Text = "可用模型";
+            listCaption.Text = "通过文件校验";
             listCard.Controls.Add(listCaption);
 
             statusLabel = new Label();
@@ -6866,7 +9101,7 @@ namespace BasaltLauncher
             note.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
             note.ForeColor = Color.FromArgb(100, 113, 127);
             note.BackColor = Color.Transparent;
-            note.Text = "模型请放进上面的固定目录；只显示后缀为 .basalt 且通过 Basalt v2 文件头校验的模型。\n无效模型不会出现在列表中。";
+            note.Text = "同一文件可按多个别名出现；别名决定缓存与调优。\n通过文件头校验不代表引擎能加载，以实际启动为准。";
             Controls.Add(note);
 
             var cancel = new FlatButton();
@@ -6930,6 +9165,7 @@ namespace BasaltLauncher
             folderLabel.Text = folder ?? "";
             selectedRow = null;
             loadButton.Enabled = false;
+            loadButton.Text = "加载模型";
             statusLabel.Text = "";
 
             while (listPanel.Controls.Count > 0)
@@ -6952,21 +9188,25 @@ namespace BasaltLauncher
             bool hadBasaltFile = false;
             try
             {
-                foreach (string path in Directory.GetFiles(folder, "*.basalt", SearchOption.TopDirectoryOnly))
+                foreach (string path in Directory.GetFiles(folder, "*.basalt",
+                    SearchOption.TopDirectoryOnly))
                 {
                     hadBasaltFile = true;
-                    string full = Path.GetFullPath(path);
-                    if (!BasaltModelValidator.IsUsable(full))
-                    {
-                        continue;
-                    }
-                    bool isCurrent = !string.IsNullOrWhiteSpace(currentModelPath) &&
-                        string.Equals(full, Path.GetFullPath(currentModelPath), StringComparison.OrdinalIgnoreCase);
-                    var info = new FileInfo(full);
+                    break;
+                }
+                // ScanModels reads first-level files, validates the header,
+                // and expands each file into every alias the presets already
+                // use for it. Selecting a different alias of the same file is
+                // a real switch because it carries another cache and tuning.
+                foreach (SetupModelEntry entry in SetupWizardForm.ScanModels(root))
+                {
+                    bool isCurrent = IsCurrentSelection(entry.Path, entry.Alias);
                     var row = new ModelRow(
-                        full,
-                        Path.GetFileNameWithoutExtension(full) + (isCurrent ? "   · 当前" : ""),
-                        FormatSize(info.Length));
+                        entry.Path,
+                        Path.GetFileNameWithoutExtension(entry.Path),
+                        entry.Alias,
+                        FormatSize(entry.Size),
+                        isCurrent);
                     row.Width = Math.Max(100, listPanel.ClientSize.Width - 8);
                     row.Margin = new Padding(0, 0, 0, 6);
                     row.Click += delegate(object sender, EventArgs e)
@@ -6986,7 +9226,7 @@ namespace BasaltLauncher
             {
             }
 
-            statusLabel.Text = rows.Count == 0 ? "0 个可用" : rows.Count + " 个可用";
+            statusLabel.Text = rows.Count == 0 ? "0 个通过" : rows.Count + " 个通过";
             if (rows.Count == 0)
             {
                 emptyLabel.Text = hadBasaltFile
@@ -6999,7 +9239,35 @@ namespace BasaltLauncher
             }
 
             FitModelRows(rows);
-            SelectRow(rows[0]);
+            // Select the current identity when it exists, but do not select an
+            // arbitrary first row: a stray double click must not switch away
+            // from the model the user is running.
+            foreach (ModelRow row in rows)
+            {
+                if (row.IsCurrent)
+                {
+                    SelectRow(row);
+                    break;
+                }
+            }
+        }
+
+        private bool IsCurrentSelection(string path, string alias)
+        {
+            if (string.IsNullOrWhiteSpace(currentModelPath) ||
+                string.IsNullOrWhiteSpace(path))
+            {
+                return false;
+            }
+            if (!string.Equals(Path.GetFullPath(path),
+                    Path.GetFullPath(currentModelPath), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            string wanted = string.IsNullOrWhiteSpace(currentModelAlias)
+                ? Path.GetFileNameWithoutExtension(currentModelPath)
+                : currentModelAlias.Trim();
+            return string.Equals(alias, wanted, StringComparison.OrdinalIgnoreCase);
         }
 
         private void FitModelRows(List<ModelRow> rows)
@@ -7035,8 +9303,8 @@ namespace BasaltLauncher
             if (selectedRow != null)
             {
                 selectedRow.Selected = true;
-                bool isCurrent = !string.IsNullOrWhiteSpace(currentModelPath) &&
-                    string.Equals(selectedRow.ModelPath, Path.GetFullPath(currentModelPath), StringComparison.OrdinalIgnoreCase);
+                bool isCurrent = IsCurrentSelection(selectedRow.ModelPath,
+                    selectedRow.Alias);
                 loadButton.Enabled = !isCurrent;
                 loadButton.Text = isCurrent ? "当前模型" : "加载模型";
             }
@@ -7053,14 +9321,14 @@ namespace BasaltLauncher
             {
                 return;
             }
-            if (!string.IsNullOrWhiteSpace(currentModelPath) &&
-                string.Equals(selectedRow.ModelPath, Path.GetFullPath(currentModelPath), StringComparison.OrdinalIgnoreCase))
+            if (IsCurrentSelection(selectedRow.ModelPath, selectedRow.Alias))
             {
                 DialogResult = DialogResult.Cancel;
                 Close();
                 return;
             }
             SelectedModelPath = selectedRow.ModelPath;
+            SelectedModelAlias = selectedRow.Alias;
             DialogResult = DialogResult.OK;
             Close();
         }
@@ -7177,10 +9445,25 @@ namespace BasaltLauncher
         public Color HoverBack = Color.FromArgb(54, 64, 77);
         public Color PressedBack = Color.FromArgb(34, 42, 52);
         public Color BorderColor = Color.Transparent;
+        public Color SelectedBack = Color.Transparent;
+        public Color SelectedFore = Color.Empty;
         public FlatIcon Icon = FlatIcon.None;
+        public bool ShowFocusCue = false;
         private bool pressed;
+        private bool selected;
         private float hoverT;
         private float pressT;
+
+        internal bool Selected
+        {
+            get { return selected; }
+            set
+            {
+                if (selected == value) return;
+                selected = value;
+                Invalidate();
+            }
+        }
 
         public FlatButton()
         {
@@ -7232,17 +9515,12 @@ namespace BasaltLauncher
 
         protected override void OnMouseLeave(EventArgs e)
         {
-            pressed = false;
             UiMotion.Animate(this, "hover", hoverT, 0f, 180, delegate(float value)
             {
                 hoverT = value;
                 Invalidate();
             });
-            UiMotion.Animate(this, "press", pressT, 0f, 100, delegate(float value)
-            {
-                pressT = value;
-                Invalidate();
-            });
+            SetPressed(false);
             base.OnMouseLeave(e);
         }
 
@@ -7250,42 +9528,68 @@ namespace BasaltLauncher
         {
             if (mevent.Button == MouseButtons.Left)
             {
-                pressed = true;
-                UiMotion.Animate(this, "press", pressT, 1f, 80, delegate(float value)
-                {
-                    pressT = value;
-                    Invalidate();
-                });
+                if (CanFocus) Focus();
+                SetPressed(true);
             }
             base.OnMouseDown(mevent);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                PerformClick();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            Invalidate();
+            base.OnGotFocus(e);
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            Invalidate();
+            base.OnLostFocus(e);
+        }
+
+        internal void PerformClick()
+        {
+            if (Enabled) OnClick(EventArgs.Empty);
         }
 
         protected override void OnMouseUp(MouseEventArgs mevent)
         {
             if (mevent.Button == MouseButtons.Left)
             {
-                pressed = false;
-                UiMotion.Animate(this, "press", pressT, 0f, 130, delegate(float value)
-                {
-                    pressT = value;
-                    Invalidate();
-                });
+                SetPressed(false);
             }
             base.OnMouseUp(mevent);
         }
 
         protected override void OnMouseCaptureChanged(EventArgs e)
         {
-            if (!Capture && (pressed || pressT > 0.01f))
+            if (!Capture)
             {
-                pressed = false;
-                UiMotion.Animate(this, "press", pressT, 0f, 130, delegate(float value)
+                SetPressed(false);
+            }
+            base.OnMouseCaptureChanged(e);
+        }
+
+        private void SetPressed(bool next)
+        {
+            if (pressed == next) return;
+            pressed = next;
+            UiMotion.Animate(this, "press", pressT, next ? 1f : 0f, next ? 90 : 130,
+                delegate(float value)
                 {
                     pressT = value;
                     Invalidate();
                 });
-            }
-            base.OnMouseCaptureChanged(e);
         }
 
         protected override void OnEnabledChanged(EventArgs e)
@@ -7300,11 +9604,8 @@ namespace BasaltLauncher
             if (!Enabled)
             {
                 pressed = false;
-                UiMotion.Animate(this, "press", pressT, 0f, 100, delegate(float value)
-                {
-                    pressT = value;
-                    Invalidate();
-                });
+                UiMotion.Stop(this, "press");
+                pressT = 0;
             }
             Invalidate();
             base.OnEnabledChanged(e);
@@ -7323,20 +9624,26 @@ namespace BasaltLauncher
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             float scale = UiScale.For(this);
             Color back;
-            if (Enabled)
+            Color fore;
+            if (selected && SelectedBack.A > 0)
+            {
+                back = SelectedBack;
+                fore = SelectedFore.IsEmpty ? ForeColor : SelectedFore;
+            }
+            else if (Enabled)
             {
                 back = UiMotion.Blend(NormalBack, HoverBack, hoverT);
                 if (pressT > 0f)
                 {
                     back = UiMotion.Blend(back, PressedBack, pressT);
                 }
+                fore = ForeColor;
             }
             else
             {
                 back = Color.FromArgb(29, 36, 44);
+                fore = Color.FromArgb(91, 102, 115);
             }
-            Color fore = Enabled ? ForeColor : Color.FromArgb(91, 102, 115);
-            int pressOffset = Enabled ? (int)Math.Round(S(1) * pressT) : 0;
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
 
             int radius = Math.Min(S(12), Math.Max(S(7), Height / 3));
@@ -7365,7 +9672,7 @@ namespace BasaltLauncher
             if (Icon == FlatIcon.None)
             {
                 Rectangle plainTextRect = new Rectangle(
-                    S(4), pressOffset, Math.Max(1, Width - S(8)), Height);
+                    S(4), 0, Math.Max(1, Width - S(8)), Height);
                 TextRenderer.DrawText(g, Text, Font, plainTextRect, fore,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
                     TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
@@ -7379,13 +9686,13 @@ namespace BasaltLauncher
             if (Icon != FlatIcon.None)
             {
                 RectangleF box = new RectangleF(startX,
-                    (Height - iconSize) / 2f + pressOffset, iconSize, iconSize);
+                    (Height - iconSize) / 2f, iconSize, iconSize);
                 DrawIcon(g, Icon, box, fore, scale);
             }
 
             Rectangle textRect = new Rectangle(
                 startX + iconSize + gap,
-                pressOffset,
+                0,
                 Math.Max(1, Width - (startX + iconSize + gap) - S(8)),
                 Height);
             TextRenderer.DrawText(g, Text, Font, textRect, fore,

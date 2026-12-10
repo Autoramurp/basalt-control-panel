@@ -67,6 +67,7 @@ namespace BasaltLauncher
         private List<SetupModelEntry> models = new List<SetupModelEntry>();
         private SetupModelEntry selectedModel;
         private string preferredModel;
+        private string preferredAlias;
         private int selectedContext;
         private bool installing;
         public bool TuningChanged { get; private set; }
@@ -79,11 +80,13 @@ namespace BasaltLauncher
         public bool HasModel { get; private set; }
         public int GeneratedConfigCount { get; private set; }
 
-        public SetupWizardForm(string initialRoot, int initialContext, string initialModel = null)
+        public SetupWizardForm(string initialRoot, int initialContext, string initialModel = null,
+            string initialAlias = null)
         {
             launcherDir = LauncherStorage.LauncherDirectory;
             SelectedRoot = initialRoot;
             preferredModel = initialModel;
+            preferredAlias = initialAlias;
             SelectedContextIndex = initialContext;
 
             Text = "配置 Basalt";
@@ -329,6 +332,8 @@ namespace BasaltLauncher
                 {
                     return result;
                 }
+                var aliases = ReadModelAliases(root);
+                var files = new List<KeyValuePair<string, long>>();
                 foreach (string path in Directory.GetFiles(folder, "*.basalt", SearchOption.TopDirectoryOnly))
                 {
                     try
@@ -338,14 +343,31 @@ namespace BasaltLauncher
                         {
                             continue;
                         }
-                        var info = new FileInfo(full);
-                        result.Add(new SetupModelEntry(
-                            full,
-                            Path.GetFileNameWithoutExtension(full),
-                            info.Length));
+                        files.Add(new KeyValuePair<string, long>(full,
+                            new FileInfo(full).Length));
                     }
                     catch
                     {
+                    }
+                }
+                files.Sort(delegate(KeyValuePair<string, long> a, KeyValuePair<string, long> b)
+                {
+                    return string.Compare(Path.GetFileName(a.Key), Path.GetFileName(b.Key),
+                        StringComparison.OrdinalIgnoreCase);
+                });
+                foreach (var file in files)
+                {
+                    List<string> names;
+                    if (!aliases.TryGetValue(file.Key, out names) || names.Count == 0)
+                    {
+                        names = new List<string>
+                        {
+                            Path.GetFileNameWithoutExtension(file.Key)
+                        };
+                    }
+                    foreach (string alias in names)
+                    {
+                        result.Add(new SetupModelEntry(file.Key, alias, file.Value));
                     }
                 }
             }
@@ -354,9 +376,88 @@ namespace BasaltLauncher
             }
             result.Sort(delegate(SetupModelEntry a, SetupModelEntry b)
             {
-                return string.Compare(a.Alias, b.Alias, StringComparison.OrdinalIgnoreCase);
+                int byName = string.Compare(a.Alias, b.Alias, StringComparison.OrdinalIgnoreCase);
+                if (byName != 0) return byName;
+                return string.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
             });
             return result;
+        }
+
+        /// <summary>
+        /// Reads the aliases each model file already uses in the context
+        /// presets. A file referenced under two aliases is two selectable
+        /// identities, each with its own conversation cache and tuning.
+        /// </summary>
+        internal static Dictionary<string, List<string>> ReadModelAliases(string root)
+        {
+            var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(root)) return result;
+            foreach (string name in ContextConfigs)
+            {
+                string path = Path.Combine(root, name);
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    var doc = LauncherConfig.Read(path);
+                    foreach (object item in (IList)doc["models"])
+                    {
+                        var entry = item as Dictionary<string, object>;
+                        if (entry == null) continue;
+                        object model;
+                        if (!entry.TryGetValue("model", out model)) continue;
+                        string full = ModelIdentity.FullPath(root, Convert.ToString(model));
+                        if (string.IsNullOrWhiteSpace(full)) continue;
+                        string alias = ModelIdentity.AliasOf(entry, root);
+                        if (string.IsNullOrWhiteSpace(alias)) continue;
+                        List<string> list;
+                        if (!result.TryGetValue(full, out list))
+                        {
+                            list = new List<string>();
+                            result[full] = list;
+                        }
+                        if (list.FindIndex(x => string.Equals(x, alias,
+                                StringComparison.OrdinalIgnoreCase)) < 0)
+                        {
+                            list.Add(alias);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return result;
+        }
+
+        internal static bool HasAliasForModel(string root, string modelPath, string alias)
+        {
+            if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(modelPath) ||
+                string.IsNullOrWhiteSpace(alias))
+            {
+                return false;
+            }
+            string target = ModelIdentity.FullPath(root, modelPath);
+            var aliases = ReadModelAliases(root);
+            List<string> list;
+            if (!aliases.TryGetValue(target, out list)) return false;
+            return list.Exists(x => string.Equals(x, alias.Trim(),
+                StringComparison.OrdinalIgnoreCase));
+        }
+
+        internal static string FindAliasForModel(string root, string modelPath)
+        {
+            if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(modelPath))
+            {
+                return "";
+            }
+            string target = ModelIdentity.FullPath(root, modelPath);
+            var aliases = ReadModelAliases(root);
+            List<string> list;
+            if (aliases.TryGetValue(target, out list) && list.Count > 0)
+            {
+                return list[0];
+            }
+            return Path.GetFileNameWithoutExtension(modelPath);
         }
 
         private void RefreshEnvironment()
@@ -457,10 +558,29 @@ namespace BasaltLauncher
 
             string root = rootBox.Text.Trim();
             models = ScanModels(root);
-            selectedModel = models.Find(delegate(SetupModelEntry item)
+            selectedModel = null;
+            if (!string.IsNullOrWhiteSpace(preferredModel))
             {
-                return string.Equals(item.Path, preferredModel, StringComparison.OrdinalIgnoreCase);
-            }) ?? (models.Count > 0 ? models[0] : null);
+                foreach (SetupModelEntry item in models)
+                {
+                    if (!string.Equals(item.Path, preferredModel,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (string.IsNullOrWhiteSpace(preferredAlias) ||
+                        string.Equals(item.Alias, preferredAlias,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedModel = item;
+                        if (!string.IsNullOrWhiteSpace(preferredAlias)) break;
+                    }
+                }
+            }
+            if (selectedModel == null && models.Count > 0)
+            {
+                selectedModel = models[0];
+            }
             modelSelect.Text = selectedModel == null
                 ? UiLanguage.T("未找到可用模型", "No usable model found")
                 : selectedModel.ToString();
@@ -477,8 +597,8 @@ namespace BasaltLauncher
             if (models.Count > 0)
             {
                 modelStatus.Text = UiLanguage.English
-                    ? "✓ Found " + models.Count + " usable model(s)."
-                    : "✓ 已找到 " + models.Count + " 个可用模型。";
+                    ? "✓ Found " + models.Count + " model entr" + (models.Count == 1 ? "y" : "ies") + "."
+                    : "✓ 已找到 " + models.Count + " 个模型条目。";
                 modelStatus.ForeColor = Color.FromArgb(78, 211, 154);
                 return;
             }
@@ -551,6 +671,7 @@ namespace BasaltLauncher
                     {
                         selectedModel = models[index];
                         preferredModel = selectedModel.Path;
+                        preferredAlias = selectedModel.Alias;
                         modelSelect.Text = models[index].ToString();
                     }
                 });
@@ -661,10 +782,11 @@ namespace BasaltLauncher
             }
             try
             {
-                using (var dialog = new EngineTuningForm(target, delegate
+                using (var dialog = new EngineTuningForm(target,
+                    selectedModel == null ? null : selectedModel.Path, delegate
                 {
                     if (selectedModel != null) EnsureConfigs(target, selectedModel.Path, selectedModel.Alias);
-                }))
+                }, selectedModel == null ? null : selectedModel.Alias))
                 {
                     if (dialog.ShowDialog(this) == DialogResult.OK)
                     {
@@ -716,19 +838,27 @@ namespace BasaltLauncher
 
         internal static int EnsureConfigs(string root, string modelPath, string alias)
         {
-            int written = 0;
             string modelRelative = ModelRelative(root, modelPath);
-            string cacheDir = CacheDir(root, alias);
+            string expectedAlias = string.IsNullOrWhiteSpace(alias)
+                ? Path.GetFileNameWithoutExtension(modelPath)
+                : alias.Trim();
+            string cacheDir = CacheDir(root, expectedAlias);
             BasaltModelInfo info = BasaltModelInspector.Inspect(modelPath);
+            var planned = new List<PlannedConfig>();
             for (int i = 0; i < ContextConfigs.Length; i++)
             {
                 string path = Path.Combine(root, ContextConfigs[i]);
+                string previous = null;
                 if (File.Exists(path))
                 {
+                    // Keep the exact bytes, valid or not: a failed write must
+                    // put the original file back, not leave a gap.
+                    previous = File.ReadAllText(path);
                     string reason;
                     bool usable = LauncherConfig.IsUsableConfig(path, out reason);
                     if (usable && ConfigUsesModel(root, path, modelPath,
-                            BasaltModelInspector.ClampContext(info, ContextTokens[i])))
+                            BasaltModelInspector.ClampContext(info, ContextTokens[i]),
+                            expectedAlias))
                     {
                         continue;
                     }
@@ -753,19 +883,15 @@ namespace BasaltLauncher
                         bool backedUp = false;
                         try
                         {
-                            File.Move(path, backup);
+                            // Prepare only: copy the damaged preset aside and
+                            // leave its original path in place until the whole
+                            // batch commits. A later read failure must not make
+                            // an earlier preset disappear.
+                            File.Copy(path, backup, true);
                             backedUp = true;
                         }
                         catch
                         {
-                            try
-                            {
-                                File.Copy(path, backup, true);
-                                backedUp = true;
-                            }
-                            catch
-                            {
-                            }
                         }
                         if (!backedUp)
                         {
@@ -773,16 +899,60 @@ namespace BasaltLauncher
                         }
                     }
                 }
-                LauncherConfig.Write(path, BuildConfig(
-                    modelRelative, alias, cacheDir,
-                    BasaltModelInspector.ClampContext(info, ContextTokens[i]), info));
-                written++;
+                planned.Add(new PlannedConfig(path, previous, BuildConfig(
+                    modelRelative, expectedAlias, cacheDir,
+                    BasaltModelInspector.ClampContext(info, ContextTokens[i]), info)));
             }
-            return written;
+
+            // Write only after every preset has been built and read. A failure
+            // halfway through restores the previous bytes, so a model switch
+            // can never leave the seven presets in a mixed state.
+            var written = new List<PlannedConfig>();
+            try
+            {
+                foreach (PlannedConfig item in planned)
+                {
+                    // Include the file before writing: a failed WriteAllText
+                    // may already have truncated it, and that file needs the
+                    // same byte-for-byte rollback as the earlier ones.
+                    written.Add(item);
+                    LauncherConfig.Write(item.Path, item.Text);
+                }
+            }
+            catch
+            {
+                foreach (PlannedConfig item in written)
+                {
+                    try
+                    {
+                        if (item.Previous == null) File.Delete(item.Path);
+                        else LauncherConfig.Write(item.Path, item.Previous);
+                    }
+                    catch
+                    {
+                    }
+                }
+                throw;
+            }
+            return planned.Count;
+        }
+
+        private sealed class PlannedConfig
+        {
+            internal readonly string Path;
+            internal readonly string Previous;
+            internal readonly string Text;
+
+            internal PlannedConfig(string path, string previous, string text)
+            {
+                Path = path;
+                Previous = previous;
+                Text = text;
+            }
         }
 
         private static bool ConfigUsesModel(string root, string configPath, string modelPath,
-            long expectedContext)
+            long expectedContext, string alias)
         {
             try
             {
@@ -809,6 +979,14 @@ namespace BasaltLauncher
                 if (!string.Equals(full, Path.GetFullPath(modelPath),
                     StringComparison.OrdinalIgnoreCase))
                 {
+                    return false;
+                }
+                string currentAlias = ModelIdentity.AliasOf(entry, root);
+                if (!string.Equals(currentAlias, alias,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    // Same file under another alias is a different identity:
+                    // it needs its own cache directory and preset text.
                     return false;
                 }
                 object context;
@@ -850,10 +1028,8 @@ namespace BasaltLauncher
         {
             long maxContext = BasaltModelInspector.ClampContext(info, context);
             string kv = BasaltModelInspector.DefaultKv(info);
-            bool flash = BasaltModelInspector.IsFlashNext(info);
-            bool experts = info != null && info.Valid && info.HasExperts;
-            bool drafter = info != null && info.Valid && info.HasDrafter;
             bool vision = info != null && info.Valid && info.HasVision;
+            bool expertProfile = BasaltModelInspector.SupportsExpertResidency(info);
 
             var sb = new StringBuilder();
             sb.AppendLine("{");
@@ -866,14 +1042,13 @@ namespace BasaltLauncher
             modelLines.Add("      \"alias\": " + JsonText(alias));
             modelLines.Add("      \"gpu\": \"0\"");
             modelLines.Add("      \"max-context\": " + maxContext);
-            modelLines.Add("      \"max-running\": 1");
+            if (BasaltModelInspector.MaxRunning(info) > 1)
+            {
+                modelLines.Add("      \"max-running\": 1");
+            }
             if (!string.IsNullOrWhiteSpace(kv))
             {
                 modelLines.Add("      \"kv\": " + JsonText(kv));
-            }
-            if (experts)
-            {
-                modelLines.Add("      \"mmap-experts\": true");
             }
             modelLines.Add("      \"vision\": " + JsonText(vision ? "dynamic" : "off"));
             modelLines.Add("      \"fit-max-tokens\": true");
@@ -885,31 +1060,36 @@ namespace BasaltLauncher
             sb.AppendLine("  \"engine\": {");
 
             var engineLines = new List<string>();
-            if (experts && flash)
+            if (expertProfile)
             {
                 engineLines.Add("    \"resident-experts\": true");
-            }
-            engineLines.Add("    \"vram-reserve-mib\": 1024");
-            engineLines.Add("    \"ram-reserve-mib\": 2048");
-            engineLines.Add("    \"prefill\": \"auto\"");
-            if (flash)
-            {
-                engineLines.Add("    \"prefill-cpu-share\": 0");
                 engineLines.Add("    \"adapt-swaps\": 96");
+            }
+            engineLines.Add("    \"vram-reserve-mib\": " +
+                BasaltModelInspector.DefaultVramReserve(info));
+            engineLines.Add("    \"ram-reserve-mib\": " +
+                BasaltModelInspector.DefaultRamReserve(info));
+            if (BasaltModelInspector.SupportsPleIo(info))
+            {
                 engineLines.Add("    \"ple-io\": \"direct\"");
             }
-            if (drafter)
+            if (BasaltModelInspector.SupportsPrefill(info))
             {
-                engineLines.Add("    \"spec\": 8");
-                if (BasaltModelInspector.SupportsSuffixDraft(info))
+                engineLines.Add("    \"prefill\": \"auto\"");
+                if (BasaltModelInspector.SupportsPrefillCpuShare(info))
                 {
-                    engineLines.Add("    \"suffix-draft\": 3");
+                    engineLines.Add("    \"prefill-cpu-share\": 0.6");
                 }
             }
             if (!string.IsNullOrWhiteSpace(kv) &&
                 BasaltModelInspector.CanUseKvResident(info, kv))
             {
                 long resident = Math.Min(32768L, maxContext);
+                int minimum = BasaltModelInspector.MinKvResident(info);
+                if (minimum > 0 && resident < minimum)
+                {
+                    resident = 0;
+                }
                 if (resident > 0)
                 {
                     engineLines.Add("    \"kv-resident\": " + resident);
@@ -920,7 +1100,7 @@ namespace BasaltLauncher
             sb.AppendLine("  },");
             sb.AppendLine("  \"server\": {");
             sb.AppendLine("    \"host\": \"127.0.0.1\",");
-            sb.AppendLine("    \"port\": 8081,");
+            sb.AppendLine("    \"port\": " + ServerEndpoint.Port + ",");
             sb.AppendLine("    \"lazy\": false,");
             sb.AppendLine("    \"open\": false");
             sb.AppendLine("  }");
@@ -1039,7 +1219,7 @@ namespace BasaltLauncher
             if (PortOpen())
             {
                 MessageBox.Show(this,
-                    "8081 端口上已有 Basalt 服务在运行。\n请先在主窗口点“停止服务”，再回来在线安装或更新。",
+                    "端口 " + ServerEndpoint.Port + " 上已有程序在监听。\n如果这是正在运行的 Basalt，请先在主窗口点“停止服务”；否则请先关闭占用该端口的程序，再回来在线安装或更新。",
                     "配置 Basalt", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -1236,9 +1416,8 @@ namespace BasaltLauncher
             if (langButton != null) langButton.Enabled = !value;
             if (progressBar != null)
             {
-                progressBar.Visible = value;
-                progressBar.Value = 0;
-                progressBar.Indeterminate = value;
+                if (value) progressBar.ShowProgress(null);
+                else progressBar.HideProgress();
             }
         }
 
@@ -1248,16 +1427,7 @@ namespace BasaltLauncher
             {
                 return;
             }
-            progressBar.Visible = true;
-            if (percent.HasValue)
-            {
-                progressBar.Indeterminate = false;
-                progressBar.Value = Math.Max(0, Math.Min(100, percent.Value));
-            }
-            else
-            {
-                progressBar.Indeterminate = true;
-            }
+            progressBar.ShowProgress(percent);
         }
 
         private static void SetStatus(Label label, bool ok, string text, bool required)
@@ -1299,7 +1469,7 @@ namespace BasaltLauncher
             {
                 using (var client = new TcpClient())
                 {
-                    IAsyncResult ar = client.BeginConnect("127.0.0.1", 8081, null, null);
+                    IAsyncResult ar = client.BeginConnect("127.0.0.1", ServerEndpoint.Port, null, null);
                     if (!ar.AsyncWaitHandle.WaitOne(700))
                     {
                         return false;
@@ -1580,6 +1750,12 @@ namespace BasaltLauncher
             Size = new Size(240, 30);
         }
 
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
         protected override void OnMouseEnter(EventArgs e)
         {
             UiMotion.Animate(this, "select-hover", hoverT, 1f, 140, delegate(float value)
@@ -1713,10 +1889,11 @@ namespace BasaltLauncher
     internal sealed class SetupProgressBar : Control
     {
         private readonly System.Windows.Forms.Timer timer;
-        private int value;
+        private const int SweepDuration = 1400;
+        private long sweepTick;
+        private double sweepElapsed;
+        private int? percent;
         private float displayValue;
-        private bool indeterminate;
-        private int phase;
 
         public SetupProgressBar()
         {
@@ -1728,26 +1905,36 @@ namespace BasaltLauncher
             BackColor = Color.Transparent;
             Height = 8;
             timer = new System.Windows.Forms.Timer();
-            timer.Interval = 30;
+            timer.Interval = 16;
             timer.Tick += delegate
             {
-                phase += Math.Max(4, Width / 48);
+                long now = Stopwatch.GetTimestamp();
+                double step = (now - sweepTick) * 1000.0 / Stopwatch.Frequency;
+                sweepTick = now;
+                sweepElapsed = (sweepElapsed + Math.Min(step, 26)) % SweepDuration;
                 Invalidate();
             };
         }
 
-        public int Value
+        internal void ShowProgress(int? next)
         {
-            get { return value; }
-            set
+            if (next.HasValue) next = Math.Max(0, Math.Min(100, next.Value));
+            bool modeChanged = next.HasValue != percent.HasValue;
+            bool valueChanged = next != percent;
+            bool firstFrame = !Visible;
+            percent = next;
+            if (modeChanged || firstFrame)
             {
-                int next = Math.Max(0, Math.Min(100, value));
-                if (this.value == next)
-                {
-                    return;
-                }
-                this.value = next;
-                UiMotion.Animate(this, "setup-progress", displayValue, next, 240,
+                UiMotion.Stop(this, "setup-progress");
+                displayValue = next.GetValueOrDefault();
+                sweepElapsed = 0;
+                Visible = true;
+                SyncSweep();
+                Invalidate();
+            }
+            else if (next.HasValue && valueChanged)
+            {
+                UiMotion.Animate(this, "setup-progress", displayValue, next.Value, 190,
                     delegate(float progress)
                     {
                         displayValue = progress;
@@ -1756,34 +1943,32 @@ namespace BasaltLauncher
             }
         }
 
-        public bool Indeterminate
+        internal void HideProgress()
         {
-            get { return indeterminate; }
-            set
-            {
-                if (indeterminate == value)
-                {
-                    return;
-                }
-                indeterminate = value;
-                phase = 0;
-                if (indeterminate && Visible)
-                {
-                    timer.Start();
-                }
-                else
-                {
-                    timer.Stop();
-                }
-                Invalidate();
-            }
+            UiMotion.Stop(this, "setup-progress");
+            Visible = false;
+            percent = null;
+            displayValue = 0;
+            sweepElapsed = 0;
         }
 
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
-            if (indeterminate && Visible)
+            if (!Visible)
             {
+                UiMotion.Stop(this, "setup-progress");
+                displayValue = percent.GetValueOrDefault();
+            }
+            SyncSweep();
+        }
+
+        private void SyncSweep()
+        {
+            if (timer == null) return;
+            if (!percent.HasValue && Visible && UiMotion.Enabled)
+            {
+                sweepTick = Stopwatch.GetTimestamp();
                 timer.Start();
             }
             else
@@ -1794,6 +1979,7 @@ namespace BasaltLauncher
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (Width <= 1 || Height <= 1) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
             int radius = Math.Max(3, Height / 2);
@@ -1803,15 +1989,19 @@ namespace BasaltLauncher
                 e.Graphics.FillPath(track, path);
                 e.Graphics.SetClip(path);
 
-                int segment = indeterminate
-                    ? Math.Max(30, (int)Math.Round(Width * 0.28))
-                    : Math.Max(0, (int)Math.Round(Width * (displayValue / 100f)));
-                int x = indeterminate
-                    ? (phase % (Width + segment)) - segment
-                    : 1;
+                float segment = percent.HasValue
+                    ? (Width - 1) * (displayValue / 100f)
+                    : Math.Min(Width - 1, Math.Max(30f, Width * 0.28f));
+                float x = 0;
+                if (!percent.HasValue)
+                {
+                    x = timer.Enabled
+                        ? (float)(sweepElapsed / SweepDuration) * (Width + segment) - segment
+                        : (Width - segment) / 2f;
+                }
                 if (segment > 0)
                 {
-                    Rectangle fill = new Rectangle(x, 1, segment, Math.Max(1, Height - 2));
+                    var fill = new RectangleF(x, 1, segment, Math.Max(1, Height - 2));
                     using (var brush = new LinearGradientBrush(
                         new Rectangle(0, 0, Math.Max(1, Width), Math.Max(1, Height)),
                         Color.FromArgb(201, 161, 96),
@@ -1829,6 +2019,7 @@ namespace BasaltLauncher
         {
             if (disposing && timer != null)
             {
+                UiMotion.Stop(this, "setup-progress");
                 timer.Dispose();
             }
             base.Dispose(disposing);

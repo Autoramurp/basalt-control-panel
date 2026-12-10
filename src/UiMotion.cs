@@ -2,12 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace BasaltLauncher
 {
     internal static class UiMotion
     {
+        private const double MaxFrameMilliseconds = 26;
+        private const int MinRetargetMilliseconds = 65;
+
         private sealed class Entry
         {
             public Control Owner;
@@ -16,7 +20,10 @@ namespace BasaltLauncher
             public float To;
             public int Duration;
             public Action<float> Apply;
-            public Stopwatch Clock;
+            public long LastTick;
+            public double Elapsed;
+            public float Last;
+            public float Span;
         }
 
         private static readonly List<Entry> Entries = new List<Entry>();
@@ -37,18 +44,57 @@ namespace BasaltLauncher
                 return;
             }
 
-            for (int i = Entries.Count - 1; i >= 0; i--)
+            if (duration <= 0 || !owner.Visible || !Enabled)
+            {
+                Stop(owner, key);
+                apply(to);
+                return;
+            }
+
+            Entry current = null;
+            for (int i = 0; i < Entries.Count; i++)
             {
                 if (Entries[i].Owner == owner && Entries[i].Key == key)
                 {
-                    Entries.RemoveAt(i);
+                    current = Entries[i];
+                    break;
                 }
             }
 
-            apply(from);
-            if (duration <= 0 || Math.Abs(to - from) < 0.0001f)
+            if (current != null)
             {
-                apply(to);
+                if (Math.Abs(current.To - to) < 0.0001f)
+                {
+                    // The goal did not change. Keep the in-flight clock so a
+                    // repeated hover/leave/capture event cannot restart a
+                    // complete curve and visibly kick the control.
+                    return;
+                }
+
+                float now = current.Last;
+                if (Math.Abs(to - now) < 0.0001f)
+                {
+                    Stop(owner, key);
+                    apply(to);
+                    return;
+                }
+
+                float remaining = Math.Abs(to - now);
+                float span = Math.Max(0.0001f, current.Span);
+                int adjusted = Math.Min(duration, Math.Max(MinRetargetMilliseconds,
+                    (int)Math.Round(duration * Math.Min(1f, remaining / span))));
+                current.From = now;
+                current.To = to;
+                current.Duration = adjusted;
+                current.Apply = apply;
+                current.LastTick = Stopwatch.GetTimestamp();
+                current.Elapsed = 0;
+                current.Span = Math.Max(span, remaining);
+                return;
+            }
+
+            if (Math.Abs(to - from) < 0.0001f)
+            {
                 return;
             }
 
@@ -60,7 +106,9 @@ namespace BasaltLauncher
                 To = to,
                 Duration = duration,
                 Apply = apply,
-                Clock = Stopwatch.StartNew()
+                LastTick = Stopwatch.GetTimestamp(),
+                Last = from,
+                Span = Math.Max(0.0001f, Math.Abs(to - from))
             });
             if (!Ticker.Enabled)
             {
@@ -68,34 +116,52 @@ namespace BasaltLauncher
             }
         }
 
-        internal static void FadeInPopup(Form form)
+        internal static void Stop(Control owner, string key = null)
         {
-            if (form == null)
+            for (int i = Entries.Count - 1; i >= 0; i--)
             {
-                return;
-            }
-            form.Opacity = 0;
-            form.Shown += delegate
-            {
-                if (form.IsDisposed)
+                if (Entries[i].Owner == owner &&
+                    (key == null || Entries[i].Key == key))
                 {
-                    return;
+                    Entries.RemoveAt(i);
                 }
-                Animate(form, "popup-opacity", 0f, 1f, 150, delegate(float value)
-                {
-                    if (!form.IsDisposed)
-                    {
-                        form.Opacity = Math.Max(0.01f, Math.Min(1f, value));
-                    }
-                });
-            };
+            }
+            if (Entries.Count == 0)
+            {
+                Ticker.Stop();
+            }
         }
 
-        internal static float EaseOutCubic(float t)
+        internal static bool Enabled
         {
-            float inverse = 1f - Math.Max(0f, Math.Min(1f, t));
-            return 1f - inverse * inverse * inverse;
+            get
+            {
+                try
+                {
+                    return SystemInformation.UIEffectsEnabled;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
         }
+
+        internal static void DisableWindowTransitions(IntPtr handle)
+        {
+            const int DwmTransitionsForcedDisabled = 3;
+            int disabled = 1;
+            try
+            {
+                DwmSetWindowAttribute(handle, DwmTransitionsForcedDisabled, ref disabled, sizeof(int));
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+        }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute,
+            ref int value, int size);
 
         internal static Color Blend(Color from, Color to, float amount)
         {
@@ -115,30 +181,36 @@ namespace BasaltLauncher
                 return;
             }
 
-            for (int i = Entries.Count - 1; i >= 0; i--)
+            long now = Stopwatch.GetTimestamp();
+            foreach (Entry entry in Entries.ToArray())
             {
-                Entry entry = Entries[i];
-                if (entry.Owner == null || entry.Owner.IsDisposed)
+                if (!Entries.Contains(entry))
                 {
-                    Entries.RemoveAt(i);
+                    continue;
+                }
+                if (entry.Owner.IsDisposed)
+                {
+                    Entries.Remove(entry);
                     continue;
                 }
 
-                float raw = (float)entry.Clock.Elapsed.TotalMilliseconds / entry.Duration;
-                float t = EaseOutCubic(raw);
+                double step = (now - entry.LastTick) * 1000.0 / Stopwatch.Frequency;
+                entry.LastTick = now;
+                // A busy UI may miss a frame. Bound the next step instead of
+                // jumping several frames ahead as soon as painting resumes.
+                entry.Elapsed += Math.Max(0, Math.Min(step, MaxFrameMilliseconds));
+                float t = (float)Math.Min(1, entry.Elapsed / entry.Duration);
+                bool finished = t >= 1f || !entry.Owner.Visible;
+                if (finished) Entries.Remove(entry);
+                float eased = t * t * (3f - 2f * t);
+                entry.Last = finished ? entry.To : entry.From + (entry.To - entry.From) * eased;
                 try
                 {
-                    entry.Apply(entry.From + (entry.To - entry.From) * t);
+                    entry.Apply(entry.Last);
                 }
                 catch
                 {
-                    Entries.RemoveAt(i);
-                    continue;
-                }
-
-                if (raw >= 1f)
-                {
-                    Entries.RemoveAt(i);
+                    Entries.Remove(entry);
                 }
             }
 

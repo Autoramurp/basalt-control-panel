@@ -78,17 +78,22 @@ namespace BasaltLauncher
                 if (serverValues != null)
                 {
                     object port;
-                    if (serverValues.TryGetValue("port", out port) &&
-                        Convert.ToInt32(port) != 8081)
+                    if (serverValues.TryGetValue("port", out port))
                     {
-                        error = "server.port 必须是 8081";
-                        return false;
+                        int value;
+                        if (!int.TryParse(Convert.ToString(port), out value) || value < 1 || value > 65535)
+                        {
+                            error = "server.port 无效";
+                            return false;
+                        }
                     }
                     object host;
                     if (serverValues.TryGetValue("host", out host) &&
                         !string.Equals(Convert.ToString(host), "127.0.0.1",
                             StringComparison.OrdinalIgnoreCase) &&
                         !string.Equals(Convert.ToString(host), "localhost",
+                            StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(Convert.ToString(host), "0.0.0.0",
                             StringComparison.OrdinalIgnoreCase))
                     {
                         error = "server.host 必须是本机地址";
@@ -152,46 +157,95 @@ namespace BasaltLauncher
         }
 
         internal static string ForLaunch(string root, string preset, string model, string alias,
-            bool lanShare = false)
+            int port, bool lanShare = false, IList<int> gpuCards = null)
         {
+            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards);
+            string file = Path.Combine(root, ".basalt-launch.json");
+            Write(file, Serialize(doc));
+            return file;
+        }
+
+        /// <summary>
+        /// Build the launch document without writing it, so a card preflight
+        /// can validate exactly the settings that will be written on start.
+        /// </summary>
+        internal static Dictionary<string, object> DocumentForLaunch(string root, string preset, string model,
+            string alias, int port, bool lanShare = false, IList<int> gpuCards = null)
+        {
+            if (port < 1 || port > 65535)
+            {
+                throw new InvalidDataException("控制台端口无效：" + port);
+            }
             var doc = Read(Path.Combine(root, preset));
             if (string.IsNullOrEmpty(model) || !BasaltModelValidator.IsUsable(model))
                 throw new InvalidDataException("请选择可用的 .basalt 模型。");
             var models = (IList)doc["models"];
-            Dictionary<string, object> selected = null;
-            foreach (Dictionary<string, object> item in models)
-            {
-                object path;
-                if (item.TryGetValue("model", out path) && path is string &&
-                    string.Equals(Path.GetFullPath(Path.Combine(root, (string)path)), Path.GetFullPath(model),
-                        StringComparison.OrdinalIgnoreCase)) { selected = item; break; }
-            }
+            Dictionary<string, object> selected = ModelIdentity.Find(models, root, model, alias);
             if (selected == null)
             {
-                selected = (Dictionary<string, object>)models[0];
-                selected["conversation-cache-dir"] = Path.Combine(root, "cache", "conversations", Path.GetFileNameWithoutExtension(model));
+                // The preset has no row for this (path, alias) yet. Build a
+                // fresh entry instead of copying the first, unrelated model
+                // and only renaming it.
+                selected = CreateModelEntry(root, model, alias, preset);
             }
             selected["model"] = Path.GetFullPath(model);
             selected["alias"] = string.IsNullOrWhiteSpace(alias) ? Path.GetFileNameWithoutExtension(model) : alias;
             selected["conversation-cache-dir"] = Path.Combine(root, "cache", "conversations",
                 CacheName(Convert.ToString(selected["alias"])));
             var engine = Section(doc, "engine");
-            ApplyModelProfile(preset, selected, engine, Path.GetFullPath(model));
+            ApplyModelProfile(root, preset, selected, engine, Path.GetFullPath(model), gpuCards);
             doc["models"] = new[] { selected };
             var server = Section(doc, "server");
-            string configuredHost = server.ContainsKey("host") ? Convert.ToString(server["host"]).Trim() : "";
-            bool loopbackHost = string.Equals(configuredHost, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(configuredHost, "localhost", StringComparison.OrdinalIgnoreCase);
-            if ((server.ContainsKey("port") && Convert.ToInt32(server["port"]) != 8081) ||
-                (server.ContainsKey("host") && !loopbackHost &&
-                 !(lanShare && string.Equals(configuredHost, "0.0.0.0", StringComparison.Ordinal))))
-                throw new InvalidDataException("控制台需要 127.0.0.1:8081；开启局域网共享时允许 0.0.0.0:8081，请检查所选配置的 server.host 和 port。");
-            server["port"] = 8081;
+            // The console owns the bind address: LAN sharing uses 0.0.0.0,
+            // otherwise loopback. Do not reject an existing 0.0.0.0 config when
+            // sharing is being turned off; it must be allowed to switch back.
+            server["port"] = port;
             server["host"] = lanShare ? "0.0.0.0" : "127.0.0.1";
             server["open"] = false;
-            string file = Path.Combine(root, ".basalt-launch.json");
-            Write(file, Serialize(doc));
-            return file;
+            return doc;
+        }
+
+        private static Dictionary<string, object> CreateModelEntry(string root,
+            string model, string alias, string preset)
+        {
+            BasaltModelInfo info = BasaltModelInspector.Inspect(Path.GetFullPath(model));
+            var entry = new Dictionary<string, object>();
+            entry["model"] = Path.GetFullPath(model);
+            entry["alias"] = string.IsNullOrWhiteSpace(alias)
+                ? Path.GetFileNameWithoutExtension(model)
+                : alias;
+            entry["gpu"] = "0";
+            long requested = SetupWizardForm.ContextTokensForConfig(preset);
+            long context = BasaltModelInspector.ClampContext(info, requested);
+            if (context > 0) entry["max-context"] = context;
+            entry["vision"] = info != null && info.Valid && info.HasVision ? "dynamic" : "off";
+            string kv = BasaltModelInspector.DefaultKv(info);
+            if (!string.IsNullOrWhiteSpace(kv)) entry["kv"] = kv;
+            if (BasaltModelInspector.SupportsExpertResidency(info))
+            {
+                entry["resident-experts"] = true;
+            }
+            int ramReserve = BasaltModelInspector.DefaultRamReserve(info);
+            if (ramReserve != 2048) entry["ram-reserve-mib"] = ramReserve;
+            entry["fit-max-tokens"] = true;
+            entry["idle-unload"] = 300;
+            if (BasaltModelInspector.MaxRunning(info) > 1) entry["max-running"] = 1;
+            return entry;
+        }
+
+        private static bool IsDflash2WithLayerSplit(Dictionary<string, object> selected,
+            string drafter)
+        {
+            if (!string.Equals(drafter, "dflash2", StringComparison.OrdinalIgnoreCase))
+                return false;
+            object mode;
+            if (selected != null && selected.TryGetValue("gpu-mode", out mode) &&
+                string.Equals(Convert.ToString(mode), "split",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return selected != null && selected.ContainsKey("gpu-share");
         }
 
         private static string CacheName(string alias)
@@ -216,9 +270,86 @@ namespace BasaltLauncher
         /// refuses, a vision flag without a projector, or flash-only flags on
         /// a dense model.
         /// </summary>
-        private static void ApplyModelProfile(string preset,
+        /// <summary>
+        /// The console owns the local card selection. A model that runs peer
+        /// gets every usable card, main card first; a model that does not run
+        /// multi-card gets one card so a stale two-card config cannot survive
+        /// a model switch.
+        /// </summary>
+        private static void ApplyGpuSelection(Dictionary<string, object> selected,
+            IList<int> gpuCards, int peerLimit)
+        {
+            if (selected == null || gpuCards == null)
+            {
+                return;
+            }
+            if (gpuCards.Count >= 2 && peerLimit >= 2)
+            {
+                var parts = new List<string>();
+                foreach (int card in gpuCards)
+                {
+                    if (card >= 0)
+                    {
+                        parts.Add(card.ToString(CultureInfo.InvariantCulture));
+                    }
+                    if (parts.Count >= 2)
+                    {
+                        // The console exposes two slots; an engine that takes
+                        // more cards never receives an extra hidden card.
+                        break;
+                    }
+                }
+                if (parts.Count >= 2)
+                {
+                    selected["gpu"] = string.Join(",", parts.ToArray());
+                    selected["gpu-mode"] = "peer";
+                    selected.Remove("gpu-share");
+                    return;
+                }
+            }
+            int first = 0;
+            if (gpuCards.Count > 0 && gpuCards[0] >= 0)
+            {
+                first = gpuCards[0];
+            }
+            selected["gpu"] = first.ToString(CultureInfo.InvariantCulture);
+            selected.Remove("gpu-mode");
+            selected.Remove("gpu-share");
+        }
+
+        private static bool IsGpuNumber(string text)
+        {
+            int index;
+            return int.TryParse((text ?? "").Trim(), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out index) && index >= 0;
+        }
+
+        private static bool ReadBool(object value, bool fallback)
+        {
+            if (value is bool) return (bool)value;
+            string text = Convert.ToString(value, CultureInfo.InvariantCulture);
+            bool parsed;
+            if (bool.TryParse(text, out parsed)) return parsed;
+            int number;
+            if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                    out number)) return number != 0;
+            return fallback;
+        }
+
+        private static void RemoveExpertRuntimeKeys(Dictionary<string, object> entry)
+        {
+            if (entry == null) return;
+            entry.Remove("mmap-experts");
+            entry.Remove("resident-experts");
+            entry.Remove("resident-cpu-experts");
+            entry.Remove("adapt-swaps");
+            entry.Remove("peer-adapt-swaps");
+            entry.Remove("resident-budget-gib");
+        }
+
+        private static void ApplyModelProfile(string root, string preset,
             Dictionary<string, object> selected, Dictionary<string, object> engine,
-            string modelPath)
+            string modelPath, IList<int> gpuCards)
         {
             BasaltModelInfo info = BasaltModelInspector.Inspect(modelPath);
             if (!info.Valid) return;
@@ -228,7 +359,44 @@ namespace BasaltLauncher
             {
                 selected["max-context"] = BasaltModelInspector.ClampContext(info, requested);
             }
-            if (!BasaltModelInspector.IsKnownArchitecture(info)) return;
+            // The selected cards are authoritative even for an unknown
+            // architecture: a stale peer mode from an earlier model must not
+            // leak into a single-card launch.
+            ApplyGpuSelection(selected, gpuCards, GpuInfo.PeerCardLimit(info));
+            if (!BasaltModelInspector.IsKnownArchitecture(info))
+            {
+                // Unknown dialects do not get speculative tuning keys copied
+                // from the previous model; leave them to their own defaults.
+                RemoveExpertRuntimeKeys(selected);
+                RemoveExpertRuntimeKeys(engine);
+                selected.Remove("prefill");
+                selected.Remove("prefill-cpu-share");
+                engine.Remove("prefill");
+                engine.Remove("prefill-cpu-share");
+                return;
+            }
+
+            int defaultRamReserve = BasaltModelInspector.DefaultRamReserve(info);
+            if (defaultRamReserve != 2048)
+            {
+                // A preset written before this model existed carries the
+                // generic 2 GiB host-RAM reserve. ERNIE's expert tier needs
+                // 24 GiB beside the OS; put the model's floor in its row only
+                // when the user has not chosen a different value.
+                object selectedRam;
+                if (!selected.TryGetValue("ram-reserve-mib", out selectedRam))
+                {
+                    object engineRam;
+                    int engineValue;
+                    if (!engine.TryGetValue("ram-reserve-mib", out engineRam) ||
+                        (int.TryParse(Convert.ToString(engineRam, CultureInfo.InvariantCulture),
+                            NumberStyles.Integer, CultureInfo.InvariantCulture, out engineValue) &&
+                         engineValue == 2048))
+                    {
+                        selected["ram-reserve-mib"] = defaultRamReserve;
+                    }
+                }
+            }
 
             object value;
             string kv = null;
@@ -247,6 +415,13 @@ namespace BasaltLauncher
                 selected["kv"] = fallback;
                 kv = fallback;
             }
+            if (!string.IsNullOrWhiteSpace(kv))
+            {
+                // Keep the model entry authoritative; a stale engine-level KV
+                // selector can otherwise override the row being launched.
+                selected["kv"] = kv;
+                engine.Remove("kv");
+            }
 
             object visionValue;
             string vision = selected.TryGetValue("vision", out visionValue)
@@ -256,38 +431,294 @@ namespace BasaltLauncher
             {
                 selected["vision"] = "off";
             }
-            else if (string.IsNullOrWhiteSpace(vision) ||
-                !(string.Equals(vision, "off", StringComparison.OrdinalIgnoreCase) ||
-                  string.Equals(vision, "dynamic", StringComparison.OrdinalIgnoreCase) ||
-                  string.Equals(vision, "static", StringComparison.OrdinalIgnoreCase)))
+            else
             {
-                selected["vision"] = "dynamic";
+                string normalized = (vision ?? "").Trim().ToLowerInvariant();
+                if (normalized == "static")
+                {
+                    // 0.7.2 no longer accepts the historical static value.
+                    normalized = "dynamic";
+                }
+                if (!(normalized == "off" || normalized == "dynamic" ||
+                      normalized == "cpu" || IsGpuNumber(normalized)))
+                {
+                    normalized = "dynamic";
+                }
+                if ((normalized == "cpu" || IsGpuNumber(normalized)) &&
+                    !BasaltModelInspector.IsFlashNext(info))
+                {
+                    // Only the Flash-Next family documents device-specific
+                    // vision placement; other packs keep the safe dynamic mode.
+                    normalized = "dynamic";
+                }
+                selected["vision"] = normalized;
             }
 
-            if (!info.HasExperts)
+            if (!BasaltModelInspector.SupportsExpertResidency(info))
             {
-                selected.Remove("mmap-experts");
-                engine.Remove("mmap-experts");
-                engine.Remove("resident-experts");
+                // expert-cache support is not the same capability as the
+                // resident/mmap/adapt controls. Keep those keys only for
+                // qwen4exp and remove stale values inherited from Qwen4.
+                RemoveExpertRuntimeKeys(selected);
+                RemoveExpertRuntimeKeys(engine);
             }
-            if (!BasaltModelInspector.IsFlashNext(info))
+            else
             {
-                engine.Remove("resident-experts");
+                // resident-experts and mmap-experts are two modes of the
+                // same switch. The model row wins over the shared engine
+                // section. An explicit resident=false means file mapping;
+                // mmap=false alone means the engine default, not false.
+                object residentValue;
+                object mmapValue;
+                bool hasResident = selected.TryGetValue("resident-experts", out residentValue) ||
+                    engine.TryGetValue("resident-experts", out residentValue);
+                bool hasMmap = selected.TryGetValue("mmap-experts", out mmapValue) ||
+                    engine.TryGetValue("mmap-experts", out mmapValue);
+                bool resident;
+                if (hasResident)
+                {
+                    resident = ReadBool(residentValue, true);
+                }
+                else
+                {
+                    resident = !(hasMmap && ReadBool(mmapValue, false));
+                }
+                if (resident)
+                {
+                    selected.Remove("mmap-experts");
+                    engine.Remove("mmap-experts");
+                }
+                else
+                {
+                    selected["mmap-experts"] = true;
+                    engine.Remove("mmap-experts");
+                }
+            }
+            if (!BasaltModelInspector.SupportsPrefill(info))
+            {
+                selected.Remove("prefill");
+                engine.Remove("prefill");
+            }
+            if (!BasaltModelInspector.SupportsPrefillCpuShare(info))
+            {
+                selected.Remove("prefill-cpu-share");
                 engine.Remove("prefill-cpu-share");
-                engine.Remove("adapt-swaps");
+            }
+            object hasSpecValue;
+            bool hasSpec = selected.TryGetValue("spec", out hasSpecValue) ||
+                engine.TryGetValue("spec", out hasSpecValue);
+            if (!hasSpec)
+            {
+                // Following the engine means omitting the whole speculative
+                // override, including the associated suffix-draft policy.
+                selected.Remove("suffix-draft");
+                engine.Remove("suffix-draft");
             }
             if (!BasaltModelInspector.SupportsPleIo(info))
             {
+                selected.Remove("ple-io");
+                selected.Remove("ple-inflight");
                 engine.Remove("ple-io");
+                engine.Remove("ple-inflight");
+            }
+            else
+            {
+                object pleValue;
+                string pleIo = selected.TryGetValue("ple-io", out pleValue)
+                    ? Convert.ToString(pleValue)
+                    : engine.TryGetValue("ple-io", out pleValue)
+                        ? Convert.ToString(pleValue)
+                        : "direct";
+                pleIo = (pleIo ?? "").Trim().ToLowerInvariant();
+                if (pleIo != "direct" && pleIo != "ram")
+                {
+                    selected.Remove("ple-io");
+                    engine.Remove("ple-io");
+                    pleIo = "direct";
+                }
+                if (!BasaltModelInspector.SupportsPleInflight(info) || pleIo == "ram")
+                {
+                    selected.Remove("ple-inflight");
+                    engine.Remove("ple-inflight");
+                }
             }
             if (!info.HasDrafter)
             {
+                selected.Remove("spec");
+                selected.Remove("suffix-draft");
                 engine.Remove("spec");
                 engine.Remove("suffix-draft");
             }
-            else if (!BasaltModelInspector.SupportsSuffixDraft(info))
+            else
             {
-                engine.Remove("suffix-draft");
+                int maxSpec = BasaltModelInspector.MaxSpec(info);
+                object specValue;
+                int spec;
+                if (selected.TryGetValue("spec", out specValue) &&
+                    int.TryParse(Convert.ToString(specValue), NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out spec))
+                {
+                    selected["spec"] = Math.Max(0, Math.Min(maxSpec, spec));
+                }
+                if (engine.TryGetValue("spec", out specValue) &&
+                    int.TryParse(Convert.ToString(specValue), NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out spec))
+                {
+                    engine["spec"] = Math.Max(0, Math.Min(maxSpec, spec));
+                }
+                if (!BasaltModelInspector.SupportsSuffixDraft(info))
+                {
+                    selected.Remove("suffix-draft");
+                    engine.Remove("suffix-draft");
+                }
+            }
+
+            if (!BasaltModelInspector.SupportsDrafterChoice(info))
+            {
+                selected.Remove("drafter");
+                engine.Remove("drafter");
+            }
+            else
+            {
+                bool dmtpSupported = EngineCapabilities.SupportsDmtp(root);
+                object drafterValue;
+                if (engine.TryGetValue("drafter", out drafterValue))
+                {
+                    string drafter = Convert.ToString(drafterValue);
+                    if (!EngineTuning.IsDrafterChoice(drafter) ||
+                        !BasaltModelInspector.HasDrafter(info, drafter) ||
+                        (string.Equals(drafter, "dmtp", StringComparison.OrdinalIgnoreCase) &&
+                         !dmtpSupported) ||
+                        IsDflash2WithLayerSplit(selected, drafter))
+                    {
+                        engine.Remove("drafter");
+                    }
+                }
+                if (selected.TryGetValue("drafter", out drafterValue))
+                {
+                    string drafter = Convert.ToString(drafterValue);
+                    if (!EngineTuning.IsDrafterChoice(drafter) ||
+                        !BasaltModelInspector.HasDrafter(info, drafter) ||
+                        (string.Equals(drafter, "dmtp", StringComparison.OrdinalIgnoreCase) &&
+                         !dmtpSupported) ||
+                        IsDflash2WithLayerSplit(selected, drafter))
+                    {
+                        // selected overrides engine; dropping only the entry
+                        // value would let an inherited drafter take over.
+                        selected.Remove("drafter");
+                        engine.Remove("drafter");
+                    }
+                }
+            }
+            if (!BasaltModelInspector.SupportsDraftExperts(info))
+            {
+                selected.Remove("draft-experts");
+                engine.Remove("draft-experts");
+            }
+            else
+            {
+                object draftExpertsValue;
+                int draftExperts;
+                if (engine.TryGetValue("draft-experts", out draftExpertsValue) &&
+                    (!int.TryParse(Convert.ToString(draftExpertsValue), NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out draftExperts) ||
+                     !EngineTuning.IsDraftExpertsChoice(draftExperts)))
+                {
+                    engine.Remove("draft-experts");
+                }
+                if (selected.TryGetValue("draft-experts", out draftExpertsValue) &&
+                    (!int.TryParse(Convert.ToString(draftExpertsValue), NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out draftExperts) ||
+                     !EngineTuning.IsDraftExpertsChoice(draftExperts)))
+                {
+                    selected.Remove("draft-experts");
+                }
+            }
+            if (!BasaltModelInspector.SupportsMtpMaxT(info))
+            {
+                selected.Remove("mtp-max-t");
+                engine.Remove("mtp-max-t");
+            }
+            else
+            {
+                object mtpMaxValue;
+                int mtpMax;
+                if (engine.TryGetValue("mtp-max-t", out mtpMaxValue))
+                {
+                    if (!int.TryParse(Convert.ToString(mtpMaxValue), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out mtpMax) || mtpMax < 0)
+                    {
+                        engine.Remove("mtp-max-t");
+                    }
+                    else if (mtpMax > 16)
+                    {
+                        engine["mtp-max-t"] = 16;
+                    }
+                }
+                if (selected.TryGetValue("mtp-max-t", out mtpMaxValue))
+                {
+                    if (!int.TryParse(Convert.ToString(mtpMaxValue), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out mtpMax) || mtpMax < 0)
+                    {
+                        selected.Remove("mtp-max-t");
+                    }
+                    else if (mtpMax > 16)
+                    {
+                        selected["mtp-max-t"] = 16;
+                    }
+                }
+            }
+            if (!BasaltModelInspector.SupportsMtpWindow(info))
+            {
+                selected.Remove("mtp-window");
+                engine.Remove("mtp-window");
+            }
+            else
+            {
+                object mtpWindowValue;
+                int mtpWindow;
+                if (engine.TryGetValue("mtp-window", out mtpWindowValue))
+                {
+                    if (!int.TryParse(Convert.ToString(mtpWindowValue), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out mtpWindow) || mtpWindow < 0)
+                    {
+                        engine.Remove("mtp-window");
+                    }
+                    else if (mtpWindow > 1048576)
+                    {
+                        engine["mtp-window"] = 1048576;
+                    }
+                }
+                if (selected.TryGetValue("mtp-window", out mtpWindowValue))
+                {
+                    if (!int.TryParse(Convert.ToString(mtpWindowValue), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out mtpWindow) || mtpWindow < 0)
+                    {
+                        selected.Remove("mtp-window");
+                    }
+                    else if (mtpWindow > 1048576)
+                    {
+                        selected["mtp-window"] = 1048576;
+                    }
+                }
+            }
+
+            int maxRunningLimit = BasaltModelInspector.MaxRunning(info);
+            engine.Remove("max-running");
+            if (maxRunningLimit <= 1)
+            {
+                selected.Remove("max-running");
+            }
+            else
+            {
+                object runningValue;
+                int running;
+                if (selected.TryGetValue("max-running", out runningValue) &&
+                    int.TryParse(Convert.ToString(runningValue), NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out running))
+                {
+                    selected["max-running"] = Math.Max(1, Math.Min(maxRunningLimit, running));
+                }
             }
 
             if (!BasaltModelInspector.CanUseKvResident(info, kv))
@@ -324,8 +755,34 @@ namespace BasaltLauncher
                         {
                             resident = (int)Math.Min(maxContext, int.MaxValue);
                         }
-                        engine["kv-resident"] = resident;
-                        selected.Remove("kv-resident");
+                        int minimum = BasaltModelInspector.MinKvResident(info);
+                        bool peerPair = false;
+                        object gpuMode;
+                        if (selected.TryGetValue("gpu-mode", out gpuMode))
+                        {
+                            peerPair = string.Equals(Convert.ToString(gpuMode), "peer",
+                                StringComparison.OrdinalIgnoreCase);
+                        }
+                        bool partialPeerQwen35 = peerPair &&
+                            string.Equals((info.Architecture ?? "").Trim(), "qwen35",
+                                StringComparison.OrdinalIgnoreCase) &&
+                            maxContext > 0 && resident < maxContext;
+                        if ((minimum > 0 && maxContext > 0 && maxContext < minimum) ||
+                            partialPeerQwen35)
+                        {
+                            // Qwen3.8-27B on a peer pair refuses to start with
+                            // a residency shorter than the full context; drop
+                            // the flag rather than hand the engine a config it
+                            // will reject.
+                            selected.Remove("kv-resident");
+                            engine.Remove("kv-resident");
+                        }
+                        else
+                        {
+                            if (minimum > 0) resident = Math.Max(resident, minimum);
+                            engine["kv-resident"] = resident;
+                            selected.Remove("kv-resident");
+                        }
                     }
                     else
                     {

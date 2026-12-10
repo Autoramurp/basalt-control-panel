@@ -62,18 +62,37 @@ namespace BasaltLauncher
         private bool refreshQueued;
         private bool fitPositionOnRefresh;
         private bool applyingScale;
-        private bool motionPrepared;
-        internal bool EnableFadeIn = true;
+        private bool windowShown;
+        private int layoutEpoch;
         internal float EffectiveScale { get; private set; }
 
         protected ScaledForm()
         {
             EffectiveScale = 1f;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.ResizeRedraw, true);
+            DoubleBuffered = true;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                // Compose the whole window instead of letting each child
+                // paint directly to the screen. This removes the one-frame
+                // tearing, stray old text and overlapping leftovers that show
+                // up while scaled layouts and status values are replaced.
+                cp.ExStyle |= 0x02000000;
+                return cp;
+            }
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            UiMotion.DisableWindowTransitions(Handle);
             ApplyDarkTitleBar();
         }
 
@@ -96,6 +115,9 @@ namespace BasaltLauncher
                 DwmSetWindowAttribute(Handle, 36, ref captionText, sizeof(int));
                 int border = ColorTranslator.ToWin32(Color.FromArgb(32, 40, 50));
                 DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int));
+                // Make sure the dark non-client attributes are committed
+                // before the first visible frame reaches the compositor.
+                DwmFlush();
             }
             catch
             {
@@ -104,6 +126,9 @@ namespace BasaltLauncher
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
 
         protected override void OnLoad(EventArgs e)
         {
@@ -114,27 +139,19 @@ namespace BasaltLauncher
                 CaptureLayout(this);
                 ApplyUiScale(Owner ?? this, true, null, null);
             }
-            if (EnableFadeIn && !DesignMode && !motionPrepared)
-            {
-                motionPrepared = true;
-                Opacity = 0;
-            }
             base.OnLoad(e);
         }
 
         protected override void OnShown(EventArgs e)
         {
-            if (motionPrepared)
-            {
-                motionPrepared = false;
-                UiMotion.Animate(this, "form-opacity", 0f, 1f, 190, delegate(float value)
-                {
-                    if (!IsDisposed)
-                    {
-                        Opacity = Math.Max(0.01f, Math.Min(1f, value));
-                    }
-                });
-            }
+            // The first layout pass publishes one complete frame. Any queued
+            // location/DPI refresh from before the window appeared must not
+            // re-run after it is visible, otherwise the window visibly jumps
+            // or repaints immediately after opening.
+            layoutEpoch++;
+            refreshQueued = false;
+            fitPositionOnRefresh = false;
+            windowShown = true;
             base.OnShown(e);
         }
 
@@ -209,6 +226,10 @@ namespace BasaltLauncher
                     {
                         CenterToScreen();
                     }
+                    // WinForms would otherwise apply StartPosition once more
+                    // when the handle becomes visible, moving the freshly
+                    // scaled window a second time. We have just placed it.
+                    StartPosition = FormStartPosition.Manual;
                 }
 
                 Point origin = suggestedLocation ?? Location;
@@ -251,6 +272,16 @@ namespace BasaltLauncher
                 DisposeFonts(previousFonts);
             }
             Invalidate(true);
+            OnUiScaleApplied();
+        }
+
+        /// <summary>
+        /// Called after every control has its final scaled bounds. Subclasses
+        /// that own scroll ranges or dynamic layout must recompute them here;
+        /// OnResize fires while the controls are still being resized.
+        /// </summary>
+        protected virtual void OnUiScaleApplied()
+        {
         }
 
         protected override void OnLocationChanged(EventArgs e)
@@ -261,7 +292,8 @@ namespace BasaltLauncher
 
         private void QueueScaleRefresh(bool fitPosition)
         {
-            if (applyingScale || designFont == null || !IsHandleCreated || IsDisposed)
+            if (!windowShown || applyingScale || designFont == null ||
+                !IsHandleCreated || IsDisposed)
             {
                 return;
             }
@@ -271,8 +303,13 @@ namespace BasaltLauncher
                 return;
             }
             refreshQueued = true;
+            int epoch = layoutEpoch;
             BeginInvoke(new Action(delegate
             {
+                if (epoch != layoutEpoch || !windowShown)
+                {
+                    return;
+                }
                 bool fit = fitPositionOnRefresh;
                 fitPositionOnRefresh = false;
                 refreshQueued = false;

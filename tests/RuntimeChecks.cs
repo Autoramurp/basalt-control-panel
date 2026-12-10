@@ -1,10 +1,12 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Windows.Forms;
 using BasaltLauncher;
 
 internal static class RuntimeChecks
@@ -14,10 +16,76 @@ internal static class RuntimeChecks
         if (!condition) throw new Exception(message);
     }
 
+    private static List<string> LayoutProblems(Control root)
+    {
+        var problems = new List<string>();
+        foreach (Control parent in Descendants(root))
+        {
+            var children = new List<Control>();
+            foreach (Control child in parent.Controls)
+            {
+                if (!child.Visible) continue;
+                children.Add(child);
+                if (child.Left < 0 || child.Top < 0 ||
+                    child.Right > parent.ClientSize.Width ||
+                    child.Bottom > parent.ClientSize.Height)
+                {
+                    problems.Add(child.GetType().Name + " outside " +
+                        (parent is Form ? "window" : parent.GetType().Name) +
+                        ": " + child.Bounds);
+                }
+            }
+            for (int i = 0; i < children.Count; i++)
+            {
+                for (int j = i + 1; j < children.Count; j++)
+                {
+                    Control first = children[i];
+                    Control second = children[j];
+                    bool interactive = first is SetupSelect || first is SetupInput ||
+                        first is FlatButton || second is SetupSelect ||
+                        second is SetupInput || second is FlatButton;
+                    if (interactive && first.Bounds.IntersectsWith(second.Bounds))
+                    {
+                        problems.Add("overlap " + first.GetType().Name + " / " +
+                            second.GetType().Name + ": " + first.Bounds + " vs " +
+                            second.Bounds);
+                    }
+                }
+            }
+            foreach (Control child in children)
+            {
+                if (child.Text.Length == 0) continue;
+                if (child is SetupSelect || child is FlatButton)
+                {
+                    Size text = TextRenderer.MeasureText(child.Text, child.Font);
+                    if (text.Width > child.Width - 10)
+                    {
+                        problems.Add("text clipped " + child.Text + " (" +
+                            text.Width + " > " + (child.Width - 10) + ")");
+                    }
+                }
+            }
+        }
+        return problems;
+    }
+
+    private static IEnumerable<Control> Descendants(Control root)
+    {
+        yield return root;
+        foreach (Control child in root.Controls)
+        {
+            foreach (Control nested in Descendants(child))
+            {
+                yield return nested;
+            }
+        }
+    }
+
     private static void Configs(string root)
     {
         Directory.CreateDirectory(root);
         string model = Path.Combine(root, "models", "sample.basalt");
+        CreateModel(model, "qwen4exp", 1048576, true, true, true);
         Assert(SetupWizardForm.EnsureConfigs(root, model, "sample") == 7, "Generate all seven presets");
         Assert(SetupWizardForm.EnsureConfigs(root, model, "sample") == 0, "Existing presets preserved");
         var tuning = new EngineTuning { Prefill = "8192", VramReserveMib = 1280, RamReserveMib = 2560, Spec = 12, SuffixDraft = 4 };
@@ -30,9 +98,14 @@ internal static class RuntimeChecks
             var entry = (Dictionary<string, object>)((IList)doc["models"])[0];
             var engine = LauncherConfig.Section(doc, "engine");
             Assert(Convert.ToInt64(entry["max-context"]) == SetupWizardForm.ContextTokens[i], "Preset context");
+            object specValue = entry.ContainsKey("spec")
+                ? entry["spec"] : engine.ContainsKey("spec") ? engine["spec"] : null;
+            object suffixValue = entry.ContainsKey("suffix-draft")
+                ? entry["suffix-draft"] : engine.ContainsKey("suffix-draft")
+                    ? engine["suffix-draft"] : null;
             Assert(Equals(engine["prefill"], "auto") && Equals(engine["vram-reserve-mib"], 1280)
-                && Equals(engine["ram-reserve-mib"], 2560) && Equals(engine["spec"], 12)
-                && Equals(engine["suffix-draft"], 4), "Effective tuning " + i);
+                && Equals(engine["ram-reserve-mib"], 2560) && Equals(specValue, 12)
+                && Equals(suffixValue, 4), "Effective tuning " + i);
         }
         string first = Path.Combine(root, SetupWizardForm.ContextConfigs[0]);
         string old = File.ReadAllText(first);
@@ -42,8 +115,743 @@ internal static class RuntimeChecks
         Assert(failed && File.ReadAllText(first) == old, "Malformed preset leaves others intact");
     }
 
+    private static void TuningSemantics(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
+            "qwen4exp", 1048576, true, true, true);
+        BasaltModelInfo info = BasaltModelInspector.Inspect(model);
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "qwen") == 7,
+            "Tuning semantics presets");
+
+        var fixedResident = new EngineTuning
+        {
+            ModelInfo = info,
+            Kv = "int8",
+            KvResidentAuto = false,
+            KvResidentTokens = 1048576,
+            Prefill = "auto",
+            VramReserveMib = 1024,
+            RamReserveMib = 2048,
+            Spec = 8,
+            SuffixDraft = 3
+        };
+        fixedResident.Save(root);
+        var defaultDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        var oneMDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
+        Assert(Convert.ToInt64(LauncherConfig.Section(defaultDoc, "engine")["kv-resident"]) == 524288,
+            "Fixed 1M still caps the 512K preset");
+        Assert(Convert.ToInt64(LauncherConfig.Section(oneMDoc, "engine")["kv-resident"]) == 1048576,
+            "Fixed 1M keeps the 1M preset");
+        var reloadedResident = EngineTuning.Load(root, model);
+        Assert(!reloadedResident.KvResidentAuto &&
+            reloadedResident.KvResidentTokens == 1048576,
+            "Fixed custom KV value survives reopening: " +
+            reloadedResident.KvResidentTokens);
+        reloadedResident.Save(root);
+        oneMDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
+        defaultDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        Assert(Convert.ToInt64(LauncherConfig.Section(oneMDoc, "engine")["kv-resident"]) == 1048576 &&
+            Convert.ToInt64(LauncherConfig.Section(defaultDoc, "engine")["kv-resident"]) == 524288,
+            "Saving a reopened fixed value does not shrink the 1M preset");
+
+        fixedResident.KvResidentTokens = 600000;
+        fixedResident.Save(root);
+        var customResident = EngineTuning.Load(root, model);
+        Assert(!customResident.KvResidentAuto && customResident.KvResidentTokens == 600000,
+            "A custom fixed KV value outside the presets survives reopening: " +
+            customResident.KvResidentTokens);
+
+        // Switching to a precision that cannot stay resident must not erase the
+        // user's fixed maximum; switching back has to write it again.
+        var packedSwitch = new EngineTuning
+        {
+            ModelInfo = info,
+            Kv = "nvfp4",
+            KvResidentAuto = false,
+            KvResidentTokens = 600000,
+            Prefill = "auto",
+            VramReserveMib = 1024,
+            RamReserveMib = 2048,
+            Spec = 8,
+            SuffixDraft = 3
+        };
+        packedSwitch.Save(root);
+        var packedSwitchDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
+        Assert(!LauncherConfig.Section(packedSwitchDoc, "engine").ContainsKey("kv-resident") &&
+            EngineTuning.Load(root, model).KvResidentTokens == 600000,
+            "NVFP4 drops the incompatible preset flag but keeps the fixed 600000 choice");
+        var backToInt8 = new EngineTuning
+        {
+            ModelInfo = info,
+            Kv = "int8",
+            KvResidentAuto = false,
+            KvResidentTokens = 600000,
+            Prefill = "auto",
+            VramReserveMib = 1024,
+            RamReserveMib = 2048,
+            Spec = 8,
+            SuffixDraft = 3
+        };
+        backToInt8.Save(root);
+        var backOneM = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
+        var backDefault = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        Assert(Convert.ToInt64(LauncherConfig.Section(backOneM, "engine")["kv-resident"]) == 600000 &&
+            Convert.ToInt64(LauncherConfig.Section(backDefault, "engine")["kv-resident"]) == 524288,
+            "Switching back to INT8 restores 600000 and still caps the 512K preset");
+
+        var mmap = new EngineTuning
+        {
+            ModelInfo = info,
+            Kv = "int8",
+            ResidentExperts = false,
+            Prefill = "auto",
+            VramReserveMib = 1024,
+            RamReserveMib = 2048,
+            Spec = 8,
+            SuffixDraft = 3
+        };
+        mmap.Save(root);
+        var mmapDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        var mmapEntry = (Dictionary<string, object>)((IList)mmapDoc["models"])[0];
+        var mmapEngine = LauncherConfig.Section(mmapDoc, "engine");
+        object mmapEntryValue = mmapEntry.ContainsKey("mmap-experts")
+            ? mmapEntry["mmap-experts"]
+            : mmapEngine.ContainsKey("mmap-experts") ? mmapEngine["mmap-experts"] : null;
+        object mmapResidentValue = mmapEntry.ContainsKey("resident-experts")
+            ? mmapEntry["resident-experts"]
+            : mmapEngine.ContainsKey("resident-experts") ? mmapEngine["resident-experts"] : null;
+        Assert(Equals(mmapResidentValue, false) &&
+            Equals(mmapEntryValue, true),
+            "File-mapped experts write an explicit resident opt-out; got resident=" +
+            Convert.ToString(mmapResidentValue) + ", mmap=" + Convert.ToString(mmapEntryValue));
+        string mmapLaunch = LauncherConfig.ForLaunch(root, "basalt_config.json",
+            model, "qwen", 8081, false);
+        var mmapLaunchDoc = LauncherConfig.Read(mmapLaunch);
+        var mmapLaunchEngine = LauncherConfig.Section(mmapLaunchDoc, "engine");
+        var mmapLaunchEntry = (Dictionary<string, object>)
+            ((IList)mmapLaunchDoc["models"])[0];
+        object mmapLaunchValue = mmapLaunchEntry.ContainsKey("mmap-experts")
+            ? mmapLaunchEntry["mmap-experts"]
+            : mmapLaunchEngine.ContainsKey("mmap-experts") ? mmapLaunchEngine["mmap-experts"] : null;
+        object residentLaunchValue = mmapLaunchEntry.ContainsKey("resident-experts")
+            ? mmapLaunchEntry["resident-experts"]
+            : mmapLaunchEngine.ContainsKey("resident-experts")
+                ? mmapLaunchEngine["resident-experts"] : null;
+        Assert(Equals(residentLaunchValue, false) &&
+            Equals(mmapLaunchValue, true),
+            "File-mapped expert mode reaches the final launch config; got resident=" +
+            Convert.ToString(residentLaunchValue) + ", mmap=" + Convert.ToString(mmapLaunchValue));
+        Assert(!EngineTuning.Load(root, model).ResidentExperts,
+            "File-mapped expert mode reopens as file mapping");
+        mmap.ResidentExperts = true;
+        mmap.Save(root);
+        Assert(EngineTuning.Load(root, model).ResidentExperts,
+            "Resident expert mode reopens as resident");
+
+        // A legacy engine->mmap-experts=false is a request for the default
+        // resident path, not an explicit opt-in to file mapping.
+        string legacyPath = Path.Combine(root, "basalt_config.json");
+        var legacyDoc = LauncherConfig.Read(legacyPath);
+        var legacyEntry = (Dictionary<string, object>)((IList)legacyDoc["models"])[0];
+        var legacyEngine = LauncherConfig.Section(legacyDoc, "engine");
+        legacyEntry.Remove("resident-experts");
+        legacyEntry.Remove("mmap-experts");
+        legacyEngine.Remove("resident-experts");
+        legacyEngine["mmap-experts"] = false;
+        LauncherConfig.Write(legacyPath, LauncherConfig.Serialize(legacyDoc));
+        string legacyLaunch = LauncherConfig.ForLaunch(root, "basalt_config.json",
+            model, "qwen", 8081, false);
+        var legacyLaunchDoc = LauncherConfig.Read(legacyLaunch);
+        var legacyLaunchEntry = (Dictionary<string, object>)
+            ((IList)legacyLaunchDoc["models"])[0];
+        var legacyLaunchEngine = LauncherConfig.Section(legacyLaunchDoc, "engine");
+        Assert(!legacyLaunchEntry.ContainsKey("mmap-experts") &&
+            !legacyLaunchEngine.ContainsKey("mmap-experts"),
+            "Legacy mmap-experts=false stays on the default resident path");
+
+        legacyEntry["resident-experts"] = false;
+        legacyEntry["mmap-experts"] = false;
+        legacyEngine["resident-experts"] = true;
+        LauncherConfig.Write(legacyPath, LauncherConfig.Serialize(legacyDoc));
+        string rowOverrideLaunch = LauncherConfig.ForLaunch(root, "basalt_config.json",
+            model, "qwen", 8081, false);
+        var rowOverrideDoc = LauncherConfig.Read(rowOverrideLaunch);
+        var rowOverrideEntry = (Dictionary<string, object>)
+            ((IList)rowOverrideDoc["models"])[0];
+        var rowOverrideEngine = LauncherConfig.Section(rowOverrideDoc, "engine");
+        object rowResident = rowOverrideEntry.ContainsKey("resident-experts")
+            ? rowOverrideEntry["resident-experts"]
+            : rowOverrideEngine.ContainsKey("resident-experts")
+                ? rowOverrideEngine["resident-experts"] : null;
+        object rowMmap = rowOverrideEntry.ContainsKey("mmap-experts")
+            ? rowOverrideEntry["mmap-experts"]
+            : rowOverrideEngine.ContainsKey("mmap-experts")
+                ? rowOverrideEngine["mmap-experts"] : null;
+        Assert(Equals(rowResident, false) && Equals(rowMmap, true),
+            "A model-row resident=false overrides a shared resident=true");
+
+        foreach (string prefill in new[]
+                 { "auto", "auto:8192", "auto:16384", "auto:32768", "8192", "16384", "32768" })
+        {
+            var tuning = new EngineTuning
+            {
+                ModelInfo = info,
+                Kv = "int8",
+                Prefill = prefill,
+                VramReserveMib = 1024,
+                RamReserveMib = 2048,
+                Spec = 8,
+                SuffixDraft = 3
+            };
+            tuning.Save(root);
+            Assert(EngineTuning.Load(root, model).Prefill == prefill,
+                "Prefill semantics round trip: " + prefill);
+        }
+
+        var qwen38 = new BasaltModelInfo
+        {
+            Valid = true,
+            Architecture = "qwen35",
+            Path = "qwen38-27b.basalt"
+        };
+        Assert(GpuMemory.EstimatedKvResidentMib(32768, "fp16", qwen38) == 2048,
+            "Qwen3.8-27B 32K FP16 KV estimate matches 64 KiB/position");
+        Assert(info.KvAttentionLayers == 10,
+            "Qwen4 meta exposes its 10 KV-bearing QSA layers");
+        Assert(GpuMemory.EstimatedKvResidentMib(20480, "int8", info) == 206,
+            "Qwen4 20K INT8 residency counts all ten QSA layers, not one: " +
+            GpuMemory.EstimatedKvResidentMib(20480, "int8", info));
+        var unknown = new BasaltModelInfo
+        {
+            Valid = true,
+            Architecture = "futurearch",
+            Path = "future.basalt"
+        };
+        Assert(GpuMemory.EstimatedKvResidentMib(32768, "fp16", unknown) == -1,
+            "Unknown models show positions instead of inventing MiB");
+
+        var followTuning = new EngineTuning
+        {
+            ModelInfo = info,
+            Kv = "int8",
+            Prefill = "auto",
+            VramReserveMib = 1024,
+            RamReserveMib = 2048,
+            Spec = -1,
+            SuffixDraft = 0
+        };
+        followTuning.Save(root);
+        var followDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        var followEntry = (Dictionary<string, object>)((IList)followDoc["models"])[0];
+        var followEngine = LauncherConfig.Section(followDoc, "engine");
+        Assert(!followEntry.ContainsKey("spec") && !followEngine.ContainsKey("spec") &&
+            !followEntry.ContainsKey("suffix-draft") &&
+            !followEngine.ContainsKey("suffix-draft"),
+            "Following the engine writes no speculative override");
+
+        followTuning.Spec = 0;
+        followTuning.SuffixDraft = 0;
+        followTuning.Save(root);
+        var offDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        var offEntry = (Dictionary<string, object>)((IList)offDoc["models"])[0];
+        var offEngine = LauncherConfig.Section(offDoc, "engine");
+        object offSpec = offEntry.ContainsKey("spec")
+            ? offEntry["spec"] : offEngine.ContainsKey("spec") ? offEngine["spec"] : null;
+        Assert(Equals(offSpec, 0), "Explicit spec=0 stays disabled instead of following");
+
+        followTuning.Spec = 8;
+        followTuning.SuffixDraft = 3;
+        followTuning.Save(root);
+        var explicitDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        var explicitEntry = (Dictionary<string, object>)((IList)explicitDoc["models"])[0];
+        var explicitEngine = LauncherConfig.Section(explicitDoc, "engine");
+        object explicitSpec = explicitEntry.ContainsKey("spec")
+            ? explicitEntry["spec"] : explicitEngine.ContainsKey("spec")
+                ? explicitEngine["spec"] : null;
+        Assert(Equals(explicitSpec, 8), "Explicit speculative settings survive");
+
+        using (var form = new EngineTuningForm(root, model))
+        {
+            List<string> layout = LayoutProblems(form);
+            Assert(layout.Count == 0,
+                "Performance tuning window has no clipped or overlapping controls: " +
+                string.Join("; ", layout.ToArray()));
+        }
+
+        string switchRoot = Path.Combine(root, "switch");
+        Directory.CreateDirectory(switchRoot);
+        string switchQwen = CreateModel(Path.Combine(switchRoot, "models", "qwen.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        string switchDeep = CreateModel(Path.Combine(switchRoot, "models", "deep.basalt"),
+            "deepseek41", 131072, false, true, false);
+        SetupWizardForm.EnsureConfigs(switchRoot, switchQwen, "qwen");
+        var deepDefaults = EngineTuning.Load(switchRoot, switchDeep);
+        Assert(deepDefaults.ModelInfo != null &&
+            deepDefaults.ModelInfo.Architecture == "deepseek41" &&
+            deepDefaults.Kv == "fp8",
+            "Tuning window follows the selected model before presets exist");
+    }
+
+    private static void ScopedTuningChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
+            "qwen4exp", 262144, true, true, true, null, true);
+        BasaltModelInfo info = BasaltModelInspector.Inspect(model);
+        Assert(info.HasDmtp && info.HasMtp && info.HasDflash2 &&
+            BasaltModelInspector.SupportsDrafterChoice(info) &&
+            BasaltModelInspector.SupportsMtpMaxT(info),
+            "DMTP pack exposes all three drafters and stays MTP-capable");
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "qwen") == 7,
+            "Scoped tuning presets");
+
+        var doc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        var engine = LauncherConfig.Section(doc, "engine");
+        engine["drafter"] = "dmtp";
+        engine["mtp-max-t"] = 0;
+        engine["mtp-window"] = 16384;
+        LauncherConfig.Write(Path.Combine(root, "basalt_config.json"),
+            LauncherConfig.Serialize(doc));
+        var loaded = EngineTuning.Load(root, model, "qwen");
+        Assert(loaded.Drafter == "dmtp", "Existing drafter=dmtp is read back as dmtp");
+        Assert(loaded.MtpMaxT == 0, "mtp-max-t=0 is read as the documented follow-spec value");
+        loaded.Save(root, model, "qwen");
+        doc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        engine = LauncherConfig.Section(doc, "engine");
+        Assert(Equals(engine["drafter"], "dmtp"),
+            "Saving an unrelated field keeps drafter=dmtp");
+        Assert(Convert.ToInt32(engine["mtp-max-t"]) == 0 &&
+            Convert.ToInt32(engine["mtp-window"]) == 16384,
+            "Saving keeps mtp-max-t=0 and the MTP attention window");
+        string dmtpLaunch = LauncherConfig.ForLaunch(root, "basalt_config.json",
+            model, "qwen", 8081, false);
+        var dmtpLaunchEngine = LauncherConfig.Section(
+            LauncherConfig.Read(dmtpLaunch), "engine");
+        Assert(Equals(dmtpLaunchEngine["drafter"], "dmtp") &&
+            Convert.ToInt32(dmtpLaunchEngine["mtp-max-t"]) == 0 &&
+            Convert.ToInt32(dmtpLaunchEngine["mtp-window"]) == 16384,
+            "A DMTP preset reaches the final launch config with both MTP values");
+
+        var splitDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
+        var splitEntry = (Dictionary<string, object>)
+            ((IList)splitDoc["models"])[0];
+        splitEntry["gpu-mode"] = "split";
+        splitEntry["drafter"] = "dflash2";
+        splitEntry["mtp-max-t"] = 4;
+        LauncherConfig.Write(Path.Combine(root, "basalt_config_1m.json"),
+            LauncherConfig.Serialize(splitDoc));
+        string splitLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json",
+            model, "qwen", 8081, false);
+        var splitEngine = LauncherConfig.Section(LauncherConfig.Read(splitLaunch), "engine");
+        Assert(!splitEngine.ContainsKey("drafter"),
+            "DFlash2 is removed from a layer-split launch instead of being rejected");
+
+        loaded.Drafter = "";
+        loaded.MtpMaxT = 12;
+        loaded.Save(root, model, "qwen");
+        doc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        engine = LauncherConfig.Section(doc, "engine");
+        Assert(!engine.ContainsKey("drafter") && Convert.ToInt32(engine["mtp-max-t"]) == 12,
+            "Turning the drafter off removes it; MTP cap is still written");
+        Assert(EngineTuning.Load(root, model, "qwen").MtpMaxT == 12,
+            "MTP draft cap round trips");
+
+        string deep = CreateModel(Path.Combine(root, "models", "deep.basalt"),
+            "deepseek41", 131072, false, true, false);
+        doc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        var models = (IList)doc["models"];
+        var first = (Dictionary<string, object>)models[0];
+        first["idle-unload"] = 111;
+        first["kv"] = "int8";
+        first["prefill"] = "auto:16384";
+        var second = new Dictionary<string, object>(first);
+        second["alias"] = "deep";
+        second["model"] = "models/deep.basalt";
+        second["idle-unload"] = 222;
+        second["kv"] = "fp16";
+        second["prefill"] = 8192;
+        models.Add(second);
+        // Give the shared engine a drafter and spec that the second entry
+        // inherits; removing them for the selected entry must push the
+        // inherited values down instead of changing the second model.
+        engine = LauncherConfig.Section(doc, "engine");
+        engine["drafter"] = "dflash2";
+        engine["spec"] = 8;
+        engine["resident-experts"] = true;
+        engine["adapt-swaps"] = 32;
+        first.Remove("drafter");
+        first.Remove("spec");
+        first.Remove("resident-experts");
+        first.Remove("adapt-swaps");
+        second.Remove("drafter");
+        second.Remove("spec");
+        second.Remove("resident-experts");
+        second.Remove("adapt-swaps");
+        LauncherConfig.Write(Path.Combine(root, "basalt_config.json"),
+            LauncherConfig.Serialize(doc));
+
+        var scoped = new EngineTuning
+        {
+            ModelInfo = info,
+            ModelAlias = "qwen",
+            Kv = "int8",
+            Prefill = "auto",
+            VramReserveMib = 1024,
+            RamReserveMib = 2048,
+            Spec = 0,
+            SuffixDraft = 3,
+            Drafter = ""
+        };
+        scoped.Save(root, model, "qwen");
+        doc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        models = (IList)doc["models"];
+        first = (Dictionary<string, object>)models[0];
+        second = (Dictionary<string, object>)models[1];
+        engine = LauncherConfig.Section(doc, "engine");
+        object deepSpec = second.ContainsKey("spec") ? second["spec"] : engine["spec"];
+        Assert(Equals(second["alias"], "deep") &&
+            Equals(second["drafter"], "dflash2") &&
+            Convert.ToInt32(deepSpec) == 8,
+            "Multi-model preset keeps the other entry's inherited drafter and spec");
+        Assert(!first.ContainsKey("drafter") && !engine.ContainsKey("drafter"),
+            "Selected entry can turn its drafter off in a multi-model preset");
+        Assert(Equals(second["model"], "models/deep.basalt"),
+            "Multi-model save does not rewrite the other model's path");
+        Assert(Equals(second["kv"], "fp16") && Convert.ToInt32(second["prefill"]) == 8192,
+            "Multi-model save keeps the other entry's KV and fixed prefill");
+        object otherResident = second.ContainsKey("resident-experts")
+            ? second["resident-experts"]
+            : engine.ContainsKey("resident-experts") ? engine["resident-experts"] : null;
+        object otherAdapt = second.ContainsKey("adapt-swaps")
+            ? second["adapt-swaps"]
+            : engine.ContainsKey("adapt-swaps") ? engine["adapt-swaps"] : null;
+        Assert(Equals(otherResident, true) && Convert.ToInt32(otherAdapt) == 32,
+            "Multi-model save keeps the other entry's inherited expert cache settings");
+
+        var custom = new EngineTuning
+        {
+            ModelInfo = info,
+            ModelAlias = "qwen",
+            Kv = "int8",
+            Prefill = "12288",
+            VramReserveMib = 1024,
+            RamReserveMib = 2048,
+            Spec = 8,
+            SuffixDraft = 3
+        };
+        custom.Save(root, model, "qwen");
+        Assert(EngineTuning.Load(root, model, "qwen").Prefill == "12288",
+            "A fixed 12288 prefill survives reopening and saving");
+        using (var form = new EngineTuningForm(root, model, null, "qwen"))
+        {
+            List<string> layout = LayoutProblems(form);
+            Assert(layout.Count == 0,
+                "Tuning form keeps a custom prefill visible without overlap: " +
+                string.Join("; ", layout.ToArray()));
+        }
+
+        using (var advanced = new AdvancedTuningForm(info, "dmtp", 0, 0, 32768,
+                   true, 32, 0, "direct", 2, 512, 0, true))
+        {
+            List<string> layout = LayoutProblems(advanced);
+            Assert(layout.Count == 0,
+                "Advanced tuning page keeps the DMTP row unclipped: " +
+                string.Join("; ", layout.ToArray()));
+        }
+
+        var prefs = Path.Combine(root, "control_prefs.ini");
+        File.WriteAllLines(prefs, new[]
+        {
+            "open_web_on_start=1",
+            "kv_resident_mode_abc=1",
+            "kv_resident_mode_override=auto",
+            "kv_resident_mode=auto",
+            "language=zh"
+        });
+        var updates = new List<KeyValuePair<string, string>>
+        {
+            new KeyValuePair<string, string>("open_web_on_start", "0"),
+            new KeyValuePair<string, string>("language", "en")
+        };
+        Assert(LauncherStorage.UpdateValues(prefs, updates), "Merged preference update");
+        string prefsText = File.ReadAllText(prefs);
+        Assert(prefsText.Contains("open_web_on_start=0") &&
+            prefsText.Contains("language=en") &&
+            prefsText.Contains("kv_resident_mode_abc=1") &&
+            prefsText.Contains("kv_resident_mode_override=auto") &&
+            prefsText.Contains("kv_resident_mode=auto"),
+            "Global preference write preserves every scoped KV key");
+    }
+
+    private static void AliasChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "alpha") == 7,
+            "Alias presets use the first alias");
+        var doc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        var models = (IList)doc["models"];
+        var first = (Dictionary<string, object>)models[0];
+        first["idle-unload"] = 111;
+        var second = new Dictionary<string, object>(first);
+        second["alias"] = "beta";
+        second["idle-unload"] = 222;
+        models.Add(second);
+        LauncherConfig.Write(Path.Combine(root, "basalt_config.json"),
+            LauncherConfig.Serialize(doc));
+
+        var scanned = SetupWizardForm.ScanModels(root);
+        Assert(scanned.Exists(x => x.Alias == "alpha") &&
+            scanned.Exists(x => x.Alias == "beta"),
+            "One model file expands into every alias the presets use");
+
+        string alphaLaunch = LauncherConfig.ForLaunch(root, "basalt_config.json",
+            model, "alpha", 8081, false);
+        var alphaEntry = (Dictionary<string, object>)
+            ((IList)LauncherConfig.Read(alphaLaunch)["models"])[0];
+        Assert(Convert.ToInt32(alphaEntry["idle-unload"]) == 111,
+            "Launching alias alpha picks alpha's entry, not the first path match");
+        string betaLaunch = LauncherConfig.ForLaunch(root, "basalt_config.json",
+            model, "beta", 8081, false);
+        var betaEntry = (Dictionary<string, object>)
+            ((IList)LauncherConfig.Read(betaLaunch)["models"])[0];
+        Assert(Convert.ToInt32(betaEntry["idle-unload"]) == 222,
+            "Launching alias beta picks beta's entry");
+        string gammaLaunch = LauncherConfig.ForLaunch(root, "basalt_config.json",
+            model, "gamma", 8081, false);
+        var gammaEntry = (Dictionary<string, object>)
+            ((IList)LauncherConfig.Read(gammaLaunch)["models"])[0];
+        Assert(Convert.ToInt32(gammaEntry["idle-unload"]) == 300,
+            "A new alias gets a fresh entry instead of a copy of the first model");
+
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "beta") >= 1,
+            "Same file under a new alias rebuilds the presets for that alias");
+        Assert(EngineTuning.Load(root, model, "beta").ModelAlias == "beta",
+            "Tuning loads the alias-specific preset");
+
+        var alphaResident = EngineTuning.Load(root, model, "alpha");
+        Assert(alphaResident.ModelAlias == "alpha", "Alpha tuning identity");
+        alphaResident.KvResidentAuto = false;
+        alphaResident.KvResidentTokens = 600000;
+        alphaResident.Save(root, model, "alpha");
+        var betaResident = EngineTuning.Load(root, model, "beta");
+        Assert(!(betaResident.KvResidentAuto == false &&
+            betaResident.KvResidentTokens == 600000),
+            "A fixed KV ceiling saved for alpha does not leak into beta");
+        betaResident.KvResidentAuto = false;
+        betaResident.KvResidentTokens = 700000;
+        betaResident.Save(root, model, "beta");
+        Assert(EngineTuning.Load(root, model, "alpha").KvResidentTokens == 600000 &&
+            EngineTuning.Load(root, model, "beta").KvResidentTokens == 700000,
+            "Fixed KV ceilings are stored and read back per alias");
+        var implicitAlias = EngineTuning.Load(root, model, null);
+        Assert(!string.IsNullOrWhiteSpace(implicitAlias.ModelAlias),
+            "Tuning without an explicit alias resolves the preset's default alias");
+        implicitAlias.KvResidentAuto = false;
+        implicitAlias.KvResidentTokens = 650000;
+        implicitAlias.Save(root, model);
+        Assert(EngineTuning.Load(root, model, implicitAlias.ModelAlias)
+                .KvResidentTokens == 650000,
+            "Saving without an explicit alias uses the resolved default alias");
+
+        using (var picker = new ModelPickerForm(model, "beta", root))
+        {
+            List<string> layout = LayoutProblems(picker);
+            Assert(layout.Count == 0,
+                "Model picker shows aliased rows without clipping: " +
+                string.Join("; ", layout.ToArray()));
+        }
+    }
+
+    private static void ConfigRollbackChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "qwen") == 7,
+            "Rollback presets");
+        string first = Path.Combine(root, "basalt_config.json");
+        string old = File.ReadAllText(first);
+        string blocked = Path.Combine(root, "basalt_config_128k.json");
+        File.Delete(blocked);
+        Directory.CreateDirectory(blocked);
+        bool failed = false;
+        try
+        {
+            SetupWizardForm.EnsureConfigs(root, model, "qwen");
+        }
+        catch
+        {
+            failed = true;
+        }
+        Assert(failed && File.ReadAllText(first) == old,
+            "A failed preset write restores every file already written");
+        Directory.Delete(blocked, true);
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "qwen") == 1,
+            "The missing preset is rebuilt after the obstruction is gone");
+
+        // Snapshot restore must be byte-for-byte and must include files that
+        // were absent before the switch. Regenerating defaults here would
+        // silently lose prefill/custom fields.
+        for (int i = 0; i < SetupWizardForm.ContextConfigs.Length; i++)
+        {
+            string preset = Path.Combine(root, SetupWizardForm.ContextConfigs[i]);
+            var presetDoc = LauncherConfig.Read(preset);
+            LauncherConfig.Section(presetDoc, "engine")["fixture-roundtrip"] = 12288 + i;
+            LauncherConfig.Write(preset, LauncherConfig.Serialize(presetDoc));
+        }
+        var snapshots = ControlForm.CapturePresetSnapshots(root);
+        foreach (string name in SetupWizardForm.ContextConfigs)
+        {
+            File.WriteAllText(Path.Combine(root, name), "{\"changed\":true}");
+        }
+        string restoreError;
+        Assert(ControlForm.RestorePresetSnapshots(snapshots, out restoreError),
+            "Preset snapshots restore all seven files: " + restoreError);
+        foreach (string name in SetupWizardForm.ContextConfigs)
+        {
+            string preset = Path.Combine(root, name);
+            var restored = LauncherConfig.Read(preset);
+            Assert(Convert.ToInt64(LauncherConfig.Section(restored, "engine")
+                    ["fixture-roundtrip"]) == 12288 +
+                Array.IndexOf(SetupWizardForm.ContextConfigs, name),
+                "Snapshot restores custom preset fields without regenerating defaults");
+        }
+
+        // A later preset being unreadable must not make an earlier damaged
+        // preset disappear during the prepare phase.
+        string damaged = Path.Combine(root, SetupWizardForm.ContextConfigs[0]);
+        string locked = Path.Combine(root, SetupWizardForm.ContextConfigs[1]);
+        File.WriteAllText(damaged, "{");
+        bool lockFailed = false;
+        using (var hold = new FileStream(locked, FileMode.Open, FileAccess.ReadWrite,
+                   FileShare.None))
+        {
+            try
+            {
+                SetupWizardForm.EnsureConfigs(root, model, "qwen");
+            }
+            catch
+            {
+                lockFailed = true;
+            }
+        }
+        Assert(lockFailed && File.ReadAllText(damaged) == "{",
+            "Prepare failure leaves an earlier damaged preset at its original path");
+        File.Delete(damaged);
+    }
+
+    private static void AdvancedRoundTripChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string qwen = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        string deep = CreateModel(Path.Combine(root, "models", "deep.basalt"),
+            "deepseek41", 131072, false, true, true);
+        BasaltModelInfo qwenInfo = BasaltModelInspector.Inspect(qwen);
+        BasaltModelInfo deepInfo = BasaltModelInspector.Inspect(deep);
+        Assert(SetupWizardForm.EnsureConfigs(root, qwen, "qwen") == 7,
+            "Advanced round-trip presets");
+
+        var qwenTuning = new EngineTuning
+        {
+            ModelInfo = qwenInfo,
+            ModelAlias = "qwen",
+            Kv = "int8",
+            Prefill = "auto",
+            ResidentExperts = true,
+            AdaptSwaps = 48,
+            ResidentBudgetGib = 12,
+            PleIo = "direct",
+            PleInflight = 128,
+            ConversationCacheMib = 1024,
+            ConversationCacheDiskMib = 2048,
+            DraftExperts = 64
+        };
+        qwenTuning.Save(root, qwen, "qwen");
+        var reloadedQwen = EngineTuning.Load(root, qwen, "qwen");
+        Assert(reloadedQwen.ResidentExperts && reloadedQwen.AdaptSwaps == 48 &&
+            reloadedQwen.ResidentBudgetGib == 12 &&
+            reloadedQwen.PleInflight == 128 &&
+            reloadedQwen.ConversationCacheMib == 1024 &&
+            reloadedQwen.ConversationCacheDiskMib == 2048,
+            "Expert cache, PLE inflight and conversation cache round trip");
+        var qwenDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        Assert(!LauncherConfig.Section(qwenDoc, "engine").ContainsKey("draft-experts"),
+            "Qwen4 never receives deepseek's draft-experts flag");
+
+        var deepTuning = new EngineTuning
+        {
+            ModelInfo = deepInfo,
+            ModelAlias = "deep",
+            Kv = "fp8",
+            Prefill = "auto",
+            DraftExperts = 64,
+            PleIo = "ram",
+            PleInflight = 128,
+            ConversationCacheMib = 512,
+            ConversationCacheDiskMib = 0
+        };
+        Assert(SetupWizardForm.EnsureConfigs(root, deep, "deep") == 7,
+            "DeepSeek presets for the advanced round trip");
+        deepTuning.Save(root, deep, "deep");
+        var reloadedDeep = EngineTuning.Load(root, deep, "deep");
+        Assert(reloadedDeep.DraftExperts == 64 && reloadedDeep.PleIo == "ram" &&
+            reloadedDeep.ConversationCacheMib == 512 &&
+            reloadedDeep.ConversationCacheDiskMib == 0,
+            "DeepSeek draft experts, PLE RAM mode and caches round trip");
+        var deepDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        Assert(!LauncherConfig.Section(deepDoc, "engine").ContainsKey("ple-inflight"),
+            "DeepSeek never receives Qwen4's PLE inflight flag");
+        deepTuning.ResidentExperts = false;
+        deepTuning.PleIo = "direct";
+        deepTuning.Save(root, deep, "deep");
+        var mmapDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
+        var mmapEntry = (Dictionary<string, object>)((IList)mmapDoc["models"])[0];
+        var mmapEngine = LauncherConfig.Section(mmapDoc, "engine");
+        Assert(!mmapEntry.ContainsKey("mmap-experts") &&
+            !mmapEngine.ContainsKey("resident-experts") &&
+            Equals(mmapEngine["ple-io"], "direct") &&
+            !mmapEngine.ContainsKey("ple-inflight"),
+            "DeepSeek drops unsupported residency and PLE RAM flags");
+    }
+
     private static void ModelCatalogChecks()
     {
+        Assert(ModelCatalog.All.Length >= 12, "official catalog includes every published model");
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < ModelCatalog.All.Length; i++)
+        {
+            ModelCatalogEntry entry = ModelCatalog.All[i];
+            Assert(!string.IsNullOrWhiteSpace(entry.Key) &&
+                !string.IsNullOrWhiteSpace(entry.DisplayName) &&
+                !string.IsNullOrWhiteSpace(entry.FileName) &&
+                !string.IsNullOrWhiteSpace(entry.Repository) &&
+                entry.Length > 0 &&
+                !string.IsNullOrWhiteSpace(entry.Revision) &&
+                !string.IsNullOrWhiteSpace(entry.Digest),
+                "catalog entry " + entry.Key + " has complete metadata");
+            Assert(keys.Add(entry.Key), "catalog key unique: " + entry.Key);
+            Assert(files.Add(entry.FileName), "catalog file unique: " + entry.FileName);
+        }
+        var gemma26 = ModelCatalog.Find("gemma-4-26b-a4b");
+        Assert(gemma26 != null &&
+            gemma26.FileName == "Gemma-4-26B-A4B-it-NVFP4-F8.basalt" &&
+            gemma26.Length == 18425226881L,
+            "Gemma 4 26B A4B catalog entry");
+        var qwen38 = ModelCatalog.Find("qwen3.8-27b");
+        Assert(qwen38 != null &&
+            qwen38.FileName == "Qwen3.8-27B-QUASAR-NVFP4.basalt" &&
+            qwen38.Length == 21149505930L,
+            "Qwen3.8 27B catalog entry");
+        var deepseek = ModelCatalog.Find("deepseek-v4.1-flash");
+        Assert(deepseek != null &&
+            deepseek.Repository == "jesdga/DeepSeek-V4.1-Flash-1017-Basalt" &&
+            deepseek.FileName == "DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt",
+            "DeepSeek V4.1 Flash catalog entry");
         var mxfp8 = ModelCatalog.Find("qwen4-35b-a3b-mxfp8");
         Assert(mxfp8 != null &&
             mxfp8.FileName == "Qwen4-35B-A3B-MXFP8.basalt" &&
@@ -69,17 +877,25 @@ internal static class RuntimeChecks
         Assert(Convert.ToInt64(entry["max-context"]) == 262144, "Context clamped to model limit");
         Assert(Equals(entry["kv"], "int8") && Equals(entry["vision"], "dynamic"), "Qwen KV and vision");
         Assert(Equals(engine["resident-experts"], true) && Equals(engine["kv-resident"], 32768)
-            && Equals(engine["spec"], 8) && Equals(engine["ple-io"], "direct"), "Qwen engine profile");
+            && !engine.ContainsKey("spec") && !engine.ContainsKey("suffix-draft")
+            && Equals(engine["ple-io"], "direct"), "Qwen engine profile follows engine drafter defaults");
 
         var defaults = EngineTuning.CreateDefaults(root);
         Assert(defaults.Kv == "int8" && defaults.KvResidentAuto && defaults.KvResidentTokens == -1,
             "Reset defaults keep adaptive KV resident");
         Assert(defaults.VramReserveMib == 1024 && defaults.RamReserveMib == 2048 &&
-            defaults.Prefill == "auto" && defaults.Spec == 8 && defaults.SuffixDraft == 3 &&
-            defaults.MaxRunning == 1 && defaults.PrefillCpuSharePercent == 0,
+            defaults.Prefill == "auto" && defaults.Spec == -1 && defaults.SuffixDraft == 0 &&
+            defaults.MaxRunning == 1 && defaults.PrefillCpuSharePercent == 60,
             "Reset defaults match the recommended tuning");
 
-        string launch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen");
+        string flashNext = CreateModel(Path.Combine(root, "models", "qwen-flash-next.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        var flashInfo = BasaltModelInspector.Inspect(flashNext);
+        Assert(BasaltModelInspector.DefaultKv(flashInfo) == "fp16" &&
+            BasaltModelInspector.DefaultVramReserve(flashInfo) == 700,
+            "Flash-Next keeps fp16 KV and its 700 MiB reserve");
+
+        string launch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen", 8081, false);
         var launched = LauncherConfig.Read(launch);
         var launchedEntry = (Dictionary<string, object>)((IList)launched["models"])[0];
         var launchedServer = LauncherConfig.Section(launched, "server");
@@ -89,7 +905,7 @@ internal static class RuntimeChecks
             Equals(launchedServer["host"], "127.0.0.1"),
             "Launch forces local 8081 without opening a second browser tab");
 
-        string lanLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen", true);
+        string lanLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen", 8081, true);
         var lanServer = LauncherConfig.Section(LauncherConfig.Read(lanLaunch), "server");
         Assert(Equals(lanServer["host"], "0.0.0.0") &&
             Convert.ToInt32(lanServer["port"]) == 8081,
@@ -97,17 +913,45 @@ internal static class RuntimeChecks
 
         string deep = CreateModel(Path.Combine(root, "models", "deep.basalt"),
             "deepseek41", 131072, false, true, false);
-        string deepLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", deep, "deep");
+        string deepLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", deep, "deep", 8081, false);
         var deepDoc = LauncherConfig.Read(deepLaunch);
         var deepEntry = (Dictionary<string, object>)((IList)deepDoc["models"])[0];
         var deepEngine = LauncherConfig.Section(deepDoc, "engine");
         Assert(Equals(deepEntry["kv"], "fp8"), "DeepSeek gets fp8, not int8");
         Assert(Equals(deepEntry["vision"], "off"), "Text-only model disables vision");
         Assert(Convert.ToInt64(deepEntry["max-context"]) == 131072, "DeepSeek context clamped");
-        Assert(!deepEngine.ContainsKey("kv-resident") && !deepEngine.ContainsKey("resident-experts") &&
-            !deepEngine.ContainsKey("spec") && !deepEngine.ContainsKey("prefill-cpu-share"),
-            "Flash-only flags removed for DeepSeek");
+        Assert(!deepEngine.ContainsKey("kv-resident") && !deepEngine.ContainsKey("spec") &&
+            !deepEngine.ContainsKey("prefill") && !deepEngine.ContainsKey("prefill-cpu-share"),
+            "DeepSeek refuses prefill and draft flags; only supported keys remain");
         Assert(Equals(deepEngine["ple-io"], "direct"), "DeepSeek keeps its n-gram table mode");
+        Assert(BasaltModelInspector.SupportsExpertCache(BasaltModelInspector.Inspect(deep)) &&
+            !BasaltModelInspector.SupportsExpertResidency(BasaltModelInspector.Inspect(deep)),
+            "DeepSeek has expert-cache quantity but not resident/mmap controls");
+
+        string qwen36 = CreateModel(Path.Combine(root, "models", "qwen36-resident.basalt"),
+            "qwen35moe", 131072, true, true, false);
+        var qwen36Info = BasaltModelInspector.Inspect(qwen36);
+        Assert(BasaltModelInspector.SupportsKvResident(qwen36Info) &&
+            BasaltModelInspector.CanUseKvResident(qwen36Info, "fp16") &&
+            BasaltModelInspector.CanUseKvResident(qwen36Info, "int8") &&
+            !BasaltModelInspector.CanUseKvResident(qwen36Info, "k8v5"),
+            "Qwen3.6 keeps fp16/int8 resident but refuses packed k8v5");
+
+        string inkling = CreateModel(Path.Combine(root, "models", "inkling-resident.basalt"),
+            "inkling2", 131072, false, true, true);
+        Assert(BasaltModelInspector.SupportsExpertCache(BasaltModelInspector.Inspect(inkling)),
+            "Inkling exposes the shared expert cache");
+
+        string ernie = CreateModel(Path.Combine(root, "models", "ernie-reserve.basalt"),
+            "ernie55", 262144, false, true, true);
+        Assert(BasaltModelInspector.DefaultRamReserve(BasaltModelInspector.Inspect(ernie)) == 24576,
+            "ERNIE reserves 24 GiB of host RAM");
+        string ernieLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", ernie,
+            "ernie", 8081, false);
+        var ernieDoc = LauncherConfig.Read(ernieLaunch);
+        var ernieEntry = (Dictionary<string, object>)((IList)ernieDoc["models"])[0];
+        Assert(Convert.ToInt32(ernieEntry["ram-reserve-mib"]) == 24576,
+            "ERNIE launch carries the 24 GiB host-RAM reserve");
 
         var resident = new EngineTuning
         {
@@ -158,7 +1002,7 @@ internal static class RuntimeChecks
         largeResidentEngine["kv-resident"] = 524288;
         LauncherConfig.Write(Path.Combine(root, "basalt_config_1m.json"),
             LauncherConfig.Serialize(largeResidentDoc));
-        string cappedLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen");
+        string cappedLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen", 8081, false);
         var cappedLaunchDoc = LauncherConfig.Read(cappedLaunch);
         var cappedLaunchEngine = LauncherConfig.Section(cappedLaunchDoc, "engine");
         Assert(Convert.ToInt64(cappedLaunchEngine["kv-resident"]) == 262144,
@@ -195,8 +1039,31 @@ internal static class RuntimeChecks
         q35doc = LauncherConfig.Read(Path.Combine(q35root, "basalt_config.json"));
         q35entry = (Dictionary<string, object>)((IList)q35doc["models"])[0];
         q35engine = LauncherConfig.Section(q35doc, "engine");
-        Assert(Equals(q35entry["kv"], "int8") && !q35engine.ContainsKey("kv-resident"),
-            "Qwen35 int8 must not keep resident KV");
+        int q35ExpectedResident = Math.Min(
+            GpuMemory.RecommendKvResidentTokens("int8"), 131072);
+        Assert(Equals(q35entry["kv"], "int8") &&
+            Convert.ToInt64(q35engine["kv-resident"]) == q35ExpectedResident,
+            "Qwen35 int8 keeps resident KV, capped at the preset context");
+        string q35Launch = LauncherConfig.ForLaunch(q35root, "basalt_config.json",
+            q35, "q35", 8081, false);
+        var q35LaunchDoc = LauncherConfig.Read(q35Launch);
+        Assert(Convert.ToInt64(LauncherConfig.Section(q35LaunchDoc, "engine")["kv-resident"]) ==
+            q35ExpectedResident,
+            "Qwen35 int8 residency survives a single-card launch");
+        var q35OneM = LauncherConfig.Read(Path.Combine(q35root, "basalt_config_1m.json"));
+        LauncherConfig.Section(q35OneM, "engine")["kv-resident"] = 32768;
+        LauncherConfig.Write(Path.Combine(q35root, "basalt_config_1m.json"),
+            LauncherConfig.Serialize(q35OneM));
+        string q35PeerLaunch = LauncherConfig.ForLaunch(q35root, "basalt_config_1m.json",
+            q35, "q35", 8081, false, new[] { 0, 1 });
+        var q35PeerDoc = LauncherConfig.Read(q35PeerLaunch);
+        Assert(!LauncherConfig.Section(q35PeerDoc, "engine").ContainsKey("kv-resident"),
+            "Qwen35 peer mode drops a residency shorter than the full context");
+        string q35SinglePartial = LauncherConfig.ForLaunch(q35root, "basalt_config_1m.json",
+            q35, "q35", 8081, false);
+        Assert(Convert.ToInt64(LauncherConfig.Section(
+                LauncherConfig.Read(q35SinglePartial), "engine")["kv-resident"]) == 32768,
+            "Qwen35 single-card keeps a partial residency");
 
         File.WriteAllText(Path.Combine(root, "basalt_config_128k.json"), "{");
         Assert(SetupWizardForm.EnsureConfigs(root, qwen, "qwen") == 1, "Broken config is rebuilt");
@@ -225,17 +1092,34 @@ internal static class RuntimeChecks
     }
 
     private static string CreateModel(string path, string architecture, long context,
-        bool vision, bool experts, bool drafter)
+        bool vision, bool experts, bool drafter, string expertFormat = null,
+        bool dmtp = false)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         string meta = "{\"gguf_kv\":{\"general.architecture\":\"" + architecture +
             "\",\"" + architecture + ".context_length\":" + context + "},\"padding\":\"" +
-            new string(' ', 2048) + "\"}";
+            new string(' ', 2048) + "\"";
+        if (string.Equals(architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase))
+        {
+            // Qwen4 / Flash-Next keep KV on every fourth block: 40 blocks,
+            // 10 full-attention (QSA) layers with KV.
+            meta += ",\"qwen4exp.block_count\":40,\"qwen4exp.full_attention_interval\":4";
+        }
+        if (!string.IsNullOrWhiteSpace(expertFormat))
+        {
+            meta += ",\"checkpoint\":{\"experts\":{\"format\":\"" + expertFormat + "\"}}";
+        }
+        meta += "}";
         byte[] metaBytes = Encoding.UTF8.GetBytes(meta);
         var sections = new List<string> { "meta", "gguf", "tokenizer/tokenizer.json" };
         if (vision) sections.Add("vision/mmproj");
         if (experts) sections.Add("experts");
-        if (drafter) sections.Add("mtp/dense");
+        if (drafter)
+        {
+            sections.Add("mtp/dense");
+            sections.Add("dflash2");
+        }
+        if (dmtp) sections.Add("dmtp");
         long offset = 65536;
         var offsets = new Dictionary<string, long[]>();
         offsets["meta"] = new[] { offset, (long)metaBytes.Length };
@@ -339,7 +1223,78 @@ internal static class RuntimeChecks
             "Old update backups are pruned");
     }
 
-    private static void LanShareChecks()
+    private static void KvLegacyMigrationChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = CreateModel(Path.Combine(root, "models", "solo.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "solo") == 7,
+            "Legacy KV migration presets");
+        BasaltModelInfo info = BasaltModelInspector.Inspect(model);
+        string prefs = LauncherStorage.PrefsWritePath;
+        if (File.Exists(prefs))
+        {
+            var kept = new List<string>();
+            foreach (string line in File.ReadAllLines(prefs))
+            {
+                if (!line.TrimStart().StartsWith("kv_resident_",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    kept.Add(line);
+                }
+            }
+            File.WriteAllLines(prefs, kept.ToArray());
+        }
+        string legacyScope = EngineTuning.LegacyKvResidentScope(root, info);
+        Assert(LauncherStorage.UpdateValues(prefs, new[]
+        {
+            new KeyValuePair<string, string>("kv_resident_mode_" + legacyScope, "fixed"),
+            new KeyValuePair<string, string>("kv_resident_fixed_tokens_" + legacyScope,
+                "222222")
+        }), "Write legacy path-scoped KV preference");
+        Assert(EngineTuning.Load(root, model, "solo").KvResidentTokens == 222222,
+            "Single alias adopts a legacy path-scoped KV preference");
+        string scoped = EngineTuning.KvResidentScope(root, info, "solo");
+        Assert(LauncherStorage.ReadValue(prefs, "kv_resident_mode_" + scoped) == "fixed",
+            "Legacy KV preference migrates to the alias-scoped key");
+
+        // Add a second alias for the same file. The old path-only value is now
+        // ambiguous and must not be applied to either alias.
+        string first = Path.Combine(root, "basalt_config.json");
+        var doc = LauncherConfig.Read(first);
+        var models = (IList)doc["models"];
+        var beta = new Dictionary<string, object>(
+            (Dictionary<string, object>)models[0]);
+        beta["alias"] = "beta";
+        models.Add(beta);
+        LauncherConfig.Write(first, LauncherConfig.Serialize(doc));
+        string prefs2 = LauncherStorage.PrefsWritePath;
+        if (File.Exists(prefs2))
+        {
+            var kept = new List<string>();
+            foreach (string line in File.ReadAllLines(prefs2))
+            {
+                if (!line.TrimStart().StartsWith("kv_resident_",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    kept.Add(line);
+                }
+            }
+            File.WriteAllLines(prefs2, kept.ToArray());
+        }
+        string legacy2 = EngineTuning.LegacyKvResidentScope(root, info);
+        LauncherStorage.UpdateValues(prefs2, new[]
+        {
+            new KeyValuePair<string, string>("kv_resident_mode_" + legacy2, "fixed"),
+            new KeyValuePair<string, string>("kv_resident_fixed_tokens_" + legacy2,
+                "333333")
+        });
+        Assert(EngineTuning.Load(root, model, "solo").KvResidentTokens != 333333 &&
+            EngineTuning.Load(root, model, "beta").KvResidentTokens != 333333,
+            "An ambiguous legacy KV value is not applied to either alias");
+    }
+
+    private static void LanShareChecks(string root)
     {
         string key = LanShareNetwork.NewKey();
         Assert(key.Length == 32, "LAN key is 32 characters");
@@ -358,14 +1313,312 @@ internal static class RuntimeChecks
             Assert(host.StartsWith("http://", StringComparison.Ordinal) &&
                 host.EndsWith(":8081/v1", StringComparison.Ordinal),
                 "LAN base URL shape");
+            Assert(LanShareNetwork.BaseUrl(9123).EndsWith(":9123/v1",
+                    StringComparison.Ordinal),
+                "LAN base URL follows the actual service port");
         }
+
+        string prefs = Path.Combine(root, "control_prefs.ini");
+        Directory.CreateDirectory(root);
+        File.WriteAllLines(prefs, new[]
+        {
+            "lan_share=1",
+            "lan_api_key=legacy-plain-key",
+            "language=zh"
+        });
+        string warning;
+        string loaded = LanCredentials.LoadFromPreferences(prefs, prefs, out warning);
+        string migrated = File.ReadAllText(prefs);
+        Assert(loaded == "legacy-plain-key",
+            "Legacy plaintext API key is preserved after migration");
+        Assert(migrated.Contains(LanCredentials.ProtectedKey + "=") &&
+            !migrated.Contains("lan_api_key=legacy-plain-key"),
+            "Legacy plaintext API key is replaced by a protected value: " + warning);
+        Assert(LanCredentials.LoadFromPreferences(prefs, prefs, out warning) ==
+            "legacy-plain-key", "Protected API key decrypts for the same Windows user");
+        string protectedValue = LauncherStorage.ReadValue(prefs, LanCredentials.ProtectedKey);
+        Assert(!string.IsNullOrWhiteSpace(protectedValue) &&
+            !protectedValue.Contains("legacy-plain-key"),
+            "Protected preference is not the plaintext key");
+        File.WriteAllText(prefs, LanCredentials.ProtectedKey + "=not-base64\r\n");
+        Assert(LanCredentials.LoadFromPreferences(prefs, prefs, out warning) == "" &&
+            !string.IsNullOrWhiteSpace(warning),
+            "Corrupt protected API key reports a decrypt warning");
+
+        using (var pending = new LanShareForm(true, key, true, "fixture", 9123,
+                   false, true))
+        {
+            Assert(!pending.StatusText.Contains("已确认对外监听") &&
+                !pending.StatusText.Contains("listening on the LAN") &&
+                !pending.HostCopyEnabled && !pending.KeyCopyEnabled,
+                "LAN dialog does not present a reachable address when the running service is local-only");
+            Assert(LayoutProblems(pending).Count == 0,
+                "LAN pending-state dialog has no overlapping controls");
+        }
+        using (var stopped = new LanShareForm(true, key, false, "fixture", 9123,
+                   false, false))
+        {
+            Assert(stopped.StatusText.Contains("待保存") ||
+                stopped.StatusText.Contains("Pending"),
+                "LAN dialog labels saved-but-not-running sharing as pending");
+            Assert(!stopped.HostCopyEnabled,
+                "A stopped service has no copyable LAN address");
+        }
+    }
+
+    private static void GpuChecks(string root)
+    {
+        var parsed = GpuInfo.Parse(
+            "0, NVIDIA GeForce RTX 5070 Ti, 16303, 2310, 7, 41, 43.2, 300, 12.0\r\n" +
+            "1, NVIDIA GeForce RTX 5070 Ti, 16303, 1100, 2, 35, 28.5, 300, 12.0");
+        Assert(parsed.Count == 2 && parsed[0].Index == 0 && parsed[1].Index == 1,
+            "nvidia-smi rows keep card indexes");
+        Assert(Math.Abs(parsed[0].MemoryTotalMib - 16303) < 0.1 &&
+            Math.Abs(parsed[1].Power - 28.5) < 0.1 && parsed[1].ComputeCapability == 12.0,
+            "nvidia-smi rows parse memory, power and compute capability");
+
+        var parsedUuid = GpuInfo.Parse(
+            "1, GPU-12345678-1234-1234-1234-123456789abc, NVIDIA GeForce RTX 5070 Ti, " +
+            "16303, 2310, 7, 41, 43.2, 300, 12.0, 00000000:02:00.0");
+        Assert(parsedUuid.Count == 1 && parsedUuid[0].Index == 1 &&
+            parsedUuid[0].Uuid == "GPU-12345678-1234-1234-1234-123456789abc" &&
+            parsedUuid[0].PciBus == "00000000:02:00.0" &&
+            parsedUuid[0].ComputeCapability == 12.0,
+            "nvidia-smi rows keep the GPU UUID and PCI address");
+
+        var dialogGpus = new List<GpuReading>
+        {
+            new GpuReading
+            {
+                Index = 0, TaskManagerIndex = 0,
+                Uuid = "GPU-00000000-0000-0000-0000-000000000000",
+                PciBus = "00000000:01:00.0",
+                Name = "NVIDIA GeForce RTX 5070 Ti",
+                MemoryTotalMib = 16303, ComputeCapability = 12.0
+            },
+            new GpuReading
+            {
+                Index = 1, TaskManagerIndex = 1,
+                Uuid = "GPU-11111111-1111-1111-1111-111111111111",
+                PciBus = "00000000:02:00.0",
+                Name = "NVIDIA GeForce RTX 5070 Ti",
+                MemoryTotalMib = 16303, ComputeCapability = 12.0
+            }
+        };
+        using (var dialog = new GpuConfigForm(dialogGpus, new[] { 0, 1 },
+                   new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }))
+        {
+            List<string> layoutProblems = dialog.LayoutProblems();
+            Assert(layoutProblems.Count == 0,
+                "GPU dialog has no overlapping or cramped controls: " +
+                string.Join("; ", layoutProblems.ToArray()));
+            Assert(dialog.BuildSelection().Count == 2,
+                "two-card peer selection can keep both GPUs enabled");
+            Assert(dialog.SelectedUuids.Count == 2 &&
+                dialog.SelectedUuids[0] == dialogGpus[0].Uuid,
+                "GPU selection returns stable UUID identities");
+            Assert(dialog.KeyboardNavigationReady(),
+                "GPU dialog buttons are reachable by keyboard");
+        }
+
+        using (var singleDialog = new GpuConfigForm(new[] { dialogGpus[0] }, null,
+                   new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }))
+        {
+            Assert(singleDialog.BuildSelection().Count == 1,
+                "single-GPU selection stays enabled");
+            Assert(singleDialog.LayoutProblems().Count == 0,
+                "single-GPU dialog has no overlapping controls");
+            Assert(singleDialog.KeyboardNavigationReady(),
+                "single-GPU dialog keeps keyboard focus chain");
+        }
+
+        using (var reversed = new GpuConfigForm(dialogGpus, new[] { 1, 0 },
+                   new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }))
+        {
+            List<int> ordered = reversed.BuildSelection();
+            Assert(ordered.Count == 2 && ordered[0] == 1,
+                "the saved first card remains the chosen main card");
+        }
+
+        var roleInfo = new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" };
+        using (var roles = new GpuConfigForm(dialogGpus, new[] { 0, 1 }, roleInfo))
+        {
+            roles.SuppressRoleConfirmation = true;
+            Assert(roles.RoleSelected(0, "main") && roles.RoleSelected(1, "peer"),
+                "two-card dialog starts with one main and one peer");
+            roles.ActivateRole(1, "main");
+            List<int> swapped = roles.BuildSelection();
+            Assert(swapped.Count == 2 && swapped[0] == 1 && swapped[1] == 0,
+                "choosing main on the peer swaps the two roles atomically");
+            Assert(roles.SelectedUuids.Count == 2 &&
+                roles.SelectedUuids[0] == dialogGpus[1].Uuid,
+                "role swap persists the new main UUID first");
+            roles.ActivateRole(1, "peer");
+            Assert(roles.MainCardIndex == 0 && roles.PeerCardIndex == 1,
+                "choosing peer on the main swaps back without dropping either card");
+            roles.ActivateRole(0, "off");
+            List<int> promoted = roles.BuildSelection();
+            Assert(promoted.Count == 1 && promoted[0] == 1 &&
+                roles.MainCardIndex == 1 && roles.PeerCardIndex == -1,
+                "stopping the main promotes its eligible peer");
+            Assert(roles.RoleEnabled(1, "off"),
+                "a second eligible card can take over when the main is stopped");
+            roles.ActivateRole(1, "off");
+            List<int> switched = roles.BuildSelection();
+            Assert(switched.Count == 1 && switched[0] == 0 &&
+                roles.MainCardIndex == 0 && roles.PeerCardIndex == -1,
+                "stopping the remaining main promotes the other eligible card");
+        }
+
+        using (var singleDialog = new GpuConfigForm(new[] { dialogGpus[0] }, null,
+                   new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }))
+        {
+            Assert(!singleDialog.RoleEnabled(0, "off"),
+                "a single available card cannot be stopped");
+        }
+
+        using (var restricted = new GpuConfigForm(dialogGpus, new[] { 1 }, roleInfo,
+                   GpuDeviceView.Create(dialogGpus, "1")))
+        {
+            Assert(restricted.BuildSelection().Count == 1 &&
+                restricted.BuildSelection()[0] == 1 &&
+                !restricted.RoleEnabled(0, "main"),
+                "a card hidden by CUDA_VISIBLE_DEVICES cannot become main");
+            Assert(restricted.LayoutProblems().Count == 0,
+                "restricted CUDA view keeps the dialog unclipped");
+        }
+
+        var orderedView = GpuDeviceView.Create(dialogGpus,
+            dialogGpus[1].Uuid + "," + dialogGpus[0].Uuid);
+        Assert(orderedView.Visible.Count == 2 &&
+            orderedView.OrdinalOf(dialogGpus[1]) == 0 &&
+            orderedView.OrdinalOf(dialogGpus[0]) == 1,
+            "CUDA_VISIBLE_DEVICES UUID order maps to engine ordinals");
+        var hiddenView = GpuDeviceView.Create(dialogGpus, "-1");
+        Assert(hiddenView.NoDevices && hiddenView.Visible.Count == 0,
+            "CUDA_VISIBLE_DEVICES=-1 exposes no device");
+        var partialView = GpuDeviceView.Create(dialogGpus, "1");
+        Assert(partialView.Visible.Count == 1 &&
+            partialView.OrdinalOf(dialogGpus[1]) == 0 &&
+            !partialView.Contains(dialogGpus[0]),
+            "a partial CUDA view exposes only the requested physical card");
+        var invalidView = GpuDeviceView.Create(dialogGpus, "0,99");
+        Assert(invalidView.Invalid &&
+            invalidView.Visible.Count == 1 &&
+            invalidView.OrdinalOf(dialogGpus[0]) == 0,
+            "unknown CUDA_VISIBLE_DEVICES entries are reported without losing known cards");
+
+        var eightGpus = new List<GpuReading>();
+        for (int i = 0; i < 8; i++)
+        {
+            eightGpus.Add(new GpuReading
+            {
+                Index = i,
+                TaskManagerIndex = i,
+                Uuid = "GPU-00000000-0000-0000-0000-" + i.ToString("000000000000"),
+                PciBus = "00000000:" + (i + 1).ToString("00") + ":00.0",
+                Name = "NVIDIA GeForce RTX 5070 Ti",
+                MemoryTotalMib = 16303,
+                ComputeCapability = 12.0
+            });
+        }
+        using (var many = new GpuConfigForm(eightGpus, null,
+                   new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }))
+        {
+            Assert(many.BuildSelection().Count == 2,
+                "eight compatible cards still select at most two");
+            Assert(many.LayoutProblems().Count == 0,
+                "eight-card dialog keeps rows and buttons unclipped: " +
+                string.Join("; ", many.LayoutProblems().ToArray()));
+            Assert(many.ClientSize.Height <= 560,
+                "eight-card dialog fits a short work area: " + many.ClientSize.Height);
+            Assert(many.KeyboardNavigationReady(),
+                "eight-card dialog keeps keyboard focus chain");
+            many.SuppressRoleConfirmation = true;
+            many.ActivateRole(2, "peer");
+            List<int> thirdPeer = many.BuildSelection();
+            Assert(thirdPeer.Count == 2 && thirdPeer[0] == 0 && thirdPeer[1] == 2,
+                "a third card replaces the peer instead of selecting three cards");
+            many.ActivateRole(2, "main");
+            List<int> thirdMain = many.BuildSelection();
+            Assert(thirdMain.Count == 2 && thirdMain[0] == 2 && thirdMain[1] == 0,
+                "a third card made main keeps the old main as peer and never selects three");
+        }
+
+        var unknownPeers = new List<GpuReading>
+        {
+            new GpuReading { Index = 0, Uuid = "GPU-0", Name = "RTX 5070 Ti",
+                ComputeCapability = 12.0 },
+            new GpuReading { Index = 1, Uuid = "GPU-1", Name = "Unknown",
+                ComputeCapability = -1 },
+            new GpuReading { Index = 2, Uuid = "GPU-2", Name = "RTX 5070 Ti",
+                ComputeCapability = 12.0 }
+        };
+        List<int> autoUnknown = GpuInfo.AutomaticCards(
+            new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }, unknownPeers);
+        Assert(autoUnknown.Count == 2 && autoUnknown[0] == 0 && autoUnknown[1] == 2,
+            "automatic selection never mixes an unverified card into peer mode");
+
+        Directory.CreateDirectory(root);
+        string qwen = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        SetupWizardForm.EnsureConfigs(root, qwen, "qwen");
+        string dual = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen",
+            8081, false, new[] { 0, 1 });
+        var dualEntry = (Dictionary<string, object>)((IList)LauncherConfig.Read(dual)["models"])[0];
+        Assert(Equals(dualEntry["gpu"], "0,1") && Equals(dualEntry["gpu-mode"], "peer"),
+            "A peer model launches on both cards");
+
+        string capped = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen",
+            8081, false, new[] { 2, 0, 1 });
+        var cappedEntry = (Dictionary<string, object>)((IList)LauncherConfig.Read(capped)["models"])[0];
+        Assert(Equals(cappedEntry["gpu"], "2,0"),
+            "The final JSON never silently grows past the two visible slots");
+
+        string mx = CreateModel(Path.Combine(root, "models", "qwen-mxfp8.basalt"),
+            "qwen4exp", 262144, true, true, true, "mxfp8");
+        BasaltModelInfo mxInfo = BasaltModelInspector.Inspect(mx);
+        Assert(BasaltModelInspector.HasMxfp8Experts(mxInfo) &&
+            GpuInfo.SelectionLimit(mxInfo) == 1,
+            "MXFP8 expert packs are detected and limited to one card");
+        string mxLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", mx, "mx",
+            8081, false, new[] { 0, 1 });
+        var mxEntry = (Dictionary<string, object>)((IList)LauncherConfig.Read(mxLaunch)["models"])[0];
+        Assert(Equals(mxEntry["gpu"], "0") && !mxEntry.ContainsKey("gpu-mode"),
+            "An MXFP8 pack drops peer mode and its gpu-mode field");
+        using (var mxDialog = new GpuConfigForm(dialogGpus, new[] { 0, 1 }, mxInfo))
+        {
+            Assert(mxDialog.BuildSelection().Count == 1,
+                "MXFP8 dialog keeps one main card even when two are selected");
+            Assert(mxDialog.LayoutProblems().Count == 0,
+                "MXFP8 dialog keeps the reserved second slot without overlap");
+        }
+
+        string future = CreateModel(Path.Combine(root, "models", "future.basalt"),
+            "futurearch", 131072, false, false, false);
+        string futureLaunch = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", future,
+            "future", 8081, false, new[] { 0 });
+        var futureEntry = (Dictionary<string, object>)
+            ((IList)LauncherConfig.Read(futureLaunch)["models"])[0];
+        Assert(Equals(futureEntry["gpu"], "0") && !futureEntry.ContainsKey("gpu-mode"),
+            "An unknown architecture never inherits a stale peer mode");
+
+        string singleOnly = CreateModel(Path.Combine(root, "models", "qwen36.basalt"),
+            "qwen35moe", 131072, true, true, false);
+        string single = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", singleOnly, "q36",
+            8081, false, new[] { 0, 1 });
+        var singleEntry = (Dictionary<string, object>)((IList)LauncherConfig.Read(single)["models"])[0];
+        Assert(Equals(singleEntry["gpu"], "0") && !singleEntry.ContainsKey("gpu-mode"),
+            "A one-card model drops a stale peer selection (gpu=" +
+            Convert.ToString(singleEntry["gpu"]) + ", mode=" +
+            (singleEntry.ContainsKey("gpu-mode") ? Convert.ToString(singleEntry["gpu-mode"]) : "none") + ")");
     }
 
     static int Main(string[] args)
     {
         if (args.Length >= 4 && args[0] == "launch")
         {
-            Console.WriteLine(LauncherConfig.ForLaunch(args[1], args[2], args[3], "real"));
+            Console.WriteLine(LauncherConfig.ForLaunch(args[1], args[2], args[3], "real", 8081, false));
             return 0;
         }
         if (args.Length >= 3 && args[0] == "configs")
@@ -380,7 +1633,7 @@ internal static class RuntimeChecks
             Console.WriteLine("valid=" + info.Valid + " arch=" + info.Architecture +
                 " context=" + info.ContextLength + " vision=" + info.HasVision +
                 " experts=" + info.HasExperts + " drafter=" + info.HasDrafter +
-                " length=" + info.Length);
+                " expertFormat=" + info.ExpertFormat + " length=" + info.Length);
             return info.Valid ? 0 : 2;
         }
         string root = Path.Combine(Path.GetTempPath(), "basalt-check-" + Guid.NewGuid().ToString("N"));
@@ -390,8 +1643,15 @@ internal static class RuntimeChecks
             Configs(Path.Combine(root, "configs"));
             ModelCatalogChecks();
             ModelProfiles(Path.Combine(root, "profiles"));
+            TuningSemantics(Path.Combine(root, "tuning"));
+            ScopedTuningChecks(Path.Combine(root, "scoped"));
+            KvLegacyMigrationChecks(Path.Combine(root, "kv-legacy"));
+            AdvancedRoundTripChecks(Path.Combine(root, "advanced"));
+            AliasChecks(Path.Combine(root, "alias"));
+            ConfigRollbackChecks(Path.Combine(root, "rollback"));
+            GpuChecks(Path.Combine(root, "gpu"));
             NetworkFailures();
-            LanShareChecks();
+            LanShareChecks(Path.Combine(root, "lan"));
             RuntimeFallback(Path.Combine(root, "runtime"));
             Update(Path.Combine(root, "update"));
             Console.WriteLine("PASS model profiles, tuning, repair, rollback and retry");

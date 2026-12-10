@@ -25,6 +25,7 @@ $args = @(
     ('/resource:' + $windowIcon + ',BasaltLauncher.icon.png')
     '/r:System.Web.Extensions.dll'
     '/r:System.Management.dll'
+    '/r:System.Security.dll'
     '/r:System.Drawing.dll'
     '/r:System.Windows.Forms.dll'
     '/r:System.IO.Compression.dll'

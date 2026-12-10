@@ -1,0 +1,770 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Windows.Forms;
+
+namespace BasaltLauncher
+{
+    /// <summary>
+    /// The advanced page of the performance tuning dialog. The window is
+    /// intentionally the same size as the old spec-only dialog; categories
+    /// switch in place so the main tuning page stays compact.
+    /// </summary>
+    internal sealed class AdvancedTuningForm : ScaledForm
+    {
+        private static readonly int[] DraftExpertBase = { 0, 32, 64, 96, 128 };
+        private static readonly int[] MtpMaxTBase = { 0, 4, 8, 12, 16 };
+        private static readonly int[] MtpWindowBase =
+            { 0, 16384, 32768, 65536, 131072, 262144, 524288, 1048576 };
+        private static readonly int[] AdaptSwapBase = { 0, 32, 64, 96, 128, 192 };
+        private static readonly int[] ResidentBudgetBase = { 0, 8, 16, 24, 32, 48, 64 };
+        private static readonly int[] PleInflightBase = { 64, 128, 256, 512, 1024 };
+        private static readonly int[] ConversationRamBase = { 0, 512, 1024, 2048, 4096 };
+        private static readonly int[] ConversationDiskBase =
+            { 0, 1024, 2048, 4096, 8192, 16384, 32768 };
+
+        private readonly BasaltModelInfo info;
+        private readonly bool supportsDrafterChoice;
+        private readonly bool supportsDraftExperts;
+        private readonly bool supportsMtpMaxT;
+        private readonly bool supportsMtpWindow;
+        private readonly bool supportsExpertCache;
+        private readonly bool supportsPleIo;
+        private readonly bool supportsPleInflight;
+        private readonly bool supportsConversationCache;
+        private readonly int defaultDraftExperts;
+
+        private readonly string[] drafterValues;
+        private readonly string[] drafterLabels;
+        private readonly string[] draftExpertLabels;
+        private readonly int[] draftExpertValues;
+        private readonly string[] mtpMaxTLabels;
+        private readonly int[] mtpMaxTValues;
+        private readonly string[] mtpWindowLabels;
+        private readonly int[] mtpWindowValues;
+        private readonly int[] adaptValues;
+        private readonly int[] residentBudgetValues;
+        private readonly int[] pleInflightValues;
+        private readonly int[] conversationRamValues;
+        private readonly int[] conversationDiskValues;
+
+        private readonly List<Panel> pages = new List<Panel>();
+        private readonly List<string> tabTitles = new List<string>();
+        private readonly List<FlatButton> tabs = new List<FlatButton>();
+
+        private int drafterIndex;
+        private int draftExpertIndex;
+        private int mtpMaxTIndex;
+        private int mtpWindowIndex;
+        private int residentModeIndex;
+        private int adaptIndex;
+        private int residentBudgetIndex;
+        private int pleIoIndex;
+        private int pleInflightIndex;
+        private int conversationRamIndex;
+        private int conversationDiskIndex;
+        private OptionPopup activePopup;
+        private SetupSelect adaptSelect;
+        private SetupSelect residentBudgetSelect;
+        private SetupSelect pleInflightSelect;
+
+        public string DrafterValue = "";
+        public int DraftExpertsValue;
+        public int MtpMaxTValue;
+        public int MtpWindowValue = 32768;
+        public bool ResidentExpertsValue = true;
+        public int AdaptSwapsValue = 96;
+        public int ResidentBudgetGibValue;
+        public string PleIoValue = "direct";
+        public int PleInflightValue = 256;
+        public int ConversationCacheMibValue;
+        public int ConversationCacheDiskMibValue;
+
+        public AdvancedTuningForm(BasaltModelInfo info, string drafter,
+            int draftExperts, int mtpMaxT, int mtpWindow, bool residentExperts,
+            int adaptSwaps, int residentBudgetGib, string pleIo, int pleInflight,
+            int conversationCacheMib, int conversationCacheDiskMib,
+            bool dmtpSupported = true)
+        {
+            this.info = info;
+            supportsDrafterChoice = BasaltModelInspector.SupportsDrafterChoice(info);
+            supportsDraftExperts = BasaltModelInspector.SupportsDraftExperts(info);
+            supportsMtpMaxT = BasaltModelInspector.SupportsMtpMaxT(info);
+            supportsMtpWindow = BasaltModelInspector.SupportsMtpWindow(info);
+            supportsExpertCache = BasaltModelInspector.SupportsExpertResidency(info);
+            supportsPleIo = BasaltModelInspector.SupportsPleIo(info);
+            supportsPleInflight = BasaltModelInspector.SupportsPleInflight(info);
+            supportsConversationCache = info != null && info.Valid;
+            defaultDraftExperts = BasaltModelInspector.DefaultDraftExperts(info);
+
+            var drafterValueList = new List<string> { "" };
+            var drafterLabelList = new List<string> { UiLanguage.T("自动", "Auto") };
+            if (info != null && info.Valid && info.HasDflash2)
+            {
+                drafterValueList.Add("dflash2");
+                drafterLabelList.Add("DFlash2");
+            }
+            if (info != null && info.Valid && info.HasMtp)
+            {
+                drafterValueList.Add("mtp");
+                drafterLabelList.Add("MTP");
+            }
+            if (info != null && info.Valid && info.HasDmtp && dmtpSupported)
+            {
+                drafterValueList.Add("dmtp");
+                drafterLabelList.Add("DMTP");
+            }
+            drafterValues = drafterValueList.ToArray();
+            drafterLabels = drafterLabelList.ToArray();
+            if (drafterValues.Length <= 2)
+            {
+                // No real choice (one explicit drafter or none): leave the
+                // engine's auto decision alone, as before.
+                supportsDrafterChoice = false;
+            }
+
+            DrafterValue = drafter ?? "";
+            DraftExpertsValue = draftExperts;
+            MtpMaxTValue = mtpMaxT;
+            MtpWindowValue = mtpWindow;
+            ResidentExpertsValue = residentExperts;
+            AdaptSwapsValue = adaptSwaps;
+            ResidentBudgetGibValue = residentBudgetGib;
+            PleIoValue = string.Equals(pleIo, "ram", StringComparison.OrdinalIgnoreCase)
+                ? "ram" : "direct";
+            PleInflightValue = pleInflight;
+            ConversationCacheMibValue = conversationCacheMib;
+            ConversationCacheDiskMibValue = conversationCacheDiskMib;
+
+            draftExpertValues = BuildIntValues(DraftExpertBase, draftExperts);
+            draftExpertLabels = new string[draftExpertValues.Length];
+            for (int i = 0; i < draftExpertValues.Length; i++)
+            {
+                draftExpertLabels[i] = DraftExpertsLabel(draftExpertValues[i]);
+            }
+
+            mtpMaxTValues = BuildIntValues(MtpMaxTBase, Math.Max(0, Math.Min(16, mtpMaxT)));
+            mtpMaxTLabels = new string[mtpMaxTValues.Length];
+            for (int i = 0; i < mtpMaxTValues.Length; i++)
+            {
+                mtpMaxTLabels[i] = mtpMaxTValues[i] == 0
+                    ? UiLanguage.T("跟随 spec", "Follow spec")
+                    : mtpMaxTValues[i].ToString();
+            }
+
+            mtpWindowValues = BuildIntValues(MtpWindowBase,
+                Math.Max(0, Math.Min(1048576, mtpWindow)));
+            mtpWindowLabels = new string[mtpWindowValues.Length];
+            for (int i = 0; i < mtpWindowValues.Length; i++)
+            {
+                mtpWindowLabels[i] = MtpWindowLabel(mtpWindowValues[i]);
+            }
+
+            adaptValues = BuildIntValues(AdaptSwapBase,
+                Math.Max(0, Math.Min(4096, adaptSwaps)));
+            residentBudgetValues = BuildIntValues(ResidentBudgetBase,
+                Math.Max(0, Math.Min(1024, residentBudgetGib)));
+            pleInflightValues = BuildIntValues(PleInflightBase,
+                Math.Max(1, Math.Min(4096, pleInflight)));
+            conversationRamValues = BuildIntValues(ConversationRamBase,
+                Math.Max(0, Math.Min(1048576, conversationCacheMib)));
+            conversationDiskValues = BuildIntValues(ConversationDiskBase,
+                Math.Max(0, Math.Min(1048576, conversationCacheDiskMib)));
+
+            drafterIndex = Math.Max(0, IndexOf(drafterValues, drafter));
+            draftExpertIndex = IndexOf(draftExpertValues,
+                IsDraftExpertsChoice(draftExperts) ? draftExperts : defaultDraftExperts);
+            mtpMaxTIndex = IndexOf(mtpMaxTValues, Math.Max(0, Math.Min(16, mtpMaxT)));
+            mtpWindowIndex = IndexOf(mtpWindowValues,
+                Math.Max(0, Math.Min(1048576, mtpWindow)));
+            residentModeIndex = residentExperts ? 0 : 1;
+            adaptIndex = IndexOf(adaptValues, Math.Max(0, Math.Min(4096, adaptSwaps)));
+            residentBudgetIndex = IndexOf(residentBudgetValues,
+                Math.Max(0, Math.Min(1024, residentBudgetGib)));
+            pleIoIndex = string.Equals(PleIoValue, "ram", StringComparison.OrdinalIgnoreCase)
+                ? 1 : 0;
+            pleInflightIndex = IndexOf(pleInflightValues,
+                Math.Max(1, Math.Min(4096, pleInflight)));
+            conversationRamIndex = IndexOf(conversationRamValues,
+                Math.Max(0, Math.Min(1048576, conversationCacheMib)));
+            conversationDiskIndex = IndexOf(conversationDiskValues,
+                Math.Max(0, Math.Min(1048576, conversationCacheDiskMib)));
+
+            Text = UiLanguage.T("性能调优 · 高级", "Performance · advanced");
+            ClientSize = new Size(470, 318);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            BackColor = Color.FromArgb(12, 16, 22);
+            ForeColor = Color.FromArgb(235, 239, 244);
+            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular,
+                GraphicsUnit.Point);
+            AutoScaleMode = AutoScaleMode.None;
+            DoubleBuffered = true;
+
+            var accent = new Panel();
+            accent.Dock = DockStyle.Top;
+            accent.Height = 3;
+            accent.BackColor = Color.FromArgb(240, 166, 58);
+            Controls.Add(accent);
+
+            AddLabel(this, UiLanguage.T("性能调优 · 高级", "Performance · advanced"),
+                18, 8, 360, 26, 14.5F, Color.FromArgb(246, 248, 251), true);
+            AddLabel(this,
+                UiLanguage.T("按分类调整高级参数；仅显示当前模型支持的项。",
+                    "Advanced tuning by category; only flags this model supports."),
+                20, 38, 430, 18, 7.2F, Color.FromArgb(126, 139, 153), false);
+
+            if (supportsDrafterChoice || supportsDraftExperts ||
+                supportsMtpMaxT || supportsMtpWindow)
+            {
+                AddPage(UiLanguage.T("投机解码", "Speculative"), BuildSpecPage);
+            }
+            if (supportsExpertCache)
+            {
+                AddPage(UiLanguage.T("专家缓存", "Experts"), BuildExpertPage);
+            }
+            if (supportsPleIo)
+            {
+                AddPage(UiLanguage.T("表读取", "PLE"), BuildPlePage);
+            }
+            if (supportsConversationCache)
+            {
+                AddPage(UiLanguage.T("会话缓存", "Conversations"), BuildConversationPage);
+            }
+
+            BuildTabs();
+
+            var cancel = MakeButton(UiLanguage.T("取消", "Cancel"),
+                286, 272, 76, 30, false);
+            cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            Controls.Add(cancel);
+            var save = MakeButton(UiLanguage.T("确定", "OK"),
+                382, 272, 70, 30, true);
+            save.Click += delegate
+            {
+                if (supportsDrafterChoice)
+                {
+                    DrafterValue = drafterValues[drafterIndex];
+                }
+                if (supportsDraftExperts)
+                {
+                    DraftExpertsValue = draftExpertValues[draftExpertIndex];
+                }
+                if (supportsMtpMaxT)
+                {
+                    MtpMaxTValue = mtpMaxTValues[mtpMaxTIndex];
+                }
+                if (supportsMtpWindow)
+                {
+                    MtpWindowValue = mtpWindowValues[mtpWindowIndex];
+                }
+                if (supportsExpertCache)
+                {
+                    ResidentExpertsValue = residentModeIndex == 0;
+                    AdaptSwapsValue = adaptValues[adaptIndex];
+                    ResidentBudgetGibValue = residentBudgetValues[residentBudgetIndex];
+                }
+                if (supportsPleIo)
+                {
+                    PleIoValue = pleIoIndex == 1 ? "ram" : "direct";
+                    PleInflightValue = supportsPleInflight
+                        ? pleInflightValues[pleInflightIndex]
+                        : 0;
+                }
+                if (supportsConversationCache)
+                {
+                    ConversationCacheMibValue = conversationRamValues[conversationRamIndex];
+                    ConversationCacheDiskMibValue =
+                        conversationDiskValues[conversationDiskIndex];
+                }
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            Controls.Add(save);
+        }
+
+        private void AddPage(string title, Action<Panel> build)
+        {
+            var page = new Panel();
+            page.Location = new Point(18, 94);
+            page.Size = new Size(434, 150);
+            page.BackColor = Color.FromArgb(12, 16, 22);
+            page.Visible = false;
+            Controls.Add(page);
+            build(page);
+            pages.Add(page);
+            tabTitles.Add(title);
+        }
+
+        private void BuildTabs()
+        {
+            if (pages.Count == 0)
+            {
+                return;
+            }
+            if (pages.Count == 1)
+            {
+                pages[0].Bounds = new Rectangle(18, 70, 434, 174);
+                pages[0].Visible = true;
+                return;
+            }
+
+            int gap = 6;
+            int width = (434 - gap * (pages.Count - 1)) / pages.Count;
+            for (int i = 0; i < pages.Count; i++)
+            {
+                int page = i;
+                var tab = new FlatButton();
+                tab.Text = tabTitles[i];
+                tab.Location = new Point(18 + i * (width + gap), 62);
+                tab.Size = new Size(width, 26);
+                tab.Font = new Font("Microsoft YaHei UI", 7.8F,
+                    FontStyle.Regular, GraphicsUnit.Point);
+                tab.BorderColor = Color.FromArgb(44, 55, 68);
+                tab.Cursor = Cursors.Hand;
+                tab.Click += delegate { ShowPage(page); };
+                Controls.Add(tab);
+                tabs.Add(tab);
+            }
+            ShowPage(0);
+        }
+
+        private void ShowPage(int index)
+        {
+            if (index < 0 || index >= pages.Count)
+            {
+                return;
+            }
+            for (int i = 0; i < pages.Count; i++)
+            {
+                pages[i].Visible = i == index;
+            }
+            for (int i = 0; i < tabs.Count; i++)
+            {
+                bool selected = i == index;
+                FlatButton tab = tabs[i];
+                tab.NormalBack = selected
+                    ? Color.FromArgb(240, 166, 58)
+                    : Color.FromArgb(24, 31, 39);
+                tab.HoverBack = selected
+                    ? Color.FromArgb(247, 183, 89)
+                    : Color.FromArgb(42, 53, 65);
+                tab.PressedBack = selected
+                    ? Color.FromArgb(219, 148, 46)
+                    : Color.FromArgb(23, 30, 38);
+                tab.ForeColor = selected
+                    ? Color.FromArgb(27, 20, 9)
+                    : Color.FromArgb(190, 200, 211);
+                tab.Invalidate();
+            }
+        }
+
+        private void BuildSpecPage(Panel page)
+        {
+            int total = (supportsDrafterChoice ? 1 : 0) +
+                (supportsDraftExperts ? 1 : 0) +
+                (supportsMtpMaxT ? 1 : 0) +
+                (supportsMtpWindow ? 1 : 0);
+            int row = 0;
+            if (supportsDrafterChoice)
+            {
+                AddRow(page, row++, total, UiLanguage.T("草稿器", "Drafter"),
+                    UiLanguage.T("单卡 DFlash2/DMTP", "DFlash2/DMTP, 1 card"),
+                    drafterLabels, drafterIndex, delegate(int index)
+                    {
+                        drafterIndex = index;
+                    });
+            }
+            if (supportsDraftExperts)
+            {
+                AddRow(page, row++, total, UiLanguage.T("草稿专家", "Draft experts"),
+                    DraftExpertsDetail(), draftExpertLabels, draftExpertIndex,
+                    delegate(int index)
+                    {
+                        draftExpertIndex = index;
+                    });
+            }
+            if (supportsMtpMaxT)
+            {
+                AddRow(page, row++, total, UiLanguage.T("MTP 草稿上限", "MTP draft cap"),
+                    UiLanguage.T("0 = 跟随 spec", "0 = follow spec"),
+                    mtpMaxTLabels, mtpMaxTIndex, delegate(int index)
+                    {
+                        mtpMaxTIndex = index;
+                    });
+            }
+            if (supportsMtpWindow)
+            {
+                AddRow(page, row++, total, UiLanguage.T("MTP 注意力窗口", "MTP attention window"),
+                    UiLanguage.T("0 = 全部；默认 32768", "0 = all; default 32768"),
+                    mtpWindowLabels, mtpWindowIndex, delegate(int index)
+                    {
+                        mtpWindowIndex = index;
+                    });
+            }
+        }
+
+        private void BuildExpertPage(Panel page)
+        {
+            int total = 3;
+            residentModeIndex = ResidentExpertsValue ? 0 : 1;
+            AddRow(page, 0, total,
+                UiLanguage.T("专家缓存", "Expert cache"),
+                UiLanguage.T("常驻内存换入更快；文件映射更省内存",
+                    "Resident RAM swaps faster; mapping saves memory"),
+                new[]
+                {
+                    UiLanguage.T("常驻内存", "Resident RAM"),
+                    UiLanguage.T("文件映射", "File mapping")
+                }, residentModeIndex, delegate(int index)
+                {
+                    residentModeIndex = index;
+                    UpdateExpertRows();
+                });
+            adaptSelect = AddRow(page, 1, total,
+                UiLanguage.T("换入批量", "Swap batch"),
+                UiLanguage.T("0 = 关闭；默认 96", "0 = off; default 96"),
+                AdaptSwapLabels(adaptValues), adaptIndex, delegate(int index)
+                {
+                    adaptIndex = index;
+                });
+            residentBudgetSelect = AddRow(page, 2, total,
+                UiLanguage.T("常驻上限", "Resident cap"),
+                UiLanguage.T("0=自动；过高会启动失败",
+                    "0=auto; too high is refused"),
+                ResidentBudgetLabels(residentBudgetValues), residentBudgetIndex,
+                delegate(int index)
+                {
+                    residentBudgetIndex = index;
+                });
+            UpdateExpertRows();
+        }
+
+        private void UpdateExpertRows()
+        {
+            bool resident = residentModeIndex == 0;
+            if (adaptSelect != null)
+            {
+                adaptSelect.Enabled = resident;
+            }
+            if (residentBudgetSelect != null)
+            {
+                residentBudgetSelect.Enabled = resident;
+            }
+        }
+
+        private void BuildPlePage(Panel page)
+        {
+            int total = supportsPleInflight ? 2 : 1;
+            AddRow(page, 0, total, UiLanguage.T("表读取方式", "Table reads"),
+                UiLanguage.T("direct 直接读盘；ram 锁定到内存",
+                    "direct reads SSD; ram locks the table"),
+                new[]
+                {
+                    UiLanguage.T("直接读盘", "Direct SSD"),
+                    UiLanguage.T("锁定内存", "Lock in RAM")
+                }, pleIoIndex, delegate(int index)
+                {
+                    pleIoIndex = index;
+                    UpdatePleRows();
+                });
+            if (supportsPleInflight)
+            {
+                pleInflightSelect = AddRow(page, 1, total,
+                    UiLanguage.T("并行读取", "Parallel reads"),
+                    UiLanguage.T("direct 时有效；默认 256",
+                        "Direct only; default 256"),
+                    PleInflightLabels(pleInflightValues), pleInflightIndex,
+                    delegate(int index)
+                    {
+                        pleInflightIndex = index;
+                    });
+            }
+            UpdatePleRows();
+        }
+
+        private void UpdatePleRows()
+        {
+            if (pleInflightSelect != null)
+            {
+                pleInflightSelect.Enabled = pleIoIndex == 0;
+            }
+        }
+
+        private void BuildConversationPage(Panel page)
+        {
+            int total = 2;
+            AddRow(page, 0, total, UiLanguage.T("内存缓存", "RAM cache"),
+                UiLanguage.T("0 = 关闭；运行中切回先前会话更快",
+                    "0 = off; faster when switching back while running"),
+                ConversationRamLabels(conversationRamValues), conversationRamIndex,
+                delegate(int index)
+                {
+                    conversationRamIndex = index;
+                });
+            AddRow(page, 1, total, UiLanguage.T("磁盘缓存", "Disk cache"),
+                UiLanguage.T("0 = 关闭；符合条件的会话可跨重启恢复",
+                    "0 = off; eligible conversations survive restarts"),
+                ConversationDiskLabels(conversationDiskValues), conversationDiskIndex,
+                delegate(int index)
+                {
+                    conversationDiskIndex = index;
+                });
+        }
+
+        private SetupSelect AddRow(Panel page, int index, int count, string title,
+            string detail, string[] labels, int selected, Action<int> changed)
+        {
+            int step = count >= 4 ? 36 : 48;
+            int top = Math.Max(2, (150 - count * step) / 2) + index * step;
+            AddLabel(page, title, 0, top, 148, 18, 8.8F,
+                Color.FromArgb(226, 233, 241), true);
+            var select = new SetupSelect();
+            select.Location = new Point(150, top - 2);
+            select.Size = new Size(154, 28);
+            select.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular,
+                GraphicsUnit.Point);
+            select.Text = labels[Math.Max(0, Math.Min(labels.Length - 1, selected))];
+            select.MouseUp += delegate(object sender, MouseEventArgs args)
+            {
+                if (args.Button != MouseButtons.Left || !select.Enabled)
+                {
+                    return;
+                }
+                ShowChoice(select, labels, selected, delegate(int choice)
+                {
+                    selected = choice;
+                    select.Text = labels[choice];
+                    changed(choice);
+                });
+            };
+            page.Controls.Add(select);
+            AddLabel(page, detail, 312, top - 2, 122, 28, 6.7F,
+                Color.FromArgb(106, 119, 133), false);
+            return select;
+        }
+
+        private void ShowChoice(SetupSelect anchor, string[] labels, int selected,
+            Action<int> chosen)
+        {
+            if (activePopup != null && !activePopup.IsDisposed)
+            {
+                activePopup.Close();
+                activePopup = null;
+                return;
+            }
+            var details = new string[labels.Length];
+            for (int i = 0; i < details.Length; i++)
+            {
+                details[i] = "";
+            }
+            var popup = new OptionPopup(anchor, labels, details, selected, chosen);
+            popup.FormClosed += delegate
+            {
+                if (activePopup == popup)
+                {
+                    activePopup = null;
+                }
+            };
+            activePopup = popup;
+            popup.Show(this);
+        }
+
+        private string DraftExpertsLabel(int value)
+        {
+            if (value == defaultDraftExperts)
+            {
+                return UiLanguage.T("默认 ", "Default ") + value;
+            }
+            if (value == 0)
+            {
+                string arch = (info == null ? "" : info.Architecture ?? "")
+                    .Trim().ToLowerInvariant();
+                return arch == "ernie55"
+                    ? UiLanguage.T("CPU 模式（0）", "CPU only (0)")
+                    : UiLanguage.T("全部（0）", "All (0)");
+            }
+            return value.ToString();
+        }
+
+        private string DraftExpertsDetail()
+        {
+            string arch = (info == null ? "" : info.Architecture ?? "")
+                .Trim().ToLowerInvariant();
+            return arch == "ernie55"
+                ? UiLanguage.T("0 释放草稿专家显存", "0 frees draft expert VRAM")
+                : UiLanguage.T("0 = 全部 128 个专家", "0 = all 128 experts");
+        }
+
+        private static string[] AdaptSwapLabels(int[] values)
+        {
+            var labels = new string[values.Length];
+            for (int i = 0; i < values.Length; i++)
+            {
+                labels[i] = values[i] == 0
+                    ? UiLanguage.T("0（关闭）", "0 (off)")
+                    : values[i].ToString();
+            }
+            return labels;
+        }
+
+        private static string[] ResidentBudgetLabels(int[] values)
+        {
+            var labels = new string[values.Length];
+            for (int i = 0; i < values.Length; i++)
+            {
+                labels[i] = values[i] == 0
+                    ? UiLanguage.T("自动", "Auto")
+                    : values[i] + " GiB";
+            }
+            return labels;
+        }
+
+        private static string[] PleInflightLabels(int[] values)
+        {
+            var labels = new string[values.Length];
+            for (int i = 0; i < values.Length; i++)
+            {
+                labels[i] = values[i].ToString();
+            }
+            return labels;
+        }
+
+        private static string[] ConversationRamLabels(int[] values)
+        {
+            var labels = new string[values.Length];
+            for (int i = 0; i < values.Length; i++)
+            {
+                labels[i] = MemoryLabel(values[i]);
+            }
+            return labels;
+        }
+
+        private static string[] ConversationDiskLabels(int[] values)
+        {
+            var labels = new string[values.Length];
+            for (int i = 0; i < values.Length; i++)
+            {
+                labels[i] = MemoryLabel(values[i]);
+            }
+            return labels;
+        }
+
+        private static string MemoryLabel(int mib)
+        {
+            if (mib <= 0)
+            {
+                return UiLanguage.T("关闭", "Off");
+            }
+            if (mib >= 1024 && mib % 1024 == 0)
+            {
+                return (mib / 1024) + " GiB";
+            }
+            return mib + " MiB";
+        }
+
+        private static string MtpWindowLabel(int value)
+        {
+            if (value <= 0) return UiLanguage.T("全部", "All");
+            if (value >= 1048576) return "1M";
+            return (value / 1024) + "K";
+        }
+
+        private static int[] BuildIntValues(int[] baseline, int current)
+        {
+            var values = new List<int>();
+            for (int i = 0; i < baseline.Length; i++)
+            {
+                AddInt(values, baseline[i]);
+            }
+            AddInt(values, current);
+            values.Sort();
+            return values.ToArray();
+        }
+
+        private static bool IsDraftExpertsChoice(int value)
+        {
+            return EngineTuning.IsDraftExpertsChoice(value);
+        }
+
+        private static int IndexOf(string[] values, string value)
+        {
+            if (values == null) return 0;
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (string.Equals(values[i], value ?? "",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+            return 0;
+        }
+
+        private static int IndexOf(int[] values, int value)
+        {
+            if (values == null) return 0;
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (values[i] == value) return i;
+            }
+            return 0;
+        }
+
+        private static void AddInt(List<int> values, int value)
+        {
+            if (!values.Contains(value)) values.Add(value);
+        }
+
+        private Label AddLabel(Control parent, string text, int x, int y, int w, int h,
+            float size, Color color, bool bold)
+        {
+            var label = new Label();
+            label.AutoSize = false;
+            label.Location = new Point(x, y);
+            label.Size = new Size(w, h);
+            label.Font = new Font("Microsoft YaHei UI", size,
+                bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
+            label.ForeColor = color;
+            label.BackColor = Color.Transparent;
+            label.Text = text;
+            label.UseMnemonic = false;
+            label.AutoEllipsis = true;
+            label.TextAlign = ContentAlignment.MiddleLeft;
+            parent.Controls.Add(label);
+            return label;
+        }
+
+        private FlatButton MakeButton(string text, int x, int y, int w, int h,
+            bool accent)
+        {
+            var button = new FlatButton();
+            button.Text = text;
+            button.Location = new Point(x, y);
+            button.Size = new Size(w, h);
+            button.Font = new Font("Microsoft YaHei UI", 8.1F,
+                accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
+            button.NormalBack = accent
+                ? Color.FromArgb(240, 166, 58)
+                : Color.FromArgb(29, 37, 46);
+            button.HoverBack = accent
+                ? Color.FromArgb(247, 183, 89)
+                : Color.FromArgb(42, 53, 65);
+            button.PressedBack = accent
+                ? Color.FromArgb(219, 148, 46)
+                : Color.FromArgb(23, 30, 38);
+            button.BorderColor = accent
+                ? Color.Transparent
+                : Color.FromArgb(44, 55, 68);
+            button.ForeColor = accent
+                ? Color.FromArgb(27, 20, 9)
+                : Color.FromArgb(190, 200, 211);
+            button.BackColor = Color.Transparent;
+            button.Cursor = Cursors.Hand;
+            return button;
+        }
+    }
+}

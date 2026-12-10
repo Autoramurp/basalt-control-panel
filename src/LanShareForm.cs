@@ -8,22 +8,51 @@ using System.Windows.Forms;
 
 namespace BasaltLauncher
 {
+    internal sealed class LanAddressInfo
+    {
+        internal string Address;
+        internal string InterfaceName;
+        internal bool Virtual;
+        internal string Label
+        {
+            get
+            {
+                return string.IsNullOrWhiteSpace(InterfaceName)
+                    ? Address
+                    : Address + "  ·  " + InterfaceName + (Virtual ? "（虚拟/VPN）" : "");
+            }
+        }
+    }
+
     internal static class LanShareNetwork
     {
-        internal const int Port = 8081;
+        internal static int Port
+        {
+            get { return ServerEndpoint.Port; }
+        }
         internal const string ChatPath = "/chat/completions";
 
-        internal static string PrimaryIPv4()
+        internal static System.Collections.Generic.List<LanAddressInfo> Addresses()
         {
+            var result = new System.Collections.Generic.List<LanAddressInfo>();
+            var seen = new System.Collections.Generic.HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
             try
             {
-                using (var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+                using (var socket = new Socket(AddressFamily.InterNetwork,
+                           SocketType.Dgram, ProtocolType.Udp))
                 {
                     socket.Connect("10.255.255.255", 1);
                     var endPoint = socket.LocalEndPoint as IPEndPoint;
                     if (endPoint != null && IsLanAddress(endPoint.Address))
                     {
-                        return endPoint.Address.ToString();
+                        result.Add(new LanAddressInfo
+                        {
+                            Address = endPoint.Address.ToString(),
+                            InterfaceName = AdapterNameFor(endPoint.Address),
+                            Virtual = IsVirtualAdapter(endPoint.Address)
+                        });
+                        seen.Add(endPoint.Address.ToString());
                     }
                 }
             }
@@ -31,34 +60,6 @@ namespace BasaltLauncher
             {
             }
 
-            string physical = FirstLanAddress(true);
-            if (physical != null)
-            {
-                return physical;
-            }
-
-            string other = FirstLanAddress(false);
-            if (other != null)
-            {
-                return other;
-            }
-
-            try
-            {
-                foreach (IPAddress address in Dns.GetHostAddresses(Dns.GetHostName()))
-                {
-                    if (IsLanAddress(address)) return address.ToString();
-                }
-            }
-            catch
-            {
-            }
-
-            return null;
-        }
-
-        private static string FirstLanAddress(bool physicalOnly)
-        {
             try
             {
                 foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
@@ -68,36 +69,109 @@ namespace BasaltLauncher
                     {
                         continue;
                     }
-                    if (physicalOnly &&
-                        (adapter.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
-                         adapter.NetworkInterfaceType == NetworkInterfaceType.Ppp ||
-                         adapter.GetIPProperties().GatewayAddresses.Count == 0))
+                    bool virtualAdapter =
+                        adapter.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+                        adapter.NetworkInterfaceType == NetworkInterfaceType.Ppp ||
+                        adapter.GetIPProperties().GatewayAddresses.Count == 0;
+                    foreach (UnicastIPAddressInformation item in
+                             adapter.GetIPProperties().UnicastAddresses)
                     {
-                        continue;
-                    }
-                    foreach (UnicastIPAddressInformation item in adapter.GetIPProperties().UnicastAddresses)
-                    {
-                        if (IsLanAddress(item.Address)) return item.Address.ToString();
+                        if (!IsLanAddress(item.Address)) continue;
+                        string address = item.Address.ToString();
+                        if (!seen.Add(address)) continue;
+                        result.Add(new LanAddressInfo
+                        {
+                            Address = address,
+                            InterfaceName = adapter.Name,
+                            Virtual = virtualAdapter
+                        });
                     }
                 }
             }
             catch
             {
             }
-            return null;
+
+            // Prefer physical LAN addresses, then VPN/virtual adapters.
+            result.Sort((left, right) =>
+            {
+                int byVirtual = left.Virtual.CompareTo(right.Virtual);
+                return byVirtual != 0
+                    ? byVirtual
+                    : string.Compare(left.InterfaceName, right.InterfaceName,
+                        StringComparison.OrdinalIgnoreCase);
+            });
+            return result;
+        }
+
+        private static string AdapterNameFor(IPAddress address)
+        {
+            try
+            {
+                foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    foreach (UnicastIPAddressInformation item in
+                             adapter.GetIPProperties().UnicastAddresses)
+                    {
+                        if (item.Address.Equals(address)) return adapter.Name;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return "";
+        }
+
+        private static bool IsVirtualAdapter(IPAddress address)
+        {
+            try
+            {
+                foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    foreach (UnicastIPAddressInformation item in
+                             adapter.GetIPProperties().UnicastAddresses)
+                    {
+                        if (!item.Address.Equals(address)) continue;
+                        return adapter.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+                            adapter.NetworkInterfaceType == NetworkInterfaceType.Ppp ||
+                            adapter.GetIPProperties().GatewayAddresses.Count == 0;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        internal static string PrimaryIPv4()
+        {
+            var addresses = Addresses();
+            return addresses.Count == 0 ? null : addresses[0].Address;
         }
 
         internal static string Host()
         {
+            return Host(Port);
+        }
+
+        internal static string Host(int port)
+        {
             string address = PrimaryIPv4();
             return string.IsNullOrWhiteSpace(address)
                 ? null
-                : "http://" + address + ":" + Port;
+                : "http://" + address + ":" + port;
         }
 
         internal static string BaseUrl()
         {
-            string host = Host();
+            return BaseUrl(Port);
+        }
+
+        internal static string BaseUrl(int port)
+        {
+            string host = Host(port);
             return string.IsNullOrWhiteSpace(host) ? null : host + "/v1";
         }
 
@@ -146,15 +220,29 @@ namespace BasaltLauncher
         private readonly FlatButton save;
         private readonly string host;
         private readonly string modelName;
+        private readonly int port;
+        private readonly bool serviceRunning;
+        private readonly bool actualEnabled;
+        private readonly bool actualStateKnown;
+        private readonly System.Collections.Generic.List<LanAddressInfo> addresses;
 
         public bool ShareEnabled { get; private set; }
         public string ApiKey { get; private set; }
+        internal string StatusText { get { return stateLabel.Text; } }
+        internal bool HostCopyEnabled { get { return copyHost.Enabled; } }
+        internal bool KeyCopyEnabled { get { return copyKey.Enabled; } }
 
-        public LanShareForm(bool enabled, string apiKey, bool serviceRunning, string model)
+        public LanShareForm(bool enabled, string apiKey, bool serviceRunning, string model,
+            int port, bool actualEnabled, bool actualStateKnown)
         {
             ShareEnabled = enabled;
             ApiKey = apiKey ?? "";
-            host = LanShareNetwork.BaseUrl();
+            this.port = port > 0 ? port : ServerEndpoint.Port;
+            this.serviceRunning = serviceRunning;
+            this.actualEnabled = actualEnabled;
+            this.actualStateKnown = actualStateKnown;
+            addresses = LanShareNetwork.Addresses();
+            host = LanShareNetwork.Host(this.port);
             modelName = string.IsNullOrWhiteSpace(model) ? "Qwen4-35B-A3B" : model.Trim();
             if (ShareEnabled && string.IsNullOrWhiteSpace(ApiKey))
             {
@@ -259,7 +347,7 @@ namespace BasaltLauncher
             hostValue = AddValueLabel(card, 96, 52, 270, 15, 7.2F);
             hostValue.Font = new Font("Consolas", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
             copyHost = AddSmallButton(card, UiLanguage.T("复制", "Copy"), 380, 47, 84);
-            copyHost.Click += delegate { CopyValue(hostValue.Text, "API 主机已复制", "API host copied"); };
+            copyHost.Click += delegate { CopyValue(host, "API 主机已复制", "API host copied"); };
 
             AddRowLabel(card, UiLanguage.T("API 路径", "API path"), 82);
             pathValue = AddValueLabel(card, 96, 82, 270, 15, 7.2F);
@@ -379,33 +467,77 @@ namespace BasaltLauncher
             {
                 return;
             }
-            stateLabel.Text = ShareEnabled
-                ? UiLanguage.T("已开启 · 局域网设备可访问", "On · available to this LAN")
-                : UiLanguage.T("关闭后仅本机可以访问", "Off: only this PC can connect");
-            stateLabel.ForeColor = ShareEnabled
-                ? Color.FromArgb(78, 211, 154)
-                : Color.FromArgb(126, 139, 153);
+            bool actualRunning = serviceRunning && actualStateKnown;
+            bool actualOn = actualRunning && actualEnabled;
+            bool pendingMatchesActual = actualRunning && actualEnabled == ShareEnabled;
+            if (!ShareEnabled)
+            {
+                stateLabel.Text = UiLanguage.T("关闭 · 仅本机可以访问",
+                    "Off · only this PC can connect");
+                stateLabel.ForeColor = Color.FromArgb(126, 139, 153);
+            }
+            else if (!serviceRunning)
+            {
+                stateLabel.Text = UiLanguage.T("待保存 · 启动服务后生效",
+                    "Pending · applies when the service starts");
+                stateLabel.ForeColor = Color.FromArgb(201, 161, 96);
+            }
+            else if (!actualStateKnown)
+            {
+                stateLabel.Text = UiLanguage.T("状态未知 · 保存后由服务确认",
+                    "Unknown · the service confirms after save");
+                stateLabel.ForeColor = Color.FromArgb(201, 161, 96);
+            }
+            else if (actualOn && pendingMatchesActual)
+            {
+                stateLabel.Text = UiLanguage.T("已开启 · 已确认对外监听",
+                    "On · listening on the LAN");
+                stateLabel.ForeColor = Color.FromArgb(78, 211, 154);
+            }
+            else
+            {
+                stateLabel.Text = UiLanguage.T("已修改 · 保存并重启后生效",
+                    "Changed · save and restart to apply");
+                stateLabel.ForeColor = Color.FromArgb(201, 161, 96);
+            }
 
-            hostValue.Text = string.IsNullOrWhiteSpace(host)
-                ? UiLanguage.T("未检测到局域网 IPv4 地址", "No LAN IPv4 address found")
-                : host;
-            hostValue.ForeColor = string.IsNullOrWhiteSpace(host)
-                ? Color.FromArgb(240, 151, 151)
-                : Color.FromArgb(224, 230, 237);
+            string displayedHost = actualOn
+                ? host
+                : (string.IsNullOrWhiteSpace(host)
+                    ? UiLanguage.T("未检测到局域网 IPv4 地址", "No LAN IPv4 address found")
+                    : UiLanguage.T("保存并启动服务后可用", "Available after saving and starting"));
+            if (actualOn && addresses.Count > 0)
+            {
+                displayedHost = host + "  ·  " + addresses[0].InterfaceName;
+            }
+            hostValue.Text = displayedHost;
+            hostValue.ForeColor = actualOn
+                ? Color.FromArgb(224, 230, 237)
+                : (string.IsNullOrWhiteSpace(host)
+                    ? Color.FromArgb(240, 151, 151)
+                    : Color.FromArgb(151, 162, 174));
             pathValue.Text = LanShareNetwork.ChatPath;
             keyValue.Text = string.IsNullOrWhiteSpace(ApiKey)
                 ? UiLanguage.T("开启后自动生成", "Generated when enabled")
                 : ApiKey;
 
-            bool ready = ShareEnabled && !string.IsNullOrWhiteSpace(host) &&
-                !string.IsNullOrWhiteSpace(ApiKey);
-            copyHost.Enabled = ready;
-            copyPath.Enabled = ready;
-            copyKey.Enabled = ready;
-            copyModel.Enabled = ready;
+            copyHost.Enabled = actualOn && !string.IsNullOrWhiteSpace(host);
+            copyPath.Enabled = actualOn;
+            copyKey.Enabled = actualOn && !string.IsNullOrWhiteSpace(ApiKey);
+            copyModel.Enabled = actualOn;
             regenerate.Enabled = ShareEnabled;
             save.Enabled = !ShareEnabled || (!string.IsNullOrWhiteSpace(host) &&
                 !string.IsNullOrWhiteSpace(ApiKey));
+            serviceValue.Text = !serviceRunning
+                ? UiLanguage.T("未运行 · 启动服务后生效",
+                    "Stopped · applies when the service starts")
+                : (!actualStateKnown
+                    ? UiLanguage.T("运行中 · 共享状态未知",
+                        "Running · sharing state unknown")
+                    : (actualEnabled == ShareEnabled
+                        ? UiLanguage.T("运行中 · 已确认生效", "Running · applied and verified")
+                        : UiLanguage.T("运行中 · 保存后重启生效",
+                            "Running · restart on save to apply")));
             copyHost.Invalidate();
             copyPath.Invalidate();
             copyKey.Invalidate();
