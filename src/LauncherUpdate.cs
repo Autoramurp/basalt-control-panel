@@ -1,3 +1,4 @@
+using System.Threading;
 using System;
 using System.Collections.Generic;
 using System.Net;
@@ -59,19 +60,19 @@ namespace BasaltLauncher
                 Version version = typeof(LauncherUpdateChecker).Assembly.GetName().Version;
                 if (version == null)
                 {
-                    return "3.1.7";
+                    return "3.1.8";
                 }
                 return version.Major + "." + version.Minor + "." + Math.Max(0, version.Build);
             }
         }
 
-        internal static LauncherReleaseInfo FetchLatestRelease()
+        internal static LauncherReleaseInfo FetchLatestRelease(CancellationToken cancel = default(CancellationToken))
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Exception apiError = null;
             try
             {
-                string json = FetchText(LatestApi, "application/vnd.github+json");
+                string json = FetchText(LatestApi, "application/vnd.github+json", cancel);
                 LauncherReleaseInfo fromApi = ParseRelease(json);
                 if (fromApi != null && !string.IsNullOrWhiteSpace(fromApi.Tag))
                 {
@@ -81,12 +82,13 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
+                cancel.ThrowIfCancellationRequested();
                 apiError = ex;
             }
 
             try
             {
-                LauncherReleaseInfo release = FetchLatestFromPage();
+                LauncherReleaseInfo release = FetchLatestFromPage(cancel);
                 if (release != null)
                 {
                     release.FillAssetUrls();
@@ -95,6 +97,7 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
+                cancel.ThrowIfCancellationRequested();
                 throw new InvalidOperationException("无法读取控制台更新信息", apiError ?? ex);
             }
 
@@ -163,7 +166,7 @@ namespace BasaltLauncher
             return release;
         }
 
-        private static LauncherReleaseInfo FetchLatestFromPage()
+        private static LauncherReleaseInfo FetchLatestFromPage(CancellationToken cancel)
         {
             var request = (HttpWebRequest)WebRequest.Create(RepositoryUrl + "/releases/latest");
             request.UserAgent = "Basalt-Control-Panel/" + CurrentVersion;
@@ -172,6 +175,8 @@ namespace BasaltLauncher
             request.Timeout = 8000;
             request.ReadWriteTimeout = 8000;
 
+            cancel.ThrowIfCancellationRequested();
+            using (cancel.Register(request.Abort))
             using (var response = (HttpWebResponse)request.GetResponse())
             {
                 string finalUrl = response.ResponseUri == null ? "" : response.ResponseUri.AbsoluteUri;
@@ -227,7 +232,7 @@ namespace BasaltLauncher
             return match.Success ? match.Groups[1].Value : "";
         }
 
-        private static string FetchText(string url, string accept)
+        private static string FetchText(string url, string accept, CancellationToken cancel = default(CancellationToken))
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             var request = (HttpWebRequest)WebRequest.Create(url);
@@ -236,6 +241,8 @@ namespace BasaltLauncher
             request.Timeout = 15000;
             request.ReadWriteTimeout = 15000;
 
+            cancel.ThrowIfCancellationRequested();
+            using (cancel.Register(request.Abort))
             using (var response = (HttpWebResponse)request.GetResponse())
             using (var stream = response.GetResponseStream())
             using (var reader = new System.IO.StreamReader(stream, Encoding.UTF8))

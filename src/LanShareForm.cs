@@ -188,6 +188,54 @@ namespace BasaltLauncher
                 .TrimEnd('=');
         }
 
+        internal const int MinKeyLength = 5;
+        internal const int MaxKeyLength = 128;
+
+        /// <summary>
+        /// Returns null for a usable custom key, otherwise a short reason code
+        /// that the dialog can localize. Keep the accepted alphabet narrow so a
+        /// key can be pasted into headers, JSON and shell configs unchanged.
+        /// </summary>
+        internal static string KeyProblem(string key)
+        {
+            string value = (key ?? "").Trim();
+            if (value.Length == 0) return "empty";
+            if (value.Length < MinKeyLength) return "short";
+            if (value.Length > MaxKeyLength) return "long";
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool allowed = (c >= 'a' && c <= 'z') ||
+                    (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') ||
+                    c == '-' || c == '_' || c == '.';
+                if (!allowed) return "chars";
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Agent defaults to "local" when LAN sharing is off. The reminder is
+        /// useful when sharing is being opened with a non-local key, when an
+        /// active non-local key changes, or when sharing is closed while the
+        /// old key was non-local. Closing a local-only share stays silent.
+        /// </summary>
+        internal static bool ShouldPromptCredential(string pendingKey, string initialKey,
+            bool shareEnabled, bool shareChanged)
+        {
+            string pending = (pendingKey ?? "").Trim();
+            string initial = (initialKey ?? "").Trim();
+            bool keyChanged = !string.Equals(pending, initial, StringComparison.Ordinal);
+            bool pendingNonLocal = !string.Equals(pending, "local", StringComparison.Ordinal);
+            bool initialNonLocal = !string.Equals(initial, "local", StringComparison.Ordinal);
+            bool closing = shareChanged && !shareEnabled;
+            bool opening = shareChanged && shareEnabled;
+            bool activeKeyChanged = keyChanged && shareEnabled;
+            return (opening && pendingNonLocal) ||
+                (closing && initialNonLocal) ||
+                (activeKeyChanged && pendingNonLocal);
+        }
+
         private static bool IsLanAddress(IPAddress address)
         {
             if (address == null || address.AddressFamily != AddressFamily.InterNetwork)
@@ -208,7 +256,8 @@ namespace BasaltLauncher
         private readonly Label stateLabel;
         private readonly Label hostValue;
         private readonly Label pathValue;
-        private readonly Label keyValue;
+        private readonly SetupInput keyInput;
+        private readonly Label keyHint;
         private readonly Label modelValue;
         private readonly Label serviceValue;
         private readonly Label copyStatus;
@@ -231,6 +280,9 @@ namespace BasaltLauncher
         internal string StatusText { get { return stateLabel.Text; } }
         internal bool HostCopyEnabled { get { return copyHost.Enabled; } }
         internal bool KeyCopyEnabled { get { return copyKey.Enabled; } }
+        internal string KeyText { get { return keyInput.Text; } }
+        internal bool KeyValid { get { return LanShareNetwork.KeyProblem(ApiKey) == null; } }
+        internal bool SaveEnabled { get { return save.Enabled; } }
 
         public LanShareForm(bool enabled, string apiKey, bool serviceRunning, string model,
             int port, bool actualEnabled, bool actualStateKnown)
@@ -336,6 +388,7 @@ namespace BasaltLauncher
                 if (ShareEnabled && string.IsNullOrWhiteSpace(ApiKey))
                 {
                     ApiKey = LanShareNetwork.NewKey();
+                    if (keyInput != null) keyInput.Text = ApiKey;
                 }
                 RefreshState();
             };
@@ -356,28 +409,50 @@ namespace BasaltLauncher
             copyPath.Click += delegate { CopyValue(pathValue.Text, "API 路径已复制", "API path copied"); };
 
             AddRowLabel(card, "API Key", 112);
-            keyValue = AddValueLabel(card, 96, 112, 240, 15, 6.4F);
-            keyValue.Font = new Font("Consolas", 6.4F, FontStyle.Regular, GraphicsUnit.Point);
+            keyInput = new SetupInput();
+            keyInput.Location = new Point(96, 103);
+            keyInput.Size = new Size(240, 30);
+            keyInput.Font = new Font("Consolas", 7.4F, FontStyle.Regular, GraphicsUnit.Point);
+            keyInput.MaxLength = LanShareNetwork.MaxKeyLength;
+            keyInput.Text = ApiKey;
+            ApiKey = (keyInput.Text ?? "").Trim();
+            keyInput.TextChanged += delegate
+            {
+                ApiKey = (keyInput.Text ?? "").Trim();
+                RefreshState();
+            };
+            card.Controls.Add(keyInput);
+
+            keyHint = new Label();
+            keyHint.AutoSize = false;
+            keyHint.AutoEllipsis = true;
+            keyHint.Location = new Point(96, 134);
+            keyHint.Size = new Size(368, 12);
+            keyHint.Font = new Font("Microsoft YaHei UI", 6.6F, FontStyle.Regular, GraphicsUnit.Point);
+            keyHint.ForeColor = Color.FromArgb(119, 132, 147);
+            keyHint.BackColor = Color.Transparent;
+            keyHint.Text = UiLanguage.T("留空将自动生成；也可直接输入自定义 Key",
+                "Leave empty to auto-generate, or enter a custom key");
+            card.Controls.Add(keyHint);
+
             copyKey = AddSmallButton(card, UiLanguage.T("复制", "Copy"), 344, 107, 54);
             copyKey.Click += delegate { CopyValue(ApiKey, "API Key 已复制", "API Key copied"); };
-            regenerate = AddSmallButton(card, UiLanguage.T("换一个", "New key"), 402, 107, 62);
+            regenerate = AddSmallButton(card, UiLanguage.T("随机生成", "Random"), 402, 107, 62);
             regenerate.Click += delegate
             {
-                ApiKey = LanShareNetwork.NewKey();
-                RefreshState();
-                copyStatus.ForeColor = Color.FromArgb(78, 211, 154);
-                copyStatus.Text = UiLanguage.T("已生成新的 API Key，保存后生效。",
+                SetApiKey(LanShareNetwork.NewKey(),
+                    "已生成新的 API Key，保存后生效。",
                     "New API Key generated; save to apply.");
             };
 
-            AddRowLabel(card, UiLanguage.T("模型", "Model"), 142);
-            modelValue = AddValueLabel(card, 96, 142, 270, 15, 7.2F);
+            AddRowLabel(card, UiLanguage.T("模型", "Model"), 148);
+            modelValue = AddValueLabel(card, 96, 148, 270, 15, 7.2F);
             modelValue.Text = modelName;
-            copyModel = AddSmallButton(card, UiLanguage.T("复制", "Copy"), 380, 137, 84);
+            copyModel = AddSmallButton(card, UiLanguage.T("复制", "Copy"), 380, 143, 84);
             copyModel.Click += delegate { CopyValue(modelValue.Text, "模型名已复制", "Model name copied"); };
 
-            AddRowLabel(card, UiLanguage.T("服务状态", "Service"), 172);
-            serviceValue = AddValueLabel(card, 96, 172, 368, 15, 7.2F);
+            AddRowLabel(card, UiLanguage.T("服务状态", "Service"), 176);
+            serviceValue = AddValueLabel(card, 96, 176, 368, 15, 7.2F);
             serviceValue.Text = serviceRunning
                 ? UiLanguage.T("运行中 · 保存后重启服务生效", "Running · restart on save to apply")
                 : UiLanguage.T("未运行 · 启动服务后生效", "Stopped · applies when the service starts");
@@ -431,6 +506,17 @@ namespace BasaltLauncher
             save = AddDialogButton(UiLanguage.T("保存", "Save"), 420, 412, 76, true);
             save.Click += delegate
             {
+                if (ShareEnabled)
+                {
+                    string problem = LanShareNetwork.KeyProblem(ApiKey);
+                    if (problem != null)
+                    {
+                        copyStatus.ForeColor = Color.FromArgb(240, 151, 151);
+                        copyStatus.Text = KeyProblemText(problem);
+                        keyInput.Focus();
+                        return;
+                    }
+                }
                 if (ShareEnabled && string.IsNullOrWhiteSpace(host))
                 {
                     copyStatus.ForeColor = Color.FromArgb(240, 151, 151);
@@ -461,9 +547,9 @@ namespace BasaltLauncher
 
         private void RefreshState()
         {
-            if (hostValue == null || pathValue == null || keyValue == null || modelValue == null ||
-                copyStatus == null || copyHost == null || copyPath == null || copyKey == null ||
-                copyModel == null || regenerate == null || save == null)
+            if (hostValue == null || pathValue == null || keyInput == null || keyHint == null ||
+                modelValue == null || copyStatus == null || copyHost == null || copyPath == null ||
+                copyKey == null || copyModel == null || regenerate == null || save == null)
             {
                 return;
             }
@@ -517,17 +603,44 @@ namespace BasaltLauncher
                     ? Color.FromArgb(240, 151, 151)
                     : Color.FromArgb(151, 162, 174));
             pathValue.Text = LanShareNetwork.ChatPath;
-            keyValue.Text = string.IsNullOrWhiteSpace(ApiKey)
-                ? UiLanguage.T("开启后自动生成", "Generated when enabled")
-                : ApiKey;
+
+            string keyProblem = LanShareNetwork.KeyProblem(ApiKey);
+            bool keyReady = keyProblem == null;
+            bool keyUsable = keyReady || keyProblem == "empty";
+            if (keyProblem == "empty")
+            {
+                keyHint.Text = ShareEnabled
+                    ? UiLanguage.T("留空将自动生成，也可直接输入自定义 Key",
+                        "Leave empty to auto-generate, or enter a custom key")
+                    : UiLanguage.T("开启后自动生成；也可先输入自定义 Key",
+                        "Auto-generated when enabled; or enter a custom key");
+                keyHint.ForeColor = Color.FromArgb(119, 132, 147);
+            }
+            else if (!keyReady)
+            {
+                keyHint.Text = KeyProblemText(keyProblem);
+                keyHint.ForeColor = Color.FromArgb(240, 151, 151);
+            }
+            else if (!ShareEnabled)
+            {
+                keyHint.Text = UiLanguage.T("API Key 已填写；开启共享后使用",
+                    "API key ready; used when sharing is enabled");
+                keyHint.ForeColor = Color.FromArgb(201, 161, 96);
+            }
+            else
+            {
+                keyHint.Text = UiLanguage.T("API Key · 保存后生效",
+                    "API key · save to apply");
+                keyHint.ForeColor = Color.FromArgb(78, 211, 154);
+            }
 
             copyHost.Enabled = actualOn && !string.IsNullOrWhiteSpace(host);
             copyPath.Enabled = actualOn;
-            copyKey.Enabled = actualOn && !string.IsNullOrWhiteSpace(ApiKey);
+            copyKey.Enabled = actualOn && keyReady;
             copyModel.Enabled = actualOn;
             regenerate.Enabled = ShareEnabled;
-            save.Enabled = !ShareEnabled || (!string.IsNullOrWhiteSpace(host) &&
-                !string.IsNullOrWhiteSpace(ApiKey));
+            save.Enabled = keyUsable && (!ShareEnabled ||
+                (!string.IsNullOrWhiteSpace(host) && keyReady));
             serviceValue.Text = !serviceRunning
                 ? UiLanguage.T("未运行 · 启动服务后生效",
                     "Stopped · applies when the service starts")
@@ -544,6 +657,37 @@ namespace BasaltLauncher
             copyModel.Invalidate();
             regenerate.Invalidate();
             save.Invalidate();
+        }
+
+        private void SetApiKey(string value, string chinese, string english)
+        {
+            ApiKey = (value ?? "").Trim();
+            if (!string.Equals(keyInput.Text, ApiKey, StringComparison.Ordinal))
+            {
+                keyInput.Text = ApiKey;
+            }
+            RefreshState();
+            copyStatus.ForeColor = Color.FromArgb(78, 211, 154);
+            copyStatus.Text = UiLanguage.T(chinese, english);
+        }
+
+        private string KeyProblemText(string problem)
+        {
+            if (problem == "short")
+            {
+                return UiLanguage.T("至少 5 位；仅字母、数字和 - _ .",
+                    "At least 5 characters: letters, digits, - _ . only");
+            }
+            if (problem == "long")
+            {
+                return UiLanguage.T("最多 128 位", "At most 128 characters");
+            }
+            if (problem == "chars")
+            {
+                return UiLanguage.T("只能使用字母、数字和 - _ .",
+                    "Use letters, digits, - _ . only");
+            }
+            return UiLanguage.T("留空将自动生成", "Leave empty to auto-generate");
         }
 
         private void CopyValue(string text, string chinese, string english)

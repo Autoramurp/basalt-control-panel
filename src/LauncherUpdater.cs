@@ -93,27 +93,42 @@ namespace BasaltLauncher
 
             try
             {
-                if (status != null) status("正在下载控制台更新包…");
-                DownloadFile(url, target, progress);
-
-                if (status != null) status("正在校验控制台更新包…");
-                string actual = ComputeSha256(target);
-                if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+                string operationId = DiagnosticsLog.BeginOperation(DiagnosticsArea.Update,
+                    "控制台更新", release.Tag + " · " + url);
+                try
                 {
-                    throw new InvalidOperationException(
-                        "控制台更新包校验失败（SHA-256 不匹配），已取消更新");
+                    if (status != null) status("正在下载控制台更新包…");
+                    DownloadFile(url, target, progress);
+
+                    if (status != null) status("正在校验控制台更新包…");
+                    string actual = ComputeSha256(target);
+                    if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException(
+                            "控制台更新包校验失败（SHA-256 不匹配），已取消更新");
+                    }
+
+                    DiagnosticsLog.EndOperation(operationId, true,
+                        "控制台更新包已下载并校验：" + fileName);
+                    return new LauncherPreparedUpdate
+                    {
+                        Tag = release.Tag,
+                        FilePath = target,
+                        FileName = fileName,
+                        StagingDirectory = staging,
+                        Sha256 = actual,
+                        IsInstaller = !string.IsNullOrWhiteSpace(release.SetupUrl) &&
+                            url.Equals(release.SetupUrl, StringComparison.OrdinalIgnoreCase)
+                    };
                 }
-
-                return new LauncherPreparedUpdate
+                catch (Exception ex)
                 {
-                    Tag = release.Tag,
-                    FilePath = target,
-                    FileName = fileName,
-                    StagingDirectory = staging,
-                    Sha256 = actual,
-                    IsInstaller = !string.IsNullOrWhiteSpace(release.SetupUrl) &&
-                        url.Equals(release.SetupUrl, StringComparison.OrdinalIgnoreCase)
-                };
+                    DiagnosticsLog.Error(DiagnosticsArea.Update, "控制台更新", fileName,
+                        ex.Message, ex, FileDownloader.HostOf(url), "", "", operationId);
+                    DiagnosticsLog.EndOperation(operationId, false,
+                        "控制台更新包下载失败：" + fileName);
+                    throw;
+                }
             }
             catch
             {
@@ -250,14 +265,19 @@ namespace BasaltLauncher
                 byte[] buffer = new byte[81920];
                 int read;
                 int lastPercent = -1;
+                long lastReport = Environment.TickCount;
                 while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                 {
                     output.Write(buffer, 0, read);
                     received += read;
                     int percent = total > 0 ? (int)Math.Min(100, received * 100 / total) : -1;
-                    if (progress != null && percent != lastPercent)
+                    // Report on percent changes and at least every 400 ms so the
+                    // panel can show speed and raise the slow-download reminder.
+                    int now = Environment.TickCount;
+                    if (progress != null && (percent != lastPercent || now - lastReport >= 400))
                     {
                         lastPercent = percent;
+                        lastReport = now;
                         progress(percent, received, total);
                     }
                 }

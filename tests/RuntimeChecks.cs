@@ -6,6 +6,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using BasaltLauncher;
 
@@ -1306,6 +1307,37 @@ internal static class RuntimeChecks
         }
         Assert(!string.Equals(key, LanShareNetwork.NewKey(), StringComparison.Ordinal),
             "LAN keys are random");
+        Assert(LanShareNetwork.KeyProblem(key) == null, "auto-generated LAN key is valid");
+        Assert(LanShareNetwork.KeyProblem("") == "empty", "empty LAN key is reported");
+        Assert(LanShareNetwork.KeyProblem("abcd") == "short", "four-character LAN key is rejected");
+        Assert(LanShareNetwork.KeyProblem("abcde") == null,
+            "five-character custom LAN key is accepted");
+        Assert(LanShareNetwork.KeyProblem("bad key!") == "chars",
+            "LAN key rejects spaces and punctuation");
+        Assert(LanShareNetwork.KeyProblem("my-lan-key-2026") == null,
+            "custom LAN key with letters, digits and dashes is valid");
+        Assert(LanShareNetwork.KeyProblem(new string('a', LanShareNetwork.MaxKeyLength + 1)) ==
+            "long", "oversized LAN key is rejected");
+        Assert(!LanShareNetwork.ShouldPromptCredential("local", "local", true, false),
+            "same local key with sharing on stays silent");
+        Assert(!LanShareNetwork.ShouldPromptCredential("local", "old-key", true, false),
+            "switching the LAN key back to local stays silent");
+        Assert(!LanShareNetwork.ShouldPromptCredential("local", "local", false, true),
+            "closing LAN sharing with local key stays silent");
+        Assert(LanShareNetwork.ShouldPromptCredential("my-key", "my-key", false, true),
+            "closing sharing with a non-local key prompts");
+        Assert(LanShareNetwork.ShouldPromptCredential("local", "my-key", false, true),
+            "closing a non-local share to local prompts");
+        Assert(!LanShareNetwork.ShouldPromptCredential("local", "old-key", true, true),
+            "opening sharing with a local key stays silent");
+        Assert(LanShareNetwork.ShouldPromptCredential("my-key", "old-key", true, false),
+            "changing to a non-local key prompts");
+        Assert(LanShareNetwork.ShouldPromptCredential("my-key", "my-key", true, true),
+            "enabling sharing with a non-local key prompts");
+        Assert(!LanShareNetwork.ShouldPromptCredential("my-key", "my-key", true, false),
+            "saving an unchanged non-local key stays silent");
+        Assert(!LanShareNetwork.ShouldPromptCredential("my-key", "old-key", false, false),
+            "saving a non-local key while sharing is off stays silent");
         Assert(LanShareNetwork.ChatPath == "/chat/completions", "LAN chat path");
         string host = LanShareNetwork.BaseUrl();
         if (!string.IsNullOrWhiteSpace(host))
@@ -1363,6 +1395,32 @@ internal static class RuntimeChecks
                 "LAN dialog labels saved-but-not-running sharing as pending");
             Assert(!stopped.HostCopyEnabled,
                 "A stopped service has no copyable LAN address");
+        }
+        using (var custom = new LanShareForm(true, "my-lan-key-2026", true, "fixture", 9123,
+                   true, true))
+        {
+            Assert(custom.KeyText == "my-lan-key-2026" && custom.KeyValid,
+                "LAN dialog accepts a custom API key");
+            Assert(LayoutProblems(custom).Count == 0,
+                "LAN custom-key dialog has no overlapping controls");
+        }
+        using (var invalid = new LanShareForm(true, "bad key", true, "fixture", 9123,
+                   true, true))
+        {
+            Assert(!invalid.KeyValid && !invalid.SaveEnabled,
+                "Invalid custom API key blocks saving");
+        }
+        using (var prepared = new LanShareForm(false, "my-lan-key-2026", true, "fixture", 9123,
+                   false, true))
+        {
+            Assert(prepared.KeyValid && prepared.SaveEnabled,
+                "Custom API key can be prepared while sharing stays off");
+        }
+        using (var preparedInvalid = new LanShareForm(false, "bad key!", true, "fixture", 9123,
+                   false, true))
+        {
+            Assert(!preparedInvalid.SaveEnabled,
+                "Invalid custom API key cannot be saved while sharing is off");
         }
     }
 
@@ -1614,8 +1672,450 @@ internal static class RuntimeChecks
             (singleEntry.ContainsKey("gpu-mode") ? Convert.ToString(singleEntry["gpu-mode"]) : "none") + ")");
     }
 
+    private static void DiagnosticsChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string redacted = DiagnosticsLog.Redact(
+            "api_key=abc123 token=zzz Bearer qqq https://user:pass@example.com/x " +
+            "sk-ABCDEFGHIJKLMNOPQRSTUV hf_ABCDEFGHIJKLMNOPQRSTUV " +
+            "github_pat_ABCDEFGHIJKLMNOPQRSTUV");
+        Assert(redacted.IndexOf("abc123") < 0 && redacted.IndexOf("zzz") < 0 &&
+            redacted.IndexOf("pass@") < 0 &&
+            redacted.IndexOf("sk-ABCDEF", StringComparison.Ordinal) < 0 &&
+            redacted.IndexOf("hf_ABCDEF", StringComparison.Ordinal) < 0 &&
+            redacted.IndexOf("github_pat_ABCDEF", StringComparison.Ordinal) < 0,
+            "Diagnostics redacts keys, bearers, URL passwords and token forms: " + redacted);
+
+        string sample =
+            "[2026-12-11 10:11:12.123] ERROR  env.install  op=fixture-op\r\n" +
+            "  operation: 安装 Basalt 环境\r\n" +
+            "  stage: 下载显卡加速组件\r\n" +
+            "  source: mirrors.tuna.tsinghua.edu.cn\r\n" +
+            "  code: Timeout\r\n" +
+            "  message: 连接下载服务器超时\r\n" +
+            "  detail:\r\n" +
+            "    第一行详情\r\n" +
+            "    第二行详情\r\n" +
+            "  stack:\r\n" +
+            "    at BasaltLauncher.RuntimeEnvironment.Install()\r\n\r\n";
+        var parsed = DiagnosticsLog.ParseEntries(sample);
+        Assert(parsed.Count == 1, "One diagnostics block parses into one log row");
+        Assert(parsed[0].Level == "ERROR" && parsed[0].Area == "env.install" &&
+            parsed[0].OperationId == "fixture-op" &&
+            parsed[0].Operation == "安装 Basalt 环境" &&
+            parsed[0].Stage == "下载显卡加速组件" &&
+            parsed[0].Code == "Timeout" &&
+            parsed[0].TimeUtc != DateTime.MinValue &&
+            parsed[0].Detail.IndexOf("第二行详情", StringComparison.Ordinal) >= 0 &&
+            parsed[0].Stack.IndexOf("RuntimeEnvironment.Install", StringComparison.Ordinal) >= 0,
+            "Diagnostics table keeps every field, detail line and stack");
+
+        bool original = DownloadMirrors.PreferOfficial;
+        try
+        {
+            DownloadMirrors.PreferOfficial = false;
+            var auto = DownloadMirrors.PypiIndexes();
+            Assert(auto.Count == 3 && auto[0].Mirror && auto[1].Mirror &&
+                auto[2].Url == DownloadMirrors.OfficialPypiIndex,
+                "Automatic source prefers domestic mirrors and keeps the official fallback");
+            Assert(DownloadMirrors.UvWheel("packages/x", "https://example/uv.whl").Count == 2,
+                "uv wheel tries the mirror before the official host");
+            Assert(DownloadMirrors.GitHub("https://github.com/x", "GitHub").Count == 1,
+                "Engine packages only use the verified GitHub source");
+            var cudaIndexes = DownloadMirrors.CudaPypiIndexes();
+            Assert(cudaIndexes.Count == 6 &&
+                cudaIndexes[0].Url == DownloadMirrors.UstcPypiIndex &&
+                cudaIndexes[1].Url == DownloadMirrors.AliyunPypiIndex &&
+                cudaIndexes[2].Url == DownloadMirrors.TencentPypiIndex &&
+                cudaIndexes[3].Url == DownloadMirrors.HuaweiPypiIndex &&
+                cudaIndexes[4].Url == DownloadMirrors.NvidiaPypiIndex &&
+                cudaIndexes[5].Url == DownloadMirrors.OfficialPypiIndex,
+                "CUDA uses verified domestic mirrors, NVIDIA's index and official PyPI");
+            Assert(cudaIndexes[0].Url != DownloadMirrors.TunaPypiIndex &&
+                cudaIndexes[1].Url != DownloadMirrors.TunaPypiIndex &&
+                cudaIndexes[2].Url != DownloadMirrors.TunaPypiIndex,
+                "CUDA avoids the TUNA package path that rejects NVIDIA wheels");
+            var vc = DownloadMirrors.VcRedist();
+            Assert(vc.Count == 2 && !vc[0].Mirror && !vc[1].Mirror &&
+                vc[0].Url.StartsWith("https://aka.ms/", StringComparison.Ordinal) &&
+                vc[1].Url.StartsWith("https://aka.ms/", StringComparison.Ordinal),
+                "VC++ uses two Microsoft-owned fallback endpoints, not repacks");
+
+            DownloadMirrors.PreferOfficial = true;
+            var official = DownloadMirrors.PypiIndexes();
+            Assert(official.Count == 1 && !official[0].Mirror &&
+                DownloadMirrors.UvWheel("packages/x", "https://example/uv.whl").Count == 1,
+                "Official-only mode never uses a mirror");
+            var officialCuda = DownloadMirrors.CudaPypiIndexes();
+            Assert(officialCuda.Count == 1 && !officialCuda[0].Mirror &&
+                officialCuda[0].Url == DownloadMirrors.OfficialPypiIndex,
+                "Official-only CUDA mode never uses a mirror or NVIDIA index");
+        }
+        finally
+        {
+            DownloadMirrors.PreferOfficial = original;
+        }
+
+        var tracker = new SetupProgressTracker();
+        tracker.SetRange(0, 100);
+        int last = 0;
+        for (int step = 1; step <= SetupSteps.Count; step++)
+        {
+            SetupProgressSnapshot snapshot = tracker.Apply(new SetupProgressUpdate
+            {
+                Step = step,
+                SubProgress = 1
+            });
+            Assert(snapshot.Percent >= last, "Progress never moves backwards");
+            last = snapshot.Percent;
+            if (step < SetupSteps.Count)
+            {
+                Assert(snapshot.Percent < 100, "Progress stays below 100 before the last step");
+            }
+        }
+        Assert(last == 100, "The last step reaches exactly 100");
+        Assert(tracker.Apply(new SetupProgressUpdate { Step = 3, SubProgress = 0 }).Percent >= last,
+            "A late lower step cannot reduce the bar");
+
+        var sliced = new SetupProgressTracker();
+        sliced.SetRange(26, 74);
+        SetupProgressSnapshot middle = sliced.Apply(new SetupProgressUpdate
+        {
+            Step = 5,
+            SubProgress = 0.5
+        });
+        Assert(middle.Percent > 26 && middle.Percent < 100,
+            "Online setup maps environment steps into the 26-100 range");
+        SetupProgressSnapshot failed = sliced.Fail(6, "测试失败");
+        Assert(failed.Failed && failed.Percent == middle.Percent,
+            "A failure keeps the percentage reached at that moment");
+        sliced.Complete();
+        Assert(sliced.Snapshot().Percent == 100, "Complete reaches exactly 100");
+
+        InstallFailure cuda = InstallFailureClassifier.Classify(
+            new SetupException(InstallFailureKind.CudaLoad, SetupStage.Cuda, "load", null),
+            SetupStage.Check);
+        Assert(cuda.PopupText == "安装 CUDA 组件时，CUDA 库无法加载。",
+            "CUDA failure uses a short stage sentence: " + cuda.PopupText);
+        InstallFailure timeout = InstallFailureClassifier.Classify(
+            new WebException("t", WebExceptionStatus.Timeout), SetupStage.Dependencies);
+        Assert(timeout.Kind == InstallFailureKind.DownloadTimeout &&
+            timeout.PopupText == "下载 Python 依赖时，连接下载服务器超时。",
+            "Timeout names the failed stage: " + timeout.PopupText);
+        InstallFailure missing = InstallFailureClassifier.Classify(
+            new SetupException(InstallFailureKind.MissingFiles, SetupStage.Check, "x", null),
+            SetupStage.Check);
+        Assert(missing.PopupText.IndexOf("requirements.txt", StringComparison.Ordinal) >= 0,
+            "Missing files explain what is absent: " + missing.PopupText);
+        InstallFailure corrupt = InstallFailureClassifier.Classify(
+            new SetupException(InstallFailureKind.CorruptEnvironment, SetupStage.Python, "x", null),
+            SetupStage.Check);
+        Assert(corrupt.PopupText == "Python 环境缺少必要文件，需要修复。",
+            "Corrupt environment uses the required short sentence");
+
+        var monitor = new DownloadSpeedMonitor();
+        monitor.Reset(0);
+        Assert(monitor.Evaluate(true, true) == DownloadSlowState.Measuring,
+            "Slow state waits for a measurement window");
+        Assert(monitor.Evaluate(false, true) == DownloadSlowState.Unknown,
+            "No reminder when nothing is downloading");
+        long bytes = 0;
+        for (int i = 0; i < 22; i++)
+        {
+            Thread.Sleep(300);
+            bytes += 1024;
+            monitor.Report(bytes);
+        }
+        Assert(monitor.Evaluate(true, true) == DownloadSlowState.Slow,
+            "A link below 200 KB/s is flagged after six seconds");
+        for (int i = 0; i < 6; i++)
+        {
+            Thread.Sleep(120);
+            bytes += 2 * 1024 * 1024;
+            monitor.Report(bytes);
+        }
+        Assert(monitor.Evaluate(true, true) == DownloadSlowState.Normal,
+            "The reminder clears once the speed recovers");
+
+        DownloadFallback(root);
+    }
+
+    private static void DownloadFallback(string root)
+    {
+        byte[] payload = Encoding.UTF8.GetBytes("basalt download fixture");
+        string hash;
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            var text = new StringBuilder();
+            foreach (byte value in sha.ComputeHash(payload)) text.Append(value.ToString("x2"));
+            hash = text.ToString();
+        }
+
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+
+        var listener = new HttpListener();
+        listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
+        listener.Start();
+        bool stop = false;
+        var worker = new Thread(delegate()
+        {
+            while (!stop)
+            {
+                HttpListenerContext context;
+                try { context = listener.GetContext(); }
+                catch { return; }
+                try
+                {
+                    if (context.Request.Url.AbsolutePath == "/good")
+                    {
+                        context.Response.StatusCode = 200;
+                        context.Response.ContentLength64 = payload.Length;
+                        context.Response.OutputStream.Write(payload, 0, payload.Length);
+                    }
+                    else
+                    {
+                        context.Response.StatusCode = 404;
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    try { context.Response.Close(); } catch { }
+                }
+            }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+        try
+        {
+            string target = Path.Combine(root, "file.bin");
+            var endpoints = new List<DownloadEndpoint>
+            {
+                new DownloadEndpoint("国内镜像", "http://127.0.0.1:" + port + "/missing", true),
+                new DownloadEndpoint("官方源", "http://127.0.0.1:" + port + "/good", false)
+            };
+            DownloadOutcome outcome = FileDownloader.Download(endpoints, target, hash,
+                payload.Length, CancellationToken.None, null);
+            Assert(!outcome.Mirror && outcome.SourceName == "官方源" &&
+                File.ReadAllBytes(target).Length == payload.Length,
+                "Download falls back to the official source");
+            Assert(outcome.Attempts.Count == 1 &&
+                outcome.Attempts[0].IndexOf("404", StringComparison.Ordinal) >= 0,
+                "Fallback records why the mirror failed: " +
+                string.Join("; ", outcome.Attempts.ToArray()));
+
+            int validated = 0;
+            var verifiedEndpoints = new List<DownloadEndpoint>
+            {
+                new DownloadEndpoint("主官方源", "http://127.0.0.1:" + port + "/good", false),
+                new DownloadEndpoint("备用官方源", "http://127.0.0.1:" + port + "/good", false)
+            };
+            DownloadOutcome verified = FileDownloader.Download(verifiedEndpoints, target, hash,
+                payload.Length, CancellationToken.None, null,
+                delegate(string path)
+                {
+                    validated++;
+                    return validated > 1;
+                });
+            Assert(verified.SourceName == "备用官方源" && validated == 2,
+                "A file that fails post-download validation falls back to the next official source");
+
+            string bad = Path.Combine(root, "bad.bin");
+            bool rejected = false;
+            try
+            {
+                FileDownloader.Download(
+                    new List<DownloadEndpoint> { endpoints[1] }, bad, new string('0', 64),
+                    payload.Length, CancellationToken.None, null);
+            }
+            catch (DownloadFailedException ex)
+            {
+                rejected = ex.Attempts.Count == 1 &&
+                    ex.Attempts[0].IndexOf("校验", StringComparison.Ordinal) >= 0;
+            }
+            Assert(rejected, "A hash mismatch is rejected and the bad file is deleted");
+        }
+        finally
+        {
+            stop = true;
+            try { listener.Stop(); } catch { }
+            worker.Join(2000);
+        }
+    }
+
+    private static void LogRetention(string root)
+    {
+        Directory.CreateDirectory(root);
+        DateTime today = new DateTime(2026, 12, 11);
+        for (int i = 0; i <= 8; i++)
+        {
+            string day = today.AddDays(-i).ToString("yyyy-MM-dd");
+            File.WriteAllText(Path.Combine(root, "diagnostics-" + day + ".log"), "x");
+        }
+        string legacy = Path.Combine(root, "diagnostics.log");
+        File.WriteAllText(legacy, "old");
+        File.SetLastWriteTime(legacy, today.AddDays(-10));
+        int deleted = DiagnosticsLog.CleanupFolder(root, today, 7);
+        Assert(deleted == 3, "Retention deletes the two extra days and the legacy old file");
+        for (int i = 0; i <= 6; i++)
+        {
+            string day = today.AddDays(-i).ToString("yyyy-MM-dd");
+            Assert(File.Exists(Path.Combine(root, "diagnostics-" + day + ".log")),
+                "Retention keeps day " + day);
+        }
+        Assert(!File.Exists(Path.Combine(root, "diagnostics-2026-12-04.log")),
+            "Retention removes the eighth day");
+        Assert(!File.Exists(legacy), "Retention removes a legacy file older than a week");
+    }
+
+    private static void SetupWizardLayout(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = CreateModel(Path.Combine(root, "models", "sample.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        SetupWizardForm.EnsureConfigs(root, model, "sample");
+        using (var form = new SetupWizardForm(root, 0))
+        {
+            form.CreateControl();
+            List<string> layout = LayoutProblems(form);
+            Assert(layout.Count == 0,
+                "Setup wizard has no clipped or overlapping controls: " +
+                string.Join("; ", layout.ToArray()));
+
+            var field = typeof(SetupWizardForm).GetField("progressPanel",
+                System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Instance);
+            var panel = (Control)field.GetValue(form);
+            var progress = (SetupProgressPanel)panel;
+            progress.ShowContent(
+                "失败于第 6 / 8 步　下载显卡加速组件（cuBLAS）　约 62%",
+                "连接下载服务器超时", "请检查网络连接，或换一个网络后重试。",
+                "第 5 步已完成", 62, true, false, true);
+            List<string> panelProblems = LayoutProblems(panel);
+            Assert(panelProblems.Count == 0,
+                "Progress panel has no clipped or overlapping controls: " +
+                string.Join("; ", panelProblems.ToArray()));
+        }
+
+        InstallFailure failure = InstallFailureClassifier.Classify(
+            new WebException("t", WebExceptionStatus.Timeout), SetupStage.Cuda);
+        using (var dialog = new FailureDialog(failure,
+            "失败于第 6 / 8 步　下载显卡加速组件（cuBLAS）　约 62%", "fixture",
+            Path.Combine(root, "launcher_run.log")))
+        {
+            dialog.CreateControl();
+            List<string> dialogProblems = LayoutProblems(dialog);
+            Assert(dialogProblems.Count == 0,
+                "Failure dialog has no clipped or overlapping controls: " +
+                string.Join("; ", dialogProblems.ToArray()));
+        }
+
+        using (var log = new LogTableForm("fixture", Path.Combine(root, "launcher_run.log")))
+        {
+            log.CreateControl();
+            List<string> logProblems = LayoutProblems(log);
+            Assert(logProblems.Count == 0,
+                "Log table has no clipped or overlapping controls: " +
+                string.Join("; ", logProblems.ToArray()));
+        }
+    }
+
+    private static void AdvancedEngineOptions(string root)
+    {
+        string engine = Path.Combine(root, "bin", "basalt.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(engine));
+        File.Copy(typeof(RuntimeChecks).Assembly.Location, engine);
+        string model = CreateModel(Path.Combine(root, "models", "expert.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        string dense = CreateModel(Path.Combine(root, "models", "dense.basalt"),
+            "gemma4", 32768, false, false, false);
+        SetupWizardForm.EnsureConfigs(root, model, "expert");
+        var tuning = EngineTuning.Load(root, model, "expert");
+        tuning.PoolWorkers = 2;
+        tuning.ConversationSlots = 3;
+        tuning.ConversationMinFreeMib = 3072;
+        tuning.PrefillCpuSharePercent = 37;
+        tuning.Save(root, model, "expert");
+        tuning = EngineTuning.Load(root, model, "expert");
+        Assert(tuning.PoolWorkers == 2 && tuning.ConversationSlots == 3 &&
+            tuning.ConversationMinFreeMib == 3072 && tuning.PrefillCpuSharePercent == 37,
+            "All advanced options round trip");
+        var launch = LauncherConfig.DocumentForLaunch(root, "basalt_config.json", model, "expert", 8081);
+        var options = LauncherConfig.Section(launch, "engine");
+        Assert(options.ContainsKey("pool-workers") && options.ContainsKey("conversation-cache-slots") &&
+            options.ContainsKey("conversation-cache-min-free-mib"), "Supported launch carries the advanced options");
+        launch = LauncherConfig.DocumentForLaunch(root, "basalt_config.json", dense, "dense", 8081);
+        Assert(!LauncherConfig.Section(launch, "engine").ContainsKey("pool-workers"),
+            "Dense launch drops the inherited expert pool parameter");
+        foreach (string path in new[] { model, dense })
+        {
+            using (var form = new EngineTuningForm(root, path, null, path == model ? "expert" : "dense"))
+            {
+                form.Show();
+                var field = typeof(EngineTuningForm).GetField("prefillCpuShareInput",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var share = (Control)field.GetValue(form);
+                Assert(share.Visible && share.Enabled == (path == model),
+                    "Prefill share row is visible and enabled only on supported models");
+                if (path == model) Assert(share.Text == "37", "Main page loads the saved CPU share");
+                var layout = LayoutProblems(form);
+                Assert(layout.Count == 0, "Four-row main page layout: " + string.Join("; ", layout.ToArray()));
+            }
+        }
+        using (var dialog = new AdvancedTuningForm(BasaltModelInspector.Inspect(model), "",
+            0, 0, 32768, true, 96, 0, "direct", 256, 512, 4096, true,
+            root, 2, 3, 3072))
+        {
+            dialog.Show();
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var pages = (IList)typeof(AdvancedTuningForm).GetField("pages", flags).GetValue(dialog);
+            var showPage = typeof(AdvancedTuningForm).GetMethod("ShowPage", flags);
+            int inputs = 0;
+            for (int i = 0; i < pages.Count; i++)
+            {
+                showPage.Invoke(dialog, new object[] { i });
+                foreach (Control child in ((Panel)pages[i]).Controls)
+                    if (child.Visible && child is SetupInput) inputs++;
+                var layout = LayoutProblems(dialog);
+                Assert(layout.Count == 0, "Advanced category layout: " + string.Join("; ", layout.ToArray()));
+            }
+            Assert(inputs == 3, "Supported advanced categories show all three advanced numeric controls");
+        }
+        DateTime engineTime = File.GetLastWriteTimeUtc(engine);
+        File.WriteAllText(engine + ".legacy", "");
+        File.SetLastWriteTimeUtc(engine, engineTime.AddSeconds(2));
+        launch = LauncherConfig.DocumentForLaunch(root, "basalt_config.json", model, "expert", 8081);
+        options = LauncherConfig.Section(launch, "engine");
+        Assert(!options.ContainsKey("pool-workers") && !options.ContainsKey("conversation-cache-slots") &&
+            !options.ContainsKey("conversation-cache-min-free-mib"), "Legacy engine omits unsupported flags at launch");
+        File.Delete(engine + ".legacy");
+        File.SetLastWriteTimeUtc(engine, engineTime);
+        tuning.PoolWorkers = tuning.ConversationSlots = tuning.ConversationMinFreeMib = -1;
+        tuning.Save(root, model, "expert");
+        tuning = EngineTuning.Load(root, model, "expert");
+        Assert(tuning.PoolWorkers == -1 && tuning.ConversationSlots == -1 &&
+            tuning.ConversationMinFreeMib == -1, "Follow engine removes explicit options");
+    }
+
     static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--help")
+        {
+            if (File.Exists(typeof(RuntimeChecks).Assembly.Location + ".legacy"))
+            {
+                Console.WriteLine("  --model FILE");
+                return 0;
+            }
+            Console.WriteLine("  --pool-workers N");
+            Console.WriteLine("  --conversation-cache-slots N");
+            Console.WriteLine("  --conversation-cache-min-free-mib N");
+            return 0;
+        }
         if (args.Length >= 4 && args[0] == "launch")
         {
             Console.WriteLine(LauncherConfig.ForLaunch(args[1], args[2], args[3], "real", 8081, false));
@@ -1644,6 +2144,7 @@ internal static class RuntimeChecks
             ModelCatalogChecks();
             ModelProfiles(Path.Combine(root, "profiles"));
             TuningSemantics(Path.Combine(root, "tuning"));
+            AdvancedEngineOptions(Path.Combine(root, "advanced-engine"));
             ScopedTuningChecks(Path.Combine(root, "scoped"));
             KvLegacyMigrationChecks(Path.Combine(root, "kv-legacy"));
             AdvancedRoundTripChecks(Path.Combine(root, "advanced"));
@@ -1651,6 +2152,9 @@ internal static class RuntimeChecks
             ConfigRollbackChecks(Path.Combine(root, "rollback"));
             GpuChecks(Path.Combine(root, "gpu"));
             NetworkFailures();
+            DiagnosticsChecks(Path.Combine(root, "diagnostics"));
+            LogRetention(Path.Combine(root, "retention"));
+            SetupWizardLayout(Path.Combine(root, "wizard"));
             LanShareChecks(Path.Combine(root, "lan"));
             RuntimeFallback(Path.Combine(root, "runtime"));
             Update(Path.Combine(root, "update"));

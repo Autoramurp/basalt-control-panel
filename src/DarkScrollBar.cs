@@ -8,22 +8,30 @@ namespace BasaltLauncher
     /// <summary>
     /// A slim scrollbar painted in the same dark palette as the console.
     /// Native WinForms scrollbars stay light even on dark forms, which made the
-    /// model library look broken against the rest of the window.
+    /// model library and the run log look broken against the rest of the window.
+    /// Both vertical and horizontal orientations use the same thumb maths.
     /// </summary>
     internal sealed class DarkScrollBar : Control
     {
+        private readonly bool horizontal;
         private int maximum;
         private int viewport = 1;
         private int value;
         private bool dragging;
         private bool hover;
-        private int dragStartY;
+        private int dragStart;
         private int dragStartValue;
 
         internal event EventHandler ValueChanged;
 
         internal DarkScrollBar()
+            : this(false)
         {
+        }
+
+        internal DarkScrollBar(bool horizontal)
+        {
+            this.horizontal = horizontal;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             BackColor = Color.FromArgb(12, 16, 22);
@@ -67,16 +75,16 @@ namespace BasaltLauncher
             }
         }
 
-        private int TrackHeight
+        private int TrackLength
         {
-            get { return Math.Max(0, Height - 4); }
+            get { return Math.Max(0, (horizontal ? Width : Height) - 4); }
         }
 
-        private int ThumbHeight
+        private int ThumbLength
         {
             get
             {
-                int track = TrackHeight;
+                int track = TrackLength;
                 if (track <= 0) return 0;
                 float ratio = Math.Min(1f, viewport / (float)Math.Max(1, viewport + maximum));
                 return Math.Min(track, Math.Max(Math.Min(24, track), (int)Math.Round(track * ratio)));
@@ -87,11 +95,15 @@ namespace BasaltLauncher
         {
             get
             {
-                int track = TrackHeight;
-                int thumb = ThumbHeight;
+                int track = TrackLength;
+                int thumb = ThumbLength;
                 int span = Math.Max(0, track - thumb);
-                int top = 2 + (maximum <= 0 ? 0 : (int)Math.Round(span * value / (float)maximum));
-                return new Rectangle(2, top, Math.Max(1, Width - 4), thumb);
+                int offset = maximum <= 0 ? 0 : (int)Math.Round(span * value / (float)maximum);
+                if (horizontal)
+                {
+                    return new Rectangle(2 + offset, 2, thumb, Math.Max(1, Height - 4));
+                }
+                return new Rectangle(2, 2 + offset, Math.Max(1, Width - 4), thumb);
             }
         }
 
@@ -105,7 +117,9 @@ namespace BasaltLauncher
             }
 
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var trackRect = new Rectangle(2, 2, Math.Max(1, Width - 4), TrackHeight);
+            Rectangle trackRect = horizontal
+                ? new Rectangle(2, 2, TrackLength, Math.Max(1, Height - 4))
+                : new Rectangle(2, 2, Math.Max(1, Width - 4), TrackLength);
             using (var trackPath = RoundedRect(trackRect, 3))
             using (var trackBrush = new SolidBrush(Color.FromArgb(23, 30, 38)))
             {
@@ -113,15 +127,15 @@ namespace BasaltLauncher
             }
 
             var thumbRect = ThumbBounds;
-            if (thumbRect.Height <= 0)
+            if (thumbRect.Width <= 0 || thumbRect.Height <= 0)
             {
                 return;
             }
 
             Color thumbColor = dragging
-                ? Color.FromArgb(112, 130, 148)
+                ? Color.FromArgb(226, 158, 52)
                 : hover
-                    ? Color.FromArgb(88, 104, 120)
+                    ? Color.FromArgb(110, 91, 58)
                     : Color.FromArgb(58, 72, 86);
             using (var thumbPath = RoundedRect(thumbRect, 3))
             using (var thumbBrush = new SolidBrush(thumbColor))
@@ -139,11 +153,12 @@ namespace BasaltLauncher
             }
 
             Rectangle thumb = ThumbBounds;
+            int position = horizontal ? e.X : e.Y;
             if (thumb.Contains(e.Location))
             {
                 dragging = true;
                 hover = true;
-                dragStartY = e.Y;
+                dragStart = position;
                 dragStartValue = value;
                 Capture = true;
                 Invalidate();
@@ -151,7 +166,8 @@ namespace BasaltLauncher
             }
 
             int page = Math.Max(24, viewport);
-            Value = e.Y < thumb.Top ? value - page : value + page;
+            int start = horizontal ? thumb.Left : thumb.Top;
+            Value = position < start ? value - page : value + page;
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -168,10 +184,11 @@ namespace BasaltLauncher
                 return;
             }
 
-            int track = TrackHeight;
-            int thumb = ThumbHeight;
+            int track = TrackLength;
+            int thumb = ThumbLength;
             int span = Math.Max(1, track - thumb);
-            int delta = e.Y - dragStartY;
+            int position = horizontal ? e.X : e.Y;
+            int delta = position - dragStart;
             Value = dragStartValue + (int)Math.Round(delta * maximum / (float)span);
         }
 

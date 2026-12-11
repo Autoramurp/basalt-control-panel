@@ -55,7 +55,19 @@ namespace BasaltLauncher
         private readonly SetupSelect modelSelect;
         private readonly Label modelStatus;
         private readonly Label progressLabel;
+        private readonly Label progressDetailLabel;
         private readonly SetupProgressBar progressBar;
+        private readonly FlatButton inlinePauseButton;
+        private readonly FlatButton inlineCancelButton;
+        private readonly SetupProgressPanel progressPanel;
+        private FlatButton checkButton;
+        private SetupOperation setupOperation;
+        private bool installPaused;
+        private bool installCanceled;
+        private int pausedInstallKind;
+        private string pausedTarget;
+        private Label envNoteLabel;
+        private Label envDownloadLink;
         private readonly FlatButton installButton;
         private readonly FlatButton finishButton;
         private readonly FlatButton browseButton;
@@ -64,12 +76,24 @@ namespace BasaltLauncher
         private readonly FlatButton langButton;
         private readonly FlatButton tuningButton;
         private readonly FlatButton downloadButton;
+        private readonly System.Windows.Forms.Timer resultTimer;
         private List<SetupModelEntry> models = new List<SetupModelEntry>();
         private SetupModelEntry selectedModel;
         private string preferredModel;
         private string preferredAlias;
         private int selectedContext;
         private bool installing;
+        private bool committingEngine;
+        private bool resolvingRootFolder;
+        private LocalBasaltPackage localPackage;
+        private bool installCompleted;
+        private SetupProgressTracker tracker;
+        private InstallFailure lastInstallFailure;
+        private string lastInstallOperationId = "";
+        private string lastFailureHeader = "";
+        private int lastInstallStep = 1;
+        private int currentEnginePercent;
+        private string installTarget = "";
         public bool TuningChanged { get; private set; }
         private OptionPopup modelMenu;
 
@@ -84,6 +108,7 @@ namespace BasaltLauncher
             string initialAlias = null)
         {
             launcherDir = LauncherStorage.LauncherDirectory;
+            DownloadMirrors.UseAutomatic();
             SelectedRoot = initialRoot;
             preferredModel = initialModel;
             preferredAlias = initialAlias;
@@ -140,7 +165,7 @@ namespace BasaltLauncher
                 7.4F, Color.FromArgb(201, 161, 96), false);
             envHelpLink.Cursor = Cursors.Hand;
             envHelpLink.Click += delegate { ShowManualSetupHelp(); };
-            AddLabel(envCard, "解压官方 ZIP 后选择根目录；也可以直接在线配置。", 56, 40, 620, 18,
+            AddLabel(envCard, "先选一个固定目录，放入官方 ZIP 或解压后的目录；也可以直接在线配置。", 56, 40, 620, 18,
                 7.7F, Color.FromArgb(126, 139, 153), false);
 
             rootBox = new SetupInput();
@@ -163,7 +188,8 @@ namespace BasaltLauncher
             installButton.Click += async delegate { await InstallEnvironmentAsync(); };
             envCard.Controls.Add(installButton);
 
-            var checkButton = MakeButton("重新检查", 220, 128, 96, 30, false);
+            var checkButtonLocal = MakeButton("重新检查", 220, 128, 96, 30, false);
+            checkButton = checkButtonLocal;
             checkButton.Click += delegate { RefreshEnvironment(); };
             envCard.Controls.Add(checkButton);
 
@@ -171,19 +197,72 @@ namespace BasaltLauncher
             openRootButton.Click += delegate { OpenFolder(rootBox.Text.Trim()); };
             envCard.Controls.Add(openRootButton);
 
-            progressLabel = AddLabel(envCard, "", 430, 132, 248, 20,
-                7.2F, Color.FromArgb(106, 119, 133), false);
-            progressLabel.TextAlign = ContentAlignment.MiddleRight;
+            progressLabel = AddLabel(envCard, "", 56, 123, 464, 18,
+                7.5F, Color.FromArgb(198, 209, 222), false);
+            progressLabel.TextAlign = ContentAlignment.MiddleLeft;
+            progressLabel.AutoEllipsis = true;
+            progressLabel.Visible = false;
+
+            progressDetailLabel = AddLabel(envCard, "", 56, 142, 464, 16,
+                7.1F, Color.FromArgb(126, 139, 153), false);
+            progressDetailLabel.AutoEllipsis = true;
+            progressDetailLabel.Visible = false;
 
             progressBar = new SetupProgressBar();
-            progressBar.Location = new Point(430, 158);
-            progressBar.Size = new Size(248, 8);
+            progressBar.Location = new Point(56, 159);
+            progressBar.Size = new Size(464, 6);
             progressBar.Visible = false;
             envCard.Controls.Add(progressBar);
 
-            AddLabel(envCard, "只替换引擎，不会动 models 和模型。", 56, 166, 236, 18,
+            inlinePauseButton = MakeButton("暂停", 536, 122, 64, 26, false);
+            inlinePauseButton.Font = new Font("Microsoft YaHei UI", 7.4F,
+                FontStyle.Regular, GraphicsUnit.Point);
+            inlinePauseButton.Visible = false;
+            inlinePauseButton.Click += async delegate
+            {
+                if (installPaused)
+                {
+                    await ResumeInstallAsync();
+                }
+                else
+                {
+                    PauseInstall();
+                }
+            };
+            envCard.Controls.Add(inlinePauseButton);
+
+            inlineCancelButton = MakeButton("取消", 608, 122, 64, 26, false);
+            inlineCancelButton.Font = new Font("Microsoft YaHei UI", 7.4F,
+                FontStyle.Regular, GraphicsUnit.Point);
+            inlineCancelButton.Visible = false;
+            inlineCancelButton.Click += delegate { CancelInstall(); };
+            envCard.Controls.Add(inlineCancelButton);
+
+            progressPanel = new SetupProgressPanel();
+            // Kept as a state helper for the old failure copy, but deliberately
+            // not added to the form: progress is now inline in the environment
+            // card instead of a floating window.
+
+            progressLabel.Cursor = Cursors.Hand;
+            progressLabel.Click += delegate
+            {
+                if (lastInstallFailure != null)
+                {
+                    OpenLog();
+                }
+            };
+
+            resultTimer = new System.Windows.Forms.Timer();
+            resultTimer.Interval = 3200;
+            resultTimer.Tick += delegate
+            {
+                resultTimer.Stop();
+                if (!installing) HideProgressPanel();
+            };
+
+            envNoteLabel = AddLabel(envCard, "只替换引擎，不会动 models 和模型。", 56, 166, 236, 18,
                 7.1F, Color.FromArgb(96, 109, 123), false);
-            var envDownloadLink = AddLabel(envCard, "官方下载：github.com/jesdga95/basalt/releases  ›",
+            envDownloadLink = AddLabel(envCard, "官方下载：github.com/jesdga95/basalt/releases  ›",
                 300, 166, 360, 18, 7.1F, Color.FromArgb(201, 161, 96), false);
             envDownloadLink.Cursor = Cursors.Hand;
             envDownloadLink.Click += delegate { OpenExternal("https://github.com/jesdga95/basalt/releases"); };
@@ -244,7 +323,7 @@ namespace BasaltLauncher
                 ? initialContext : DefaultContextIndex;
             selectedContext = requestedContext;
 
-            var log = MakeButton("打开日志", 28, 424, 100, 30, false);
+            var log = MakeButton("运行日志", 28, 424, 112, 30, false);
             log.Icon = FlatIcon.Document;
             log.Click += delegate { OpenLog(); };
             Controls.Add(log);
@@ -462,15 +541,34 @@ namespace BasaltLauncher
 
         private void RefreshEnvironment()
         {
-            if (rootBox == null || exeStatus == null)
+            if (rootBox == null || exeStatus == null || resolvingRootFolder)
             {
                 return;
             }
 
             string root = rootBox.Text.Trim();
             bool valid = IsBasaltRoot(root);
+            if (!valid)
+            {
+                string nested = FindNestedBasaltRoot(root);
+                if (!string.IsNullOrWhiteSpace(nested))
+                {
+                    resolvingRootFolder = true;
+                    try
+                    {
+                        rootBox.Text = nested;
+                    }
+                    finally
+                    {
+                        resolvingRootFolder = false;
+                    }
+                    root = nested;
+                    valid = true;
+                }
+            }
             bool hasServe = valid && Directory.Exists(Path.Combine(root, "serve"));
             bool hasVenv = valid && File.Exists(RuntimeEnvironment.Python(root));
+            localPackage = valid ? null : LocalBasaltPackage.Find(root);
             int configs = 0;
             int invalid = 0;
             if (valid)
@@ -488,6 +586,15 @@ namespace BasaltLauncher
             SetStatus(exeStatus, valid, "bin\\basalt.exe", true);
             SetStatus(serveStatus, hasServe, "serve", true);
             SetStatus(venvStatus, hasVenv, UiLanguage.T("Python 环境", "Python runtime"), true);
+            if (!valid && localPackage != null)
+            {
+                exeStatus.Text = "○ 待解压 ZIP";
+                exeStatus.ForeColor = Color.FromArgb(240, 188, 116);
+                serveStatus.Text = "○ 解压后检查";
+                serveStatus.ForeColor = Color.FromArgb(150, 162, 176);
+                venvStatus.Text = "○ 解压后检查";
+                venvStatus.ForeColor = Color.FromArgb(150, 162, 176);
+            }
 
             if (configs >= ContextConfigs.Length)
             {
@@ -521,31 +628,54 @@ namespace BasaltLauncher
                 ? (hasServe && !hasVenv
                     ? UiLanguage.T("安装 Python 环境", "Install Python runtime")
                     : UiLanguage.T("修复 / 更新引擎", "Repair / update engine"))
-                : UiLanguage.T("立即在线配置", "Install online");
+                : (localPackage != null
+                    ? UiLanguage.T("解压本地包并配置", "Extract local ZIP")
+                    : UiLanguage.T("立即在线配置", "Install online"));
             finishButton.Enabled = valid && hasServe && hasVenv && !installing;
             if (downloadButton != null)
             {
                 downloadButton.Enabled = valid && hasServe && hasVenv && !installing;
             }
-            if (!valid)
+            if (envNoteLabel != null)
             {
-                progressLabel.Text = UiLanguage.T("请选择有效目录，或立即在线配置。",
-                    "Choose a valid folder, or install online.");
-                progressLabel.ForeColor = Color.FromArgb(224, 158, 126);
-            }
-            else if (progressLabel.Text.IndexOf("请选择", StringComparison.Ordinal) >= 0)
-            {
-                progressLabel.Text = "";
-            }
+                if (!valid)
+                {
+                    if (localPackage != null)
+                    {
+                        envNoteLabel.Text = UiLanguage.T(
+                            "已检测到 ZIP，点左侧按钮解压",
+                            "ZIP found; use the button on the left.");
+                        envNoteLabel.ForeColor = Color.FromArgb(240, 188, 116);
+                    }
+                    else
+                    {
+                        envNoteLabel.Text = UiLanguage.T("目录无效，可立即在线配置。",
+                            "Invalid folder; install online.");
+                        envNoteLabel.ForeColor = Color.FromArgb(224, 158, 126);
+                    }
+                }
+                else
+                {
+                    if (envNoteLabel.Text.IndexOf("目录无效", StringComparison.Ordinal) >= 0 ||
+                        envNoteLabel.Text.IndexOf("检测到官方 ZIP", StringComparison.Ordinal) >= 0 ||
+                        envNoteLabel.Text.IndexOf("已检测到 ZIP", StringComparison.Ordinal) >= 0 ||
+                        envNoteLabel.Text.IndexOf("Official ZIP found", StringComparison.Ordinal) >= 0 ||
+                        envNoteLabel.Text.IndexOf("正在解压", StringComparison.Ordinal) >= 0 ||
+                        envNoteLabel.Text.IndexOf("Extracting the local", StringComparison.Ordinal) >= 0)
+                    {
+                        envNoteLabel.Text = "";
+                    }
 
-            if (valid && (configs < ContextConfigs.Length || invalid > 0))
-            {
-                progressLabel.Text = invalid > 0
-                    ? UiLanguage.T("保存时会备份并修复无效配置，再补齐缺失项",
-                        "Broken configs are backed up and rebuilt; missing ones are added on save.")
-                    : UiLanguage.T("保存时会补齐缺失的上下文配置",
-                        "Missing context configs will be added on save.");
-                progressLabel.ForeColor = Color.FromArgb(150, 162, 176);
+                    if (configs < ContextConfigs.Length || invalid > 0)
+                    {
+                        envNoteLabel.Text = invalid > 0
+                            ? UiLanguage.T("保存时修复无效配置并补齐缺失项",
+                                "Broken configs are rebuilt and missing ones added on save.")
+                            : UiLanguage.T("保存时补齐缺失的上下文配置",
+                                "Missing context configs will be added on save.");
+                        envNoteLabel.ForeColor = Color.FromArgb(150, 162, 176);
+                    }
+                }
             }
         }
 
@@ -690,9 +820,22 @@ namespace BasaltLauncher
 
         private void BrowseRoot()
         {
+            DialogResult choice = MessageBox.Show(this,
+                "选择已解压目录请点“是”，选择 Basalt ZIP 请点“否”。",
+                "选择 Basalt 安装来源", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (choice == DialogResult.Cancel) return;
+            if (choice == DialogResult.No)
+            {
+                using (var zip = new OpenFileDialog { Filter = "Basalt ZIP (*.zip)|*.zip" })
+                {
+                    if (zip.ShowDialog(this) == DialogResult.OK) rootBox.Text = zip.FileName;
+                }
+                return;
+            }
+
             using (var dialog = new FolderBrowserDialog())
             {
-                dialog.Description = "选择 Basalt 根目录（包含 bin\\basalt.exe）或新的安装目录";
+                dialog.Description = "选择 Basalt 根目录（包含 bin\\basalt.exe）或放入官方 ZIP 的安装目录";
                 dialog.ShowNewFolderButton = true;
                 dialog.SelectedPath = rootBox.Text.Trim();
                 if (dialog.ShowDialog(this) == DialogResult.OK)
@@ -723,7 +866,7 @@ namespace BasaltLauncher
             if (!IsBasaltRoot(root))
             {
                 MessageBox.Show(this,
-                    "这个目录还不是 Basalt 运行目录。\n请选择包含 bin\\basalt.exe 的目录，或点“立即在线配置”。",
+                    "这个目录还不是 Basalt 运行目录。\n请选择包含 bin\\basalt.exe 的目录，或点左侧的安装按钮。",
                     "配置 Basalt", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -791,9 +934,12 @@ namespace BasaltLauncher
                     if (dialog.ShowDialog(this) == DialogResult.OK)
                     {
                         TuningChanged = true;
-                        progressLabel.Text = UiLanguage.T("性能参数已保存，下次启动服务生效。",
-                            "Performance settings saved; restart the service to apply.");
-                        progressLabel.ForeColor = Color.FromArgb(78, 211, 154);
+                        if (envNoteLabel != null)
+                        {
+                            envNoteLabel.Text = UiLanguage.T("性能参数已保存，重启服务后生效",
+                                "Settings saved; restart the service.");
+                            envNoteLabel.ForeColor = Color.FromArgb(78, 211, 154);
+                        }
                     }
                 }
             }
@@ -1133,78 +1279,171 @@ namespace BasaltLauncher
             return text;
         }
 
-        private async Task InstallEnvironmentAsync()
+        private async Task<bool> ExtractLocalPackageAsync(LocalBasaltPackage package)
         {
-            string target = rootBox == null ? null : rootBox.Text.Trim();
-            bool canUsePython = IsBasaltRoot(target) &&
-                Directory.Exists(Path.Combine(target, "serve")) &&
-                File.Exists(Path.Combine(target, "requirements.txt")) &&
-                !File.Exists(RuntimeEnvironment.Python(target));
-            if (!canUsePython)
-            {
-                await InstallOnlineAsync();
-                return;
-            }
-            if (installing) return;
-
-            DialogResult answer = MessageBox.Show(this,
-                "将为现有 Basalt 目录创建独立 Python 环境：\n" + target +
-                "\n\n会下载 Python 3.13、服务依赖和 CUDA 运行库（首次数百 MB），" +
-                "不会修改 bin、serve、models 或已有配置。\n\n继续吗？",
-                "配置 Basalt · Python 环境",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (answer != DialogResult.Yes) return;
-
-            installing = true;
-            SetInstalling(true);
+            if (package == null) return false;
+            string selected = rootBox == null ? "" : rootBox.Text.Trim();
+            string destination;
             try
             {
-                progressLabel.Text = "正在准备 Python 环境…";
-                progressLabel.ForeColor = Color.FromArgb(201, 161, 96);
-                ShowProgress(null);
-                await Task.Run(() => RuntimeEnvironment.Prepare(target, target,
-                    delegate(string message)
-                    {
-                        if (IsDisposed) return;
-                        try
-                        {
-                            BeginInvoke(new Action(delegate
-                            {
-                                progressLabel.Text = message;
-                                ShowProgress(null);
-                            }));
-                        }
-                        catch
-                        {
-                        }
-                    }));
-                RefreshEnvironment();
-                ShowProgress(100);
-                progressLabel.Text = "✓ Python 环境已就绪";
-                progressLabel.ForeColor = Color.FromArgb(78, 211, 154);
-                MessageBox.Show(this,
-                    "Python 环境已就绪。下一步：选择模型，然后点“保存配置”。",
-                    "配置 Basalt", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                destination = package.Destination(selected);
             }
             catch (Exception ex)
             {
-                string reason = DescribeInstallError(ex);
-                progressLabel.Text = "Python 环境安装失败";
-                progressLabel.ForeColor = Color.FromArgb(224, 132, 132);
-                MessageBox.Show(this,
-                    "Python 环境安装失败：" + reason +
-                    "\n\n也可以手动下载官方 ZIP 并用其中的 .venv，或检查网络后重试。",
-                    "配置 Basalt", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "无法确定解压目录：" + ex.Message, "配置 Basalt",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+
+            DialogResult answer = MessageBox.Show(this,
+                "检测到本地 Basalt 安装包：\n" + package.FileName +
+                "\n\n将解压到：\n" + destination +
+                "\n\n解压后会继续配置 Python 和 CUDA 环境，不会重新下载 Basalt 引擎。继续吗？",
+                "配置 Basalt · 本地安装包",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes || installing) return false;
+
+            installing = true;
+            installCompleted = false;
+            installPaused = false;
+            installCanceled = false;
+            installTarget = destination;
+            currentEnginePercent = 0;
+            lastInstallFailure = null;
+            lastFailureHeader = "";
+            lastInstallOperationId = "";
+            SetInstalling(true);
+            if (envNoteLabel != null)
+            {
+                envNoteLabel.Text = UiLanguage.T("正在解压本地 Basalt 安装包…",
+                    "Extracting the local Basalt ZIP…");
+                envNoteLabel.ForeColor = Color.FromArgb(198, 209, 222);
+            }
+
+            try
+            {
+                string root = await Task.Run(delegate
+                {
+                    return package.Extract(destination);
+                });
+                if (rootBox != null) rootBox.Text = root;
+                RefreshEnvironment();
+                RefreshModelChoices();
+                return IsBasaltRoot(root);
+            }
+            catch (Exception ex)
+            {
+                ShowFailure(ex, SetupStage.Check, "解压本地 Basalt 安装包", null);
+                return false;
             }
             finally
             {
                 installing = false;
-                SetInstalling(false);
+                if (!installPaused) SetInstalling(false);
                 RefreshEnvironment();
             }
         }
 
+        private async Task InstallEnvironmentAsync()
+        {
+            await InstallEnvironmentAsync(false);
+        }
+
+        private async Task InstallEnvironmentAsync(bool resume)
+        {
+            string target = rootBox == null ? null : rootBox.Text.Trim();
+            if (!resume && !IsBasaltRoot(target))
+            {
+                LocalBasaltPackage package = localPackage ?? LocalBasaltPackage.Find(target);
+                if (package != null && !await ExtractLocalPackageAsync(package))
+                {
+                    return;
+                }
+                target = rootBox == null ? null : rootBox.Text.Trim();
+            }
+
+            bool canUsePython = IsBasaltRoot(target) &&
+                Directory.Exists(Path.Combine(target, "serve")) &&
+                File.Exists(Path.Combine(target, "requirements.txt"));
+            if (!canUsePython)
+            {
+                await InstallOnlineAsync(resume);
+                return;
+            }
+            if (installing)
+            {
+                return;
+            }
+
+            if (!resume)
+            {
+                DialogResult answer = MessageBox.Show(this,
+                    "将检查并配置这个 Basalt 目录的 Python 与 CUDA 环境：\n" + target +
+                    "\n\n会先复用已有的兼容环境，只下载缺失的组件（首次约数百 MB），" +
+                    "不会修改 bin、serve、models 或已有配置。\n\n继续吗？",
+                    "配置 Basalt · Python 环境",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (answer != DialogResult.Yes) return;
+            }
+
+            installTarget = target;
+            pausedInstallKind = 1;
+            BeginInstall(0, 100);
+            ShowInlineProgress("第 1 / 8 步 · 检查安装目录和已有环境 · 0%",
+                "正在检查已有组件", null, 0, false, false);
+            try
+            {
+                SetupOperation operation = setupOperation;
+                string python = await Task.Run(delegate
+                {
+                    return RuntimeEnvironment.Prepare(target, target,
+                        delegate(SetupProgressUpdate update) { PostSetupUpdate(update); },
+                        operation == null ? CancellationToken.None : operation.Token);
+                });
+                if (tracker != null) tracker.Complete();
+                ShowCompleted("Python 和 CUDA 环境已就绪",
+                    "下一步：选择模型，然后点“保存配置”。");
+                lastInstallFailure = null;
+                lastFailureHeader = "";
+                DiagnosticsLog.Info(DiagnosticsArea.Environment, "安装 Basalt 环境", "完成",
+                    "python=" + python);
+                resultTimer.Start();
+            }
+            catch (OperationCanceledException)
+            {
+                if (installCanceled)
+                {
+                    CompleteCancel();
+                }
+                else if (installPaused)
+                {
+                    ShowPausedState();
+                }
+                else
+                {
+                    ShowFailure(new OperationCanceledException("环境配置已取消。"),
+                        SetupStage.Check, null, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowFailure(ex, SetupStage.Check, null, null);
+            }
+            finally
+            {
+                installing = false;
+                if (!installPaused) SetInstalling(false);
+                RefreshEnvironment();
+                RefreshModelChoices();
+            }
+        }
+
         private async Task InstallOnlineAsync()
+        {
+            await InstallOnlineAsync(false);
+        }
+
+        private async Task InstallOnlineAsync(bool resume)
         {
             if (installing)
             {
@@ -1224,53 +1463,95 @@ namespace BasaltLauncher
                 return;
             }
 
-            installing = true;
-            SetInstalling(true);
-            BasaltPreparedUpdate prepared = null;
+            installTarget = target;
+            lastFailureHeader = "";
+            currentEnginePercent = 0;
+            tracker = null;
+            progressPanel.ShowContent("正在读取官方最新版本", "连接 GitHub 发布页", null, null,
+                null, false, false, false);
+            ShowInlineProgress("正在读取官方最新版本", "连接 GitHub 发布页", null, null, false, false);
+
+            BasaltReleaseInfo release;
             try
             {
-                progressLabel.Text = "正在读取官方最新版本…";
-                progressLabel.ForeColor = Color.FromArgb(201, 161, 96);
-                BasaltReleaseInfo release = await Task.Run(
-                    () => BasaltUpdateChecker.FetchLatestRelease());
+                release = await Task.Run(() => BasaltUpdateChecker.FetchLatestRelease());
+            }
+            catch (Exception ex)
+            {
+                ShowReleaseFailure(ex);
+                return;
+            }
 
-                bool isUpdate = IsBasaltRoot(target);
-                string action = isUpdate ? "更新 / 修复" : "安装";
+            bool isUpdate = IsBasaltRoot(target);
+            string action = isUpdate ? "更新 / 修复" : "安装";
+            if (!resume)
+            {
                 DialogResult answer = MessageBox.Show(this,
                     "将" + action + " Basalt " + release.Tag + " 到：\n" + target +
-                    "\n\n将校验官方引擎包，并下载独立 Python、服务依赖和 CUDA 运行库（首次下载数百 MB）。" +
+                    "\n\n将校验官方引擎包，并检查已有的 Python、CUDA 环境；只下载缺失的组件（首次数百 MB）。" +
                     "\n只替换 bin、serve 等引擎文件，不会修改 models、模型文件或已有配置。" +
-                    "\n模型可在向导第二步下载，也可使用本地模型。缺少 Microsoft VC++ 运行库时会提示安装。\n\n继续吗？",
+                    "\n模型可在向导第二步下载，也可使用本地模型。\n\n继续吗？",
                     "配置 Basalt · 在线安装",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (answer != DialogResult.Yes)
                 {
+                    RestoreEnvironmentActions();
                     return;
                 }
+            }
+
+            pausedInstallKind = 2;
+            BeginInstall(26, 74);
+            currentEnginePercent = 0;
+            BasaltPreparedUpdate prepared = null;
+            var engineMonitor = new DownloadSpeedMonitor();
+            try
+            {
+                engineMonitor.Reset(0);
+                progressPanel.ShowContent("正在下载 Basalt 引擎 " + release.Tag + "　约 0%",
+                    "准备连接 GitHub", null, null, 0, false, false, false);
+                ShowInlineProgress("正在下载 Basalt 引擎 " + release.Tag + " · 0%",
+                    "准备连接 GitHub", null, 0, false, false);
 
                 Action<int, long, long> progress = delegate(int percent, long received, long total)
                 {
-                    if (IsDisposed)
-                    {
-                        return;
-                    }
+                    if (IsDisposed) return;
                     try
                     {
                         BeginInvoke(new Action(delegate
                         {
-                            if (percent >= 0)
+                            if (committingEngine || installPaused || installCanceled) return;
+                            progressPanel.SetPausable(percent >= 0 && percent < 100);
+                            engineMonitor.Report(received);
+                            DownloadSlowState slow = engineMonitor.Evaluate(percent >= 0, received >= 0);
+                            if (percent >= 100)
                             {
-                                progressLabel.Text = "下载 " + percent + "%  ·  " +
-                                    (received / 1048576.0).ToString("0.0") + " / " +
-                                    (total <= 0 ? "?" : (total / 1048576.0).ToString("0.0")) + " MB";
+                                currentEnginePercent = 24;
+                                progressPanel.ShowContent(
+                                    "正在校验并解压 Basalt 引擎 " + release.Tag + "　约 24%",
+                                    "下载完成 " + SetupFormat.Bytes(received), null, null, 24,
+                                    false, false, false);
+                                ShowInlineProgress("正在校验并解压 Basalt 引擎 · 24%",
+                                    "下载完成 " + SetupFormat.Bytes(received), null, 24,
+                                    false, false);
+                                return;
                             }
-                            else
-                            {
-                                progressLabel.Text = "已下载 " +
-                                    (received / 1048576.0).ToString("0.0") + " MB";
-                            }
-                            progressLabel.ForeColor = Color.FromArgb(201, 161, 96);
-                            ShowProgress(percent >= 0 ? (int?)percent : null);
+                            int mapped = percent >= 0 ? (int)Math.Round(percent * 0.22) : currentEnginePercent;
+                            currentEnginePercent = Math.Max(currentEnginePercent, mapped);
+                            string hint = slow == DownloadSlowState.Slow
+                                ? "当前下载速度较慢。可换个网络，或开启网络加速工具后重试。"
+                                : "";
+                            progressPanel.ShowContent(
+                                "正在下载 Basalt 引擎 " + release.Tag + "　约 " + mapped + "%",
+                                "更新包 " + SetupFormat.Bytes(received) +
+                                (total > 0 ? " / " + SetupFormat.Bytes(total) : "") +
+                                " · 来源 GitHub",
+                                hint, null, mapped, false, false, false);
+                            ShowInlineProgress("正在下载 Basalt 引擎 " + release.Tag + " · " + mapped + "%",
+                                "更新包 " + SetupFormat.Bytes(received) +
+                                (total > 0 ? " / " + SetupFormat.Bytes(total) : "") +
+                                " · 来源 GitHub",
+                                hint, mapped, false, true);
                         }));
                     }
                     catch
@@ -1278,68 +1559,348 @@ namespace BasaltLauncher
                     }
                 };
 
-                prepared = await Task.Run(
-                    () => BasaltUpdater.Prepare(release.Tag, progress, target, message => BeginInvoke(new Action(() =>
-                    {
-                        progressLabel.Text = message;
-                        ShowProgress(null);
-                    }))));
+                Action<SetupProgressUpdate> dependencyProgress = delegate(SetupProgressUpdate update)
+                {
+                    PostSetupUpdate(update);
+                };
 
-                progressLabel.Text = "正在安装 " + release.Tag + "…";
-                ShowProgress(null);
-                BasaltPreparedUpdate pending = prepared;
-                await Task.Run(() => BasaltUpdater.Install(
-                    pending,
-                    target,
-                    delegate(string message)
+                prepared = await Task.Run(
+                    () => BasaltUpdater.Prepare(release.Tag, progress, target, dependencyProgress,
+                        setupOperation == null ? CancellationToken.None : setupOperation.Token));
+
+                setupOperation.Token.ThrowIfCancellationRequested();
+                committingEngine = true;
+                ShowInlineProgress("正在写入 Basalt 引擎文件 · 98%",
+                    "正在完成安装，请稍候。", null, 98, false, false);
+                Action<string> status = delegate(string message)
+                {
+                    if (IsDisposed || string.IsNullOrWhiteSpace(message)) return;
+                    try
                     {
-                        if (IsDisposed)
+                        BeginInvoke(new Action(delegate
                         {
-                            return;
-                        }
-                        try
-                        {
-                            BeginInvoke(new Action(delegate
-                            {
-                                progressLabel.Text = message;
-                            }));
-                        }
-                        catch
-                        {
-                        }
-                    }));
+                            progressPanel.ShowContent("正在写入 Basalt 引擎文件　约 98%", message,
+                                null, "环境配置已完成", 98, false, false, false);
+                            ShowInlineProgress("正在写入 Basalt 引擎文件 · 98%", message,
+                                null, 98, false, false);
+                        }));
+                    }
+                    catch
+                    {
+                    }
+                };
+                BasaltPreparedUpdate pending = prepared;
+                await Task.Run(() => BasaltUpdater.Install(pending, target, status));
 
                 rootBox.Text = target;
                 RefreshEnvironment();
                 RefreshModelChoices();
-                ShowProgress(100);
-                progressLabel.Text = "✓ 已安装 " + release.Tag;
-                progressLabel.ForeColor = Color.FromArgb(78, 211, 154);
-                MessageBox.Show(this,
-                    "已安装 Basalt " + release.Tag + " 到：\n" + target +
-                    "\n\n下一步：在“模型”里下载或选择本地模型，然后点“保存配置”。",
-                    "配置 Basalt", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (tracker != null) tracker.Complete();
+                ShowCompleted("已安装 Basalt " + release.Tag,
+                    "下一步：在“模型”里下载或选择本地模型，然后点“保存配置”。");
+                lastInstallFailure = null;
+                lastFailureHeader = "";
+                resultTimer.Start();
+            }
+            catch (OperationCanceledException)
+            {
+                if (installCanceled)
+                {
+                    CompleteCancel();
+                }
+                else if (installPaused)
+                {
+                    ShowPausedState();
+                }
+                else
+                {
+                    ShowFailure(new OperationCanceledException("在线安装已取消。"),
+                        SetupStage.Check, "下载 Basalt 引擎", null);
+                }
             }
             catch (Exception ex)
             {
-                string reason = DescribeInstallError(ex);
-                progressLabel.Text = "安装失败";
-                progressLabel.ForeColor = Color.FromArgb(224, 132, 132);
-                MessageBox.Show(this,
-                    "在线安装失败：" + reason +
-                    "\n\n如果网络无法访问 GitHub，可以手动下载 Windows x64 Release，" +
-                    "解压后在上方选择包含 bin\\basalt.exe 的目录。",
-                    "配置 Basalt", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                bool environmentRun = lastInstallStep > 0 && tracker != null;
+                if (environmentRun)
+                {
+                    ShowFailure(ex, SetupStage.Check, null, null);
+                }
+                else
+                {
+                    ShowFailure(ex, SetupStage.Check, "下载 Basalt 引擎", null);
+                }
             }
             finally
             {
+                committingEngine = false;
                 if (prepared != null)
                 {
                     prepared.Cleanup();
                 }
                 installing = false;
-                SetInstalling(false);
+                if (!installPaused) SetInstalling(false);
                 RefreshEnvironment();
+            }
+        }
+
+        private void ShowInlineProgress(string header, string detail, string hint,
+            int? percent, bool paused, bool pausable)
+        {
+            if (progressLabel == null) return;
+            installButton.Visible = false;
+            if (checkButton != null) checkButton.Visible = false;
+            if (openRootButton != null) openRootButton.Visible = false;
+            if (envNoteLabel != null) envNoteLabel.Visible = false;
+            if (envDownloadLink != null) envDownloadLink.Visible = false;
+
+            progressLabel.Visible = true;
+            progressLabel.Text = header ?? "";
+            progressLabel.ForeColor = paused
+                ? Color.FromArgb(226, 180, 108)
+                : Color.FromArgb(198, 209, 222);
+            progressDetailLabel.Visible = true;
+            progressDetailLabel.Text = string.IsNullOrWhiteSpace(hint) ? (detail ?? "") : hint;
+            progressDetailLabel.ForeColor = string.IsNullOrWhiteSpace(hint)
+                ? Color.FromArgb(126, 139, 153)
+                : Color.FromArgb(224, 180, 114);
+            progressBar.Visible = true;
+            progressBar.ShowProgress(percent);
+            inlinePauseButton.Visible = pausable;
+            inlinePauseButton.Text = paused ? "继续" : "暂停";
+            inlineCancelButton.Visible = !committingEngine;
+        }
+
+        private void ShowInlineSnapshot(SetupProgressSnapshot snapshot, bool pausable)
+        {
+            if (snapshot == null) return;
+            if (snapshot.Failed || snapshot.Completed)
+            {
+                return;
+            }
+            string action = snapshot.Header ?? "";
+            int stepMark = action.IndexOf("步　", StringComparison.Ordinal);
+            if (stepMark >= 0) action = action.Substring(stepMark + 2);
+            int percentMark = action.LastIndexOf("　约 ", StringComparison.Ordinal);
+            if (percentMark > 0) action = action.Substring(0, percentMark);
+            string header = "第 " + snapshot.Step + " / " + SetupSteps.Count +
+                " 步 · " + action.Trim() + " · " + snapshot.Percent + "%";
+            ShowInlineProgress(header, snapshot.Detail, snapshot.Hint,
+                snapshot.BarPercent, false, pausable);
+            inlinePauseButton.Visible = pausable;
+            inlineCancelButton.Visible = !committingEngine;
+        }
+
+        private void RestoreEnvironmentActions()
+        {
+            if (progressLabel != null) progressLabel.Visible = false;
+            if (progressDetailLabel != null) progressDetailLabel.Visible = false;
+            if (progressBar != null)
+            {
+                progressBar.Visible = false;
+                progressBar.HideProgress();
+            }
+            if (inlinePauseButton != null) inlinePauseButton.Visible = false;
+            if (inlineCancelButton != null) inlineCancelButton.Visible = false;
+            if (installButton != null) installButton.Visible = true;
+            if (checkButton != null) checkButton.Visible = true;
+            if (openRootButton != null) openRootButton.Visible = true;
+            if (envNoteLabel != null) envNoteLabel.Visible = true;
+            if (envDownloadLink != null) envDownloadLink.Visible = true;
+        }
+
+        private void BeginInstall(double offset, double span)
+        {
+            installing = true;
+            installCompleted = false;
+            installPaused = false;
+            installCanceled = false;
+            if (setupOperation != null)
+            {
+                setupOperation.Dispose();
+            }
+            setupOperation = new SetupOperation();
+            SetInstalling(true);
+            resultTimer.Stop();
+            tracker = new SetupProgressTracker();
+            tracker.SetRange(offset, span);
+            lastInstallStep = 0;
+            lastInstallFailure = null;
+            lastInstallOperationId = "";
+            ShowInlineProgress("正在准备配置…", "读取安装目标与已有环境", null, null, false, false);
+        }
+
+        private void PostSetupUpdate(SetupProgressUpdate update)
+        {
+            if (IsDisposed) return;
+            try
+            {
+                BeginInvoke(new Action(delegate { ApplySetupUpdate(update); }));
+            }
+            catch
+            {
+            }
+        }
+
+        private void ApplySetupUpdate(SetupProgressUpdate update)
+        {
+            if (IsDisposed || tracker == null || lastInstallFailure != null ||
+                installCompleted || committingEngine || installPaused || installCanceled) return;
+            SetupProgressSnapshot snapshot = tracker.Apply(update);
+            lastInstallStep = snapshot.Step;
+            currentEnginePercent = Math.Max(currentEnginePercent, snapshot.Percent);
+            ShowInlineSnapshot(snapshot, update.Received >= 0 && !update.Paused);
+        }
+
+        private void ShowCompleted(string detail, string nextStep)
+        {
+            installCompleted = true;
+            ShowInlineProgress("配置完成 · 100%", detail, null, 100, false, false);
+            progressBar.ShowProgress(100);
+            inlinePauseButton.Visible = false;
+            inlineCancelButton.Visible = false;
+            progressLabel.ForeColor = Color.FromArgb(78, 211, 154);
+            progressDetailLabel.ForeColor = Color.FromArgb(126, 139, 153);
+        }
+
+        private void ShowReleaseFailure(Exception ex)
+        {
+            InstallFailure failure = InstallFailureClassifier.Classify(ex, SetupStage.Check);
+            failure.StageAction = "读取官方版本信息";
+            lastInstallFailure = failure;
+            lastInstallOperationId = DiagnosticsLog.LastOperationId;
+            lastFailureHeader = "失败于读取官方版本信息";
+            DiagnosticsLog.Error(DiagnosticsArea.Environment, "在线安装", "读取官方版本",
+                failure.PopupText, ex, failure.Domain, failure.Code, failure.DiagnosticSummary(),
+                lastInstallOperationId);
+            FailureDialog.Show(this, failure, lastFailureHeader, lastInstallOperationId,
+                DiagnosticsLog.LauncherLogPath(installTarget));
+            RestoreEnvironmentActions();
+        }
+
+        private void ShowFailure(Exception ex, SetupStage fallbackStage, string actionOverride,
+            int? stepOverride)
+        {
+            InstallFailure failure = InstallFailureClassifier.Classify(ex, fallbackStage);
+            if (!string.IsNullOrWhiteSpace(actionOverride))
+            {
+                failure.StageAction = actionOverride;
+            }
+            if (stepOverride.HasValue)
+            {
+                failure.Stage = (SetupStage)stepOverride.Value;
+            }
+
+            lastInstallFailure = failure;
+            if (string.IsNullOrWhiteSpace(lastInstallOperationId))
+            {
+                lastInstallOperationId = DiagnosticsLog.LastOperationId;
+            }
+            int percent = currentEnginePercent;
+            string previous = null;
+            bool environmentFailure = string.IsNullOrWhiteSpace(actionOverride);
+            if (environmentFailure && tracker != null)
+            {
+                SetupProgressSnapshot snapshot = tracker.Fail((int)failure.Stage, failure.PopupText);
+                percent = snapshot.Percent;
+                previous = snapshot.Previous;
+                lastInstallStep = (int)failure.Stage;
+            }
+            string header = environmentFailure
+                ? "失败于第 " + (int)failure.Stage + " / " + SetupSteps.Count + " 步　" +
+                    SetupSteps.FailedAction((int)failure.Stage) + "　约 " + percent + "%"
+                : "失败于" + actionOverride + "　约 " + percent + "%";
+            lastFailureHeader = header;
+            DiagnosticsLog.Error(DiagnosticsArea.Environment,
+                environmentFailure ? "安装 Basalt 环境" : "在线安装",
+                failure.StageTitle, failure.PopupText, ex, failure.Domain, failure.Code,
+                failure.DiagnosticSummary(), lastInstallOperationId);
+            FailureDialog.Show(this, failure, header, lastInstallOperationId,
+                DiagnosticsLog.LauncherLogPath(installTarget));
+            RestoreEnvironmentActions();
+        }
+
+        private void PauseInstall()
+        {
+            if (!installing || committingEngine || setupOperation == null || installPaused || installCanceled) return;
+            installPaused = true;
+            pausedTarget = installTarget;
+            setupOperation.Pause();
+            ShowInlineProgress("正在暂停 · " + currentEnginePercent + "%",
+                "正在停止接收数据，已下载的部分会保留。", null,
+                currentEnginePercent, false, false);
+        }
+
+        private async Task ResumeInstallAsync()
+        {
+            if (!installPaused || installing) return;
+            installPaused = false;
+            if (installButton != null) installButton.Enabled = true;
+            if (!string.IsNullOrWhiteSpace(pausedTarget) && rootBox != null)
+            {
+                rootBox.Text = pausedTarget;
+            }
+            ShowInlineProgress("正在继续配置…", "重新连接下载源", null,
+                currentEnginePercent, false, false);
+            if (pausedInstallKind == 1)
+            {
+                await InstallEnvironmentAsync(true);
+            }
+            else
+            {
+                await InstallOnlineAsync(true);
+            }
+        }
+
+        private void ShowPausedState()
+        {
+            installing = false;
+            installPaused = true;
+            SetInstalling(false);
+            if (installButton != null) installButton.Enabled = false;
+            ShowInlineProgress("配置已暂停 · " + currentEnginePercent + "%",
+                "下载进度会保留。点“继续”从当前步骤重新开始，点“取消”放弃本次配置。",
+                null, currentEnginePercent, true, true);
+        }
+
+        private void CancelInstall()
+        {
+            if (committingEngine || (!installing && !installPaused)) return;
+            installCanceled = true;
+            installPaused = false;
+            if (setupOperation != null) setupOperation.Cancel();
+            ShowInlineProgress("正在取消配置…", "正在停止任务并清理临时文件", null,
+                null, false, false);
+            if (!installing)
+            {
+                CompleteCancel();
+            }
+        }
+
+        private void CompleteCancel()
+        {
+            installCanceled = false;
+            installPaused = false;
+            installing = false;
+            SetInstalling(false);
+            if (installButton != null) installButton.Enabled = true;
+            RestoreEnvironmentActions();
+            if (progressLabel != null) progressLabel.Visible = false;
+            if (progressBar != null) progressBar.Visible = false;
+            lastInstallFailure = null;
+            lastFailureHeader = "";
+            if (!string.IsNullOrWhiteSpace(installTarget))
+            {
+                BasaltUpdater.DiscardStaging(installTarget);
+            }
+            DiagnosticsLog.Info(DiagnosticsArea.Environment, "配置 Basalt", "取消",
+                string.IsNullOrWhiteSpace(installTarget) ? "用户取消了本次配置" : installTarget);
+        }
+
+        private void HideProgressPanel()
+        {
+            if (!installing && !installPaused)
+            {
+                RestoreEnvironmentActions();
             }
         }
 
@@ -1373,22 +1934,39 @@ namespace BasaltLauncher
                 }
                 if (Directory.Exists(target) && !IsBasaltRoot(target))
                 {
-                    int entries = Directory.GetFileSystemEntries(target).Length;
-                    if (entries > 0)
+                    string nested = FindNestedBasaltRoot(target);
+                    if (!string.IsNullOrWhiteSpace(nested))
                     {
-                        DialogResult answer = MessageBox.Show(this,
-                            "所选目录不是空的，也不是 Basalt 目录：\n" + target +
-                            "\n\n是否在它下面创建 Basalt 子目录再安装？",
-                            "配置 Basalt", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
-                        if (answer == DialogResult.Cancel)
+                        target = nested;
+                        resolvingRootFolder = true;
+                        try
                         {
-                            return null;
+                            rootBox.Text = nested;
                         }
-                        if (answer == DialogResult.No)
+                        finally
                         {
-                            return null;
+                            resolvingRootFolder = false;
                         }
-                        target = Path.Combine(target, "Basalt");
+                    }
+                    else
+                    {
+                        int entries = Directory.GetFileSystemEntries(target).Length;
+                        if (entries > 0)
+                        {
+                            DialogResult answer = MessageBox.Show(this,
+                                "所选目录不是空的，也不是 Basalt 目录：\n" + target +
+                                "\n\n是否在它下面创建 Basalt 子目录再安装？",
+                                "配置 Basalt", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                            if (answer == DialogResult.Cancel)
+                            {
+                                return null;
+                            }
+                            if (answer == DialogResult.No)
+                            {
+                                return null;
+                            }
+                            target = Path.Combine(target, "Basalt");
+                        }
                     }
                 }
                 Directory.CreateDirectory(target);
@@ -1417,7 +1995,7 @@ namespace BasaltLauncher
             if (progressBar != null)
             {
                 if (value) progressBar.ShowProgress(null);
-                else progressBar.HideProgress();
+                else if (!installCompleted && !installPaused) progressBar.HideProgress();
             }
         }
 
@@ -1455,11 +2033,92 @@ namespace BasaltLauncher
             try
             {
                 return !string.IsNullOrWhiteSpace(path) &&
-                    File.Exists(Path.Combine(Path.GetFullPath(path), "bin", "basalt.exe"));
+                    File.Exists(Path.Combine(Path.GetFullPath(path), "bin", "basalt.exe")) &&
+                    Directory.Exists(Path.Combine(path, "serve")) &&
+                    File.Exists(Path.Combine(path, "requirements.txt"));
             }
             catch
             {
                 return false;
+            }
+        }
+
+        private static string FindNestedBasaltRoot(string parent)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(parent)) return null;
+                string full = Path.GetFullPath(parent);
+                if (!Directory.Exists(full)) return null;
+                string volumeRoot = Path.GetPathRoot(full);
+                if (!string.IsNullOrWhiteSpace(volumeRoot) &&
+                    string.Equals(full.TrimEnd('\\'), volumeRoot.TrimEnd('\\'),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+
+                var candidates = new List<string>();
+                CollectNestedBasaltRoots(full, 0, candidates);
+                if (candidates.Count == 0) return null;
+
+                foreach (string child in candidates)
+                {
+                    if (string.Equals(Path.GetFileName(child), "Basalt",
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        return child;
+                    }
+                }
+                return candidates.Count == 1 ? candidates[0] : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void CollectNestedBasaltRoots(string dir, int depth, List<string> candidates)
+        {
+            if (depth > 4 || candidates.Count > 8) return;
+
+            string[] children;
+            try
+            {
+                children = Directory.GetDirectories(dir);
+            }
+            catch
+            {
+                return;
+            }
+
+            bool singleChild = children.Length == 1;
+            foreach (string child in children)
+            {
+                if (IsBasaltRoot(child))
+                {
+                    if (!candidates.Contains(child)) candidates.Add(child);
+                    continue;
+                }
+                if (depth >= 4) continue;
+
+                string name = Path.GetFileName(child);
+                bool namedBasalt = name.IndexOf("basalt",
+                    StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!singleChild && !namedBasalt) continue;
+
+                try
+                {
+                    if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+                }
+                catch
+                {
+                    continue;
+                }
+                CollectNestedBasaltRoots(child, depth + 1, candidates);
             }
         }
 
@@ -1491,12 +2150,21 @@ namespace BasaltLauncher
                 ? "<Basalt 根目录>\\models"
                 : Path.Combine(root, "models");
             MessageBox.Show(this,
-                "手动配置只需要三步：\n\n" +
-                "1. 下载 Basalt Windows x64 压缩包并解压到任意目录。\n" +
-                "   确认目录里有 bin\\basalt.exe。\n\n" +
-                "2. 把 .basalt 模型文件放进该目录的 models 文件夹。\n" +
+                "手动配置建议按这个顺序：\n\n" +
+                "1. 先新建或选一个固定目录作为 Basalt 根目录，例如 D:\\Basalt。\n" +
+                "   不要直接用下载文件夹或临时目录，后面也不要再移动、改名，\n" +
+                "   否则配置里保存的路径会失效。\n\n" +
+                "2. 下载 Basalt Windows x64 压缩包，直接放进刚才确定的目录即可。\n" +
+                "   向导会自动检测并解压官方 ZIP；也可以手动解压。\n" +
+                "   压缩包可能自带一层 basalt-v... 目录，向导会自动向下识别；\n" +
+                "   只要最终能找到 bin\\basalt.exe 即可，不要手动再套一层。\n\n" +
+                "3. 配置 Python 环境：\n" +
+                "   回到本窗口点“安装 Python 环境”，由控制台检查、复用或修复；\n" +
+                "   也可以自行准备 Python 3.13 x64 和 requirements.txt 里的依赖，\n" +
+                "   放在该目录的 .venv 下。\n\n" +
+                "4. 把 .basalt 模型文件放进该目录的 models 文件夹。\n" +
                 "   不需要手动修改 JSON 配置。\n\n" +
-                "3. 回到本窗口，选择这个目录；\n" +
+                "5. 回到本窗口，在“运行环境”里选择这个目录；\n" +
                 "   模型会自动出现在列表里，保存配置即可。\n\n" +
                 "当前模型目录：\n" + models,
                 "手动配置说明", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1518,16 +2186,7 @@ namespace BasaltLauncher
             try
             {
                 string root = rootBox == null ? "" : rootBox.Text.Trim();
-                string log = Path.Combine(root, "launcher_run.log");
-                if (!string.IsNullOrWhiteSpace(root) && File.Exists(log))
-                {
-                    Process.Start(new ProcessStartInfo(log) { UseShellExecute = true });
-                }
-                else
-                {
-                    MessageBox.Show(this, "还没有生成日志文件。", "Basalt 控制台",
-                        MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
+                LogTableForm.Show(this, null, DiagnosticsLog.LauncherLogPath(root));
             }
             catch (Exception ex)
             {
@@ -1895,6 +2554,8 @@ namespace BasaltLauncher
         private int? percent;
         private float displayValue;
 
+        internal bool FailureTint { get; set; }
+
         public SetupProgressBar()
         {
             SetStyle(ControlStyles.UserPaint |
@@ -2004,8 +2665,8 @@ namespace BasaltLauncher
                     var fill = new RectangleF(x, 1, segment, Math.Max(1, Height - 2));
                     using (var brush = new LinearGradientBrush(
                         new Rectangle(0, 0, Math.Max(1, Width), Math.Max(1, Height)),
-                        Color.FromArgb(201, 161, 96),
-                        Color.FromArgb(240, 183, 92),
+                        FailureTint ? Color.FromArgb(170, 92, 92) : Color.FromArgb(201, 161, 96),
+                        FailureTint ? Color.FromArgb(214, 122, 122) : Color.FromArgb(240, 183, 92),
                         LinearGradientMode.Horizontal))
                     {
                         e.Graphics.FillRectangle(brush, fill);
@@ -2097,6 +2758,12 @@ namespace BasaltLauncher
         {
             get { return textBox.ReadOnly; }
             set { textBox.ReadOnly = value; }
+        }
+
+        public int MaxLength
+        {
+            get { return textBox.MaxLength; }
+            set { textBox.MaxLength = value; }
         }
 
         public void RefreshLayout()

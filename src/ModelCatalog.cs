@@ -74,10 +74,7 @@ namespace BasaltLauncher
             {
                 string path = FullPath(modelsFolder);
                 if (!File.Exists(path)) return false;
-                // Hubs occasionally republish a model with only a few bytes of
-                // metadata difference. Do not turn that into a 32 GB update.
-                long difference = Math.Abs(new FileInfo(path).Length - Length);
-                return difference <= 1024 * 1024;
+                return new FileInfo(path).Length == Length;
             }
             catch
             {
@@ -102,6 +99,10 @@ namespace BasaltLauncher
 
     internal static class ModelCatalog
     {
+        // Length and Digest always describe the exact pinned Basalt file.
+        // For official entries PublishedAt is the base model's open-weight
+        // release date, not the later Basalt repack date. For community
+        // entries it is the first commit of that exact third-party pack.
         internal static readonly ModelCatalogEntry[] All =
         {
             new ModelCatalogEntry(
@@ -114,7 +115,7 @@ namespace BasaltLauncher
                 "d6d9f4bcf403670d2de631fb151ddc48d4d4dc3308c34c98248938675188d2b8",
                 "12B · F8 · 单文件 Basalt 模型",
                 "F8 · 8-bit",
-                "2026-11-28"),
+                "2026-06-03"),
             new ModelCatalogEntry(
                 "gemma-4-26b-a4b",
                 "Gemma 4 26B A4B",
@@ -125,7 +126,7 @@ namespace BasaltLauncher
                 "47b5c5a4fcabee663544a4a6b1f7551bfe780b4925b02b6f1cd0ff5ae8e2db9d",
                 "26B MoE · 4B 激活 · NVFP4-F8 · 带视觉",
                 "26B A4B · NVFP4",
-                "2026-11-28"),
+                "2026-03-31"),
             new ModelCatalogEntry(
                 "gemma-4-31b",
                 "Gemma 4 31B",
@@ -136,7 +137,7 @@ namespace BasaltLauncher
                 "acafc6548e0ce2ca604c5940c961d114fa126100c2a74376312ced42b0040e2c",
                 "31B dense · NVFP4-F8 · 带视觉",
                 "31B · dense",
-                "2026-11-28"),
+                "2026-03-31"),
             new ModelCatalogEntry(
                 "inkling-2-mini",
                 "Inkling 2 Mini",
@@ -147,7 +148,7 @@ namespace BasaltLauncher
                 "28ec70723feaa037942a02f55b9d5e898276f3e62a3b1fa083745f932a041b99",
                 "Inkling 2 Mini · NVFP4-MX8",
                 "NVFP4-MX8",
-                "2026-11-21"),
+                "2026-11-20"),
             new ModelCatalogEntry(
                 "qwen3.6-35b-a3b",
                 "Qwen3.6-35B-A3B",
@@ -158,7 +159,7 @@ namespace BasaltLauncher
                 "57fca1e920fce077e917c5a9d3b9e9f7052a2d94c627d67a8c26ef6472bbd536",
                 "35B MoE · 3B 激活 · NVFP4",
                 "NVFP4 · 4-bit",
-                "2026-11-29"),
+                "2026-04-16"),
             new ModelCatalogEntry(
                 "qwen4-35b-a3b",
                 "Qwen4-35B-A3B · NVFP4",
@@ -191,7 +192,7 @@ namespace BasaltLauncher
                 "5ec89e71b4bd461a5abf607825d3cd99e74d2476b8ba087fd690f09a067919ba",
                 "27B dense · QUASAR NVFP4 · 带视觉",
                 "27B · dense",
-                "2026-11-14"),
+                "2026-08-14"),
             new ModelCatalogEntry(
                 "qwen3.8-flash-next",
                 "Qwen3.8 Flash-Next",
@@ -202,7 +203,7 @@ namespace BasaltLauncher
                 "177f9b70c63ecd7efd17fc705ad85a8c8253d59e4f04dd10a001b556d15fad33",
                 "Qwen3.8 Flash-Next · 长上下文 MoE · NVFP4",
                 "MoE · 长上下文",
-                "2026-10-06"),
+                "2026-08-26"),
             new ModelCatalogEntry(
                 "deepseek-v4.1-flash",
                 "DeepSeek V4.1 Flash",
@@ -213,7 +214,7 @@ namespace BasaltLauncher
                 "1cd706a3de0dca2623e7461c9eb2f4c916aa26a3ad9e3d90ee10e5730f8ae942",
                 "DeepSeek V4.1 Flash · 长上下文 MoE · IQ1_M",
                 "MoE · 1M context",
-                "2026-11-05"),
+                "2026-10-17"),
             new ModelCatalogEntry(
                 "hy4-flash",
                 "Hy4-flash",
@@ -224,7 +225,7 @@ namespace BasaltLauncher
                 "f719c779ed92235e74c40cbb5b1555d6007cf51c073d43ca8ff4eb7e9b340178",
                 "Hy4-flash · MoE · NVFP4 · 带视觉",
                 "MoE · 1M context",
-                "2026-11-19"),
+                "2026-11-17"),
             new ModelCatalogEntry(
                 "ernie-5.5-flash",
                 "ERNIE 5.5 Flash",
@@ -235,7 +236,7 @@ namespace BasaltLauncher
                 "7af8cd7a90ce86c269c4fbe5a24f0b5f40266d5f72d054ba9999a7edda088728",
                 "ERNIE 5.5 Flash Preview · MXFP4 · 文本模型",
                 "MoE · 1M context · text",
-                "2026-11-26")
+                "2026-11-23")
         };
 
         // Third-party builds published by the community. They use the same
@@ -253,7 +254,7 @@ namespace BasaltLauncher
                 "75c5399dafda59944137ffc470882b0e9fb006957697ee32deadefb84ed36edf",
                 "社区 Qwen4 35B · 非官方 abliterated 版本",
                 "NVFP4 · 社区包",
-                ""),
+                "2026-12-08"),
             new ModelCatalogEntry(
                 "community-qwen4-35b-uncensored",
                 "Qwen4-35B-A3B Uncensored",
@@ -264,7 +265,7 @@ namespace BasaltLauncher
                 "431352ddd13caeceae9613a6f33ddb7cff24a68b182b0bc177c85ac479b6bc20",
                 "社区 Qwen4 35B · 非官方 uncensored 版本",
                 "NVFP4 · 社区包",
-                ""),
+                "2026-12-08"),
             new ModelCatalogEntry(
                 "community-qwen38-fn-uncensored-dq6",
                 "Qwen3.8 Flash-Next Uncensored · DQ6_K",
@@ -275,7 +276,7 @@ namespace BasaltLauncher
                 "3fda8f4c1b1399bdd2502c66c8c5d1129fe0edccc5fb4963fd69f5a8174e9b33",
                 "社区 Flash-Next · 非官方 uncensored · DQ6_K",
                 "MoE · 长上下文 · 社区包",
-                ""),
+                "2026-11-05"),
             new ModelCatalogEntry(
                 "community-qwen38-fn-uncensored-dq8",
                 "Qwen3.8 Flash-Next Uncensored · DQ8",
@@ -286,7 +287,7 @@ namespace BasaltLauncher
                 "d7a0bcf4c7831c7ce8cae387d316f7db48e5c46007141f6b58ba2053b9be9f05",
                 "社区 Flash-Next · 非官方 uncensored · DQ8",
                 "MoE · 长上下文 · 社区包",
-                ""),
+                "2026-11-05"),
             new ModelCatalogEntry(
                 "community-gemma4-26b-heretic",
                 "Gemma 4 26B A4B Uncensored (Heretic)",
@@ -297,7 +298,7 @@ namespace BasaltLauncher
                 "4bff20da720b02746495d25fb4b764c4cce611265e9c8b4f537deedc9726be42",
                 "社区 Gemma 4 26B A4B · 非官方 uncensored heretic",
                 "26B A4B · NVFP4 · 社区包",
-                ""),
+                "2026-11-29"),
             new ModelCatalogEntry(
                 "community-inkling2-mini-uncensored",
                 "Inkling 2 Mini Uncensored",
@@ -308,7 +309,7 @@ namespace BasaltLauncher
                 "765a43b7047e9bdbb2a27bd624c5200feeb5d0ed63ec65dfd1f093da85af3c36",
                 "社区 Inkling 2 Mini · 非官方 uncensored · DFlash2",
                 "NVFP4-MX8 · 社区包",
-                ""),
+                "2026-11-30"),
             new ModelCatalogEntry(
                 "community-gemma4-31b-heretic",
                 "Gemma 4 31B Uncensored (Heretic v2)",
@@ -319,12 +320,21 @@ namespace BasaltLauncher
                 "b6b316ab0b9bba0cbd15238975b0a66c5c5c486a809d0a3000c14bcc15e9b126",
                 "社区 Gemma 4 31B · 非官方 uncensored heretic v2",
                 "31B dense · 社区包",
-                "")
+                "2026-12-08")
         };
 
         internal static ModelCatalogEntry[] ForPage(bool community)
         {
             return community ? Community : All;
+        }
+
+        internal static bool IsCommunity(ModelCatalogEntry entry)
+        {
+            for (int i = 0; i < Community.Length; i++)
+            {
+                if (ReferenceEquals(Community[i], entry)) return true;
+            }
+            return false;
         }
 
         internal static string FormatSize(long bytes)
@@ -356,23 +366,18 @@ namespace BasaltLauncher
             if (entry == null) return false;
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
 
-            string modelJson = GetText("https://huggingface.co/api/models/" + entry.Repository);
+            string modelJson = GetModelApiText("api/models/" + entry.Repository);
             var model = new JavaScriptSerializer().DeserializeObject(modelJson) as Dictionary<string, object>;
             if (model == null) return false;
-            string publishedAt = UtcDateValue(model, "createdAt");
-            if (!string.IsNullOrWhiteSpace(publishedAt))
-            {
-                entry.PublishedAt = publishedAt;
-            }
             string revision = StringValue(model, "sha");
             if (string.IsNullOrWhiteSpace(revision) || revision == entry.Revision)
             {
                 return false;
             }
 
-            string treeJson = GetText(
-                "https://huggingface.co/api/models/" + entry.Repository + "/tree/" + revision);
-            var files = new JavaScriptSerializer().DeserializeObject(treeJson) as ArrayList;
+            string treeJson = GetModelApiText(
+                "api/models/" + entry.Repository + "/tree/" + revision);
+            var files = new JavaScriptSerializer().DeserializeObject(treeJson) as IList;
             if (files == null) return false;
 
             for (int i = 0; i < files.Count; i++)
@@ -405,6 +410,34 @@ namespace BasaltLauncher
             return false;
         }
 
+        /// <summary>
+        /// The hub API is consulted through the domestic mirror first. The
+        /// official API stays as a fallback; if both fail the caller keeps the
+        /// pinned metadata instead of showing an unverified revision.
+        /// </summary>
+        private static string GetModelApiText(string relative)
+        {
+            Exception mirrorError = null;
+            try
+            {
+                return GetText(DownloadMirrors.HfMirror + relative);
+            }
+            catch (Exception ex)
+            {
+                mirrorError = ex;
+            }
+
+            try
+            {
+                return GetText(DownloadMirrors.HfOfficial + relative);
+            }
+            catch (Exception officialError)
+            {
+                throw new InvalidOperationException("模型仓库接口不可用。",
+                    new AggregateException(mirrorError, officialError));
+            }
+        }
+
         private static string GetText(string url)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
@@ -424,19 +457,6 @@ namespace BasaltLauncher
             object value;
             return map != null && map.TryGetValue(key, out value) && value != null
                 ? Convert.ToString(value, CultureInfo.InvariantCulture) : null;
-        }
-
-        private static string UtcDateValue(Dictionary<string, object> map, string key)
-        {
-            string text = StringValue(map, key);
-            DateTime parsed;
-            if (string.IsNullOrWhiteSpace(text) ||
-                !DateTime.TryParse(text, CultureInfo.InvariantCulture,
-                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out parsed))
-            {
-                return null;
-            }
-            return parsed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         }
 
         private static long LongValue(Dictionary<string, object> map, string key)

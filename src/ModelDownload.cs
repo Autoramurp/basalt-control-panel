@@ -14,6 +14,9 @@ namespace BasaltLauncher
         internal double BytesPerSecond;
         internal double RemainingSeconds = -1;
         internal bool Verifying;
+        internal bool Slow;
+        internal string Source = "";
+        internal string SwitchedReason = "";
 
         internal int Percent
         {
@@ -62,29 +65,22 @@ namespace BasaltLauncher
             if (File.Exists(target))
             {
                 bool usable = BasaltModelValidator.IsUsable(target);
-                bool complete = usable && new FileInfo(target).Length == model.Length;
-                if (complete) return target;
+                if (usable && new FileInfo(target).Length == model.Length &&
+                    RuntimeEnvironment.Hash(target) == model.Digest)
+                {
+                    model.UpdateAvailable = false;
+                    return target;
+                }
                 if (!replaceExisting)
-                {
-                    throw new IOException("同名文件未通过模型检查或大小不完整，请先将它移出 models 目录。");
-                }
-                // Keep the old snapshot as a backup, but only if the disk can
-                // hold the new model at the same time.
-                EnsureFreeSpace(folder, model.Length);
-                string backup = target + ".previous-" +
-                    DateTime.Now.ToString("yyyyMMdd-HHmmss");
-                try
-                {
-                    File.Move(target, backup);
-                }
-                catch (IOException)
-                {
-                    throw new IOException("无法备份旧模型，请关闭占用该文件的其他程序后重试。");
-                }
+                    throw new IOException("同名文件与目标模型不一致，请先将它移出 models 目录。");
             }
 
-            string partial = target + "." + model.Revision + ".part";
+            string downloadBase = target + "." + model.Revision + ".download";
+            string partial = downloadBase + ".part";
             long offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+            bool verifiedDownload = false;
+            string completed = File.Exists(downloadBase) ? downloadBase : partial;
+            if (File.Exists(completed) && completed == downloadBase) offset = model.Length;
             if (offset > model.Length)
             {
                 throw new InvalidDataException("临时下载文件过大，请删除 " + partial);
@@ -108,88 +104,95 @@ namespace BasaltLauncher
             {
             }
 
-            if (offset < model.Length)
+            var endpoints = DownloadMirrors.Model(model);
+            string operationId = DiagnosticsLog.BeginOperation(DiagnosticsArea.Model, "下载模型",
+                model.FileName + " · " + DownloadMirrors.Describe(endpoints));
+            try
             {
-                string url = "https://huggingface.co/" + model.Repository +
-                    "/resolve/" + model.Revision + "/" + model.FileName;
-                var request = (HttpWebRequest)WebRequest.Create(url);
-                request.UserAgent = "Basalt-Control-Panel/3.1";
-                request.Timeout = 30000;
-                request.ReadWriteTimeout = 60000;
-                if (offset > 0) request.AddRange(offset);
-                using (cancel.Register(request.Abort))
-                using (var response = (HttpWebResponse)request.GetResponse())
+                if (offset < model.Length)
                 {
-                    if (response.StatusCode == HttpStatusCode.PartialContent)
+                    var monitor = new DownloadSpeedMonitor();
+                    monitor.Reset(offset);
+                    Action<DownloadTick> tick = delegate(DownloadTick sample)
                     {
-                        long start, end, total;
-                        string range = response.Headers["Content-Range"] ?? "";
-                        if (!TryParseContentRange(range, out start, out end, out total) ||
-                            start != offset || total != model.Length || end != model.Length - 1)
-                            throw new InvalidDataException("模型服务器返回了不一致的续传位置。");
-                    }
-                    else offset = 0;
-                    using (var input = response.GetResponseStream())
-                    using (var output = new FileStream(partial, offset == 0 ? FileMode.Create : FileMode.Append, FileAccess.Write, FileShare.Read))
-                    {
-                        var buffer = new byte[1024 * 1024];
-                        long received = offset;
-                        long speedSampleBytes = offset;
-                        long speedSampleMs = 0;
-                        double speed = 0;
-                        int last = -1, read;
-                        var clock = Stopwatch.StartNew();
-                        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                        monitor.SourceName = sample.SourceName;
+                        monitor.Report(sample.Received);
+                        DownloadSlowState slow = monitor.Evaluate(true, sample.Received >= 0);
+                        long total = sample.Total > 0 ? sample.Total : model.Length;
+                        double speed = monitor.BytesPerSecond;
+                        progress.Report(new ModelDownloadProgress
                         {
-                            cancel.ThrowIfCancellationRequested();
-                            received += read;
-                            if (received > model.Length) throw new InvalidDataException("下载长度超过模型清单。");
-                            output.Write(buffer, 0, read);
+                            Received = sample.Received,
+                            Total = total,
+                            BytesPerSecond = speed,
+                            RemainingSeconds = speed > 0
+                                ? (total - sample.Received) / speed
+                                : -1,
+                            Slow = slow == DownloadSlowState.Slow,
+                            Source = sample.SourceName
+                        });
+                    };
 
-                            long nowMs = clock.ElapsedMilliseconds;
-                            int percent = (int)(received * 100 / model.Length);
-                            if (percent != last || nowMs - speedSampleMs >= 500)
-                            {
-                                double seconds = (nowMs - speedSampleMs) / 1000.0;
-                                if (seconds > 0.05)
-                                {
-                                    double sample = (received - speedSampleBytes) / seconds;
-                                    speed = speed <= 0 ? sample : speed * 0.7 + sample * 0.3;
-                                    speedSampleBytes = received;
-                                    speedSampleMs = nowMs;
-                                }
-                                progress.Report(new ModelDownloadProgress
-                                {
-                                    Received = received,
-                                    Total = model.Length,
-                                    BytesPerSecond = speed,
-                                    RemainingSeconds = speed > 0
-                                        ? (model.Length - received) / speed
-                                        : -1
-                                });
-                                last = percent;
-                            }
-                        }
-                        if (received != model.Length) throw new EndOfStreamException("下载中断，可以继续下载。");
+                    DownloadOutcome outcome = FileDownloader.Download(endpoints, downloadBase,
+                        model.Digest, model.Length, cancel, tick);
+                    completed = outcome.Path;
+                    verifiedDownload = true;
+                    if (!string.Equals(outcome.SourceName, endpoints[0].Name,
+                            StringComparison.Ordinal))
+                    {
+                        progress.Report(new ModelDownloadProgress
+                        {
+                            Received = model.Length,
+                            Total = model.Length,
+                            Source = outcome.SourceName,
+                            SwitchedReason = outcome.SwitchedReason
+                        });
                     }
                 }
+
+                cancel.ThrowIfCancellationRequested();
+                progress.Report(new ModelDownloadProgress
+                {
+                    Received = model.Length,
+                    Total = model.Length,
+                    Verifying = true
+                });
+                if (!verifiedDownload && (new FileInfo(completed).Length != model.Length ||
+                    RuntimeEnvironment.Hash(completed) != model.Digest))
+                {
+                    try { File.Delete(completed); }
+                    catch { }
+                    throw new InvalidDataException("模型校验失败，请重新下载。");
+                }
+                cancel.ThrowIfCancellationRequested();
+                if (File.Exists(target))
+                {
+                    if (!replaceExisting) throw new IOException("目标模型已存在。");
+                    File.Replace(completed, target, target + ".previous-" + Guid.NewGuid().ToString("N"));
+                }
+                else File.Move(completed, target);
+                model.UpdateAvailable = false;
+                DiagnosticsLog.EndOperation(operationId, true,
+                    "模型下载完成：" + model.FileName);
+                return target;
             }
-            cancel.ThrowIfCancellationRequested();
-            progress.Report(new ModelDownloadProgress
+            catch (OperationCanceledException)
             {
-                Received = model.Length,
-                Total = model.Length,
-                Verifying = true
-            });
-            if (RuntimeEnvironment.Hash(partial) != model.Digest)
-            {
-                File.Delete(partial);
-                throw new InvalidDataException("模型校验失败，请重新下载。");
+                DiagnosticsLog.EndOperation(operationId, false, "模型下载已取消：" + model.FileName);
+                throw;
             }
-            cancel.ThrowIfCancellationRequested();
-            File.Move(partial, target);
-            model.UpdateAvailable = false;
-            return target;
+            catch (Exception ex)
+            {
+                var failed = ex as DownloadFailedException;
+                DiagnosticsLog.Error(DiagnosticsArea.Model, "下载模型", model.FileName,
+                    ex.Message, ex,
+                    failed != null ? failed.Domain : "",
+                    failed != null ? failed.HttpStatus.ToString() : "",
+                    failed != null ? string.Join(Environment.NewLine, failed.Attempts.ToArray()) : "",
+                    operationId);
+                DiagnosticsLog.EndOperation(operationId, false, "模型下载失败：" + model.FileName);
+                throw;
+            }
         }
 
         internal static bool LooksLikeNetworkFailure(Exception error)
@@ -243,39 +246,5 @@ namespace BasaltLauncher
             }
         }
 
-        private static void EnsureFreeSpace(string folder, long needed)
-        {
-            try
-            {
-                var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder)));
-                if (drive.AvailableFreeSpace < needed)
-                {
-                    throw new IOException("目标磁盘空间不足。完整模型需要约 " +
-                        ModelCatalog.FormatSize(needed) + "，且旧模型会保留为备份。");
-                }
-            }
-            catch (IOException)
-            {
-                throw;
-            }
-            catch
-            {
-            }
-        }
-
-        private static bool TryParseContentRange(string value, out long start, out long end, out long total)
-        {
-            start = end = total = -1;
-            if (string.IsNullOrWhiteSpace(value)) return false;
-            string text = value.Trim();
-            if (!text.StartsWith("bytes ", StringComparison.OrdinalIgnoreCase)) return false;
-            text = text.Substring(6).Trim();
-            int dash = text.IndexOf('-');
-            int slash = text.IndexOf('/');
-            if (dash <= 0 || slash <= dash) return false;
-            return long.TryParse(text.Substring(0, dash), out start) &&
-                long.TryParse(text.Substring(dash + 1, slash - dash - 1), out end) &&
-                long.TryParse(text.Substring(slash + 1), out total);
-        }
     }
 }

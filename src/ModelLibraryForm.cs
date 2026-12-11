@@ -22,6 +22,7 @@ namespace BasaltLauncher
         private readonly Label downloadAmount;
         private readonly Label downloadRate;
         private readonly Label subtitleLabel;
+        private readonly Label runtimeStatusLabel;
         private readonly FlatButton officialTab;
         private readonly FlatButton communityTab;
         private readonly FlatButton checkButton;
@@ -67,11 +68,8 @@ namespace BasaltLauncher
             accent.BackColor = Color.FromArgb(240, 166, 58);
             Controls.Add(accent);
 
-            AddLabel(this, UiLanguage.T("模型库", "Model library"), 24, 8, 360, 36, 19F,
-                Color.FromArgb(246, 248, 251), true);
-
             officialTab = MakeFooterButton(UiLanguage.T("官方 Basalt 模型", "Official Basalt models"),
-                24, 46, 170);
+                24, 12, 170);
             officialTab.Font = new Font("Microsoft YaHei UI", 7.8F,
                 FontStyle.Regular, GraphicsUnit.Point);
             officialTab.BorderColor = Color.FromArgb(52, 64, 78);
@@ -79,21 +77,26 @@ namespace BasaltLauncher
             Controls.Add(officialTab);
 
             communityTab = MakeFooterButton(UiLanguage.T("社区模型（非官方）", "Community (unofficial)"),
-                200, 46, 190);
+                200, 12, 190);
             communityTab.Font = new Font("Microsoft YaHei UI", 7.8F,
                 FontStyle.Regular, GraphicsUnit.Point);
             communityTab.BorderColor = Color.FromArgb(52, 64, 78);
             communityTab.Click += delegate { ShowPage(true); };
             Controls.Add(communityTab);
 
-            subtitleLabel = AddLabel(this, "", 24, 78, 652, 18, 8.2F,
+            subtitleLabel = AddLabel(this, "", 24, 48, 652, 18, 8.2F,
                 Color.FromArgb(142, 156, 171), false);
-            AddLabel(this, UiLanguage.T("环境已就绪", "Runtime ready"), 550, 15, 126, 20,
-                7.6F, Color.FromArgb(78, 211, 154), false).TextAlign = ContentAlignment.MiddleRight;
+            runtimeStatusLabel = AddLabel(this,
+                UiLanguage.T("环境已就绪（优先国内镜像）", "Runtime ready (CN mirror first)"),
+                0, 15, 0, 20, 7.4F, Color.FromArgb(96, 198, 157), false);
+            runtimeStatusLabel.AutoSize = true;
+            runtimeStatusLabel.TextAlign = ContentAlignment.MiddleRight;
+            runtimeStatusLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            PositionRuntimeStatus();
 
             rowsPanel = new Panel();
-            rowsPanel.Location = new Point(24, 102);
-            rowsPanel.Size = new Size(640, 282);
+            rowsPanel.Location = new Point(24, 72);
+            rowsPanel.Size = new Size(640, 314);
             rowsPanel.BackColor = BackColor;
             rowsPanel.AutoScroll = false;
             rowsPanel.Resize += delegate { ResizeRows(); };
@@ -101,8 +104,8 @@ namespace BasaltLauncher
             Controls.Add(rowsPanel);
 
             scrollBar = new DarkScrollBar();
-            scrollBar.Location = new Point(668, 102);
-            scrollBar.Size = new Size(8, 282);
+            scrollBar.Location = new Point(668, 72);
+            scrollBar.Size = new Size(8, 314);
             scrollBar.ValueChanged += delegate { ApplyScroll(scrollBar.Value); };
             Controls.Add(scrollBar);
 
@@ -178,7 +181,25 @@ namespace BasaltLauncher
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            PositionRuntimeStatus();
             ResizeRows();
+        }
+
+        protected override void OnUiScaleApplied()
+        {
+            base.OnUiScaleApplied();
+            PositionRuntimeStatus();
+        }
+
+        private void PositionRuntimeStatus()
+        {
+            if (runtimeStatusLabel == null || runtimeStatusLabel.IsDisposed)
+            {
+                return;
+            }
+            runtimeStatusLabel.Location = new Point(
+                Math.Max(24, ClientSize.Width - 24 - runtimeStatusLabel.PreferredWidth), 15);
+            runtimeStatusLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         }
 
         private void AddRow(ModelCatalogEntry entry, int index, List<ModelRow> target)
@@ -459,7 +480,8 @@ namespace BasaltLauncher
             SetBusy(true);
             progressBar.ShowProgress(null);
             footerStatus.ForeColor = Color.FromArgb(142, 156, 171);
-            footerStatus.Text = UiLanguage.T("正在连接 Hugging Face…", "Connecting to Hugging Face…");
+            footerStatus.Text = UiLanguage.T("正在连接下载源（国内镜像优先）…",
+                "Connecting to a download source (domestic mirror first)…");
             ShowDownloadStats(false);
 
             var progress = new Progress<ModelDownloadProgress>(delegate(ModelDownloadProgress info)
@@ -487,6 +509,21 @@ namespace BasaltLauncher
                         ? FormatBytes((long)info.BytesPerSecond) + "/s   ·   " +
                             FormatRemaining(info.RemainingSeconds)
                         : UiLanguage.T("正在测速…", "Measuring speed…");
+                    if (info.Slow)
+                    {
+                        footerStatus.ForeColor = Color.FromArgb(240, 188, 116);
+                        footerStatus.Text = UiLanguage.T(
+                            "当前下载速度较慢。可换个网络，或开启网络加速工具后重试。",
+                            "The download is slow. Try another network or a network accelerator.");
+                    }
+                    else
+                    {
+                        footerStatus.ForeColor = Color.FromArgb(142, 156, 171);
+                        footerStatus.Text = string.IsNullOrWhiteSpace(info.Source)
+                            ? UiLanguage.T("正在下载模型…", "Downloading the model…")
+                            : UiLanguage.T("正在从 " + info.Source + " 下载…",
+                                "Downloading from " + info.Source + "…");
+                    }
                     if (activeRow != null)
                     {
                         activeRow.Card.SetStatus(

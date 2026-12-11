@@ -11,6 +11,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -22,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.7.0")]
-[assembly: AssemblyFileVersion("3.1.7.0")]
+[assembly: AssemblyVersion("3.1.8.0")]
+[assembly: AssemblyFileVersion("3.1.8.0")]
 
 namespace BasaltLauncher
 {
@@ -60,7 +61,43 @@ namespace BasaltLauncher
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
+                {
+                    HandleUnhandled(e.Exception, "界面线程");
+                };
+                AppDomain.CurrentDomain.UnhandledException +=
+                    delegate(object sender, UnhandledExceptionEventArgs e)
+                    {
+                        HandleUnhandled(e.ExceptionObject as Exception, "后台线程");
+                    };
+                DiagnosticsLog.Info(DiagnosticsArea.Startup, "启动控制台", "版本",
+                    "Basalt 控制台 " + LauncherUpdateChecker.CurrentVersion +
+                    " · 会话 " + DiagnosticsLog.SessionId);
                 Application.Run(new ControlForm());
+            }
+        }
+
+        private static void HandleUnhandled(Exception error, string thread)
+        {
+            try
+            {
+                DiagnosticsLog.Error(DiagnosticsArea.Ui, "未处理异常", thread,
+                    error == null ? "未知异常" : error.Message, error);
+            }
+            catch
+            {
+            }
+            if (error == null) return;
+            try
+            {
+                MessageBox.Show(
+                    "程序遇到一个未处理的错误：" + error.Message +
+                    "\n\n详细信息已写入运行日志。可以打开“配置向导”，点“运行日志”查看。",
+                    "Basalt 控制台", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            catch
+            {
             }
         }
 
@@ -159,6 +196,7 @@ namespace BasaltLauncher
         private readonly MiniToggle openWebToggle;
         private readonly FlatButton lanShareButton;
         private readonly Label footerLabel;
+        private readonly ToolTip footerTip;
         private readonly Label modelSubtitle;
         private readonly FlatButton startButton;
         private readonly FlatButton gpuButton;
@@ -178,6 +216,8 @@ namespace BasaltLauncher
         private bool basaltUpdateAvailable;
         private DateTime lastBasaltUpdateCheckUtc;
         private static readonly TimeSpan BasaltUpdateCheckInterval = TimeSpan.FromHours(24);
+        private const int BasaltUpdateCheckTimeoutMs = 15000;
+        private const int LauncherUpdateCheckTimeoutMs = 12000;
         private LauncherReleaseInfo pendingLauncherUpdate;
         private bool updateCheckRunning;
         private bool updateInProgress;
@@ -554,15 +594,22 @@ namespace BasaltLauncher
 
             footerLabel = new Label();
             footerLabel.AutoSize = false;
-            footerLabel.AutoEllipsis = true;
-            footerLabel.Location = new Point(484, 444);
-            footerLabel.Size = new Size(130, 26);
+            // Long status lines wrap to a second line instead of being clipped
+            // with an ellipsis; the footer row is tall enough for two lines.
+            footerLabel.AutoEllipsis = false;
+            footerLabel.Location = new Point(484, 436);
+            footerLabel.Size = new Size(130, 34);
             footerLabel.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
             footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
             footerLabel.BackColor = Color.FromArgb(15, 21, 29);
             footerLabel.TextAlign = ContentAlignment.MiddleRight;
             footerLabel.Text = "";
             Controls.Add(footerLabel);
+            footerTip = new ToolTip();
+            footerLabel.TextChanged += delegate
+            {
+                footerTip.SetToolTip(footerLabel, footerLabel.Text);
+            };
 
             setupButton = MakeButton("配置向导", 622, 444, 110, Color.FromArgb(15, 21, 29), Color.FromArgb(201, 161, 96));
             setupButton.BorderColor = Color.Transparent;
@@ -742,8 +789,8 @@ namespace BasaltLauncher
             autoStopButton.SetBounds(Px(364), footerY, Px(112), Px(26));
             int setupX = clientWidth - Px(28) - Px(110);
             setupButton.SetBounds(setupX, footerY, Px(110), Px(26));
-            footerLabel.SetBounds(Px(484), footerY,
-                Math.Max(Px(20), setupX - Px(8) - Px(484)), Px(26));
+            footerLabel.SetBounds(Px(484), footerY - Px(8),
+                Math.Max(Px(20), setupX - Px(8) - Px(484)), Px(34));
         }
 
         private static void SetMetricBounds(Control control, int x, int y, int width, int height)
@@ -896,7 +943,7 @@ namespace BasaltLauncher
                     }
                     else if (!wizard.HasModel)
                     {
-                        footerLabel.Text = "已保存目录 · 请把模型放进 models 后再次打开向导";
+                        footerLabel.Text = "已保存目录 · 请放入模型后重开向导";
                         footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
                     }
                     else
@@ -928,7 +975,7 @@ namespace BasaltLauncher
             }
             if (!IsBasaltRoot(root))
             {
-                footerLabel.Text = "默认目录 " + root + " · 点“配置向导”";
+                footerLabel.Text = "默认目录已设置 · 点“配置向导”";
                 footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
             }
             ApplyLanguage();
@@ -1546,6 +1593,7 @@ namespace BasaltLauncher
             openButton.Enabled = false;
             SetContextButtonsEnabled(true);
             UpdateLanShareButton();
+            DiagnosticsLog.Warn(DiagnosticsArea.Ui, "主界面", "状态错误", message, "");
         }
 
         private void ShowActionError(string message)
@@ -2206,7 +2254,7 @@ namespace BasaltLauncher
                 bool ok = await StartServerInternalAsync();
                 if (!ok)
                 {
-                    SetError("启动失败，请在“配置向导”里点“打开日志”查看原因。");
+                    SetError("启动失败，请在“配置向导”里点“运行日志”查看原因。");
                 }
                 else if (openWebOnStart)
                 {
@@ -2868,12 +2916,16 @@ namespace BasaltLauncher
                 if (!stopped)
                 {
                     SetError("停止失败：" + ServerEndpoint.Port + " 仍在监听。");
+                    DiagnosticsLog.Warn(DiagnosticsArea.Service, "停止服务", "失败",
+                        "端口 " + ServerEndpoint.Port + " 仍在监听", "");
                     return;
                 }
                 running = false;
                 loaded = false;
                 requestBusy = false;
                 SetStopped();
+                DiagnosticsLog.Info(DiagnosticsArea.Service, "停止服务", "完成",
+                    "端口 " + ServerEndpoint.Port);
             }
             finally
             {
@@ -3037,7 +3089,7 @@ namespace BasaltLauncher
                 bool started = await StartServerInternalAsync();
                 if (!started)
                 {
-                    SetError("切换到 " + to + " 失败，请在“配置向导”里点“打开日志”查看原因。");
+                    SetError("切换到 " + to + " 失败，请在“配置向导”里点“运行日志”查看原因。");
                 }
             }
             catch (Exception ex)
@@ -3378,7 +3430,7 @@ namespace BasaltLauncher
                         ModelRestoreOutcome result = await RestorePreviousModelAsync(
                             previousPath, previousAlias, true, previousContext, presets);
                         SetError(result.Complete
-                            ? "新模型启动失败，已恢复原模型。请在“配置向导”里点“打开日志”查看原因。"
+                            ? "新模型启动失败，已恢复原模型。请在“配置向导”里点“运行日志”查看原因。"
                             : RestoreFailureText("新模型启动失败", result,
                                 "请在“配置向导”里查看日志。"));
                         return;
@@ -3628,8 +3680,10 @@ namespace BasaltLauncher
             launcherUpdateCheckFailed = false;
             try
             {
-                LauncherReleaseInfo release = await Task.Run(
-                    () => LauncherUpdateChecker.FetchLatestRelease());
+                LauncherReleaseInfo release = await AwaitUpdateCheck<LauncherReleaseInfo>(
+                    LauncherUpdateChecker.FetchLatestRelease,
+                    LauncherUpdateCheckTimeoutMs,
+                    "控制台版本检查超时");
                 int comparison = BasaltUpdateChecker.CompareVersions(
                     release.Tag, LauncherUpdateChecker.CurrentVersion);
                 if (comparison > 0)
@@ -3661,10 +3715,15 @@ namespace BasaltLauncher
                 launcherUpdateCheckFailed = true;
                 if (manual)
                 {
+                    bool timedOut = ex is TimeoutException;
                     footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
                     footerLabel.Text = UiLanguage.T(
-                        "控制台更新检查失败，请稍后再试",
-                        "Control panel update check failed; try again later");
+                        timedOut
+                            ? "控制台版本检查超时，请检查网络或加速器"
+                            : "控制台更新检查失败，请稍后再试",
+                        timedOut
+                            ? "Control panel version check timed out; check your network or accelerator"
+                            : "Control panel update check failed; try again later");
                 }
                 return false;
             }
@@ -3779,6 +3838,8 @@ namespace BasaltLauncher
                     UiLanguage.T("正在下载 " + release.Tag + " 更新包…",
                         "Downloading " + release.Tag + "…"));
 
+                var launcherSpeed = new DownloadSpeedMonitor();
+                launcherSpeed.Reset(0);
                 Action<int, long, long> progress = delegate(int percent, long received, long total)
                 {
                     if (IsDisposed)
@@ -3793,13 +3854,28 @@ namespace BasaltLauncher
                             {
                                 return;
                             }
+                            launcherSpeed.Report(received);
+                            DownloadSlowState slow = launcherSpeed.Evaluate(percent >= 0, received >= 0);
                             launcherUpdateButton.Text = percent >= 0
                                 ? UiLanguage.T("下载 " + percent + "%", "Download " + percent + "%")
                                 : UiLanguage.T("下载中…", "Downloading…");
-                            footerLabel.Text = UiLanguage.T(
-                                "正在下载控制台 " + release.Tag + " 更新包…",
-                                "Downloading control panel " + release.Tag + "…");
-                            footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                            if (slow == DownloadSlowState.Slow)
+                            {
+                                footerLabel.Text = UiLanguage.T(
+                                    "下载较慢。可换网络或开启加速后重试。",
+                                    "Slow download. Try another network or an accelerator.");
+                                footerLabel.ForeColor = Color.FromArgb(224, 158, 126);
+                            }
+                            else
+                            {
+                                footerLabel.Text = UiLanguage.T(
+                                    "下载控制台 " + release.Tag + "…",
+                                    "Downloading console " + release.Tag + "…") +
+                                    (launcherSpeed.BytesPerSecond > 0
+                                        ? "  " + SetupFormat.Speed(launcherSpeed.BytesPerSecond)
+                                        : "");
+                                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                            }
                         }));
                     }
                     catch
@@ -3935,7 +4011,7 @@ namespace BasaltLauncher
 
         private string BasaltLatestVersionLabel()
         {
-            return BasaltVersionLabel() + UiLanguage.T(" 已是最新版本", " is up to date");
+            return BasaltVersionLabel() + UiLanguage.T(" · 最新", " · latest");
         }
 
         private async void ResetBasaltStatusLater(int revision)
@@ -3994,6 +4070,25 @@ namespace BasaltLauncher
             }
         }
 
+        internal static async Task<T> AwaitUpdateCheck<T>(
+            Func<CancellationToken, T> check, int timeoutMs, string timeoutMessage)
+        {
+            using (var deadline = new CancellationTokenSource(timeoutMs))
+            {
+                try
+                {
+                    T result = await Task.Run(() => check(deadline.Token));
+                    deadline.Token.ThrowIfCancellationRequested();
+                    return result;
+                }
+                catch (OperationCanceledException ex)
+                {
+                    if (!deadline.IsCancellationRequested) throw;
+                    throw new TimeoutException(timeoutMessage, ex);
+                }
+            }
+        }
+
         private async Task CheckForUpdatesAsync(bool manual = false)
         {
             if (updateCheckRunning || updateInProgress || busy || setupOpen)
@@ -4031,8 +4126,10 @@ namespace BasaltLauncher
                     ApplyBasaltVersionLabel();
                 }
 
-                BasaltReleaseInfo release = await Task.Run(
-                    () => BasaltUpdateChecker.FetchLatestRelease());
+                BasaltReleaseInfo release = await AwaitUpdateCheck<BasaltReleaseInfo>(
+                    BasaltUpdateChecker.FetchLatestRelease,
+                    BasaltUpdateCheckTimeoutMs,
+                    "Basalt 版本检查超时");
                 latestReleaseTag = release.Tag;
                 lastBasaltUpdateCheckUtc = DateTime.UtcNow;
                 SavePreferences();
@@ -4150,6 +4247,8 @@ namespace BasaltLauncher
                 SetUpdateBusy("正在在线更新", "正在获取官方 " + tag + " 更新包…");
                 updateButton.Text = "Basalt 准备更新…";
 
+                var engineSpeed = new DownloadSpeedMonitor();
+                engineSpeed.Reset(0);
                 Action<int, long, long> progress = delegate(int percent, long received, long total)
                 {
                     if (IsDisposed)
@@ -4160,7 +4259,45 @@ namespace BasaltLauncher
                     {
                         BeginInvoke(new Action(delegate
                         {
-                            UpdateDownloadProgress(tag, percent, received, total);
+                            engineSpeed.Report(received);
+                            DownloadSlowState slow = engineSpeed.Evaluate(percent >= 0, received >= 0);
+                            UpdateDownloadProgress(tag, percent, received, total,
+                                slow == DownloadSlowState.Slow);
+                        }));
+                    }
+                    catch
+                    {
+                    }
+                };
+
+                Action<SetupProgressUpdate> dependencies = delegate(SetupProgressUpdate update)
+                {
+                    if (IsDisposed || update == null)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            string text = "第 " + update.Step + " / " + SetupSteps.Count +
+                                " 步 · " + (string.IsNullOrWhiteSpace(update.Action)
+                                    ? SetupSteps.Action(update.Step) : update.Action);
+                            if (!string.IsNullOrWhiteSpace(update.Component))
+                            {
+                                text += " · " + update.Component;
+                            }
+                            if (update.Slow)
+                            {
+                                footerLabel.Text = "下载较慢。可换网络或开启加速后重试。";
+                                footerLabel.ForeColor = Color.FromArgb(224, 158, 126);
+                            }
+                            else
+                            {
+                                footerLabel.Text = "正在配置 Python 与 CUDA 环境…";
+                                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                            }
+                            detailLabel.Text = text;
                         }));
                     }
                     catch
@@ -4169,7 +4306,7 @@ namespace BasaltLauncher
                 };
 
                 prepared = await Task.Run(
-                    () => BasaltUpdater.Prepare(tag, progress, root, message => BeginInvoke(new Action(() => detailLabel.Text = message))));
+                    () => BasaltUpdater.Prepare(tag, progress, root, dependencies));
 
                 if (wasRunning)
                 {
@@ -4321,7 +4458,8 @@ namespace BasaltLauncher
             SetContextButtonsEnabled(false);
         }
 
-        private void UpdateDownloadProgress(string tag, int percent, long received, long total)
+        private void UpdateDownloadProgress(string tag, int percent, long received, long total,
+            bool slow)
         {
             if (!updateInProgress)
             {
@@ -4339,8 +4477,16 @@ namespace BasaltLauncher
                 updateButton.Text = "Basalt 下载中…";
                 detailLabel.Text = "已下载 " + (received / 1048576.0).ToString("0.0") + " MB";
             }
-            footerLabel.Text = "正在下载 " + tag + " 更新包…";
-            footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+            if (slow)
+            {
+                footerLabel.Text = "下载较慢。可换网络或开启加速后重试。";
+                footerLabel.ForeColor = Color.FromArgb(224, 158, 126);
+            }
+            else
+            {
+                footerLabel.Text = "正在下载 " + tag + " 更新包…";
+                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+            }
         }
 
         private static void OpenExternalUrl(string url)
@@ -4361,6 +4507,10 @@ namespace BasaltLauncher
             Exception current = exception;
             while (current != null)
             {
+                if (current is TimeoutException)
+                {
+                    return "连接 GitHub 超时，请检查网络或加速器";
+                }
                 var web = current as WebException;
                 if (web != null)
                 {
@@ -4471,6 +4621,7 @@ namespace BasaltLauncher
                 {
                     key = EnsureLanApiKey();
                 }
+                string initialKey = key;
                 using (var dialog = new LanShareForm(initialShare, key, running, modelId,
                            ServerEndpoint.Port, actualKnown && lanServiceShareEnabled,
                            actualKnown))
@@ -4480,24 +4631,24 @@ namespace BasaltLauncher
                         return;
                     }
 
-                    string pendingKey = string.IsNullOrWhiteSpace(dialog.ApiKey)
-                        ? (lanApiKey ?? "")
-                        : dialog.ApiKey.Trim();
-                    bool keyChanged = dialog.ShareEnabled &&
-                        !string.IsNullOrWhiteSpace(pendingKey) &&
-                        !string.Equals(pendingKey, lanApiKey, StringComparison.Ordinal);
-                    bool changed = dialog.ShareEnabled != initialShare || keyChanged;
-                    if (!changed)
-                    {
-                        return;
-                    }
+                    string pendingKey = (dialog.ApiKey ?? "").Trim();
                     if (dialog.ShareEnabled && string.IsNullOrWhiteSpace(pendingKey))
                     {
                         pendingKey = LanShareNetwork.NewKey();
                     }
+                    bool shareChanged = dialog.ShareEnabled != initialShare;
+                    bool keyChanged = !string.Equals(pendingKey, initialKey,
+                        StringComparison.Ordinal);
+                    bool shouldPrompt = LanShareNetwork.ShouldPromptCredential(
+                        pendingKey, initialKey, dialog.ShareEnabled, shareChanged);
+                    bool changed = shareChanged || keyChanged;
+                    if (!changed)
+                    {
+                        return;
+                    }
 
                     bool wasRunning = running;
-                    if (wasRunning)
+                    if (wasRunning && (shareChanged || dialog.ShareEnabled))
                     {
                         string action = dialog.ShareEnabled ? "开启" : "关闭";
                         var answer = MessageBox.Show(this,
@@ -4516,6 +4667,28 @@ namespace BasaltLauncher
                     bool previousServiceKnown = lanServiceStateKnown;
                     bool previousServiceEnabled = lanServiceShareEnabled;
                     string previousServiceKey = lanServiceApiKey;
+                    if (wasRunning && !shareChanged && !dialog.ShareEnabled)
+                    {
+                        // A custom key can be prepared while sharing stays off.
+                        // The local-only service does not use it, so no restart.
+                        lanShareEnabled = false;
+                        lanApiKey = pendingKey;
+                        if (!SavePreferences())
+                        {
+                            lanShareEnabled = previousEnabled;
+                            lanApiKey = previousKey;
+                            UpdateLanShareButton();
+                            SetError("无法保存 API Key，请检查控制台目录写入权限。");
+                            return;
+                        }
+                        lanServiceShareEnabled = false;
+                        lanServiceApiKey = null;
+                        UpdateLanShareButton();
+                        footerLabel.Text = UiLanguage.T("API Key 已保存 · 开启共享后使用",
+                            "API key saved · used when sharing is enabled");
+                        footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+                        return;
+                    }
 
                     if (!wasRunning)
                     {
@@ -4542,9 +4715,10 @@ namespace BasaltLauncher
                         footerLabel.ForeColor = lanShareEnabled
                             ? Color.FromArgb(201, 161, 96)
                             : Color.FromArgb(88, 101, 116);
-                        if (keyChanged || dialog.ShareEnabled != previousEnabled)
+                        if (shouldPrompt)
                         {
-                            await PromptAgentCredentialUpdateAsync();
+                            await PromptAgentCredentialUpdateAsync(keyChanged,
+                                dialog.ShareEnabled);
                         }
                         return;
                     }
@@ -4660,9 +4834,10 @@ namespace BasaltLauncher
                         busy = false;
                         SetContextButtonsEnabled(true);
                     }
-                    if (keyChanged || dialog.ShareEnabled != previousEnabled)
+                    if (shouldPrompt)
                     {
-                        await PromptAgentCredentialUpdateAsync();
+                        await PromptAgentCredentialUpdateAsync(keyChanged,
+                            dialog.ShareEnabled);
                     }
                 }
             }
@@ -4691,15 +4866,30 @@ namespace BasaltLauncher
             return VerifyLanShareState(enabled, key, ServerEndpoint.Port);
         }
 
-        private async Task PromptAgentCredentialUpdateAsync()
+        private async Task PromptAgentCredentialUpdateAsync(bool keyChanged,
+            bool shareEnabled)
         {
-            string message = lanShareEnabled
-                ? "局域网共享或 API Key 已变更。\n\n" +
-                  "已经接入本服务的 Agent 客户端（例如 DSH、WorkBuddy）仍在使用旧凭据，" +
-                  "需要更新为当前共享地址和 API Key 后才能继续连接。\n\n" +
-                  "现在打开“Agent 配置”查看并复制最新凭据吗？"
-                : "局域网共享已关闭。\n\n使用旧共享 API Key 的客户端将无法再连接；" +
-                  "本机客户端请改用 local 访问地址。\n\n现在打开“Agent 配置”查看吗？";
+            string message;
+            if (!shareEnabled)
+            {
+                message = "局域网共享已关闭。\n\n" +
+                    "本机 Agent 已回到 local；其他设备将无法继续通过共享地址连接。\n\n" +
+                    "现在打开“Agent 配置”查看最新凭据吗？";
+            }
+            else if (keyChanged)
+            {
+                message = "API Key 已变更。\n\n" +
+                    "已经接入本服务的 Agent 客户端（例如 DSH、WorkBuddy）仍在使用旧凭据，" +
+                    "需要更新为当前 API Key 后才能继续连接。\n\n" +
+                    "现在打开“Agent 配置”查看并复制最新凭据吗？";
+            }
+            else
+            {
+                message = "局域网共享已开启，且使用了非 local 的 API Key。\n\n" +
+                    "已经接入本服务的 Agent 客户端（例如 DSH、WorkBuddy）需要在“Agent 配置”中" +
+                    "填写同一个 API Key 才能继续连接。\n\n" +
+                    "现在打开“Agent 配置”查看最新凭据吗？";
+            }
             if (MessageBox.Show(this, message, "更新 Agent 凭据",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
             {
@@ -4788,6 +4978,10 @@ namespace BasaltLauncher
             psi.CreateNoWindow = true;
             if (serverProcess != null) serverProcess.Dispose();
             serverProcess = Process.Start(psi);
+            DiagnosticsLog.Info(DiagnosticsArea.Service, "启动服务", "进程",
+                "端口 " + ServerEndpoint.Port +
+                (string.IsNullOrWhiteSpace(selectedModelAlias)
+                    ? "" : " · 模型 " + selectedModelAlias));
         }
 
         private static bool PortOpen()
@@ -5771,8 +5965,10 @@ namespace BasaltLauncher
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                DiagnosticsLog.Error(DiagnosticsArea.Config, "读取配置", "LoadPreferences",
+                    "读取 control_prefs.ini 失败，已使用默认配置：" + ex.Message, ex);
             }
             EnsureModelFallback();
         }
@@ -6098,16 +6294,15 @@ namespace BasaltLauncher
         {
             try
             {
-                string log = Path.Combine(root, "launcher_run.log");
-                if (File.Exists(log))
+                if (File.Exists(DiagnosticsLog.FilePath))
                 {
-                    Process.Start(new ProcessStartInfo(log) { UseShellExecute = true });
+                    Process.Start(new ProcessStartInfo(DiagnosticsLog.FilePath)
+                    {
+                        UseShellExecute = true
+                    });
+                    return;
                 }
-                else
-                {
-                    MessageBox.Show(this, "还没有生成日志文件。", "Basalt 控制台",
-                        MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
+                DiagnosticsLog.OpenLogFolder();
             }
             catch (Exception ex)
             {
@@ -7837,35 +8032,38 @@ namespace BasaltLauncher
             }
         }
 
-        public static BasaltReleaseInfo FetchLatestRelease()
+        public static BasaltReleaseInfo FetchLatestRelease(CancellationToken cancel = default(CancellationToken))
         {
             ConfigureTls();
             Exception firstError = null;
             try
             {
                 // 优先走公开的 Release Atom，避免 api.github.com 的匿名限流。
-                return FetchFromReleasesAtom();
+                return FetchFromReleasesAtom(cancel);
             }
             catch (Exception ex)
             {
+                cancel.ThrowIfCancellationRequested();
                 firstError = ex;
             }
 
             try
             {
-                return FetchFromApi();
+                return FetchFromApi(cancel);
             }
             catch (Exception ex)
             {
+                cancel.ThrowIfCancellationRequested();
                 firstError = firstError ?? ex;
             }
 
             try
             {
-                return FetchFromRedirect();
+                return FetchFromRedirect(cancel);
             }
             catch (Exception ex)
             {
+                cancel.ThrowIfCancellationRequested();
                 throw new InvalidOperationException("无法读取 GitHub 版本信息", firstError ?? ex);
             }
         }
@@ -7964,9 +8162,9 @@ namespace BasaltLauncher
             }
         }
 
-        private static BasaltReleaseInfo FetchFromReleasesAtom()
+        private static BasaltReleaseInfo FetchFromReleasesAtom(CancellationToken cancel)
         {
-            string xml = FetchText("https://github.com/jesdga95/basalt/releases.atom");
+            string xml = FetchText("https://github.com/jesdga95/basalt/releases.atom", cancel);
             string entry = FirstAtomEntry(xml);
             Match link = Regex.Match(entry, "<link[^>]*href=\"([^\"]+)\"", RegexOptions.IgnoreCase);
             if (!link.Success)
@@ -8034,7 +8232,7 @@ namespace BasaltLauncher
             return value.UtcDateTime;
         }
 
-        private static string FetchText(string url)
+        private static string FetchText(string url, CancellationToken cancel = default(CancellationToken))
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/3.0";
@@ -8043,6 +8241,8 @@ namespace BasaltLauncher
             request.Timeout = 20000;
             request.ReadWriteTimeout = 30000;
 
+            cancel.ThrowIfCancellationRequested();
+            using (cancel.Register(request.Abort))
             using (var response = (HttpWebResponse)request.GetResponse())
             using (var stream = response.GetResponseStream())
             using (var reader = new StreamReader(stream, Encoding.UTF8))
@@ -8051,7 +8251,7 @@ namespace BasaltLauncher
             }
         }
 
-        private static BasaltReleaseInfo FetchFromApi()
+        private static BasaltReleaseInfo FetchFromApi(CancellationToken cancel)
         {
             var request = (HttpWebRequest)WebRequest.Create(LatestReleaseApi);
             request.UserAgent = "Basalt-Control-Panel/3.0";
@@ -8059,6 +8259,8 @@ namespace BasaltLauncher
             request.Timeout = 20000;
             request.ReadWriteTimeout = 30000;
 
+            cancel.ThrowIfCancellationRequested();
+            using (cancel.Register(request.Abort))
             using (var response = (HttpWebResponse)request.GetResponse())
             using (var stream = response.GetResponseStream())
             using (var reader = new StreamReader(stream, Encoding.UTF8))
@@ -8098,7 +8300,7 @@ namespace BasaltLauncher
             }
         }
 
-        private static BasaltReleaseInfo FetchFromRedirect()
+        private static BasaltReleaseInfo FetchFromRedirect(CancellationToken cancel)
         {
             var request = (HttpWebRequest)WebRequest.Create(RepositoryUrl + "/releases/latest");
             request.UserAgent = "Basalt-Control-Panel/3.0";
@@ -8106,6 +8308,8 @@ namespace BasaltLauncher
             request.Timeout = 20000;
             request.ReadWriteTimeout = 30000;
 
+            cancel.ThrowIfCancellationRequested();
+            using (cancel.Register(request.Abort))
             using (var response = (HttpWebResponse)request.GetResponse())
             {
                 string finalUrl = response.ResponseUri == null ? "" : response.ResponseUri.AbsoluteUri;
@@ -8223,21 +8427,32 @@ namespace BasaltLauncher
 
         public static BasaltPreparedUpdate Prepare(
             string tag,
-            Action<int, long, long> progress, string target, Action<string> dependencyProgress)
+            Action<int, long, long> progress, string target,
+            Action<SetupProgressUpdate> dependencyProgress)
         {
+            return Prepare(tag, progress, target, dependencyProgress, CancellationToken.None);
+        }
+
+        public static BasaltPreparedUpdate Prepare(
+            string tag,
+            Action<int, long, long> progress, string target,
+            Action<SetupProgressUpdate> dependencyProgress,
+            CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
             BasaltReleaseAsset asset = BasaltUpdateChecker.FetchWindowsAsset(tag);
-            string staging = Path.Combine(
-                Path.GetTempPath(),
-                "basalt-update-" + Guid.NewGuid().ToString("N"));
+            string staging = StagingDirectory(target);
             Directory.CreateDirectory(staging);
 
             try
             {
                 string zipPath = Path.Combine(staging, asset.FileName);
                 EnsureDownloadSpace(asset.Url, target);
-                DownloadFile(asset.Url, zipPath, progress);
+                DownloadFile(asset.Url, zipPath, progress, cancel);
 
+                cancel.ThrowIfCancellationRequested();
                 string actualHash = ComputeSha256(zipPath);
+                cancel.ThrowIfCancellationRequested();
                 if (!string.Equals(actualHash, asset.Sha256, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidOperationException(
@@ -8261,7 +8476,7 @@ namespace BasaltLauncher
                     throw new InvalidOperationException("更新包结构不完整，缺少 serve 目录");
                 }
 
-                string python = RuntimeEnvironment.Prepare(target, packageRoot, dependencyProgress);
+                string python = RuntimeEnvironment.Prepare(target, packageRoot, dependencyProgress, cancel);
                 string packageVersion = BasaltUpdateChecker.ReadVersionFromExe(
                     engineExe, packageRoot, python);
                 if (string.IsNullOrWhiteSpace(packageVersion) ||
@@ -8281,8 +8496,13 @@ namespace BasaltLauncher
                     Sha256 = actualHash
                 };
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch
             {
+                cancel.ThrowIfCancellationRequested();
                 try
                 {
                     if (Directory.Exists(staging))
@@ -8294,6 +8514,36 @@ namespace BasaltLauncher
                 {
                 }
                 throw;
+            }
+        }
+
+        private static string StagingDirectory(string target)
+        {
+            string key = (target ?? "").Trim().ToLowerInvariant();
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(key));
+                var text = new StringBuilder();
+                for (int i = 0; i < 8 && i < hash.Length; i++)
+                {
+                    text.Append(hash[i].ToString("x2"));
+                }
+                return Path.Combine(Path.GetTempPath(), "basalt-update-" + text);
+            }
+        }
+
+        public static void DiscardStaging(string target)
+        {
+            try
+            {
+                string staging = StagingDirectory(target);
+                if (Directory.Exists(staging))
+                {
+                    Directory.Delete(staging, true);
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -8414,7 +8664,7 @@ namespace BasaltLauncher
             return null;
         }
 
-        private static void ExtractZipSafely(string zipPath, string destination)
+        internal static void ExtractZipSafely(string zipPath, string destination)
         {
             string root = Path.GetFullPath(destination).TrimEnd(
                 Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
@@ -8503,7 +8753,8 @@ namespace BasaltLauncher
         private static void DownloadFile(
             string url,
             string destination,
-            Action<int, long, long> progress)
+            Action<int, long, long> progress,
+            CancellationToken cancel)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/3.0";
@@ -8511,30 +8762,67 @@ namespace BasaltLauncher
             request.Timeout = 60000;
             request.ReadWriteTimeout = 180000;
 
-            using (var response = (HttpWebResponse)request.GetResponse())
-            using (var input = response.GetResponseStream())
-            using (var output = new FileStream(
-                destination, FileMode.Create, FileAccess.Write, FileShare.None))
+            cancel.ThrowIfCancellationRequested();
+            long existing = 0;
+            try
             {
-                long total = response.ContentLength;
-                long received = 0;
-                int lastPercent = -1;
-                byte[] buffer = new byte[128 * 1024];
-                int count;
-                while ((count = input.Read(buffer, 0, buffer.Length)) > 0)
+                if (File.Exists(destination))
                 {
-                    output.Write(buffer, 0, count);
-                    received += count;
-                    if (progress != null)
+                    existing = new FileInfo(destination).Length;
+                }
+            }
+            catch
+            {
+                existing = 0;
+            }
+            if (existing > 0)
+            {
+                request.AddRange(existing);
+            }
+
+            using (cancel.Register(request.Abort))
+            using (var response = (HttpWebResponse)request.GetResponse())
+            {
+                bool resuming = existing > 0 &&
+                    response.StatusCode == HttpStatusCode.PartialContent;
+                if (!resuming) existing = 0;
+                using (var input = response.GetResponseStream())
+                using (var output = new FileStream(destination,
+                           resuming ? FileMode.Append : FileMode.Create,
+                           FileAccess.Write, FileShare.None))
+                {
+                    long total = response.ContentLength >= 0
+                        ? response.ContentLength + existing
+                        : -1;
+                    long received = existing;
+                    int lastPercent = -1;
+                    long lastReport = Environment.TickCount;
+                    byte[] buffer = new byte[128 * 1024];
+                    int count;
+                    while ((count = input.Read(buffer, 0, buffer.Length)) > 0)
                     {
-                        int percent = total > 0
-                            ? (int)Math.Min(100, received * 100 / total)
-                            : -1;
-                        if (percent != lastPercent)
+                        cancel.ThrowIfCancellationRequested();
+                        output.Write(buffer, 0, count);
+                        received += count;
+                        if (progress != null)
                         {
-                            lastPercent = percent;
-                            progress(percent, received, total);
+                            int percent = total > 0
+                                ? (int)Math.Min(100, received * 100 / total)
+                                : -1;
+                            // Report on percent changes and at least every 400 ms so
+                            // the UI can measure speed and flag slow downloads.
+                            int now = Environment.TickCount;
+                            if (percent != lastPercent || now - lastReport >= 400)
+                            {
+                                lastPercent = percent;
+                                lastReport = now;
+                                progress(percent, received, total);
+                            }
                         }
+                    }
+                    if (progress != null && lastPercent != 100)
+                    {
+                        progress(100, received, total > 0 ? total : received);
                     }
                 }
             }

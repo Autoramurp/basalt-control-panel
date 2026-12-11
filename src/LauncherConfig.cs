@@ -194,6 +194,17 @@ namespace BasaltLauncher
                 CacheName(Convert.ToString(selected["alias"])));
             var engine = Section(doc, "engine");
             ApplyModelProfile(root, preset, selected, engine, Path.GetFullPath(model), gpuCards);
+            var tunedInfo = BasaltModelInspector.Inspect(model);
+            foreach (string flag in new[] { "pool-workers", "conversation-cache-slots", "conversation-cache-min-free-mib" })
+            {
+                if (!selected.ContainsKey(flag) && !engine.ContainsKey(flag)) continue;
+                bool supported = flag == "pool-workers"
+                    ? EngineTuning.SupportsPoolWorkers(tunedInfo, root)
+                    : tunedInfo != null && tunedInfo.Valid && EngineCapabilities.SupportsFlag(root, flag);
+                if (supported) continue;
+                selected.Remove(flag);
+                engine.Remove(flag);
+            }
             doc["models"] = new[] { selected };
             var server = Section(doc, "server");
             // The console owns the bind address: LAN sharing uses 0.0.0.0,

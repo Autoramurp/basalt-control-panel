@@ -77,6 +77,8 @@ namespace BasaltLauncher
         public int ResidentBudgetGibValue;
         public string PleIoValue = "direct";
         public int PleInflightValue = 256;
+        private SetupInput poolWorkersInput, slotsInput, minFreeInput;
+        public int PoolWorkersValue, ConversationSlotsValue, ConversationMinFreeMibValue;
         public int ConversationCacheMibValue;
         public int ConversationCacheDiskMibValue;
 
@@ -84,9 +86,13 @@ namespace BasaltLauncher
             int draftExperts, int mtpMaxT, int mtpWindow, bool residentExperts,
             int adaptSwaps, int residentBudgetGib, string pleIo, int pleInflight,
             int conversationCacheMib, int conversationCacheDiskMib,
-            bool dmtpSupported = true)
+            bool dmtpSupported = true, string root = null,
+            int poolWorkers = -1, int slots = -1, int minFreeMib = -1)
         {
             this.info = info;
+            PoolWorkersValue = poolWorkers;
+            ConversationSlotsValue = slots;
+            ConversationMinFreeMibValue = minFreeMib;
             supportsDrafterChoice = BasaltModelInspector.SupportsDrafterChoice(info);
             supportsDraftExperts = BasaltModelInspector.SupportsDraftExperts(info);
             supportsMtpMaxT = BasaltModelInspector.SupportsMtpMaxT(info);
@@ -226,13 +232,26 @@ namespace BasaltLauncher
             {
                 AddPage(UiLanguage.T("专家缓存", "Experts"), BuildExpertPage);
             }
+            if (EngineTuning.SupportsPoolWorkers(info, root))
+            {
+                AddPage("CPU", page =>
+                {
+                    poolWorkersInput = AddNumber(page, 0, 1,
+                            UiLanguage.T("CPU 专家线程数", "CPU expert threads"),
+                            UiLanguage.T("留空跟随引擎；最多 ", "Blank = default; max ") +
+                                Math.Max(Environment.ProcessorCount, poolWorkers), poolWorkers);
+                });
+            }
             if (supportsPleIo)
             {
                 AddPage(UiLanguage.T("表读取", "PLE"), BuildPlePage);
             }
             if (supportsConversationCache)
             {
-                AddPage(UiLanguage.T("会话缓存", "Conversations"), BuildConversationPage);
+                bool slotsSupported = EngineCapabilities.SupportsFlag(root, "conversation-cache-slots");
+                bool minFreeSupported = EngineCapabilities.SupportsFlag(root, "conversation-cache-min-free-mib");
+                AddPage(UiLanguage.T("会话缓存", "Sessions"),
+                    page => BuildConversationPage(page, slotsSupported, minFreeSupported));
             }
 
             BuildTabs();
@@ -245,6 +264,10 @@ namespace BasaltLauncher
                 382, 272, 70, 30, true);
             save.Click += delegate
             {
+                if (!ReadNumber(poolWorkersInput, 1, Math.Max(Environment.ProcessorCount, poolWorkers), true, ref PoolWorkersValue) ||
+                    !ReadNumber(slotsInput, 0, int.MaxValue, true, ref ConversationSlotsValue) ||
+                    !ReadNumber(minFreeInput, 0, int.MaxValue, true, ref ConversationMinFreeMibValue))
+                    return;
                 if (supportsDrafterChoice)
                 {
                     DrafterValue = drafterValues[drafterIndex];
@@ -494,9 +517,9 @@ namespace BasaltLauncher
             }
         }
 
-        private void BuildConversationPage(Panel page)
+        private void BuildConversationPage(Panel page, bool slotsSupported, bool minFreeSupported)
         {
-            int total = 2;
+            int total = 2 + (slotsSupported ? 1 : 0) + (minFreeSupported ? 1 : 0);
             AddRow(page, 0, total, UiLanguage.T("内存缓存", "RAM cache"),
                 UiLanguage.T("0 = 关闭；运行中切回先前会话更快",
                     "0 = off; faster when switching back while running"),
@@ -513,13 +536,64 @@ namespace BasaltLauncher
                 {
                     conversationDiskIndex = index;
                 });
+            if (slotsSupported)
+                slotsInput = AddNumber(page, 2, total,
+                    UiLanguage.T("最多保留会话数", "Max parked sessions"),
+                    UiLanguage.T("留空跟随引擎；0 = 无额外保留", "Blank = engine default; 0 = no extra slots"), ConversationSlotsValue);
+            if (minFreeSupported)
+                minFreeInput = AddNumber(page, slotsSupported ? 3 : 2, total,
+                    UiLanguage.T("最低可用内存 (MiB)", "Free RAM floor (MiB)"),
+                    UiLanguage.T("低于此值不缓存；留空跟随引擎", "Below this, skip parking; blank = default"), ConversationMinFreeMibValue);
+        }
+
+        private SetupInput AddNumber(Panel page, int index, int count, string title, string detail, int value)
+        {
+            int top = RowTop(index, count);
+            AddLabel(page, title, 0, top, 148, 18, 8.8F, Color.FromArgb(226, 233, 241), true);
+            var input = new SetupInput
+            {
+                Location = new Point(150, top - 2),
+                Size = new Size(154, 28),
+                Text = value < 0 ? "" : value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                AccessibleName = title
+            };
+            page.Controls.Add(input);
+            AddLabel(page, detail, 312, top - 2, 122, 30, 6.8F, Color.FromArgb(126, 139, 153), false);
+            return input;
+        }
+
+        private bool ReadNumber(SetupInput input, int min, int max, bool optional, ref int value)
+        {
+            if (input == null) return true;
+            string text = input.Text.Trim();
+            if (optional && text.Length == 0)
+            {
+                value = -1;
+                return true;
+            }
+            int number;
+            if (int.TryParse(text, out number) && number >= min && number <= max)
+            {
+                value = number;
+                return true;
+            }
+            ShowPage(pages.IndexOf((Panel)input.Parent));
+            input.Focus();
+            MessageBox.Show(this, input.AccessibleName + " · " + min + "–" + max,
+                UiLanguage.T("请输入有效整数", "Enter a valid integer"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+
+        private static int RowTop(int index, int count)
+        {
+            int step = count >= 4 ? 36 : 48;
+            return Math.Max(2, (150 - count * step) / 2) + index * step;
         }
 
         private SetupSelect AddRow(Panel page, int index, int count, string title,
             string detail, string[] labels, int selected, Action<int> changed)
         {
-            int step = count >= 4 ? 36 : 48;
-            int top = Math.Max(2, (150 - count * step) / 2) + index * step;
+            int top = RowTop(index, count);
             AddLabel(page, title, 0, top, 148, 18, 8.8F,
                 Color.FromArgb(226, 233, 241), true);
             var select = new SetupSelect();

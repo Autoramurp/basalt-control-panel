@@ -43,6 +43,9 @@ namespace BasaltLauncher
         public string PleIo = "direct";
         public bool SupportsPleInflight;
         public int PleInflight = 256;
+        public int PoolWorkers = -1;
+        public int ConversationSlots = -1;
+        public int ConversationMinFreeMib = -1;
         public int ConversationCacheMib;
         public int ConversationCacheDiskMib;
         public bool SupportsConversationCache;
@@ -733,6 +736,9 @@ namespace BasaltLauncher
             tuning.PleInflight = tuning.SupportsPleInflight
                 ? ReadInt(effective, "ple-inflight", 256, 1, 4096)
                 : 0;
+            tuning.PoolWorkers = ReadInt(effective, "pool-workers", -1, -1, int.MaxValue);
+            tuning.ConversationSlots = ReadInt(effective, "conversation-cache-slots", -1, -1, int.MaxValue);
+            tuning.ConversationMinFreeMib = ReadInt(effective, "conversation-cache-min-free-mib", -1, -1, int.MaxValue);
             tuning.ConversationCacheMib = tuning.SupportsConversationCache
                 ? ReadInt(effective, "conversation-cache-mib", 0, 0, 1048576)
                 : 0;
@@ -934,6 +940,12 @@ namespace BasaltLauncher
             return tuning;
         }
 
+        internal static bool SupportsPoolWorkers(BasaltModelInfo info, string root)
+        {
+            return BasaltModelInspector.IsKnownArchitecture(info) && info.HasExperts &&
+                EngineCapabilities.SupportsFlag(root, "pool-workers");
+        }
+
         public int Save(string root)
         {
             return Save(root, null, ModelAlias);
@@ -988,6 +1000,12 @@ namespace BasaltLauncher
                 target.Set("ram-reserve-mib", RamReserveMib);
                 target.SetOptional("conversation-cache-mib", ConversationCacheMib);
                 target.SetOptional("conversation-cache-disk-mib", ConversationCacheDiskMib);
+                if (SupportsPoolWorkers(info, root))
+                    target.Set("pool-workers", PoolWorkers > 0 ? (object)PoolWorkers : null);
+                if (info != null && info.Valid && EngineCapabilities.SupportsFlag(root, "conversation-cache-slots"))
+                    target.Set("conversation-cache-slots", ConversationSlots  >= 0 ? (object)ConversationSlots : null);
+                if (info != null && info.Valid && EngineCapabilities.SupportsFlag(root, "conversation-cache-min-free-mib"))
+                    target.Set("conversation-cache-min-free-mib", ConversationMinFreeMib  >= 0 ? (object)ConversationMinFreeMib : null);
 
                 string modelKv = precision;
                 if (known && !BasaltModelInspector.SupportsKv(info, modelKv))
@@ -1603,6 +1621,9 @@ namespace BasaltLauncher
         private readonly SetupSelect prefillSelect;
         private readonly Label prefillDetailLabel;
         private readonly SetupInput prefillCpuShareInput;
+        private int poolWorkers;
+        private int conversationSlots;
+        private int conversationMinFreeMib;
         private readonly SetupInput maxRunningInput;
         private readonly Label statusLabel;
         private int kvIndex;
@@ -1733,6 +1754,9 @@ namespace BasaltLauncher
             pleInflight = tuning.PleInflight;
             conversationCacheMib = tuning.ConversationCacheMib;
             conversationCacheDiskMib = tuning.ConversationCacheDiskMib;
+            poolWorkers = tuning.PoolWorkers;
+            conversationSlots = tuning.ConversationSlots;
+            conversationMinFreeMib = tuning.ConversationMinFreeMib;
 
             AddLabel(memoryCard, UiLanguage.T("KV 精度", "KV precision"),
                 14, 40, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -1831,11 +1855,16 @@ namespace BasaltLauncher
             speedCard.Controls.Add(specSelect);
             AddLabel(speedCard, UiLanguage.T("解码吞吐 / 验证开销", "Decode / verification"),
                 154, 63, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
-            advancedButton = MakeButton(UiLanguage.T("高级", "Advanced"),
-                612, 10, 48, 24, false);
+            advancedButton = MakeButton(UiLanguage.T("高级 ›", "Advanced ›"),
+                588, 10, 72, 26, false);
             advancedButton.ShowFocusCue = false;
-            advancedButton.Font = new Font("Microsoft YaHei UI", 8.0F,
+            advancedButton.Font = new Font("Microsoft YaHei UI", 8.4F,
                 FontStyle.Regular, GraphicsUnit.Point);
+            advancedButton.ForeColor = Color.FromArgb(244, 178, 79);
+            advancedButton.NormalBack = Color.FromArgb(30, 36, 43);
+            advancedButton.HoverBack = Color.FromArgb(47, 48, 46);
+            advancedButton.PressedBack = Color.FromArgb(25, 31, 37);
+            advancedButton.BorderColor = Color.FromArgb(112, 240, 166, 58);
             advancedButton.Visible = modelInfo != null && modelInfo.Valid &&
                 tuning.SupportsAdvancedTuning;
             advancedButton.Cursor = Cursors.Hand;
@@ -1872,18 +1901,23 @@ namespace BasaltLauncher
                 Color.FromArgb(106, 119, 133), false);
             UpdatePrefillDetail();
 
-            AddLabel(speedCard, UiLanguage.T("Prefill CPU 分担 (%)", "Prefill CPU share (%)"),
-                14, 164, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
-            prefillCpuShareInput = new SetupInput();
-            prefillCpuShareInput.Location = new Point(14, 186);
-            prefillCpuShareInput.Size = new Size(132, 30);
-            prefillCpuShareInput.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point);
-            prefillCpuShareInput.Text = tuning.PrefillCpuSharePercent.ToString(CultureInfo.InvariantCulture);
-            prefillCpuShareInput.Enabled = supportsPrefillCpuShare;
+            string shareTitle = UiLanguage.T("预填充 CPU 分担 (%)", "Prefill CPU share (%)");
+            AddLabel(speedCard, shareTitle, 14, 164, 214, 16,
+                9.2F, Color.FromArgb(226, 233, 241), true);
+            prefillCpuShareInput = new SetupInput
+            {
+                Location = new Point(14, 186),
+                Size = new Size(132, 30),
+                Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point),
+                AccessibleName = shareTitle,
+                Enabled = supportsPrefillCpuShare,
+                Text = supportsPrefillCpuShare
+                    ? tuning.PrefillCpuSharePercent.ToString(CultureInfo.InvariantCulture) : ""
+            };
             speedCard.Controls.Add(prefillCpuShareInput);
             AddLabel(speedCard, supportsPrefillCpuShare
-                    ? UiLanguage.T("0–100；0 = 全 GPU，默认 60", "0–100; 0 = all GPU, default 60")
-                    : UiLanguage.T("当前模型无可流式专家", "No streamed experts"),
+                    ? UiLanguage.T("0–100；0 = 全 GPU", "0–100; 0 = all GPU")
+                    : UiLanguage.T("当前模型不支持", "Unsupported by this model"),
                 154, 187, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
 
             AddLabel(speedCard, UiLanguage.T("最大并发", "Max running"),
@@ -1946,6 +1980,11 @@ namespace BasaltLauncher
             pleInflight = defaults.PleInflight;
             conversationCacheMib = defaults.ConversationCacheMib;
             conversationCacheDiskMib = defaults.ConversationCacheDiskMib;
+            prefillCpuShareInput.Text = supportsPrefillCpuShare
+                ? defaults.PrefillCpuSharePercent.ToString(CultureInfo.InvariantCulture) : "";
+            poolWorkers = defaults.PoolWorkers;
+            conversationSlots = defaults.ConversationSlots;
+            conversationMinFreeMib = defaults.ConversationMinFreeMib;
 
             kvSelect.Text = KvLabel(kvIndex);
             residentSelect.Text = ResidentDisplayLabel(residentIndex);
@@ -1953,8 +1992,6 @@ namespace BasaltLauncher
             prefillSelect.Text = PrefillLabel(prefillIndex);
             vramInput.Text = defaults.VramReserveMib.ToString(CultureInfo.InvariantCulture);
             ramInput.Text = defaults.RamReserveMib.ToString(CultureInfo.InvariantCulture);
-            prefillCpuShareInput.Text = defaults.PrefillCpuSharePercent.ToString(CultureInfo.InvariantCulture);
-            prefillCpuShareInput.Enabled = supportsPrefillCpuShare;
             maxRunningInput.Text = Math.Min(maxRunningLimit, defaults.MaxRunning)
                 .ToString(CultureInfo.InvariantCulture);
 
@@ -1996,15 +2033,15 @@ namespace BasaltLauncher
                     "Max running must be 1–" + maxRunningLimit + "."), true);
                 return;
             }
-            int prefillCpuShare;
-            if (!int.TryParse(prefillCpuShareInput.Text.Trim(), out prefillCpuShare) ||
-                prefillCpuShare < 0 || prefillCpuShare > 100)
+            int prefillCpuShare = 0;
+            if (supportsPrefillCpuShare &&
+                (!int.TryParse(prefillCpuShareInput.Text.Trim(), out prefillCpuShare) ||
+                    prefillCpuShare < 0 || prefillCpuShare > 100))
             {
-                ShowStatus(UiLanguage.T("Prefill CPU 分担请输入 0–100。",
-                    "Prefill CPU share must be 0–100."), true);
+                ShowStatus(UiLanguage.T("预填充 CPU 分担请输入 0–100。", "Prefill CPU share must be 0–100."), true);
+                prefillCpuShareInput.Focus();
                 return;
             }
-
             var tuning = new EngineTuning();
             tuning.ModelInfo = modelInfo;
             tuning.Kv = kvValues[Math.Max(0, Math.Min(kvValues.Length - 1, kvIndex))];
@@ -2033,6 +2070,9 @@ namespace BasaltLauncher
             tuning.PleInflight = pleInflight;
             tuning.ConversationCacheMib = conversationCacheMib;
             tuning.ConversationCacheDiskMib = conversationCacheDiskMib;
+            tuning.PoolWorkers = poolWorkers;
+            tuning.ConversationSlots = conversationSlots;
+            tuning.ConversationMinFreeMib = conversationMinFreeMib;
             tuning.SupportsExpertCache = supportsExpertCache;
             tuning.SupportsPleIo = supportsPleIo;
             tuning.SupportsPleInflight = supportsPleInflight;
@@ -2267,7 +2307,8 @@ namespace BasaltLauncher
             using (var dialog = new AdvancedTuningForm(modelInfo, drafter,
                 draftExperts, mtpMaxT, mtpWindow, residentExperts, adaptSwaps,
                 residentBudgetGib, pleIo, pleInflight, conversationCacheMib,
-                conversationCacheDiskMib, EngineCapabilities.SupportsDmtp(root)))
+                conversationCacheDiskMib, EngineCapabilities.SupportsDmtp(root), root,
+                poolWorkers, conversationSlots, conversationMinFreeMib))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
@@ -2282,6 +2323,9 @@ namespace BasaltLauncher
                     pleInflight = dialog.PleInflightValue;
                     conversationCacheMib = dialog.ConversationCacheMibValue;
                     conversationCacheDiskMib = dialog.ConversationCacheDiskMibValue;
+                    poolWorkers = dialog.PoolWorkersValue;
+                    conversationSlots = dialog.ConversationSlotsValue;
+                    conversationMinFreeMib = dialog.ConversationMinFreeMibValue;
                 }
             }
         }
