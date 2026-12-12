@@ -427,7 +427,7 @@ namespace BasaltLauncher
             keyHint.AutoSize = false;
             keyHint.AutoEllipsis = true;
             keyHint.Location = new Point(96, 134);
-            keyHint.Size = new Size(368, 12);
+            keyHint.Size = new Size(268, 12);
             keyHint.Font = new Font("Microsoft YaHei UI", 6.6F, FontStyle.Regular, GraphicsUnit.Point);
             keyHint.ForeColor = Color.FromArgb(119, 132, 147);
             keyHint.BackColor = Color.Transparent;
@@ -759,6 +759,9 @@ namespace BasaltLauncher
             button.ForeColor = Color.FromArgb(190, 201, 212);
             button.Cursor = Cursors.Hand;
             parent.Controls.Add(button);
+            // Buttons sit above the row labels: a transparent label repaints the card
+            // background inside its bounds and would crop the button edge.
+            button.BringToFront();
             return button;
         }
 
