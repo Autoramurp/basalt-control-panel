@@ -17,6 +17,7 @@ namespace BasaltLauncher
     {
         internal string Model = "";
         internal string Context = "";
+        internal string Title = "启动失败";
         internal string Cause = "";
         internal readonly List<string> Advice = new List<string>();
         internal string Detail = "";
@@ -28,7 +29,7 @@ namespace BasaltLauncher
             get
             {
                 string who = string.IsNullOrWhiteSpace(Model) ? "" : " · " + Model;
-                return "启动失败" + who + "：" + Cause;
+                return Title + who + "：" + Cause;
             }
         }
 
@@ -79,7 +80,22 @@ namespace BasaltLauncher
             @"permission denied|access is denied|拒绝访问|权限不足",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex MissingFile = new Regex(
-            @"no such file or directory|cannot find the (file|path)|系统找不到指定的文件|找不到文件",
+            @"no such file or directory|cannot find the (file|path)|系统找不到指定的文件|找不到文件|系统找不到指定的路径|is not recognized as an internal or external",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex DllRuntime = new Regex(
+            @"dll.*(was not found|not found|missing)|dll load failed|0xc0000135|3221225781|vcruntime|msvcp",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex CudaMismatch = new Regex(
+            @"driver version is insufficient|no kernel image|unsupported (gpu architecture|sm)|sm_\d+.*(not supported|unsupported)|cuda.*not supported",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex VisionFail = new Regex(
+            @"(vision|projector).*(fail|error|unsupported|missing|not found)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex SpecFail = new Regex(
+            @"(spec|drafter|draft).*(unsupported|not supported|refus|invalid|fail)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex ExpertBudget = new Regex(
+            @"resident-budget|resident budget|ram floor",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         internal static StartupFailure FromLog(string root, string model, string context,
@@ -123,7 +139,7 @@ namespace BasaltLauncher
             string message = error == null ? "" : (error.Message ?? "");
             failure.Cause = message.Length > 0 ? message : "启动时发生未知错误。";
             string lower = message.ToLowerInvariant();
-            if (message.IndexOf("已被占用", StringComparison.Ordinal) >= 0 ||
+            if (message.IndexOf("占用", StringComparison.Ordinal) >= 0 ||
                 lower.IndexOf("port", StringComparison.Ordinal) >= 0 ||
                 lower.IndexOf("in use", StringComparison.Ordinal) >= 0)
             {
@@ -131,6 +147,8 @@ namespace BasaltLauncher
                     "端口被占用，服务无法开始监听。",
                     "The port is in use, so the service cannot listen.");
                 failure.Advice.Add(UiLanguage.T("换一个端口后重试", "Try another port"));
+                failure.Advice.Add(UiLanguage.T("关闭占用该端口的程序",
+                    "Close the app that holds the port"));
             }
             else if (message.IndexOf("Python", StringComparison.OrdinalIgnoreCase) >= 0)
             {
@@ -140,11 +158,23 @@ namespace BasaltLauncher
                 failure.Advice.Add(UiLanguage.T("配置向导 → 在线修复",
                     "Setup wizard → repair online"));
             }
-            else if (message.IndexOf("模型", StringComparison.Ordinal) >= 0 ||
-                     lower.IndexOf("model", StringComparison.Ordinal) >= 0)
+            else if (message.IndexOf("权限", StringComparison.Ordinal) >= 0 ||
+                     lower.IndexOf("denied", StringComparison.Ordinal) >= 0)
             {
-                failure.Advice.Add(UiLanguage.T("重新选择模型文件，或重新下载该模型",
-                    "Pick the model again, or download it again"));
+                failure.Advice.Add(UiLanguage.T("把 Basalt 放到当前用户可写的目录",
+                    "Put Basalt in a folder the current user can write"));
+                failure.Advice.Add(UiLanguage.T("检查杀毒软件或系统权限是否拦截",
+                    "Check antivirus or system permissions"));
+            }
+            else if (message.IndexOf("上下文", StringComparison.Ordinal) >= 0 ||
+                     message.IndexOf("档位", StringComparison.Ordinal) >= 0 ||
+                     message.IndexOf("YaRN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     lower.IndexOf("context", StringComparison.Ordinal) >= 0)
+            {
+                failure.Advice.Add(UiLanguage.T("把上下文档位降一档后重试",
+                    "Lower the context preset and retry"));
+                failure.Advice.Add(UiLanguage.T("确认引擎已更新到支持该档位的版本",
+                    "Make sure the engine supports this preset"));
             }
             else if (message.IndexOf("显卡", StringComparison.Ordinal) >= 0 ||
                      lower.IndexOf("gpu", StringComparison.Ordinal) >= 0 ||
@@ -155,11 +185,18 @@ namespace BasaltLauncher
                 failure.Advice.Add(UiLanguage.T("更新显卡驱动后重试",
                     "Update the GPU driver and retry"));
             }
-            else if (message.IndexOf("上下文", StringComparison.Ordinal) >= 0 ||
-                     lower.IndexOf("context", StringComparison.Ordinal) >= 0)
+            else if (message.IndexOf("basalt.exe", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     message.IndexOf("运行时", StringComparison.Ordinal) >= 0 ||
+                     message.IndexOf("引擎", StringComparison.Ordinal) >= 0)
             {
-                failure.Advice.Add(UiLanguage.T("把上下文档位降一档后重试",
-                    "Lower the context preset and retry"));
+                failure.Advice.Add(UiLanguage.T("配置向导 → 在线修复，补回引擎文件",
+                    "Setup wizard → repair online to restore the engine"));
+            }
+            else if (message.IndexOf("模型", StringComparison.Ordinal) >= 0 ||
+                     lower.IndexOf("model", StringComparison.Ordinal) >= 0)
+            {
+                failure.Advice.Add(UiLanguage.T("重新选择模型文件，或重新下载该模型",
+                    "Pick the model again, or download it again"));
             }
             if (failure.Advice.Count == 0)
             {
@@ -289,6 +326,28 @@ namespace BasaltLauncher
                 return;
             }
 
+            if (DllRuntime.IsMatch(text))
+            {
+                Cause = UiLanguage.T("缺少运行库 DLL（VC++ 运行库或引擎组件）。",
+                    "A runtime DLL is missing (VC++ runtime or engine part).");
+                Advice.Add(UiLanguage.T("配置向导 → 在线修复，补回运行库",
+                    "Setup wizard → repair online to restore the runtime"));
+                Advice.Add(UiLanguage.T("安装最新 VC++ 运行库后重试",
+                    "Install the latest VC++ runtime and retry"));
+                return;
+            }
+
+            if (CudaMismatch.IsMatch(text))
+            {
+                Cause = UiLanguage.T("显卡驱动或引擎与当前显卡不匹配。",
+                    "The GPU driver or engine does not match this card.");
+                Advice.Add(UiLanguage.T("更新 NVIDIA 驱动到较新版本",
+                    "Update the NVIDIA driver to a recent version"));
+                Advice.Add(UiLanguage.T("配置向导 → 在线修复，更新引擎",
+                    "Setup wizard → repair online to update the engine"));
+                return;
+            }
+
             if (BadArgument.IsMatch(text))
             {
                 Cause = UiLanguage.T("引擎不认识当前启动参数，控制台与引擎版本可能不匹配。",
@@ -386,6 +445,39 @@ namespace BasaltLauncher
                 return;
             }
 
+            if (VisionFail.IsMatch(text))
+            {
+                Cause = UiLanguage.T("视觉组件（投影模型）加载失败。",
+                    "The vision projector failed to load.");
+                Advice.Add(UiLanguage.T("在“高级”里关闭视觉功能后重试",
+                    "Turn off vision under Advanced and retry"));
+                Advice.Add(UiLanguage.T("配置向导 → 在线修复，更新引擎",
+                    "Setup wizard → repair online to update the engine"));
+                return;
+            }
+
+            if (SpecFail.IsMatch(text))
+            {
+                Cause = UiLanguage.T("投机解码组件不被当前模型或引擎支持。",
+                    "The speculative-decoding draft is not supported here.");
+                Advice.Add(UiLanguage.T("在“高级”里关闭投机解码后重试",
+                    "Turn off speculative decoding under Advanced and retry"));
+                Advice.Add(UiLanguage.T("配置向导 → 在线修复，更新引擎",
+                    "Setup wizard → repair online to update the engine"));
+                return;
+            }
+
+            if (ExpertBudget.IsMatch(text))
+            {
+                Cause = UiLanguage.T("专家驻留预算或 RAM 预留超出可用内存，被引擎拒绝。",
+                    "The expert resident budget or RAM floor exceeds available memory.");
+                Advice.Add(UiLanguage.T("在“高级”里降低专家驻留预算",
+                    "Lower the expert resident budget under Advanced"));
+                Advice.Add(UiLanguage.T("降低 RAM 预留档位后重试",
+                    "Lower the RAM reserve preset and retry"));
+                return;
+            }
+
             if (Unsupported.IsMatch(text))
             {
                 Cause = UiLanguage.T("当前引擎不支持该模型或精度。",
@@ -418,9 +510,20 @@ namespace BasaltLauncher
             }
             else
             {
+                string codeText = ExitCodeText(exitCode);
                 Cause = UiLanguage.T(
-                    "引擎启动后立即退出（退出码 " + exitCode + "），没有留下原因。",
-                    "The engine exited at once (code " + exitCode + ") without a reason.");
+                    "引擎启动后立即退出（" + codeText + "），没有留下原因。",
+                    "The engine exited at once (" + codeText + ") without a reason.");
+                if (exitCode == -1073741819 || exitCode == unchecked((int)0xC0000005))
+                {
+                    Advice.Add(UiLanguage.T("多为驱动或引擎崩溃：更新驱动并在线修复引擎",
+                        "Often a driver/engine crash: update the driver and repair the engine"));
+                }
+                else if (exitCode == -1073741515 || exitCode == unchecked((int)0xC0000135))
+                {
+                    Advice.Add(UiLanguage.T("缺少运行库 DLL：配置向导 → 在线修复",
+                        "A runtime DLL is missing: setup wizard → repair online"));
+                }
             }
             Advice.Add(UiLanguage.T("点“查看日志”看完整输出",
                 "Open the log for the full output"));
@@ -560,6 +663,20 @@ namespace BasaltLauncher
         {
             if (string.IsNullOrEmpty(text)) return "";
             return text.Length <= max ? text : text.Substring(0, max - 1) + "…";
+        }
+
+        private static string ExitCodeText(int code)
+        {
+            uint unsigned = unchecked((uint)code);
+            switch (unsigned)
+            {
+                case 0xC0000005: return "退出码 0xC0000005 · 内存访问冲突";
+                case 0xC0000409: return "退出码 0xC0000409 · 栈缓冲区溢出";
+                case 0xC0000135: return "退出码 0xC0000135 · 缺少运行库 DLL";
+                case 0xC0000142: return "退出码 0xC0000142 · 组件初始化失败";
+                case 0xC0000374: return "退出码 0xC0000374 · 堆损坏";
+                default: return "退出码 " + code;
+            }
         }
     }
 }

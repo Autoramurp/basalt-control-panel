@@ -321,7 +321,7 @@ namespace BasaltLauncher
         private bool agentDialogOpening;
         private ModelPickerForm modelPicker;
         private bool modelPickerOpening;
-        private StartupFailureCard startupFailureCard;
+        private bool startupDialogOpen;
         private StartupFailure lastStartupFailure;
         private long startupLogOffset;
         private bool setupOpen;
@@ -1506,6 +1506,22 @@ namespace BasaltLauncher
                 }
                 if (!portOpen)
                 {
+                    // The engine died after it had become ready: tell the user
+                    // why instead of silently flipping to "stopped".
+                    if (wasRunning && !busy && serverProcess != null)
+                    {
+                        bool exited = false;
+                        int exitCode = -1;
+                        try
+                        {
+                            exited = serverProcess.HasExited;
+                            if (exited) exitCode = serverProcess.ExitCode;
+                        }
+                        catch
+                        {
+                        }
+                        if (exited) ReportRuntimeCrash(exitCode);
+                    }
                     running = false;
                     loaded = false;
                     requestBusy = false;
@@ -1947,20 +1963,6 @@ namespace BasaltLauncher
             DiagnosticsLog.Warn(DiagnosticsArea.Ui, "主界面", "状态错误", message, "");
         }
 
-        private void ShowActionError(string message)
-        {
-            SetError(message);
-            try
-            {
-                MessageBox.Show(this, message, UiLanguage.T(
-                    "Basalt 启动检查", "Basalt startup check"),
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            catch
-            {
-            }
-        }
-
         private string StartupModelLabel()
         {
             if (!string.IsNullOrWhiteSpace(selectedModelAlias)) return selectedModelAlias;
@@ -1969,36 +1971,83 @@ namespace BasaltLauncher
         }
 
         /// <summary>
-        /// A compact card, not a modal box: the cause and the advice stay on
-        /// screen while the user fixes the setting that failed.
+        /// Centered modal notice: the cause and advice stay on screen and the
+        /// user must close the dialog before continuing.
         /// </summary>
         private void ShowStartupFailure(StartupFailure failure)
         {
-            if (failure == null) return;
+            if (failure == null || startupDialogOpen) return;
             lastStartupFailure = failure;
-            if (startupFailureCard == null)
+            startupDialogOpen = true;
+            try
             {
-                startupFailureCard = new StartupFailureCard();
-                startupFailureCard.LogRequested += delegate { OpenRunLog(); };
-                Controls.Add(startupFailureCard);
+                using (var dialog = new StartupFailureDialog(failure))
+                {
+                    dialog.LogRequested += delegate { OpenRunLog(); };
+                    dialog.ShowDialog(this);
+                }
             }
-            startupFailureCard.Bind(failure);
-            startupFailureCard.PlaceOn(this, 380);
-            startupFailureCard.Visible = true;
-            startupFailureCard.BringToFront();
-        }
-
-        private void HideStartupFailure()
-        {
-            if (startupFailureCard != null) startupFailureCard.Visible = false;
+            catch (Exception ex)
+            {
+                // Never let the notice itself break the recovery path.
+                try
+                {
+                    DiagnosticsLog.Warn(DiagnosticsArea.Ui, "报错弹窗", "显示失败",
+                        ex.Message, failure.Detail);
+                }
+                catch
+                {
+                }
+            }
+            finally
+            {
+                startupDialogOpen = false;
+            }
         }
 
         private void ShowStartupException(Exception error)
         {
+            ShowStartupException(error, "启动失败");
+        }
+
+        private void ShowStartupException(Exception error, string title)
+        {
             StartupFailure failure = StartupFailure.FromException(StartupModelLabel(),
                 Contexts[selectedContext].Label, error);
+            failure.Title = title;
             ShowStartupFailure(failure);
             RecordStartupFailure(failure);
+        }
+
+        /// <summary>
+        /// The engine died after it had become ready. Surface the reason the
+        /// same way as a failed start instead of silently showing "stopped".
+        /// </summary>
+        private void ReportRuntimeCrash(int exitCode)
+        {
+            try
+            {
+                StartupFailure failure = StartupFailure.FromLog(root, StartupModelLabel(),
+                    Contexts[selectedContext].Label, false, exitCode, startupLogOffset);
+                failure.Title = "服务异常退出";
+                running = false;
+                loaded = false;
+                requestBusy = false;
+                SetStopped();
+                ShowStartupFailure(failure);
+                RecordStartupFailure(failure);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    DiagnosticsLog.Warn(DiagnosticsArea.Service, "服务运行", "异常退出",
+                        "无法生成失败说明：" + ex.Message, ex.ToString());
+                }
+                catch
+                {
+                }
+            }
         }
 
         /// <summary>
@@ -2026,6 +2075,31 @@ namespace BasaltLauncher
                 {
                 }
             }
+        }
+
+        private void ShowLanFailure(Exception startError, string failure, bool started)
+        {
+            if (startError != null)
+            {
+                ShowStartupException(startError, "局域网共享失败");
+                return;
+            }
+            if (!started) return; // the failed start already showed its own notice
+            var notice = new StartupFailure
+            {
+                Model = StartupModelLabel(),
+                Context = Contexts[selectedContext].Label,
+                Title = "局域网共享失败",
+                Cause = failure ?? "新共享设置未通过检查。"
+            };
+            notice.Advice.Add(UiLanguage.T("检查防火墙是否放行该端口",
+                "Check the firewall allows this port"));
+            notice.Advice.Add(UiLanguage.T("确认客户端密钥与服务端一致",
+                "Make sure the client key matches the service"));
+            notice.Advice.Add(UiLanguage.T("点“查看日志”看监听与鉴权输出",
+                "Open the log for listener and auth output"));
+            ShowStartupFailure(notice);
+            RecordStartupFailure(notice);
         }
 
         private void RecordStartupFailure(StartupFailure failure)
@@ -2443,7 +2517,11 @@ namespace BasaltLauncher
             if (busy || gpuDialogOpen || setupOpen) return;
             gpuDialogOpen = true;
             try { await EditGpuConfigAsync(); }
-            catch (Exception ex) { ShowActionError("显卡配置失败：" + ex.Message); }
+            catch (Exception ex)
+            {
+                SetError("显卡配置失败：" + ex.Message);
+                ShowStartupException(ex, "显卡配置失败");
+            }
             finally { gpuDialogOpen = false; }
         }
 
@@ -2767,7 +2845,7 @@ namespace BasaltLauncher
                 bool ok = await StartServerInternalAsync();
                 if (!ok)
                 {
-                    SetError("启动失败 · 原因与建议见提示卡片。");
+                    SetError("启动失败 · 原因与建议见弹窗。");
                 }
                 else if (openWebOnStart)
                 {
@@ -3209,7 +3287,6 @@ namespace BasaltLauncher
 
             int previousPort = ServerEndpoint.Port;
             lastStartupFailure = null;
-            HideStartupFailure();
             try
             {
                 string preflightText = "正在检查显卡与模型兼容性";
@@ -3716,7 +3793,11 @@ namespace BasaltLauncher
                     if (!RestorePresetSnapshots(presets, out error)) throw new IOException(error);
                 });
             }
-            catch (Exception ex) { ShowActionError("切换上下文失败：" + ex.Message); }
+            catch (Exception ex)
+            {
+                SetError("切换上下文失败：" + ex.Message);
+                ShowStartupException(ex, "切换上下文失败");
+            }
         }
 
         private Task ApplyServiceSettingsAsync(string name, Action apply, Action undo)
@@ -3786,7 +3867,11 @@ namespace BasaltLauncher
                 notify(failure + cause +
                     (restart ? "，已恢复原设置并重新启动服务。" : "，已恢复原设置。"));
             }
-            catch (Exception ex) { ShowActionError(name + "应用或恢复失败：" + ex.Message); }
+            catch (Exception ex)
+            {
+                SetError(name + "应用或恢复失败：" + ex.Message);
+                ShowStartupException(ex, name + "失败");
+            }
             finally
             {
                 SetOperationBusy(false);
@@ -4157,14 +4242,12 @@ namespace BasaltLauncher
                     bool started = await StartServerInternalAsync(false);
                     if (!started)
                     {
-                        StartupFailure failed = lastStartupFailure;
                         ModelRestoreOutcome result = await RestorePreviousModelAsync(
                             previousPath, previousAlias, true, previousContext, presets);
                         SetError(result.Complete
-                            ? "新模型启动失败，已恢复原模型 · 原因与建议见提示卡片。"
+                            ? "新模型启动失败，已恢复原模型 · 原因与建议见弹窗。"
                             : RestoreFailureText("新模型启动失败", result,
                                 "请在“配置向导”里查看日志。"));
-                        if (failed != null) ShowStartupFailure(failed);
                         return;
                     }
                     if (!SavePreferences() || !PreferencesPointTo(path, alias))
@@ -5314,7 +5397,16 @@ namespace BasaltLauncher
                     ShowServiceRestart(false);
                     SetUpdateBusy("正在重启服务", "更新完成，正在重新加载 " +
                         Contexts[selectedContext].Label + "…");
-                    bool restarted = await StartServerInternalAsync();
+                    bool restarted;
+                    try
+                    {
+                        restarted = await StartServerInternalAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        ShowStartupException(ex);
+                        restarted = false;
+                    }
                     if (restarted)
                     {
                         finalFooter = "已在线更新到 " + tag + "，服务已自动重启";
@@ -5749,6 +5841,7 @@ namespace BasaltLauncher
                         lanApiKey = pendingKey;
                         string failure = null;
                         bool started = false;
+                        Exception startError = null;
                         try
                         {
                             started = await StartServerInternalAsync(false);
@@ -5758,7 +5851,7 @@ namespace BasaltLauncher
                             else if (!SavePreferencesCore(keyChanged))
                                 failure = "无法保存局域网共享设置。";
                         }
-                        catch (Exception ex) { failure = ex.Message; }
+                        catch (Exception ex) { failure = ex.Message; startError = ex; }
 
                         if (failure != null)
                         {
@@ -5773,12 +5866,14 @@ namespace BasaltLauncher
                                 lanServiceShareEnabled = lanServiceStateKnown && ListeningOnAnyAddress(ServerEndpoint.Port);
                                 lanServiceApiKey = lanServiceShareEnabled ? pendingKey : null;
                                 SetError(failure + "新服务未完全停止，未启动第二个服务。请手动停止后重试。");
+                                ShowLanFailure(startError, failure, started);
                                 return;
                             }
                             running = loaded = requestBusy = false;
                             bool restored = await RestoreLanServiceAfterFailureAsync(previousEnabled, previousKey, true);
                             UpdateLanShareButton();
                             SetError(failure + (restored ? "已按旧设置恢复服务。" : "旧服务未能恢复，请检查日志。"));
+                            ShowLanFailure(startError, failure, started);
                             return;
                         }
 
@@ -5809,7 +5904,8 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                ShowActionError("局域网共享设置失败：" + ex.Message);
+                SetError("局域网共享设置失败：" + ex.Message);
+                ShowStartupException(ex, "局域网共享失败");
             }
             finally
             {
