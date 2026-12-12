@@ -14,6 +14,8 @@ namespace BasaltLauncher
         internal readonly ModelCatalogEntry Entry;
         internal readonly FlatButton Action;
         internal event EventHandler SourceClicked;
+        internal event EventHandler NotesClicked;
+        private RectangleF notesBounds;
 
         private string statusText = "";
         private Color statusColor = Color.FromArgb(142, 156, 171);
@@ -111,6 +113,8 @@ namespace BasaltLauncher
 
                 var rightRect = new RectangleF(left + 250f * scale, 4f * scale,
                     Math.Max(0f, right - left - 250f * scale), 22f * scale);
+                float statusWidth = Math.Min(rightRect.Width, e.Graphics.MeasureString(statusText, rightFont).Width);
+                notesBounds = new RectangleF(right - statusWidth, rightRect.Top, statusWidth, rightRect.Height);
                 e.Graphics.DrawString(statusText, rightFont, statusBrush, rightRect, rightFormat);
 
                 var noteRect = new RectangleF(left + 250f * scale, 27f * scale,
@@ -125,7 +129,7 @@ namespace BasaltLauncher
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            Cursor = sourceBounds.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+            Cursor = sourceBounds.Contains(e.Location) || notesBounds.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -137,6 +141,8 @@ namespace BasaltLauncher
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left && notesBounds.Contains(e.Location) && NotesClicked != null)
+                NotesClicked(this, EventArgs.Empty);
             if (e.Button == MouseButtons.Left && sourceBounds.Contains(e.Location) &&
                 SourceClicked != null)
             {

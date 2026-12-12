@@ -380,6 +380,32 @@ internal static class RuntimeChecks
                 string.Join("; ", layout.ToArray()));
         }
 
+        using (var autoStopOff = new AutoStopForm(0))
+        {
+            autoStopOff.CreateControl();
+            Assert(LayoutProblems(autoStopOff).Count == 0,
+                "Auto-stop off dialog keeps its mode buttons and input unclipped");
+        }
+        using (var autoStopOn = new AutoStopForm(30))
+        {
+            autoStopOn.CreateControl();
+            Assert(LayoutProblems(autoStopOn).Count == 0,
+                "Auto-stop minutes dialog keeps its mode buttons and input unclipped");
+            var flags = System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic;
+            var input = (SetupInput)typeof(AutoStopForm).GetField("minutesInput", flags)
+                .GetValue(autoStopOn);
+            var off = (FlatButton)typeof(AutoStopForm).GetField("offButton", flags)
+                .GetValue(autoStopOn);
+            var minutes = (FlatButton)typeof(AutoStopForm).GetField("minutesButton", flags)
+                .GetValue(autoStopOn);
+            Assert(input.Enabled, "Auto-stop starts with the minute field enabled");
+            off.PerformClick();
+            Assert(!input.Enabled, "Choosing Off disables the minute field");
+            minutes.PerformClick();
+            Assert(input.Enabled, "Choosing minutes re-enables the minute field");
+        }
+
         string switchRoot = Path.Combine(root, "switch");
         Directory.CreateDirectory(switchRoot);
         string switchQwen = CreateModel(Path.Combine(switchRoot, "models", "qwen.basalt"),
@@ -595,10 +621,13 @@ internal static class RuntimeChecks
         var doc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
         var models = (IList)doc["models"];
         var first = (Dictionary<string, object>)models[0];
-        first["idle-unload"] = 111;
+        first["alias-marker"] = 111;
+        ((Dictionary<string, object>)doc["engine"])["idle-unload"] = 300;
+        first["idle-unload"] = 300;
         var second = new Dictionary<string, object>(first);
         second["alias"] = "beta";
-        second["idle-unload"] = 222;
+        second["alias-marker"] = 222;
+        second["idle-unload"] = 300;
         models.Add(second);
         LauncherConfig.Write(Path.Combine(root, "basalt_config.json"),
             LauncherConfig.Serialize(doc));
@@ -612,20 +641,27 @@ internal static class RuntimeChecks
             model, "alpha", 8081, false);
         var alphaEntry = (Dictionary<string, object>)
             ((IList)LauncherConfig.Read(alphaLaunch)["models"])[0];
-        Assert(Convert.ToInt32(alphaEntry["idle-unload"]) == 111,
+        Assert(Convert.ToInt32(alphaEntry["alias-marker"]) == 111,
             "Launching alias alpha picks alpha's entry, not the first path match");
+        Assert(!((Dictionary<string, object>)LauncherConfig.Read(alphaLaunch)["engine"]).ContainsKey("idle-unload"),
+            "Launch config drops legacy engine idle-unload");
+        Assert(!alphaEntry.ContainsKey("idle-unload"),
+            "Launch config drops the engine idle-unload key");
         string betaLaunch = LauncherConfig.ForLaunch(root, "basalt_config.json",
             model, "beta", 8081, false);
         var betaEntry = (Dictionary<string, object>)
             ((IList)LauncherConfig.Read(betaLaunch)["models"])[0];
-        Assert(Convert.ToInt32(betaEntry["idle-unload"]) == 222,
+        Assert(Convert.ToInt32(betaEntry["alias-marker"]) == 222,
             "Launching alias beta picks beta's entry");
         string gammaLaunch = LauncherConfig.ForLaunch(root, "basalt_config.json",
             model, "gamma", 8081, false);
         var gammaEntry = (Dictionary<string, object>)
             ((IList)LauncherConfig.Read(gammaLaunch)["models"])[0];
-        Assert(Convert.ToInt32(gammaEntry["idle-unload"]) == 300,
+        Assert(!gammaEntry.ContainsKey("alias-marker") &&
+            string.Equals(Convert.ToString(gammaEntry["alias"]), "gamma"),
             "A new alias gets a fresh entry instead of a copy of the first model");
+        Assert(!gammaEntry.ContainsKey("idle-unload"),
+            "A fresh alias does not write an engine idle-unload key");
 
         Assert(SetupWizardForm.EnsureConfigs(root, model, "beta") >= 1,
             "Same file under a new alias rebuilds the presets for that alias");
@@ -824,9 +860,24 @@ internal static class RuntimeChecks
         Assert(ModelCatalog.All.Length >= 12, "official catalog includes every published model");
         var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < ModelCatalog.All.Length; i++)
+        foreach (var entry in ModelCatalog.Entries)
         {
-            ModelCatalogEntry entry = ModelCatalog.All[i];
+            var copy = entry.Snapshot();
+            string commit = new string('a', 40);
+            var last = new Dictionary<string, object> { { "id", commit }, { "date", "2026-12-07T22:08:16Z" } };
+            var file = new Dictionary<string, object> {
+                { "path", "README.md" }, { "size", entry.Length },
+                { "lfs", new Dictionary<string, object> { { "oid", entry.Digest } } },
+                { "lastCommit", last }
+            };
+            Assert(!ModelCatalog.ApplyFile(copy, file, entry.Revision, false), "Ignore README");
+            file["path"] = entry.FileName;
+            Assert(ModelCatalog.ApplyFile(copy, file, entry.Revision, false) &&
+                copy.UpdatedAt == "2026-12-07" && copy.NotesUrl.EndsWith("/commit/" + commit),
+                "Exact file commit and UTC date for " + entry.Key);
+            last.Remove("date");
+            Assert(!ModelCatalog.ApplyFile(copy, file, entry.Revision, false),
+                "Incomplete metadata must trigger fallback");
             Assert(!string.IsNullOrWhiteSpace(entry.Key) &&
                 !string.IsNullOrWhiteSpace(entry.DisplayName) &&
                 !string.IsNullOrWhiteSpace(entry.FileName) &&
@@ -837,6 +888,31 @@ internal static class RuntimeChecks
                 "catalog entry " + entry.Key + " has complete metadata");
             Assert(keys.Add(entry.Key), "catalog key unique: " + entry.Key);
             Assert(files.Add(entry.FileName), "catalog file unique: " + entry.FileName);
+        }
+        var sample = ModelCatalog.All[0].Snapshot();
+        string folder = Path.Combine(Path.GetTempPath(), "basalt-digest-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        string local = sample.FullPath(folder);
+        string cache = Path.Combine(LauncherStorage.FallbackDirectory,
+            "sha256-" + RuntimeEnvironment.HashText(local) + ".txt");
+        try
+        {
+            File.WriteAllBytes(local, new byte[] { 1, 2, 3 });
+            sample.Length = 3;
+            sample.Digest = RuntimeEnvironment.Hash(local);
+            Assert(!ModelCatalog.LocalDiffers(sample, folder), "Matching local digest");
+            sample.Digest = new string('a', 64);
+            Assert(ModelCatalog.LocalDiffers(sample, folder), "Same size with different remote digest");
+            sample.Digest = RuntimeEnvironment.Hash(local);
+            File.WriteAllBytes(local, new byte[] { 3, 2, 1 });
+            File.SetLastWriteTimeUtc(local, DateTime.UtcNow.AddMinutes(-10));
+            Assert(ModelCatalog.LocalDiffers(sample, folder), "Recheck modified local files");
+        }
+        finally
+        {
+            File.Delete(cache);
+            File.Delete(local);
+            Directory.Delete(folder);
         }
         var gemma26 = ModelCatalog.Find("gemma-4-26b-a4b");
         Assert(gemma26 != null &&
@@ -1175,10 +1251,29 @@ internal static class RuntimeChecks
         string venv = Path.Combine(root, ".venv", "Scripts", "python.exe");
         Directory.CreateDirectory(Path.GetDirectoryName(venv));
         File.WriteAllText(venv, "fixture");
+        Assert(RuntimeEnvironment.Python(root) == null, "A stray python.exe is not a venv");
+        Assert(!RuntimeEnvironment.ValidUv(venv), "Corrupt uv cache rejected");
+        foreach (int minor in new[] { 12, 13, 14 })
+            Assert(RuntimeEnvironment.CompatiblePython(3, minor, 64), "Python 3." + minor);
+        Assert(!RuntimeEnvironment.CompatiblePython(3, 11, 64) &&
+            !RuntimeEnvironment.CompatiblePython(3, 14, 32), "Reject old or 32-bit Python");
+        File.WriteAllText(Path.Combine(root, ".venv", "pyvenv.cfg"), "fixture");
         File.WriteAllText(Path.Combine(root, "requirements.txt"), "fixture");
         Assert(string.Equals(Path.GetFullPath(RuntimeEnvironment.Python(root)),
             Path.GetFullPath(venv), StringComparison.OrdinalIgnoreCase),
             "Broken managed runtime falls back to .venv");
+        string req = Path.Combine(root, "requirements.txt");
+        string managed = RuntimeEnvironment.ManagedDirectory(root, req) + "-" + Guid.NewGuid().ToString("N");
+        Directory.CreateDirectory(Path.Combine(managed, "Scripts"));
+        string exe = Path.Combine(managed, "Scripts", "python.exe");
+        File.WriteAllText(exe, "fixture");
+        File.WriteAllText(Path.Combine(managed, "pyvenv.cfg"), "fixture");
+        File.WriteAllText(Path.Combine(root, RuntimeEnvironment.Selector), RuntimeEnvironment.Selection(exe));
+        Assert(RuntimeEnvironment.Python(root) == venv, "Incomplete environment never selected");
+        File.WriteAllText(Path.Combine(managed, "ready"), "1");
+        Assert(RuntimeEnvironment.Python(root) == exe, "Select verified side-by-side runtime");
+        File.WriteAllText(req, "changed");
+        Assert(RuntimeEnvironment.Python(root) == venv, "Different requirements invalidate old selection");
         string layout = Path.Combine(root, "layout");
         Directory.CreateDirectory(layout);
         string models = RuntimeEnvironment.EnsureModelsFolder(layout);
@@ -1202,7 +1297,9 @@ internal static class RuntimeChecks
         string sentinel = Path.Combine(root, "models", "user-file");
         Directory.CreateDirectory(Path.GetDirectoryName(sentinel));
         File.WriteAllText(sentinel, "keep");
-        var update = new BasaltPreparedUpdate { PackageDirectory = pkg, Tag = "fixture", Sha256 = "fixture" };
+        string selection = Path.Combine(root, RuntimeEnvironment.Selector);
+        File.WriteAllText(selection, "original");
+        var update = new BasaltPreparedUpdate { RuntimeSelection = ".venv", PackageDirectory = pkg, Tag = "fixture", Sha256 = "fixture" };
         bool failed = false;
         try
         {
@@ -1212,9 +1309,11 @@ internal static class RuntimeChecks
             });
         }
         catch (IOException) { failed = true; }
+        Assert(File.ReadAllText(selection) == "original", "Failed update retains previous Python");
         Assert(failed && File.Exists(Path.Combine(root, "bin", "old")) &&
             !File.Exists(Path.Combine(root, "bin", "new")), "Rollback restores exact directory contents");
         BasaltUpdater.Install(update, root, null);
+        Assert(File.ReadAllText(selection) == ".venv", "Update commits Python selection with files");
         Assert(File.Exists(Path.Combine(root, "bin", "new")) && !File.Exists(Path.Combine(root, "bin", "old"))
             && File.ReadAllText(sentinel) == "keep", "Retry updates engine and preserves user files");
         Assert(File.ReadAllText(Path.Combine(root, "data", "profiles", "user.json")) == "custom" &&
@@ -1714,6 +1813,15 @@ internal static class RuntimeChecks
         try
         {
             DownloadMirrors.PreferOfficial = false;
+            foreach (var model in ModelCatalog.Entries)
+            {
+                var sources = DownloadMirrors.Model(model);
+                string path = model.Repository + "/resolve/" + model.Revision + "/" + model.FileName;
+                Assert(sources.Count == 2 && sources[0].Mirror && !sources[1].Mirror &&
+                    sources[0].Url == DownloadMirrors.HfMirror + path &&
+                    sources[1].Url == DownloadMirrors.HfOfficial + path,
+                    "Both sources pin the same model, mirror first: " + model.Key);
+            }
             var auto = DownloadMirrors.PypiIndexes();
             Assert(auto.Count == 3 && auto[0].Mirror && auto[1].Mirror &&
                 auto[2].Url == DownloadMirrors.OfficialPypiIndex,
@@ -1838,6 +1946,40 @@ internal static class RuntimeChecks
             "The reminder clears once the speed recovers");
 
         DownloadFallback(root);
+        ModelInstallChecks(Path.Combine(root, "model-install"));
+    }
+
+    private static void ModelInstallChecks(string root)
+    {
+        var pack = ModelCatalog.All[0].Snapshot();
+        string folder = Path.Combine(root, "models");
+        Directory.CreateDirectory(folder);
+        string target = pack.FullPath(folder);
+        string staged = target + "." + pack.Revision + ".download";
+        var progress = new Progress<ModelDownloadProgress>();
+        CreateModel(staged, "gemma4", 131072, true, false, false);
+        pack.Length = new FileInfo(staged).Length;
+        pack.Digest = RuntimeEnvironment.Hash(staged);
+        ModelDownload.Fetch(pack, folder, CancellationToken.None, progress, false);
+        Assert(SetupWizardForm.ScanModels(root).Exists(m => m.Path == target),
+            "A newly installed pack appears in the setup wizard");
+        string previous = pack.Digest;
+        File.WriteAllText(staged, "Not a model");
+        pack.Length = new FileInfo(staged).Length;
+        pack.Digest = RuntimeEnvironment.Hash(staged);
+        bool rejected = false;
+        try { ModelDownload.Fetch(pack, folder, CancellationToken.None, progress, true); }
+        catch (InvalidDataException) { rejected = true; }
+        Assert(rejected && RuntimeEnvironment.Hash(target) == previous,
+            "Even a matching digest must not install an invalid pack over a working one");
+        CreateModel(staged, "gemma4", 262144, true, false, false);
+        pack.Length = new FileInfo(staged).Length;
+        pack.Digest = RuntimeEnvironment.Hash(staged);
+        ModelDownload.Fetch(pack, folder, CancellationToken.None, progress, true);
+        string[] backups = Directory.GetFiles(folder, pack.FileName + ".previous-*");
+        Assert(backups.Length == 1 && RuntimeEnvironment.Hash(backups[0]) == previous &&
+            RuntimeEnvironment.Hash(target) == pack.Digest && SetupWizardForm.ScanModels(root).Count == 1,
+            "Verified update keeps a backup and exposes only the installed pack");
     }
 
     private static void DownloadFallback(string root)
@@ -1869,7 +2011,21 @@ internal static class RuntimeChecks
                 catch { return; }
                 try
                 {
-                    if (context.Request.Url.AbsolutePath == "/good")
+                    if (context.Request.Url.AbsolutePath == "/redirect")
+                    {
+                        context.Response.StatusCode = 308;
+                        context.Response.RedirectLocation = "/cdn";
+                    }
+                    else if (context.Request.Url.AbsolutePath == "/cdn" &&
+                        context.Request.Headers["Range"] == "bytes=4-")
+                    {
+                        context.Response.StatusCode = 206;
+                        context.Response.AddHeader("Content-Range", "bytes 4-" +
+                            (payload.Length - 1) + "/" + payload.Length);
+                        context.Response.ContentLength64 = payload.Length - 4;
+                        context.Response.OutputStream.Write(payload, 4, payload.Length - 4);
+                    }
+                    else if (context.Request.Url.AbsolutePath == "/good")
                     {
                         context.Response.StatusCode = 200;
                         context.Response.ContentLength64 = payload.Length;
@@ -1894,6 +2050,14 @@ internal static class RuntimeChecks
         try
         {
             string target = Path.Combine(root, "file.bin");
+            File.WriteAllBytes(target + ".part", new byte[] { payload[0], payload[1], payload[2], payload[3] });
+            File.WriteAllText(target + ".part.meta", "sha256=" + hash + Environment.NewLine +
+                "length=" + payload.Length);
+            var resumed = FileDownloader.Download(new[] {
+                new DownloadEndpoint("国内镜像", "http://127.0.0.1:" + port + "/redirect", true)
+            }, target, hash, payload.Length, CancellationToken.None, null);
+            Assert(resumed.Mirror && RuntimeEnvironment.Hash(target) == hash,
+                "HTTP 308 preserves Range and verifies the reassembled file");
             var endpoints = new List<DownloadEndpoint>
             {
                 new DownloadEndpoint("国内镜像", "http://127.0.0.1:" + port + "/missing", true),
@@ -2102,10 +2266,141 @@ internal static class RuntimeChecks
             tuning.ConversationMinFreeMib == -1, "Follow engine removes explicit options");
     }
 
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint GetErrorMode();
+
+    private static void TuningProbe(string root)
+    {
+        string engine = Path.Combine(root, "bin", "basalt.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(engine));
+        File.Copy(typeof(RuntimeChecks).Assembly.Location, engine);
+        string env = Path.Combine(root, ".venv");
+        Directory.CreateDirectory(Path.Combine(env, "Scripts"));
+        File.WriteAllText(Path.Combine(env, "Scripts", "python.exe"), "");
+        File.WriteAllText(Path.Combine(env, "pyvenv.cfg"), "fixture");
+        string bin = Path.Combine(env, @"Lib\site-packages\nvidia\cublas\bin");
+        Directory.CreateDirectory(bin);
+        File.WriteAllText(Path.Combine(bin, "cublas64_13.dll"), "");
+        File.WriteAllText(engine + ".probe", bin);
+        uint mode = GetErrorMode();
+        Assert(EngineCapabilities.SupportsFlag(root, "pool-workers"),
+            "Help probe uses runtime DLL path, engine root and silent loader errors");
+        Assert(GetErrorMode() == mode, "Probe restores console error mode");
+        File.WriteAllText(engine + ".probe", "missing");
+        File.SetLastWriteTimeUtc(engine, File.GetLastWriteTimeUtc(engine).AddSeconds(2));
+        Assert(EngineCapabilities.SupportsDmtp(root), "Failed probe preserves pack fallback");
+        Assert(!EngineCapabilities.SupportsFlag(root, "pool-workers"), "Failed probe hides optional flags");
+        string model = CreateModel(Path.Combine(root, "models", "probe.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        using (var dialog = new AdvancedTuningForm(BasaltModelInspector.Inspect(model), "",
+            0, 0, 32768, true, 96, 0, "direct", 256, 512, 4096, true, root))
+        {
+            dialog.Show();
+            Assert(dialog.Visible, "Advanced dialog opens after probe failure");
+        }
+        Assert(File.ReadAllLines(engine + ".calls").Length == 2, "One attempt per engine during dialog open");
+    }
+
+    private static void CudaChecks(string root)
+    {
+        string previous = Environment.GetEnvironmentVariable("CUDA_PATH");
+        try
+        {
+            Environment.SetEnvironmentVariable("CUDA_PATH", root);
+            string bin = Path.Combine(root, "bin", "x86_64");
+            Directory.CreateDirectory(bin);
+            string python = Path.Combine(root, ".venv", "Scripts", "python.exe");
+            File.WriteAllText(Path.Combine(bin, "cudart64_13.dll"), "");
+            File.WriteAllText(Path.Combine(bin, "cublas64_12.dll"), "");
+            var check = RuntimeEnvironment.CheckCuda(python, root);
+            Assert(!check.Ready && check.Detail.Contains("cublas64_13.dll") &&
+                check.Detail.Contains("cublasLt64_13.dll") && !check.Detail.Contains("cudart64_13.dll"),
+                "Incomplete toolkit or wrong major must trigger CUDA repair");
+            var start = new System.Diagnostics.ProcessStartInfo { UseShellExecute = false };
+            RuntimeEnvironment.SetLibraryPath(start, python);
+            Assert(start.EnvironmentVariables["PATH"].StartsWith(bin + ";"), "Toolkit x64 path");
+            string exe = Path.Combine(root, "basalt.exe");
+            File.Copy(typeof(RuntimeChecks).Assembly.Location, exe);
+            Assert(BasaltUpdateChecker.ReadVersionFromExe(exe, root, python) == null,
+                "Ignore version text from a failing process");
+            bool diagnosed = false;
+            try { BasaltUpdateChecker.ReadVersionFromExe(exe, root, python, true); }
+            catch (InvalidOperationException e) { diagnosed = e.Message.Contains("0xC0000135"); }
+            Assert(diagnosed, "Update distinguishes missing DLL from version mismatch");
+        }
+        finally { Environment.SetEnvironmentVariable("CUDA_PATH", previous); }
+    }
+
+    private static void RepairAndCancelChecks(string root)
+    {
+        string bin = Path.Combine(root, "bin");
+        Directory.CreateDirectory(bin);
+        string exe = Path.Combine(bin, "basalt.exe");
+        File.Copy(typeof(RuntimeChecks).Assembly.Location, exe);
+        string bad = Path.Combine(bin, "cublas64_13.dll");
+        string good = Path.Combine(bin, "cudart64_13.dll");
+        File.WriteAllText(bad, "bad");
+        File.WriteAllText(good, "good");
+        bool failed = false;
+        try
+        {
+            using (var check = new EngineRuntimeCheck(root)) check.Validate(null, true);
+        }
+        catch (EngineLoadException) { failed = true; }
+        Assert(failed && File.ReadAllText(bad) == "bad" && File.ReadAllText(good) == "good",
+            "Unrelated engine failure restores all DLLs");
+        File.WriteAllText(exe + ".repair", "");
+        using (var check = new EngineRuntimeCheck(root)) check.Validate(null, true);
+        Assert(File.Exists(bad), "Cancel before commit restores the conflicting file");
+        using (var check = new EngineRuntimeCheck(root))
+        {
+            check.Validate(null, true);
+            check.Commit();
+        }
+        string home = RuntimeEnvironment.RuntimeRoot(root);
+        string[] backups = Directory.GetFiles(home, "*.dll", SearchOption.AllDirectories);
+        Assert(!File.Exists(bad) && File.ReadAllText(good) == "good" && backups.Length == 1 &&
+            File.ReadAllText(backups[0]) == "bad", "Only the confirmed conflict stays backed up");
+        var update = new BasaltPreparedUpdate();
+        string pending = Path.Combine(home, "v1-1234567890abcdef-" + Guid.NewGuid().ToString("N"));
+        update.TrackRuntime(root, pending);
+        Directory.CreateDirectory(pending);
+        File.WriteAllText(Path.Combine(pending, "ready"), "1");
+        update.Cleanup();
+        update.Cleanup();
+        Assert(!Directory.Exists(pending) && File.Exists(backups[0]), "Cancel cleans only the new runtime");
+        update.TrackRuntime(root, pending);
+        Directory.CreateDirectory(pending);
+        update.CommitRuntime();
+        update.Cleanup();
+        Assert(Directory.Exists(pending), "Committed runtime survives staging cleanup");
+    }
+
     static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--version")
+        {
+            string exe = typeof(RuntimeChecks).Assembly.Location;
+            if (File.Exists(exe + ".repair"))
+            {
+                if (File.Exists(Path.Combine(Path.GetDirectoryName(exe), "cublas64_13.dll")))
+                    return unchecked((int)0xC000012F);
+                Console.WriteLine("v0.7.3");
+                return 0;
+            }
+            Console.Error.WriteLine("CUDA 13.0");
+            return unchecked((int)0xC0000135);
+        }
         if (args.Length == 1 && args[0] == "--help")
         {
+            string exe = typeof(RuntimeChecks).Assembly.Location;
+            if (File.Exists(exe + ".probe"))
+            {
+                File.AppendAllText(exe + ".calls", "help\n");
+                if (Array.IndexOf(Environment.GetEnvironmentVariable("PATH").Split(';'), File.ReadAllText(exe + ".probe")) < 0 ||
+                    Environment.CurrentDirectory != Path.GetDirectoryName(Path.GetDirectoryName(exe)) ||
+                    (GetErrorMode() & 1) == 0) return 1;
+            }
             if (File.Exists(typeof(RuntimeChecks).Assembly.Location + ".legacy"))
             {
                 Console.WriteLine("  --model FILE");
@@ -2144,6 +2439,9 @@ internal static class RuntimeChecks
             ModelCatalogChecks();
             ModelProfiles(Path.Combine(root, "profiles"));
             TuningSemantics(Path.Combine(root, "tuning"));
+            RepairAndCancelChecks(Path.Combine(root, "repair and cancel"));
+            CudaChecks(Path.Combine(root, "cuda"));
+            TuningProbe(Path.Combine(root, "probe test"));
             AdvancedEngineOptions(Path.Combine(root, "advanced-engine"));
             ScopedTuningChecks(Path.Combine(root, "scoped"));
             KvLegacyMigrationChecks(Path.Combine(root, "kv-legacy"));

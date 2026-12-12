@@ -52,16 +52,7 @@ namespace BasaltLauncher
             Directory.CreateDirectory(folder);
             string target = model.FullPath(folder);
 
-            try
-            {
-                ModelCatalog.RefreshLatest(model);
-            }
-            catch
-            {
-                // Keep the pinned revision when the hub is unreachable. The
-                // download itself will still validate against the pinned digest.
-            }
-
+            // Download the exact snapshot shown to the user, including its digest.
             if (File.Exists(target))
             {
                 bool usable = BasaltModelValidator.IsUsable(target);
@@ -163,6 +154,12 @@ namespace BasaltLauncher
                     try { File.Delete(completed); }
                     catch { }
                     throw new InvalidDataException("模型校验失败，请重新下载。");
+                }
+                cancel.ThrowIfCancellationRequested();
+                if (!BasaltModelInspector.Inspect(completed).Valid)
+                {
+                    try { File.Delete(completed); } catch (IOException) { }
+                    throw new InvalidDataException("下载文件未通过 Basalt 模型结构检查，未替换原文件。");
                 }
                 cancel.ThrowIfCancellationRequested();
                 if (File.Exists(target))

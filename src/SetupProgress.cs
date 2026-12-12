@@ -46,7 +46,7 @@ namespace BasaltLauncher
                 case 1: return "正在检查安装目录和已有 Python、CUDA 环境";
                 case 2: return "正在准备 Microsoft VC++ 运行库";
                 case 3: return "正在准备环境安装工具（uv）";
-                case 4: return "正在准备 Python 3.13";
+                case 4: return "正在准备 Python";
                 case 5: return "正在安装 Python 依赖";
                 case 6: return "正在准备 CUDA 运行库和显卡加速组件";
                 case 7: return "正在验证 Python 和 CUDA 环境";
@@ -62,7 +62,7 @@ namespace BasaltLauncher
                 case 1: return "检查环境";
                 case 2: return "安装 VC++ 运行库";
                 case 3: return "下载环境安装工具";
-                case 4: return "配置 Python 3.13";
+                case 4: return "配置 Python";
                 case 5: return "安装 Python 依赖";
                 case 6: return "下载显卡加速组件（cuBLAS）";
                 case 7: return "验证环境";

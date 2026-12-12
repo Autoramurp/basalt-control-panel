@@ -24,6 +24,7 @@ namespace BasaltLauncher
         internal bool PythonProbed;
         internal bool PythonCompatible;
         internal bool CudaReady;
+        internal bool EngineReady;
         internal string PythonVersion = "";
         internal string Note = "";
     }
@@ -75,7 +76,25 @@ namespace BasaltLauncher
 
         internal static string ManagedDirectory(string root, string requirements)
         {
-            return Path.Combine(RuntimeRoot(root), "v1-" + Hash(requirements).Substring(0, 16));
+            string prefix = "v1-" + Hash(requirements).Substring(0, 16);
+            string selector = Path.Combine(root, Selector);
+            if (File.Exists(selector))
+            {
+                string name = File.ReadAllText(selector).Trim();
+
+                Guid id;
+                if (name.StartsWith(prefix + "-", StringComparison.Ordinal) &&
+                    Guid.TryParseExact(name.Substring(prefix.Length + 1), "N", out id))
+                    return Path.Combine(RuntimeRoot(root), name);
+            }
+            return Path.Combine(RuntimeRoot(root), prefix);
+        }
+
+        internal const string Selector = ".basalt-python";
+
+        internal static string Selection(string python)
+        {
+            return Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(python)));
         }
 
         private static string RequirementsPath(string package)
@@ -98,7 +117,8 @@ namespace BasaltLauncher
             try
             {
                 string requirements = RequirementsPath(root);
-                if (File.Exists(requirements))
+                if (File.Exists(requirements) && (!File.Exists(Path.Combine(root, Selector)) ||
+                    File.ReadAllText(Path.Combine(root, Selector)).Trim() != ".venv"))
                 {
                     string managed = ManagedDirectory(root, requirements);
                     string managedPython = ManagedPython(managed);
@@ -114,7 +134,7 @@ namespace BasaltLauncher
                 // must not crash the UI; fall through to the visible .venv.
             }
             string venv = Path.Combine(root, ".venv", "Scripts", "python.exe");
-            if (File.Exists(venv)) return venv;
+            if (File.Exists(venv) && File.Exists(Path.Combine(root, ".venv", "pyvenv.cfg"))) return venv;
             return null;
         }
 
@@ -162,31 +182,7 @@ namespace BasaltLauncher
             catch
             {
             }
-            var dirs = new List<string>();
-            if (!string.IsNullOrWhiteSpace(python))
-            {
-                try
-                {
-                    string env = Path.GetDirectoryName(Path.GetDirectoryName(python));
-                    string libs = Path.Combine(env, "Lib", "site-packages", "nvidia");
-                    if (Directory.Exists(libs))
-                    {
-                        dirs.AddRange(Directory.GetFiles(libs, "*.dll", SearchOption.AllDirectories)
-                            .Select(Path.GetDirectoryName)
-                            .Where(delegate(string value) { return !string.IsNullOrWhiteSpace(value); })
-                            .Distinct(StringComparer.OrdinalIgnoreCase));
-                    }
-                }
-                catch
-                {
-                }
-            }
-            string cudaPath = Environment.GetEnvironmentVariable("CUDA_PATH");
-            if (!string.IsNullOrWhiteSpace(cudaPath))
-            {
-                string bin = Path.Combine(cudaPath, "bin");
-                if (Directory.Exists(bin)) dirs.Add(bin);
-            }
+            var dirs = LibraryDirectories(python);
             if (dirs.Count == 0) return;
             string existing = "";
             try
@@ -230,7 +226,7 @@ namespace BasaltLauncher
                     status.PythonVersion = version;
                     if (!compatible)
                     {
-                        status.Note = "现有 Python " + version + " 与 Basalt 需要的 3.13 x64 不一致。";
+                        status.Note = "现有 Python " + version + " 与 Basalt 需要的 3.12 或更高版本 x64 不一致。";
                         return status;
                     }
                     string probe;
@@ -239,11 +235,16 @@ namespace BasaltLauncher
                     status.CudaReady = cuda != null && cuda.Ready;
                     if (!modules)
                     {
-                        status.Note = "Python 环境缺少必要文件，需要修复。";
+                        status.Note = "Python 依赖缺失或版本不匹配，请修复环境。";
                     }
                     else if (!status.CudaReady)
                     {
-                        status.Note = "CUDA 运行库尚不可用，配置时会补齐。";
+                        status.Note = "CUDA 运行库不可用，请修复环境。";
+                    }
+                    else
+                    {
+                        EngineRuntimeCheck.Verify(root, python);
+                        status.EngineReady = true;
                     }
                 }
                 else
@@ -270,6 +271,12 @@ namespace BasaltLauncher
 
         internal static string Prepare(string root, string package, Action<SetupProgressUpdate> progress,
             CancellationToken cancel)
+        {
+            return PrepareForUpdate(root, package, progress, cancel, null);
+        }
+
+        internal static string PrepareForUpdate(string root, string package, Action<SetupProgressUpdate> progress,
+            CancellationToken cancel, BasaltPreparedUpdate update)
         {
             cancel.ThrowIfCancellationRequested();
             if (!Environment.Is64BitOperatingSystem)
@@ -306,7 +313,7 @@ namespace BasaltLauncher
             }
             try
             {
-                return PrepareLocked(root, requirements, home, progress, cancel);
+                return PrepareLocked(root, requirements, home, progress, cancel, update);
             }
             finally
             {
@@ -315,7 +322,7 @@ namespace BasaltLauncher
         }
 
         private static string PrepareLocked(string root, string requirements, string home,
-            Action<SetupProgressUpdate> progress, CancellationToken cancel)
+            Action<SetupProgressUpdate> progress, CancellationToken cancel, BasaltPreparedUpdate update, bool forceManaged = false)
         {
             cancel.ThrowIfCancellationRequested();
             string env = ManagedDirectory(root, requirements);
@@ -330,77 +337,25 @@ namespace BasaltLauncher
             {
                 ReportEnvironmentNotes();
 
+                bool staged = !string.Equals(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar),
+                    Path.GetFullPath(probeRoot).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
                 string managedPython = ManagedPython(env);
-                string marker = Path.Combine(env, "ready");
-                bool managedReusable = false;
-
-                // ---- Step 1: existing environment -------------------------
-                if (Directory.Exists(env) && (File.Exists(marker) || File.Exists(managedPython)))
-                {
-                    string version = "";
-                    bool compatible = false;
-                    string detail = "";
-                    string probe = "";
-                    bool intact = File.Exists(managedPython) &&
-                        File.Exists(Path.Combine(env, "pyvenv.cfg")) &&
-                        ProbeInterpreter(managedPython, root, out version, out compatible,
-                            out detail) &&
-                        compatible && ProbeModules(managedPython, probeRoot, out probe);
-                    if (intact)
-                    {
-                        managedReusable = true;
-                        Step(progress, 1, "正在检查安装目录和已有 Python、CUDA 环境", 1,
-                            "已复用现有 Python 环境（" + version + "）");
-                    }
-                    else
-                    {
-                        DiagnosticsLog.Warn(DiagnosticsArea.Environment, operation,
-                            "第 1 / 8 步 · 检查环境",
-                            "旧的托管 Python 环境未通过检查，将重建",
-                            string.IsNullOrWhiteSpace(detail) ? probe : detail);
-                    }
-                }
-
+                bool managedReusable = !forceManaged && (!staged || File.Exists(Path.Combine(env, "ready"))) &&
+                    CanReuse(managedPython, probeRoot, root);
                 string userVenv = Path.Combine(root, ".venv", "Scripts", "python.exe");
-                bool venvReusable = false;
-                if (!managedReusable && File.Exists(userVenv))
+                bool venvReusable = !forceManaged && !managedReusable && CanReuse(userVenv, probeRoot, root);
+                bool pythonReused = managedReusable || venvReusable;
+                string python = managedReusable ? managedPython : (venvReusable ? userVenv : null);
+                // Rebuild side by side. Moving a populated venv can invalidate absolute paths.
+                if (!pythonReused && (staged || forceManaged || Directory.Exists(env)))
+                    env = Path.Combine(home, "v1-" + Hash(requirements).Substring(0, 16) +
+                        "-" + Guid.NewGuid().ToString("N"));
+                if (staged && !pythonReused && update != null)
                 {
-                    string version;
-                    bool compatible;
-                    string detail;
-                    string probe;
-                    if (ProbeInterpreter(userVenv, root, out version, out compatible, out detail) &&
-                        compatible && ProbeModules(userVenv, probeRoot, out probe))
-                    {
-                        venvReusable = true;
-                        Step(progress, 1, "正在检查安装目录和已有 Python、CUDA 环境", 1,
-                            "已复用现有 .venv（" + version + "）");
-                    }
-                    else
-                    {
-                        string note = string.IsNullOrWhiteSpace(detail)
-                            ? "现有 .venv 缺少必要文件，已保留该目录并改用 Basalt 管理的环境。"
-                            : "现有 .venv " + detail + "，已保留该目录并改用 Basalt 管理的环境。";
-                        DiagnosticsLog.Warn(DiagnosticsArea.Environment, operation,
-                            "第 1 / 8 步 · 检查环境", note, null);
-                    }
+                    update.TrackRuntime(root, env);
                 }
-
-                if (!managedReusable && Directory.Exists(env))
-                {
-                    // Only the console's own folder is removed, and only after
-                    // it failed the checks. A user .venv is never touched.
-                    try
-                    {
-                        Directory.Delete(env, true);
-                    }
-                    catch (Exception ex)
-                    {
-                        throw new SetupException(InstallFailureKind.Permission,
-                            SetupStage.Python,
-                            "无法清理损坏的 Python 环境：" + ex.Message, ex, ex.ToString(), null, 0, 0);
-                    }
-                }
+                Step(progress, 1, "已检查 Python 依赖版本和 CUDA 运行库", 1,
+                    pythonReused ? "将复用兼容环境" : "将创建独立环境，保留原环境");
 
                 // ---- Step 2: VC++ -------------------------------------------
                 Step(progress, 2, "正在检查 VC++ 运行库", 0.05);
@@ -418,21 +373,14 @@ namespace BasaltLauncher
                 // ---- Step 3: uv tool ----------------------------------------
                 Step(progress, 3, "正在检查环境安装工具（uv）", 0.1);
                 cancel.ThrowIfCancellationRequested();
-                bool uvCached;
-                string uvExe = FindCachedUv(out uvCached);
-                if (uvExe != null)
+                string uvExe = null;
+                if (!pythonReused)
                 {
-                    Step(progress, 3, "已复用环境安装工具（uv " + UvVersion + "）", 1,
-                        "已复用安装工具（uv " + UvVersion + "）");
+                    bool uvCached;
+                    uvExe = FindCachedUv(out uvCached);
+                    if (!uvCached) uvExe = InstallUv(progress, operationId, cancel);
                 }
-                else
-                {
-                    uvExe = InstallUv(progress, operationId, cancel);
-                    Step(progress, 3, "环境安装工具已就绪", 1, "安装工具（uv）已就绪");
-                }
-
-                string python = managedReusable ? managedPython : (venvReusable ? userVenv : null);
-                bool pythonReused = managedReusable || venvReusable;
+                Step(progress, 3, pythonReused ? "已有环境无需安装工具" : "安装工具已就绪", 1);
 
                 // ---- Step 4: Python -----------------------------------------
                 if (pythonReused)
@@ -441,8 +389,7 @@ namespace BasaltLauncher
                 }
                 else
                 {
-                    TryDeleteMarker(Path.Combine(env, "ready"));
-                    python = CreatePythonEnvironment(uvExe, env, home, root, progress, cancel);
+                    python = CreatePythonEnvironment(uvExe, env, home, root, progress, cancel, forceManaged);
                 }
 
                 string installedVersion;
@@ -459,19 +406,28 @@ namespace BasaltLauncher
                 // ---- Step 5: service dependencies --------------------------
                 if (pythonReused)
                 {
-                    string moduleProbe;
-                    if (!ProbeModules(python, probeRoot, out moduleProbe))
-                    {
-                        throw new SetupException(InstallFailureKind.CorruptEnvironment,
-                            SetupStage.Dependencies,
-                            "现有 Python 环境缺少服务依赖：" + Tail(moduleProbe, 600), null,
-                            moduleProbe, null, 0, 0);
-                    }
                     Step(progress, 5, "已复用现有 Python 依赖", 1, "Python 依赖已就绪");
                 }
                 else
                 {
-                    InstallRequirements(uvExe, python, root, requirements, progress, operationId, cancel);
+                    try
+                    {
+                        InstallRequirements(uvExe, python, root, requirements, progress, operationId, cancel);
+                    }
+                    catch (SetupException failure)
+                    {
+                        if (forceManaged || installedVersion.StartsWith("3.13.", StringComparison.Ordinal) ||
+                            failure.Kind != InstallFailureKind.ProcessExit ||
+                            IsTruthy(Environment.GetEnvironmentVariable("UV_OFFLINE")) ||
+                            IsTruthy(Environment.GetEnvironmentVariable("UV_NO_INDEX")) ||
+                            string.Equals(Environment.GetEnvironmentVariable("UV_PYTHON_DOWNLOADS"), "never",
+                                StringComparison.OrdinalIgnoreCase)) throw;
+                        DiagnosticsLog.Warn(DiagnosticsArea.Environment, operation, "服务依赖",
+                            "系统 Python " + installedVersion + " 安装依赖失败，改用托管 Python 3.13", failure.Message);
+                        DiagnosticsLog.EndOperation(operationId, false, operation);
+                        DeleteDirectoryQuiet(env);
+                        return PrepareLocked(root, requirements, home, progress, cancel, update, true);
+                    }
                 }
 
                 // ---- Step 6: CUDA runtime + cuBLAS -------------------------
@@ -483,6 +439,9 @@ namespace BasaltLauncher
                 }
                 else
                 {
+                    if (pythonReused)
+                        throw new SetupException(InstallFailureKind.CudaLoad, SetupStage.Cuda,
+                            "运行库状态已变化，请重试修复：" + cuda.Detail, null);
                     InstallCuda(uvExe, python, root, progress, operationId, cancel);
                     cuda = CheckCuda(python, root);
                     if (!cuda.Ready)
@@ -514,22 +473,18 @@ namespace BasaltLauncher
                         "CUDA 库无法加载：" + cuda.Detail, null, cuda.Detail, null, 0, 0);
                 }
 
-                // ---- Step 8: save ------------------------------------------
-                Step(progress, 8, "正在保存环境状态", 0.5);
+                Step(progress, 7, "正在验证引擎能否启动", 0.96, null, "basalt.exe --version");
                 cancel.ThrowIfCancellationRequested();
-                WriteState(env, requirements, installedVersion, uvExe, cuda,
-                    pythonReused ? "reused" : "downloaded");
-                if (!pythonReused)
+                using (var check = new EngineRuntimeCheck(probeRoot))
                 {
-                    File.WriteAllText(Path.Combine(env, "ready"), "1", new UTF8Encoding(false));
+                    check.Validate(python, !staged);
+                    cancel.ThrowIfCancellationRequested();
+                    SaveEnvironment(root, env, python, requirements, installedVersion, uvExe, cuda,
+                        pythonReused, venvReusable, staged, managedReusable, progress);
+                    check.Commit();
                 }
-                else if (!managedReusable)
-                {
-                    WriteAdoptedState(root, python, installedVersion, cuda);
-                }
-                EnsureModelsFolder(root);
 
-                Step(progress, 8, "Python 和 CUDA 环境已就绪", 1, "Python 和 CUDA 环境已就绪");
+                Step(progress, 8, "Python、CUDA 和引擎已就绪", 1, "引擎启动验证通过");
                 DiagnosticsLog.Info(DiagnosticsArea.Environment, operation, "完成",
                     "Python " + installedVersion + " · CUDA " +
                     (cuda.ReusedToolkit ? "本机运行库" : "Basalt 运行库") + " · python=" + python);
@@ -542,6 +497,23 @@ namespace BasaltLauncher
                     "环境配置失败", ex, null, null, null, operationId);
                 DiagnosticsLog.EndOperation(operationId, false, operation);
                 throw;
+            }
+        }
+
+        private static void SaveEnvironment(string root, string env, string python, string requirements,
+            string installedVersion, string uvExe, CudaLoadResult cuda, bool pythonReused, bool venvReusable,
+            bool staged, bool managedReusable, Action<SetupProgressUpdate> progress)
+        {
+            Step(progress, 8, "正在保存环境状态", 0.5);
+            if (!pythonReused)
+                WriteState(env, requirements, installedVersion, uvExe, cuda, "downloaded");
+            if (!venvReusable && (!staged || !managedReusable) && !File.Exists(Path.Combine(env, "ready")))
+                LauncherConfig.Write(Path.Combine(env, "ready"), "1");
+            if (!staged)
+            {
+                LauncherConfig.Write(Path.Combine(root, Selector), Selection(python));
+                if (venvReusable) WriteAdoptedState(root, python, installedVersion, cuda);
+                EnsureModelsFolder(root);
             }
         }
 
@@ -787,6 +759,14 @@ namespace BasaltLauncher
             return direct;
         }
 
+        // SHA-256 of scripts/uv.exe in the pinned, verified Windows wheel.
+        internal static bool ValidUv(string exe)
+        {
+            return File.Exists(exe) && string.Equals(Hash(exe),
+                "c2a8945544a94b91f5e9e2aee1515719db6460197f7a6f02ac3d238464e94159",
+                StringComparison.OrdinalIgnoreCase);
+        }
+
         private static string FindCachedUv(out bool reused)
         {
             reused = false;
@@ -794,7 +774,7 @@ namespace BasaltLauncher
             {
                 string folder = Path.Combine(ToolCacheDirectory, "uv-" + UvVersion);
                 string exe = EnsureUvExecutable(folder);
-                if (exe != null)
+                if (ValidUv(exe))
                 {
                     reused = true;
                     return exe;
@@ -807,7 +787,7 @@ namespace BasaltLauncher
                     Directory.CreateDirectory(folder);
                     ZipFile.ExtractToDirectory(wheel, folder);
                     exe = EnsureUvExecutable(folder);
-                    if (exe != null)
+                    if (ValidUv(exe))
                     {
                         reused = true;
                         return exe;
@@ -872,7 +852,7 @@ namespace BasaltLauncher
                 Directory.CreateDirectory(extract);
                 ZipFile.ExtractToDirectory(wheel, extract);
                 string exe = EnsureUvExecutable(extract);
-                if (exe == null)
+                if (!ValidUv(exe))
                 {
                     throw new InvalidDataException("安装工具包里没有 uv.exe。");
                 }
@@ -889,12 +869,12 @@ namespace BasaltLauncher
         // Python environment
         // -----------------------------------------------------------------
         /// <summary>
-        /// Finds an already installed CPython 3.13 x64 before uv is allowed to
+        /// Finds an already installed CPython 3.12+ x64 before uv is allowed to
         /// download one. The search deliberately skips embedded/runtime
         /// interpreters shipped by other applications, including this
         /// launcher's own .basalt-runtime folder.
         /// </summary>
-        internal static string FindSystemPython313(out string version)
+        internal static string FindSystemPython(out string version)
         {
             version = "";
             var candidates = new List<string>();
@@ -906,27 +886,20 @@ namespace BasaltLauncher
             }
             AddPyLauncherList(candidates);
 
-            AddRegistryPython(candidates, RegistryHive.LocalMachine, RegistryView.Registry64,
-                @"SOFTWARE\Python\PythonCore\3.13\InstallPath");
-            AddRegistryPython(candidates, RegistryHive.CurrentUser, RegistryView.Registry64,
-                @"SOFTWARE\Python\PythonCore\3.13\InstallPath");
-            AddRegistryPython(candidates, RegistryHive.LocalMachine, RegistryView.Registry32,
-                @"SOFTWARE\Python\PythonCore\3.13\InstallPath");
-            AddRegistryPython(candidates, RegistryHive.CurrentUser, RegistryView.Registry32,
-                @"SOFTWARE\Python\PythonCore\3.13\InstallPath");
-
-            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (!string.IsNullOrWhiteSpace(local))
+            foreach (string minor in new[] { "13", "14", "12" })
             {
-                AddCandidate(candidates, Path.Combine(local,
-                    @"Programs\Python\Python313\python.exe"));
+                string key = @"SOFTWARE\Python\PythonCore\3." + minor + @"\InstallPath";
+                AddRegistryPython(candidates, RegistryHive.LocalMachine, RegistryView.Registry64, key);
+                AddRegistryPython(candidates, RegistryHive.CurrentUser, RegistryView.Registry64, key);
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string relative = @"Python3" + minor + @"\python.exe";
+                if (!string.IsNullOrWhiteSpace(local))
+                    AddCandidate(candidates, Path.Combine(local, @"Programs\Python", relative));
+                if (!string.IsNullOrWhiteSpace(programFiles))
+                    AddCandidate(candidates, Path.Combine(programFiles, relative));
+                AddCandidate(candidates, Path.Combine(@"C:\", relative));
             }
-            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            if (!string.IsNullOrWhiteSpace(programFiles))
-            {
-                AddCandidate(candidates, Path.Combine(programFiles, @"Python313\python.exe"));
-            }
-            AddCandidate(candidates, @"C:\Python313\python.exe");
 
             string where = Path.Combine(Environment.SystemDirectory, "where.exe");
             if (File.Exists(where))
@@ -1085,26 +1058,26 @@ namespace BasaltLauncher
         }
 
         private static string CreatePythonEnvironment(string uvExe, string env, string home,
-            string root, Action<SetupProgressUpdate> progress, CancellationToken cancel)
+            string root, Action<SetupProgressUpdate> progress, CancellationToken cancel, bool forceManaged)
         {
             bool offline = IsTruthy(Environment.GetEnvironmentVariable("UV_OFFLINE"));
             string downloads = Environment.GetEnvironmentVariable("UV_PYTHON_DOWNLOADS");
 
-            string systemVersion;
-            string systemPython = FindSystemPython313(out systemVersion);
+            string systemVersion = "";
+            string systemPython = forceManaged ? null : FindSystemPython(out systemVersion);
             if (string.IsNullOrWhiteSpace(systemPython))
             {
                 if (offline)
                 {
                     throw new SetupException(InstallFailureKind.OfflinePolicy, SetupStage.Python,
-                        "UV_OFFLINE 已启用，且本机没有可用的 Python 3.13。", null,
+                        "UV_OFFLINE 已启用，且本机没有可用的 Python 3.12 或更高版本 x64。", null,
                         "UV_OFFLINE=" + Environment.GetEnvironmentVariable("UV_OFFLINE") +
                         " UV_PYTHON_DOWNLOADS=" + (downloads ?? ""), null, 0, 0);
                 }
                 if (string.Equals(downloads, "never", StringComparison.OrdinalIgnoreCase))
                 {
                     throw new SetupException(InstallFailureKind.OfflinePolicy, SetupStage.Python,
-                        "UV_PYTHON_DOWNLOADS=never，且本机没有可用的 Python 3.13。", null,
+                        "UV_PYTHON_DOWNLOADS=never，且本机没有可用的 Python 3.12 或更高版本 x64。", null,
                         "UV_PYTHON_DOWNLOADS=never", null, 0, 0);
                 }
             }
@@ -1281,7 +1254,7 @@ namespace BasaltLauncher
                 usedSystem
                     ? "已复用系统 Python " + systemVersion
                     : (sawDownloaded ? "已下载 Python 3.13（" + activeSource + "）" : null),
-                "Python 3.13");
+                usedSystem ? "Python " + systemVersion : "Python 3.13");
             DiagnosticsLog.Info(DiagnosticsArea.Environment, "安装 Basalt 环境",
                 "第 4 / 8 步 · Python", "来源 " + activeSource + Environment.NewLine +
                 Tail(output, 400));
@@ -1354,6 +1327,7 @@ namespace BasaltLauncher
             Step(progress, 6, "正在下载 CUDA 运行库或显卡加速组件（cuBLAS）", 0.35, null,
                 "nvidia-cuda-runtime " + CudaRuntimeVersion + " · nvidia-cublas " + CublasVersion);
             InstallPackages(uvExe, python, root,
+                "--reinstall-package nvidia-cuda-runtime --reinstall-package nvidia-cublas " +
                 "nvidia-cuda-runtime==" + CudaRuntimeVersion + " nvidia-cublas==" + CublasVersion,
                 progress, 6, "CUDA 运行库", operationId, 0.4, 0.85, cancel,
                 DownloadMirrors.CudaPypiIndexes());
@@ -1582,12 +1556,33 @@ namespace BasaltLauncher
                 int.TryParse(numbers[0], out major);
                 int.TryParse(numbers[1], out minor);
             }
-            compatible = major == 3 && minor == 13 && bits == 64;
+            compatible = CompatiblePython(major, minor, bits);
             if (!compatible)
             {
                 detail = "版本 " + version + "（" + bits + " 位）";
             }
             return true;
+        }
+
+        internal static bool CompatiblePython(int major, int minor, int bits)
+        {
+            return major == 3 && minor >= 12 && bits == 64;
+        }
+
+        private static bool CanReuse(string python, string package, string root)
+        {
+            if (!File.Exists(python) ||
+                !File.Exists(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(python)), "pyvenv.cfg")))
+                return false;
+            try
+            {
+                string version, detail;
+                bool compatible;
+                return ProbeInterpreter(python, root, out version, out compatible, out detail) &&
+                    compatible && ProbeModules(python, package, out detail) && CheckCuda(python, root).Ready;
+            }
+            catch (System.ComponentModel.Win32Exception) { return false; }
+            catch (IOException) { return false; }
         }
 
         private static bool ProbeModules(string python, string workingDirectory, out string detail)
@@ -1599,7 +1594,12 @@ namespace BasaltLauncher
                 { "PYTHONIOENCODING", "utf-8" }
             };
             CommandResult result = RunCommand(python,
-                "-B -c \"import jinja2, numpy, PIL, pypdf, psutil, regex, yaml, serve.server\"",
+                "-B -c \"import importlib.metadata as md, pathlib, sys; " +
+                "lines=pathlib.Path('requirements.txt').read_text(encoding='utf-8-sig').splitlines(); " +
+                "pins=[s.split('#')[0].strip().split('==',1) for s in lines if '==' in s.split('#')[0]]; " +
+                "bad=[n+'=='+v+' (found '+md.version(n.strip())+')' for n,v in pins if md.version(n.strip())!=v.strip()]; " +
+                "bad and sys.exit('Version mismatch: '+', '.join(bad)); " +
+                "import jinja2, numpy, PIL, pypdf, psutil, regex, yaml, serve.server\"",
                 workingDirectory, variables, 5 * 60 * 1000, null);
             if (result.TimedOut)
             {
@@ -1610,72 +1610,58 @@ namespace BasaltLauncher
             return result.ExitCode == 0;
         }
 
-        private static CudaLoadResult CheckCuda(string python, string root)
+        private static List<string> LibraryDirectories(string python)
+        {
+            var dirs = new List<string>();
+            if (!string.IsNullOrWhiteSpace(python))
+            {
+                try
+                {
+                    string env = Path.GetDirectoryName(Path.GetDirectoryName(python));
+                    string libs = Path.Combine(env, "Lib", "site-packages", "nvidia");
+                    if (Directory.Exists(libs))
+                    {
+                        dirs.AddRange(Directory.GetFiles(libs, "*.dll", SearchOption.AllDirectories)
+                            .Select(Path.GetDirectoryName)
+                            .Where(delegate(string value) { return !string.IsNullOrWhiteSpace(value); })
+                            .Distinct(StringComparer.OrdinalIgnoreCase));
+                    }
+                }
+                catch
+                {
+                }
+            }
+            string cudaPath = Environment.GetEnvironmentVariable("CUDA_PATH");
+            if (!string.IsNullOrWhiteSpace(cudaPath))
+            {
+                string bin = Path.Combine(cudaPath, "bin");
+                string x64 = Path.Combine(bin, "x86_64");
+                if (Directory.Exists(x64)) dirs.Add(x64);
+                if (Directory.Exists(bin)) dirs.Add(bin);
+            }
+            return dirs;
+        }
+
+        internal static CudaLoadResult CheckCuda(string python, string root)
         {
             var result = new CudaLoadResult();
-            string env = Path.GetDirectoryName(Path.GetDirectoryName(python));
-            string nvidia = Path.Combine(env, "Lib", "site-packages", "nvidia");
-            var dirs = new List<string>();
+            var dirs = LibraryDirectories(python);
             var files = new List<string>();
-            try
+            var missing = new List<string>();
+            string env = Path.GetDirectoryName(Path.GetDirectoryName(python)) + Path.DirectorySeparatorChar;
+            foreach (string name in new[] { "cudart64_13.dll", "cublasLt64_13.dll", "cublas64_13.dll" })
             {
-                if (Directory.Exists(nvidia))
+                string file = dirs.Select(dir => Path.Combine(dir, name)).FirstOrDefault(File.Exists);
+                if (file == null) missing.Add(name);
+                else
                 {
-                    foreach (string file in Directory.GetFiles(nvidia, "*.dll",
-                                 SearchOption.AllDirectories))
-                    {
-                        string name = Path.GetFileName(file);
-                        if (name.StartsWith("cudart64_", StringComparison.OrdinalIgnoreCase) ||
-                            name.StartsWith("cublas64_", StringComparison.OrdinalIgnoreCase) ||
-                            name.StartsWith("cublasLt64_", StringComparison.OrdinalIgnoreCase))
-                        {
-                            files.Add(file);
-                            string dir = Path.GetDirectoryName(file);
-                            if (!dirs.Contains(dir, StringComparer.OrdinalIgnoreCase)) dirs.Add(dir);
-                        }
-                    }
+                    files.Add(file);
+                    if (!file.StartsWith(env, StringComparison.OrdinalIgnoreCase)) result.ReusedToolkit = true;
                 }
             }
-            catch
+            if (missing.Count > 0)
             {
-            }
-
-            if (files.Count == 0)
-            {
-                string cudaPath = Environment.GetEnvironmentVariable("CUDA_PATH");
-                if (!string.IsNullOrWhiteSpace(cudaPath))
-                {
-                    string bin = Path.Combine(cudaPath, "bin");
-                    try
-                    {
-                        if (Directory.Exists(bin))
-                        {
-                            foreach (string file in Directory.GetFiles(bin, "*.dll"))
-                            {
-                                string name = Path.GetFileName(file);
-                                if (name.StartsWith("cudart64_", StringComparison.OrdinalIgnoreCase) ||
-                                    name.StartsWith("cublas64_", StringComparison.OrdinalIgnoreCase) ||
-                                    name.StartsWith("cublasLt64_", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    files.Add(file);
-                                }
-                            }
-                            if (files.Count > 0)
-                            {
-                                dirs.Add(bin);
-                                result.ReusedToolkit = true;
-                            }
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-            }
-
-            if (files.Count == 0)
-            {
-                result.Detail = "没有找到 cudart 或 cuBLAS 运行库。";
+                result.Detail = "缺少 CUDA 13 运行库：" + string.Join("、", missing);
                 return result;
             }
 
@@ -1691,9 +1677,10 @@ namespace BasaltLauncher
                     text.AppendLine("    r" + Quote(dir) + ",");
                 }
                 text.AppendLine("]");
+                text.AppendLine("handles = []");
                 text.AppendLine("for d in dirs:");
                 text.AppendLine("    if os.path.isdir(d):");
-                text.AppendLine("        try: os.add_dll_directory(d)");
+                text.AppendLine("        try: handles.append(os.add_dll_directory(d))");
                 text.AppendLine("        except Exception: pass");
                 text.AppendLine("        os.environ['PATH'] = d + os.pathsep + os.environ.get('PATH','')");
                 text.AppendLine("files = [");
@@ -1704,7 +1691,7 @@ namespace BasaltLauncher
                 text.AppendLine("]");
                 text.AppendLine("loaded = []");
                 text.AppendLine("for f in files:");
-                text.AppendLine("    ctypes.WinDLL(f)");
+                text.AppendLine("    handles.append(ctypes.WinDLL(f))");
                 text.AppendLine("    loaded.append(os.path.basename(f))");
                 text.AppendLine("print('CUDA_OK ' + ' '.join(loaded))");
                 File.WriteAllText(script, text.ToString(), new UTF8Encoding(false));
@@ -1864,7 +1851,7 @@ namespace BasaltLauncher
                         try { onLine(e.Data); } catch { }
                     }
                 };
-                process.Start();
+                EngineCapabilities.StartProbe(process);
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
                 var clock = Stopwatch.StartNew();
@@ -1903,6 +1890,7 @@ namespace BasaltLauncher
                 else
                 {
                     result.ExitCode = process.ExitCode;
+                    lock (gate) result.Errors.Append(EngineCapabilities.LoaderError(result.ExitCode));
                     try
                     {
                         process.WaitForExit();
@@ -2022,17 +2010,6 @@ namespace BasaltLauncher
             try
             {
                 progress(update);
-            }
-            catch
-            {
-            }
-        }
-
-        private static void TryDeleteMarker(string marker)
-        {
-            try
-            {
-                if (File.Exists(marker)) File.Delete(marker);
             }
             catch
             {

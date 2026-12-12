@@ -2307,7 +2307,8 @@ namespace BasaltLauncher
             using (var dialog = new AdvancedTuningForm(modelInfo, drafter,
                 draftExperts, mtpMaxT, mtpWindow, residentExperts, adaptSwaps,
                 residentBudgetGib, pleIo, pleInflight, conversationCacheMib,
-                conversationCacheDiskMib, EngineCapabilities.SupportsDmtp(root), root,
+                conversationCacheDiskMib, modelInfo != null && modelInfo.HasDmtp &&
+                    EngineCapabilities.SupportsDmtp(root), root,
                 poolWorkers, conversationSlots, conversationMinFreeMib))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)

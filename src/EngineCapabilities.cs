@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace BasaltLauncher
 {
@@ -16,6 +17,60 @@ namespace BasaltLauncher
         private static readonly object Gate = new object();
         private static readonly Dictionary<string, string> HelpCache =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, DateTime> RetryAfter =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetErrorMode();
+
+        [DllImport("kernel32.dll")]
+        private static extern uint SetErrorMode(uint mode);
+
+        private static readonly object StartGate = new object();
+
+        internal static Process StartProbe(ProcessStartInfo start)
+        {
+            var process = new Process { StartInfo = start };
+            try
+            {
+                StartProbe(process);
+                return process;
+            }
+            catch
+            {
+                process.Dispose();
+                throw;
+            }
+        }
+
+        internal static string LoaderError(int exitCode)
+        {
+            string reason;
+            switch (unchecked((uint)exitCode))
+            {
+                case 0xC0000135: reason = "缺少依赖 DLL"; break;
+                case 0xC000012F:
+                case 0xC000007B: reason = "程序或 DLL 损坏或位数不匹配"; break;
+                case 0xC0000139: reason = "DLL 版本不兼容，找不到入口点"; break;
+                case 0xC0000142: reason = "DLL 初始化失败"; break;
+                default: return null;
+            }
+            return reason + "（0x" + exitCode.ToString("X8") + "）。请通过配置向导修复运行环境。";
+        }
+
+        internal static void StartProbe(Process process)
+        {
+            // Windows inherits the process error mode at creation. Keep the
+            // change local to Start, never the wait for help/version output.
+            const uint SEM_FAILCRITICALERRORS = 1;
+            lock (StartGate)
+            {
+                uint previous = GetErrorMode();
+                SetErrorMode(previous | SEM_FAILCRITICALERRORS);
+                try { process.Start(); }
+                finally { SetErrorMode(previous); }
+            }
+        }
 
         internal static bool SupportsDmtp(string root)
         {
@@ -51,16 +106,26 @@ namespace BasaltLauncher
             {
                 string cached;
                 if (HelpCache.TryGetValue(key, out cached)) return cached;
+                DateTime retry;
+                if (RetryAfter.TryGetValue(key, out retry) && retry > DateTime.UtcNow) return null;
             }
-            string supported = ProbeHelp(exe);
+            string supported = ProbeHelp(root, exe);
             lock (Gate)
             {
-                if (supported != null) HelpCache[key] = supported;
+                // Several controls query the same flags while opening one dialog.
+                // Allow a retry after runtime repair without restarting the app.
+                if (supported == null)
+                    RetryAfter[key] = DateTime.UtcNow.AddSeconds(5);
+                else
+                {
+                    RetryAfter.Remove(key);
+                    HelpCache[key] = supported;
+                }
             }
             return supported;
         }
 
-        private static string ProbeHelp(string exe)
+        private static string ProbeHelp(string root, string exe)
         {
             if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
             {
@@ -72,12 +137,14 @@ namespace BasaltLauncher
             {
                 var start = new ProcessStartInfo(exe, "--help")
                 {
+                    WorkingDirectory = root,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
-                using (var process = Process.Start(start))
+                RuntimeEnvironment.SetLibraryPath(start, RuntimeEnvironment.Python(root));
+                using (var process = StartProbe(start))
                 {
                     if (process == null) return null;
                     var stdout = process.StandardOutput.ReadToEndAsync();
@@ -87,6 +154,7 @@ namespace BasaltLauncher
                         try { process.Kill(); } catch { }
                         return null;
                     }
+                    if (process.ExitCode != 0) return null;
                     string text = (stdout.Result ?? "") + "\n" + (stderr.Result ?? "");
                     if (text.Trim().Length == 0) return null;
                     return text;

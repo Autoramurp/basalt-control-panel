@@ -260,7 +260,7 @@ namespace BasaltLauncher
                 if (!installing) HideProgressPanel();
             };
 
-            envNoteLabel = AddLabel(envCard, "只替换引擎，不会动 models 和模型。", 56, 166, 236, 18,
+            envNoteLabel = AddLabel(envCard, "修复环境会保留模型和模型配置。", 56, 166, 236, 18,
                 7.1F, Color.FromArgb(96, 109, 123), false);
             envDownloadLink = AddLabel(envCard, "官方下载：github.com/jesdga95/basalt/releases  ›",
                 300, 166, 360, 18, 7.1F, Color.FromArgb(201, 161, 96), false);
@@ -354,6 +354,7 @@ namespace BasaltLauncher
             UpdateLanguageButton();
             Shown += delegate
             {
+                RefreshEnvironment();
                 Activate();
                 BringToFront();
                 if (rootBox != null)
@@ -539,6 +540,32 @@ namespace BasaltLauncher
             return Path.GetFileNameWithoutExtension(modelPath);
         }
 
+        private int environmentGeneration;
+
+        private async void CheckEnvironmentAsync(string root, int generation)
+        {
+            await Task.Delay(350);
+            if (IsDisposed || Disposing || installing || generation != environmentGeneration) return;
+            var status = await Task.Run(() => RuntimeEnvironment.Inspect(root, root, true));
+            if (IsDisposed || Disposing || installing || generation != environmentGeneration) return;
+            bool ok = status.PythonCompatible && status.CudaReady && status.EngineReady;
+            SetStatus(venvStatus, ok, ok ? "Python " + status.PythonVersion :
+                UiLanguage.T("环境需要修复", "Repair needed"), true);
+            finishButton.Enabled = ok;
+            if (downloadButton != null) downloadButton.Enabled = ok;
+            if (!ok)
+            {
+                envNoteLabel.Text = !status.PythonCompatible
+                    ? UiLanguage.T("请修复 Python 环境（需 3.12+ x64）", "Repair Python (3.12+ x64 required)")
+                    : !status.CudaReady
+                        ? UiLanguage.T("请修复依赖或 CUDA 运行库", "Repair dependencies or CUDA")
+                        : UiLanguage.T("引擎无法启动，请修复环境", "Engine failed. Repair runtime.");
+                envNoteLabel.ForeColor = Color.FromArgb(240, 188, 116);
+            }
+            else if (envNoteLabel.Text.StartsWith("引擎无法启动") || envNoteLabel.Text.StartsWith("Engine failed.") || envNoteLabel.Text.StartsWith("请修复") || envNoteLabel.Text.StartsWith("Repair "))
+                envNoteLabel.Text = "";
+        }
+
         private void RefreshEnvironment()
         {
             if (rootBox == null || exeStatus == null || resolvingRootFolder)
@@ -567,6 +594,7 @@ namespace BasaltLauncher
                 }
             }
             bool hasServe = valid && Directory.Exists(Path.Combine(root, "serve"));
+            int generation = ++environmentGeneration;
             bool hasVenv = valid && File.Exists(RuntimeEnvironment.Python(root));
             localPackage = valid ? null : LocalBasaltPackage.Find(root);
             int configs = 0;
@@ -624,17 +652,23 @@ namespace BasaltLauncher
                     : Color.FromArgb(224, 132, 132);
             }
 
-            installButton.Text = valid
+            installButton.Text = valid && hasServe && File.Exists(Path.Combine(root, "requirements.txt"))
                 ? (hasServe && !hasVenv
                     ? UiLanguage.T("安装 Python 环境", "Install Python runtime")
-                    : UiLanguage.T("修复 / 更新引擎", "Repair / update engine"))
+                    : UiLanguage.T("修复 / 更新环境", "Repair / update runtime"))
                 : (localPackage != null
                     ? UiLanguage.T("解压本地包并配置", "Extract local ZIP")
                     : UiLanguage.T("立即在线配置", "Install online"));
-            finishButton.Enabled = valid && hasServe && hasVenv && !installing;
+            finishButton.Enabled = false;
+            if (valid && hasServe && hasVenv && !installing)
+            {
+                venvStatus.Text = UiLanguage.T("正在检查环境…", "Checking runtime…");
+                venvStatus.ForeColor = Color.FromArgb(150, 162, 176);
+                if (Visible) CheckEnvironmentAsync(root, generation);
+            }
             if (downloadButton != null)
             {
-                downloadButton.Enabled = valid && hasServe && hasVenv && !installing;
+                downloadButton.Enabled = false;
             }
             if (envNoteLabel != null)
             {
@@ -1198,7 +1232,6 @@ namespace BasaltLauncher
             }
             modelLines.Add("      \"vision\": " + JsonText(vision ? "dynamic" : "off"));
             modelLines.Add("      \"fit-max-tokens\": true");
-            modelLines.Add("      \"idle-unload\": 300");
             modelLines.Add("      \"conversation-cache-dir\": " + JsonText(cacheDir));
             sb.AppendLine(string.Join(",\r\n", modelLines.ToArray()));
             sb.AppendLine("    }");
@@ -1379,8 +1412,8 @@ namespace BasaltLauncher
             {
                 DialogResult answer = MessageBox.Show(this,
                     "将检查并配置这个 Basalt 目录的 Python 与 CUDA 环境：\n" + target +
-                    "\n\n会先复用已有的兼容环境，只下载缺失的组件（首次约数百 MB），" +
-                    "不会修改 bin、serve、models 或已有配置。\n\n继续吗？",
+                    "\n\n会检查 Python、服务依赖和 CUDA。环境不兼容时将另建独立环境（可能下载数百 MB），" +
+                    "会验证引擎启动。如发现 bin 内有冲突的 CUDA 13 DLL，将移至 .basalt-runtime\\dll-backups 备份。修复失败会尝试还原。\n\n保留你的 .venv、模型和模型配置。\n\n继续吗？",
                     "配置 Basalt · Python 环境",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (answer != DialogResult.Yes) return;
@@ -1401,7 +1434,7 @@ namespace BasaltLauncher
                         operation == null ? CancellationToken.None : operation.Token);
                 });
                 if (tracker != null) tracker.Complete();
-                ShowCompleted("Python 和 CUDA 环境已就绪",
+                ShowCompleted("环境已就绪，引擎启动验证通过",
                     "下一步：选择模型，然后点“保存配置”。");
                 lastInstallFailure = null;
                 lastFailureHeader = "";
@@ -2159,8 +2192,8 @@ namespace BasaltLauncher
                 "   压缩包可能自带一层 basalt-v... 目录，向导会自动向下识别；\n" +
                 "   只要最终能找到 bin\\basalt.exe 即可，不要手动再套一层。\n\n" +
                 "3. 配置 Python 环境：\n" +
-                "   回到本窗口点“安装 Python 环境”，由控制台检查、复用或修复；\n" +
-                "   也可以自行准备 Python 3.13 x64 和 requirements.txt 里的依赖，\n" +
+                "   回到本窗口点“安装 Python 环境”或“修复 / 更新环境”；\n" +
+                "   也可以自行准备 Python 3.12 或更高版本（x64）和 requirements.txt 里的依赖，\n" +
                 "   放在该目录的 .venv 下。\n\n" +
                 "4. 把 .basalt 模型文件放进该目录的 models 文件夹。\n" +
                 "   不需要手动修改 JSON 配置。\n\n" +

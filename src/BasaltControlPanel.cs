@@ -23,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.8.0")]
-[assembly: AssemblyFileVersion("3.1.8.0")]
+[assembly: AssemblyVersion("3.1.9.0")]
+[assembly: AssemblyFileVersion("3.1.9.0")]
 
 namespace BasaltLauncher
 {
@@ -204,7 +204,7 @@ namespace BasaltLauncher
         private readonly FlatButton openButton;
         private readonly FlatButton launcherUpdateButton;
         private readonly FlatButton updateButton;
-        private readonly Label launcherUpdateNotice;
+        private readonly LinkLabel launcherUpdateNotice;
         private readonly FlatButton autoStopButton;
         private readonly FlatButton setupButton;
         private readonly ContextChip contextChip;
@@ -213,6 +213,7 @@ namespace BasaltLauncher
         private readonly System.Windows.Forms.Timer pollTimer;
         private string localBasaltVersion;
         private string latestReleaseTag;
+        private DateTime? latestBasaltPublishedAt;
         private bool basaltUpdateAvailable;
         private DateTime lastBasaltUpdateCheckUtc;
         private static readonly TimeSpan BasaltUpdateCheckInterval = TimeSpan.FromHours(24);
@@ -253,6 +254,9 @@ namespace BasaltLauncher
         private string selectedModelAlias;
         private int autoStopMinutes;
         private DateTime lastServiceActivityUtc;
+        private DateTime nextModelCheckUtc;
+        private bool checkingModels;
+        private string modelNoticeFolder;
         private Process serverProcess;
         private ServerState lastState;
         private AgentConfigForm agentDialog;
@@ -352,18 +356,22 @@ namespace BasaltLauncher
             }
             Controls.Add(modelSubtitle);
 
-            launcherUpdateNotice = new Label();
+            launcherUpdateNotice = new LinkLabel();
             launcherUpdateNotice.AutoSize = false;
             launcherUpdateNotice.AutoEllipsis = true;
             launcherUpdateNotice.Location = new Point(104, 67);
             launcherUpdateNotice.Size = new Size(470, 16);
             launcherUpdateNotice.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular, GraphicsUnit.Point);
-            launcherUpdateNotice.ForeColor = Color.FromArgb(240, 166, 58);
+            launcherUpdateNotice.ForeColor = Color.FromArgb(201, 161, 96);
+            launcherUpdateNotice.LinkColor = Color.FromArgb(240, 166, 58);
+            launcherUpdateNotice.ActiveLinkColor = Color.FromArgb(247, 183, 89);
+            launcherUpdateNotice.VisitedLinkColor = Color.FromArgb(240, 166, 58);
+            launcherUpdateNotice.DisabledLinkColor = Color.FromArgb(146, 158, 172);
+            launcherUpdateNotice.LinkBehavior = LinkBehavior.HoverUnderline;
             launcherUpdateNotice.BackColor = Color.Transparent;
             launcherUpdateNotice.TextAlign = ContentAlignment.MiddleLeft;
-            launcherUpdateNotice.Cursor = Cursors.Hand;
             launcherUpdateNotice.Visible = false;
-            launcherUpdateNotice.Click += async delegate { await PromptAndStartLauncherUpdateAsync(); };
+            launcherUpdateNotice.LinkClicked += OnUpdateNoticeLinkClicked;
             Controls.Add(launcherUpdateNotice);
 
             headerDivider = new Panel();
@@ -625,6 +633,9 @@ namespace BasaltLauncher
             pollTimer.Interval = 1000;
             pollTimer.Tick += async delegate
             {
+                if (initialRefreshComplete && !checkingModels && !setupOpen && !busy &&
+                    DateTime.UtcNow >= nextModelCheckUtc)
+                    CheckCatalogOnTimer();
                 if (!busy && !refreshing)
                 {
                     await RefreshAsync(false);
@@ -964,6 +975,10 @@ namespace BasaltLauncher
             {
                 LoadAutoStopPreference();
                 setupOpen = false;
+                if (!string.IsNullOrWhiteSpace(root))
+                    modelNoticeFolder = SetupWizardForm.FindModelsFolder(root, false);
+                nextModelCheckUtc = DateTime.MinValue;
+                RefreshUpdateNotice();
                 setupButton.Enabled = true;
             }
             try
@@ -1239,10 +1254,11 @@ namespace BasaltLauncher
                 lanServiceApiKey = lanServiceShareEnabled ? lanApiKey : null;
                 if (!wasRunning) lastServiceActivityUtc = DateTime.UtcNow;
                 modelId = state.ModelId;
+                bool completed = lastState != null && lastState.CompletedRequests != state.CompletedRequests;
                 lastState = state;
                 loaded = state.Status == "loaded" && !state.Asleep;
-                requestBusy = state.LiveState == "reading" || state.LiveState == "generating";
-                if (requestBusy || state.Status == "loading")
+                requestBusy = state.LiveState == "reading" || state.LiveState == "generating" || state.Queued > 0;
+                if (completed || requestBusy || state.Status == "loading" || state.LiveState == "loading")
                 {
                     lastServiceActivityUtc = DateTime.UtcNow;
                 }
@@ -2363,7 +2379,7 @@ namespace BasaltLauncher
                 // inherits; the console must rehearse that same environment.
                 // The launch config uses ordinals into this visible view.
                 RuntimeEnvironment.SetLibraryPath(psi, RuntimeEnvironment.Python(root));
-                using (var process = Process.Start(psi))
+                using (var process = EngineCapabilities.StartProbe(psi))
                 {
                     if (process == null)
                     {
@@ -2402,6 +2418,12 @@ namespace BasaltLauncher
 
                     string detail = (output + " " + error).Trim();
                     if (detail.Length > 900) detail = detail.Substring(0, 900) + "…";
+                    string loaderError = EngineCapabilities.LoaderError(process.ExitCode);
+                    if (loaderError != null)
+                    {
+                        message = "引擎 GPU 预检无法启动：" + loaderError;
+                        return false;
+                    }
                     bool failed = process.ExitCode != 0;
                     string gpuError = "";
                     int visibleCount = -1;
@@ -2515,7 +2537,8 @@ namespace BasaltLauncher
                     else if (all.Contains("cudart") || all.Contains("cublas") ||
                         all.Contains("dll"))
                     {
-                        hint = "CUDA 运行库缺失或无法加载";
+                        message = "CUDA 运行库缺失或无法加载，请通过配置向导修复运行环境。\n" + detail;
+                        return false;
                     }
                     string selected = DescribeCards(physicalCards, GpuInfo.Read());
                     message = "GPU 预检失败：" + hint + "。\n\n" +
@@ -3751,6 +3774,165 @@ namespace BasaltLauncher
             }
         }
 
+        private async void CheckCatalogOnTimer()
+        {
+            checkingModels = true;
+            nextModelCheckUtc = DateTime.UtcNow.AddMinutes(15);
+            try
+            {
+                if (string.IsNullOrWhiteSpace(root)) return;
+                string folder = SetupWizardForm.FindModelsFolder(root, false);
+                await ModelCatalog.CheckAsync(folder, false);
+                if (IsDisposed || folder != SetupWizardForm.FindModelsFolder(root, false)) return;
+                modelNoticeFolder = folder;
+                bool retry = false;
+                foreach (var entry in ModelCatalog.Entries)
+                    retry |= entry.CheckFailed || entry.MirrorOnly;
+                nextModelCheckUtc = DateTime.UtcNow.AddMinutes(retry ? 15 : 60);
+                RefreshUpdateNotice();
+            }
+            catch (Exception ex) { Debug.WriteLine(ex); }
+            finally { checkingModels = false; }
+        }
+
+        private void OnUpdateNoticeLinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
+        {
+            string url = e.Link == null ? null : e.Link.LinkData as string;
+            if (url == "models" && modelNoticeFolder != null)
+            {
+                using (var library = new ModelLibraryForm(modelNoticeFolder)) library.ShowDialog(this);
+                RefreshUpdateNotice();
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(url))
+            {
+                OpenReleasePage(url);
+            }
+        }
+
+        /// <summary>
+        /// Renders the single-line update reminder. Each version is a link to
+        /// its release page, so the changelog stays on the release page and is
+        /// never duplicated (or truncated) inside the window.
+        /// </summary>
+        private void RefreshUpdateNotice()
+        {
+            if (launcherUpdateNotice == null)
+            {
+                return;
+            }
+
+            string consolePart = null;
+            string consoleUrl = null;
+            if (pendingLauncherUpdate != null &&
+                !string.IsNullOrWhiteSpace(pendingLauncherUpdate.Tag))
+            {
+                consolePart = UiLanguage.T("控制台 ", "Console ") + pendingLauncherUpdate.Tag +
+                    UpdateDateSuffix(pendingLauncherUpdate.PublishedAt);
+                consoleUrl = pendingLauncherUpdate.NotesUrl;
+            }
+
+            string basaltPart = null;
+            string basaltUrl = null;
+            if (basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag))
+            {
+                basaltPart = "Basalt " + latestReleaseTag +
+                    UpdateDateSuffix(latestBasaltPublishedAt);
+                basaltUrl = BasaltUpdateChecker.RepositoryUrl + "/releases/tag/" +
+                    Uri.EscapeDataString(latestReleaseTag);
+            }
+
+            int count = 0, uncertain = 0;
+            ModelCatalogEntry newest = null;
+            if (modelNoticeFolder != null)
+            {
+                foreach (var entry in ModelCatalog.Entries)
+                {
+                    if (entry.CheckedFolder != modelNoticeFolder) continue;
+                    if (entry.CheckFailed || entry.MirrorOnly) uncertain++;
+                    if (!entry.HasUpdate(modelNoticeFolder)) continue;
+                    count++;
+                    if (newest == null || string.CompareOrdinal(entry.UpdatedAt, newest.UpdatedAt) > 0)
+                        newest = entry;
+                }
+            }
+            var parts = new List<string>();
+            var urls = new List<string>();
+            bool compact = count + uncertain > 0;
+            if (consolePart != null)
+            {
+                parts.Add(consolePart);
+                urls.Add(consoleUrl);
+            }
+            if (basaltPart != null)
+            {
+                parts.Add(basaltPart);
+                urls.Add(basaltUrl);
+            }
+            if (compact)
+            {
+                string models = count == 0 ? "" : UiLanguage.T("模型更新 ", "Models ") + count +
+                    " · " + newest.UpdatedAt + " UTC";
+                if (uncertain > 0)
+                    models += (count > 0 ? " · " : "") + UiLanguage.T("模型待核实 ", "Unverified ") + uncertain;
+                parts.Add(models);
+                urls.Add(count == 1 && uncertain == 0 ? newest.NotesUrl : "models");
+            }
+            launcherUpdateNotice.Links.Clear();
+            if (parts.Count == 0)
+            {
+                launcherUpdateNotice.Text = "";
+                launcherUpdateNotice.Visible = false;
+                return;
+            }
+            string separator = " ｜ ";
+            string prefix = compact ? "" : UiLanguage.T("发现新版本：", "Updates: ");
+            if (TextRenderer.MeasureText(prefix + string.Join(separator, parts), launcherUpdateNotice.Font).Width >
+                launcherUpdateNotice.Width - 10)
+            {
+                prefix = "";
+                separator = "  |  ";
+                for (int i = 0; i < parts.Count; i++)
+                    parts[i] = parts[i].Replace("（更新于 ", " ").Replace("）", "")
+                        .Replace(" (updated ", " ").Replace(")", "").Replace("模型待核实 ", "待核实 ");
+            }
+            if (compact && TextRenderer.MeasureText(string.Join(separator, parts), launcherUpdateNotice.Font).Width >
+                launcherUpdateNotice.Width - 10)
+            {
+                parts[parts.Count - 1] = UiLanguage.T("模型 ", "Models ") + count +
+                    (uncertain > 0 ? UiLanguage.T(" 待核实 ", " pending ") + uncertain : "");
+            }
+            launcherUpdateNotice.Text = prefix + string.Join(separator, parts);
+            int offset = prefix.Length;
+            for (int i = 0; i < parts.Count; i++)
+            {
+                launcherUpdateNotice.Links.Add(offset, parts[i].Length, urls[i]);
+                offset += parts[i].Length + separator.Length;
+            }
+            launcherUpdateNotice.Visible = true;
+        }
+
+        private static string UpdateDateSuffix(DateTime? publishedAtUtc)
+        {
+            if (!publishedAtUtc.HasValue)
+            {
+                return "";
+            }
+            string date = publishedAtUtc.Value.ToLocalTime()
+                .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            return UiLanguage.T("（更新于 " + date + "）", " (updated " + date + ")");
+        }
+
+        private static string ReleaseDateLine(DateTime? publishedAtUtc)
+        {
+            if (!publishedAtUtc.HasValue)
+            {
+                return "";
+            }
+            return "发布时间：" + publishedAtUtc.Value.ToLocalTime()
+                .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "。\n";
+        }
+
         private void ShowLauncherUpdateAvailable(LauncherReleaseInfo release)
         {
             if (release == null || string.IsNullOrWhiteSpace(release.Tag))
@@ -3760,13 +3942,7 @@ namespace BasaltLauncher
             pendingLauncherUpdate = release;
             launcherUpdateButtonActive = true;
             launcherStatusRevision++;
-            if (launcherUpdateNotice != null)
-            {
-                launcherUpdateNotice.Text = UiLanguage.T(
-                    "发现新版本 " + release.Tag + " · 点此更新",
-                    "Update " + release.Tag + " available · click to update");
-                launcherUpdateNotice.Visible = true;
-            }
+            RefreshUpdateNotice();
             if (launcherUpdateButton != null)
             {
                 launcherUpdateButton.Text = UiLanguage.T(
@@ -3782,10 +3958,7 @@ namespace BasaltLauncher
         {
             pendingLauncherUpdate = null;
             launcherStatusRevision++;
-            if (launcherUpdateNotice != null)
-            {
-                launcherUpdateNotice.Visible = false;
-            }
+            RefreshUpdateNotice();
             if (launcherUpdateButton != null && launcherUpdateButtonActive && !launcherUpdateInProgress)
             {
                 launcherUpdateButtonActive = false;
@@ -3806,7 +3979,10 @@ namespace BasaltLauncher
 
             DialogResult answer = MessageBox.Show(this,
                 "发现 Basalt 控制台新版本 " + release.Tag + "。\n" +
-                "当前版本 " + LauncherUpdateChecker.CurrentVersion + "。\n\n" +
+                "当前版本 " + LauncherUpdateChecker.CurrentVersion + "。\n" +
+                ReleaseDateLine(release.PublishedAt) +
+                "\n" +
+                "更新说明可在主界面顶部点版本号查看。\n\n" +
                 "是否现在下载并更新？更新会关闭当前控制台。",
                 "Basalt 控制台 · 软件更新",
                 MessageBoxButtons.YesNo,
@@ -4131,12 +4307,14 @@ namespace BasaltLauncher
                     BasaltUpdateCheckTimeoutMs,
                     "Basalt 版本检查超时");
                 latestReleaseTag = release.Tag;
+                latestBasaltPublishedAt = release.PublishedAt;
                 lastBasaltUpdateCheckUtc = DateTime.UtcNow;
                 SavePreferences();
 
                 bool updateAvailable = string.IsNullOrWhiteSpace(local) ||
                     BasaltUpdateChecker.CompareVersions(release.Tag, local) > 0;
                 basaltUpdateAvailable = updateAvailable;
+                RefreshUpdateNotice();
                 if (updateAvailable)
                 {
                     updateButton.Text = string.IsNullOrWhiteSpace(local)
@@ -4209,7 +4387,8 @@ namespace BasaltLauncher
             }
 
             DialogResult confirm = MessageBox.Show(this,
-                "将从官方 Release 下载并安装 " + tag + "。\n\n" +
+                "将从官方 Release 下载并安装 " + tag + "。\n" +
+                ReleaseDateLine(latestBasaltPublishedAt) + "\n" +
                 "只替换 bin、serve 等运行时文件，不会改动 models、模型文件或已有配置；" +
                 "更新包会校验 SHA-256。\n\n继续吗？",
                 "Basalt 控制台 · 在线更新",
@@ -4435,6 +4614,7 @@ namespace BasaltLauncher
             updateButton.Enabled = true;
             launcherUpdateButton.Enabled = true;
             basaltUpdateAvailable = false;
+            RefreshUpdateNotice();
             ApplyBasaltVersionLabel();
             updateButton.Invalidate();
         }
@@ -4977,7 +5157,7 @@ namespace BasaltLauncher
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             if (serverProcess != null) serverProcess.Dispose();
-            serverProcess = Process.Start(psi);
+            serverProcess = EngineCapabilities.StartProbe(psi);
             DiagnosticsLog.Info(DiagnosticsArea.Service, "启动服务", "进程",
                 "端口 " + ServerEndpoint.Port +
                 (string.IsNullOrWhiteSpace(selectedModelAlias)
@@ -5271,6 +5451,8 @@ namespace BasaltLauncher
                 state.Status = Str(Get(first, "status"), "value");
                 state.Asleep = Bool(first, "asleep");
                 state.Context = Long(Get(first, "meta"), "n_ctx");
+                state.CompletedRequests = Long(Get(metrics, "totals"), "requests");
+                state.Queued = Long(Get(metrics, "live"), "queued");
                 state.LiveState = Str(Get(metrics, "live"), "state");
                 state.TokS = Double(Get(metrics, "live"), "tok_s");
                 // The web UI keeps the newest finished request's decode rate when
@@ -6076,9 +6258,9 @@ namespace BasaltLauncher
                 return;
             }
             autoStopButton.Text = autoStopMinutes <= 0
-                ? UiLanguage.T("自动停止服务 关", "Auto-stop service off")
+                ? UiLanguage.T("自动停止服务 关", "Auto-stop off")
                 : UiLanguage.T("自动停止服务 " + autoStopMinutes + "分",
-                    "Auto-stop service " + autoStopMinutes + "m");
+                    "Auto-stop " + autoStopMinutes + "m");
         }
 
         private static string LauncherUpdateLabel()
@@ -6143,6 +6325,7 @@ namespace BasaltLauncher
                 }
             }
             LoadAutoStopPreference();
+            lastServiceActivityUtc = DateTime.UtcNow;
             footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
             footerLabel.Text = autoStopMinutes <= 0
                 ? UiLanguage.T("已关闭自动停止服务", "Auto-stop service disabled")
@@ -6329,6 +6512,7 @@ namespace BasaltLauncher
         {
             public string ModelId = "Qwen4-35B-A3B";
             public string Status = "";
+            public long CompletedRequests, Queued;
             public string LiveState = "";
             public bool Asleep;
             public long Context;
@@ -7963,6 +8147,24 @@ namespace BasaltLauncher
         public string Url;
         public string Name;
         public DateTime? PublishedAt;
+
+        /// <summary>The upstream release page doubles as the changelog.</summary>
+        public string NotesUrl
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(Url))
+                {
+                    return Url;
+                }
+                if (string.IsNullOrWhiteSpace(Tag))
+                {
+                    return BasaltUpdateChecker.RepositoryUrl + "/releases";
+                }
+                return BasaltUpdateChecker.RepositoryUrl + "/releases/tag/" +
+                    Uri.EscapeDataString(Tag);
+            }
+        }
     }
 
     internal sealed class BasaltReleaseAsset
@@ -7985,7 +8187,7 @@ namespace BasaltLauncher
             return File.Exists(exe) ? ReadVersionFromExe(exe, root, RuntimeEnvironment.Python(root)) : null;
         }
 
-        public static string ReadVersionFromExe(string exe, string workingDirectory, string python)
+        public static string ReadVersionFromExe(string exe, string workingDirectory, string python, bool verifyPackage = false)
         {
             try
             {
@@ -8002,7 +8204,7 @@ namespace BasaltLauncher
                 psi.WorkingDirectory = workingDirectory;
                 RuntimeEnvironment.SetLibraryPath(psi, python);
 
-                using (Process process = Process.Start(psi))
+                using (Process process = EngineCapabilities.StartProbe(psi))
                 {
                     if (process == null)
                     {
@@ -8022,12 +8224,23 @@ namespace BasaltLauncher
                         return null;
                     }
 
+                    if (process.ExitCode != 0)
+                    {
+                        if (verifyPackage)
+                        {
+                            string loader = EngineCapabilities.LoaderError(process.ExitCode);
+                            if (loader != null) throw new EngineLoadException(loader);
+                            throw new InvalidOperationException("引擎启动失败，退出码 " + process.ExitCode);
+                        }
+                        return null;
+                    }
                     Match match = Regex.Match(output.Result + "\n" + error.Result, @"v?\d+\.\d+(?:\.\d+)?");
                     return match.Success ? NormalizeTag(match.Value) : null;
                 }
             }
             catch
             {
+                if (verifyPackage) throw;
                 return null;
             }
         }
@@ -8392,23 +8605,72 @@ namespace BasaltLauncher
     internal sealed class BasaltPreparedUpdate
     {
         public string Tag;
+        public string RuntimeSelection;
+        private string runtimeRoot;
+        private string ownedRuntime;
+
+        // Only register a newly allocated, unique directory. Never infer ownership
+        // from the active selector, the downloaded package or an existing venv.
+        internal void TrackRuntime(string root, string directory)
+        {
+            runtimeRoot = Path.GetFullPath(root);
+            string full = Path.GetFullPath(directory);
+            if (!string.Equals(Path.GetDirectoryName(full), RuntimeEnvironment.RuntimeRoot(runtimeRoot),
+                    StringComparison.OrdinalIgnoreCase) ||
+                !Regex.IsMatch(Path.GetFileName(full), @"^v1-[0-9a-f]{16}-[0-9a-f]{32}$") ||
+                Directory.Exists(full))
+                throw new IOException("更新环境必须使用新的独立目录。");
+            ownedRuntime = full;
+        }
+
+        internal void CommitRuntime()
+        {
+            ownedRuntime = null;
+        }
+
+        internal void ReleaseRuntime()
+        {
+            if (ownedRuntime == null) return;
+            try
+            {
+                string selector = Path.Combine(runtimeRoot, RuntimeEnvironment.Selector);
+                if (File.Exists(selector) && string.Equals(File.ReadAllText(selector).Trim(),
+                    Path.GetFileName(ownedRuntime), StringComparison.OrdinalIgnoreCase)) return;
+                RemoveTemporaryDirectory(ownedRuntime);
+                ownedRuntime = null;
+            }
+            catch (Exception ex)
+            {
+                DiagnosticsLog.Warn(DiagnosticsArea.Environment, "清理更新环境", "保留未使用的目录",
+                    ownedRuntime, ex.Message);
+            }
+        }
         public string StagingDirectory;
         public string PackageDirectory;
         public string ZipPath;
         public string Sha256;
 
+        private static void RemoveTemporaryDirectory(string path)
+        {
+            // Windows can briefly retain a file handle after the version check exits.
+            for (int attempt = 0; Directory.Exists(path); attempt++)
+            {
+                try { Directory.Delete(path, true); return; }
+                catch (IOException) { if (attempt >= 5) throw; }
+                catch (UnauthorizedAccessException) { if (attempt >= 5) throw; }
+                Thread.Sleep(100 << attempt);
+            }
+        }
+
         public void Cleanup()
         {
-            try
+            ReleaseRuntime();
+            if (string.IsNullOrWhiteSpace(StagingDirectory)) return;
+            try { RemoveTemporaryDirectory(StagingDirectory); }
+            catch (Exception ex)
             {
-                if (!string.IsNullOrWhiteSpace(StagingDirectory) &&
-                    Directory.Exists(StagingDirectory))
-                {
-                    Directory.Delete(StagingDirectory, true);
-                }
-            }
-            catch
-            {
+                DiagnosticsLog.Warn(DiagnosticsArea.Environment, "清理更新环境", "未能删除临时更新包",
+                    StagingDirectory, ex.Message);
             }
         }
     }
@@ -8442,6 +8704,7 @@ namespace BasaltLauncher
             cancel.ThrowIfCancellationRequested();
             BasaltReleaseAsset asset = BasaltUpdateChecker.FetchWindowsAsset(tag);
             string staging = StagingDirectory(target);
+            var prepared = new BasaltPreparedUpdate();
             Directory.CreateDirectory(staging);
 
             try
@@ -8476,32 +8739,30 @@ namespace BasaltLauncher
                     throw new InvalidOperationException("更新包结构不完整，缺少 serve 目录");
                 }
 
-                string python = RuntimeEnvironment.Prepare(target, packageRoot, dependencyProgress, cancel);
+                string python = RuntimeEnvironment.PrepareForUpdate(target, packageRoot, dependencyProgress, cancel, prepared);
                 string packageVersion = BasaltUpdateChecker.ReadVersionFromExe(
-                    engineExe, packageRoot, python);
-                if (string.IsNullOrWhiteSpace(packageVersion) ||
-                    BasaltUpdateChecker.CompareVersions(packageVersion, tag) != 0)
+                    engineExe, packageRoot, python, true);
+                if (string.IsNullOrWhiteSpace(packageVersion))
+                    throw new InvalidOperationException("无法读取更新包引擎版本，请检查运行环境和更新包完整性。");
+                if (BasaltUpdateChecker.CompareVersions(packageVersion, tag) != 0)
                 {
                     throw new InvalidOperationException(
                         "更新包版本不匹配：期望 " + tag +
                         "，实际 " + (packageVersion ?? "无法读取"));
                 }
 
-                return new BasaltPreparedUpdate
-                {
-                    Tag = tag,
-                    StagingDirectory = staging,
-                    PackageDirectory = packageRoot,
-                    ZipPath = zipPath,
-                    Sha256 = actualHash
-                };
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
+                cancel.ThrowIfCancellationRequested();
+                prepared.Tag = tag;
+                prepared.RuntimeSelection = RuntimeEnvironment.Selection(python);
+                prepared.StagingDirectory = staging;
+                prepared.PackageDirectory = packageRoot;
+                prepared.ZipPath = zipPath;
+                prepared.Sha256 = actualHash;
+                return prepared;
             }
             catch
             {
+                prepared.ReleaseRuntime();
                 cancel.ThrowIfCancellationRequested();
                 try
                 {
@@ -8582,6 +8843,12 @@ namespace BasaltLauncher
                     }
                     if (!names.Contains("bin") || !names.Contains("serve"))
                         throw new InvalidDataException("更新包缺少 bin 或 serve。");
+                    // Commit the runtime selection in the same rollback journal as the engine.
+                    if (!string.IsNullOrEmpty(prepared.RuntimeSelection))
+                    {
+                        LauncherConfig.Write(Path.Combine(incoming, RuntimeEnvironment.Selector), prepared.RuntimeSelection);
+                        names.Add(RuntimeEnvironment.Selector);
+                    }
                     LauncherConfig.Write(Path.Combine(pending, "install.txt"), string.Join(Environment.NewLine, names));
                     foreach (string name in names)
                     {
@@ -8599,6 +8866,7 @@ namespace BasaltLauncher
                     File.WriteAllText(Path.Combine(pending, "release.txt"), prepared.Tag + Environment.NewLine + prepared.Sha256);
                     string backup = Path.Combine(updates, "backup-" + Guid.NewGuid().ToString("N"));
                     Directory.Move(pending, backup);
+                    prepared.CommitRuntime();
                     CleanupBackups(updates, backup, 1);
                 }
                 catch (Exception ex)
@@ -8634,6 +8902,7 @@ namespace BasaltLauncher
             {
                 var allowed = new HashSet<string>(PackageDirectories);
                 allowed.UnionWith(PackageFiles);
+                allowed.Add(RuntimeEnvironment.Selector);
                 foreach (string name in File.ReadAllLines(journal))
                 {
                     if (!allowed.Contains(name)) throw new InvalidDataException("更新记录无效。");

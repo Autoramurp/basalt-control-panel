@@ -1,6 +1,7 @@
 using System.Threading;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Net;
 using System.Reflection;
 using System.Text;
@@ -18,6 +19,27 @@ namespace BasaltLauncher
         public string ChecksumsUrl = "";
         public long SetupSize;
         public long PortableSize;
+        public DateTime? PublishedAt;
+
+        /// <summary>
+        /// Release page for this tag. The page body is the changelog, so the
+        /// client only needs the link and never has to store a summary.
+        /// </summary>
+        public string NotesUrl
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(Url))
+                {
+                    return Url;
+                }
+                string tag = (Tag ?? "").Trim();
+                return string.IsNullOrWhiteSpace(tag)
+                    ? LauncherUpdateChecker.RepositoryUrl + "/releases"
+                    : LauncherUpdateChecker.RepositoryUrl + "/releases/tag/" +
+                      Uri.EscapeDataString(tag);
+            }
+        }
 
         public void FillAssetUrls()
         {
@@ -60,7 +82,7 @@ namespace BasaltLauncher
                 Version version = typeof(LauncherUpdateChecker).Assembly.GetName().Version;
                 if (version == null)
                 {
-                    return "3.1.8";
+                    return "3.1.9";
                 }
                 return version.Major + "." + version.Minor + "." + Math.Max(0, version.Build);
             }
@@ -113,11 +135,19 @@ namespace BasaltLauncher
                 return null;
             }
 
+            DateTimeOffset publishedOffset;
+            DateTime? publishedAt = DateTimeOffset.TryParse(
+                Convert.ToString(root.ContainsKey("published_at") ? root["published_at"] : ""),
+                CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out publishedOffset)
+                ? publishedOffset.UtcDateTime
+                : (DateTime?)null;
+
             var release = new LauncherReleaseInfo
             {
                 Tag = Convert.ToString(root.ContainsKey("tag_name") ? root["tag_name"] : ""),
                 Url = Convert.ToString(root.ContainsKey("html_url") ? root["html_url"] : "")
-                    .Replace("\\/", "/")
+                    .Replace("\\/", "/"),
+                PublishedAt = publishedAt
             };
 
             object assetsValue;

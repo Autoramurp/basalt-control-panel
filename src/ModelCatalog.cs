@@ -4,6 +4,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Text.RegularExpressions;
 using System.Text;
 using System.Web.Script.Serialization;
 
@@ -22,6 +25,17 @@ namespace BasaltLauncher
         internal string PublishedAt;
         internal long Length;
         internal bool UpdateAvailable;
+        internal bool CheckFailed;
+        internal bool MirrorOnly;
+        internal string CheckedFolder;
+        internal ModelCatalogEntry Snapshot() { return (ModelCatalogEntry)MemberwiseClone(); }
+
+        internal bool HasUpdate(string folder)
+        {
+            return UpdateAvailable && string.Equals(CheckedFolder, folder, StringComparison.OrdinalIgnoreCase);
+        }
+        internal string UpdatedAt;
+        internal string LastCommitId;
 
         internal ModelCatalogEntry(
             string key, string displayName, string fileName, string repository,
@@ -42,7 +56,25 @@ namespace BasaltLauncher
 
         internal string SourceUrl
         {
-            get { return "https://huggingface.co/" + Repository; }
+            get { return DownloadMirrors.HfMirror + Repository; }
+        }
+
+        /// <summary>
+        /// The changelog for this model is the commit that last changed its
+        /// own weight file, not the repository head (which often moves for
+        /// README or website edits). Fall back to the file history when the
+        /// exact commit is not known yet.
+        /// </summary>
+        internal string NotesUrl
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(LastCommitId))
+                {
+                    return (MirrorOnly ? SourceUrl : DownloadMirrors.HfOfficial + Repository) + "/commit/" + LastCommitId;
+                }
+                return SourceUrl + "/commits/main/" + Uri.EscapeDataString(FileName);
+            }
         }
 
         internal string SizeText
@@ -346,100 +378,193 @@ namespace BasaltLauncher
             return null;
         }
 
-        /// <summary>
-        /// Reads the current repository revision and file metadata. Returns true
-        /// when the repository moved to a newer revision than the pinned copy.
-        /// The caller can then offer an update instead of a fresh install.
-        /// </summary>
-        internal static bool RefreshLatest(ModelCatalogEntry entry)
+        internal static IEnumerable<ModelCatalogEntry> Entries
         {
-            if (entry == null) return false;
-            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            get { return All.Concat(Community); }
+        }
 
-            string modelJson = GetModelApiText("api/models/" + entry.Repository);
-            var model = new JavaScriptSerializer().DeserializeObject(modelJson) as Dictionary<string, object>;
-            if (model == null) return false;
+        private static Task pending;
+        private static string pendingFolder;
+        private static DateTime lastCheck;
+        // UI callers share one check. Only detached copies are touched by workers.
+        internal static async Task CheckAsync(string folder, bool force)
+        {
+            if (pending != null && !pending.IsCompleted)
+            {
+                bool same = pendingFolder == folder;
+                await pending;
+                if (same) return;
+            }
+            if (!force && pendingFolder == folder &&
+                DateTime.UtcNow - lastCheck < TimeSpan.FromMinutes(5)) return;
+            pendingFolder = folder;
+            lastCheck = DateTime.MinValue;
+            pending = ScanAsync(folder);
+            await pending;
+        }
+
+        private static async Task ScanAsync(string folder)
+        {
+            var items = Entries.Select(e => e.Snapshot()).ToArray();
+            await Task.Run(delegate
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                // Follow the same source order as downloads. The official API
+                // is often unreachable from mainland networks; trying it first
+                // made every repository wait for its timeout before falling
+                // back to the mirror.
+                string[] hosts = DownloadMirrors.PreferOfficial
+                    ? new[] { DownloadMirrors.HfOfficial, DownloadMirrors.HfMirror }
+                    : new[] { DownloadMirrors.HfMirror, DownloadMirrors.HfOfficial };
+                Parallel.ForEach(items.GroupBy(e => e.Repository),
+                    new ParallelOptions { MaxDegreeOfParallelism = 8 }, group =>
+                {
+                    var missing = group.ToList();
+                    foreach (string host in hosts)
+                    {
+                        try { ReadRepository(host, group.Key, missing); }
+                        catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
+                        if (missing.Count == 0) break;
+                    }
+                    foreach (var e in missing)
+                    {
+                        e.CheckFailed = true;
+                        e.MirrorOnly = false;
+                        e.UpdatedAt = e.LastCommitId = null;
+                    }
+                });
+                // Read at most one large local weight at a time.
+                foreach (var e in items)
+                {
+                    e.CheckedFolder = folder;
+                    e.UpdateAvailable = false;
+                    if (e.CheckFailed || !e.IsInstalled(folder)) continue;
+                    try { e.UpdateAvailable = LocalDiffers(e, folder); }
+                    catch (Exception) { e.CheckFailed = true; }
+                }
+            });
+            int index = 0;
+            foreach (var entry in Entries)
+            {
+                var e = items[index++];
+                entry.CheckFailed = e.CheckFailed;
+                entry.MirrorOnly = e.MirrorOnly;
+                entry.LastCommitId = e.LastCommitId;
+                entry.UpdatedAt = e.UpdatedAt;
+                entry.Digest = e.Digest;
+                entry.Length = e.Length;
+                entry.Revision = e.Revision;
+                entry.CheckedFolder = folder;
+                entry.UpdateAvailable = e.UpdateAvailable;
+            }
+            lastCheck = DateTime.UtcNow;
+        }
+
+        internal static bool LocalDiffers(ModelCatalogEntry e, string folder)
+        {
+            var file = new FileInfo(e.FullPath(folder));
+            if (file.Length != e.Length) return true;
+            string cache = Path.Combine(LauncherStorage.FallbackDirectory,
+                "sha256-" + RuntimeEnvironment.HashText(file.FullName) + ".txt");
+            string stamp = file.Length + "-" + file.LastWriteTimeUtc.Ticks + "-" + file.CreationTimeUtc.Ticks + ":";
+            string value = "";
+            try { if (File.Exists(cache)) value = File.ReadAllText(cache); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            if (!value.StartsWith(stamp, StringComparison.Ordinal) ||
+                !Regex.IsMatch(value.Substring(stamp.Length), "^[0-9a-f]{64}$"))
+            {
+                value = stamp + RuntimeEnvironment.Hash(file.FullName);
+                var after = new FileInfo(file.FullName);
+                if (after.Length != file.Length || after.LastWriteTimeUtc != file.LastWriteTimeUtc ||
+                    after.CreationTimeUtc != file.CreationTimeUtc) throw new IOException("Model changed during check");
+                try { File.WriteAllText(cache, value); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return !string.Equals(value, stamp + e.Digest, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void ReadRepository(string host, string repo, List<ModelCatalogEntry> missing)
+        {
+            var parser = new JavaScriptSerializer { MaxJsonLength = 8388608 };
+            string api = host + "api/models/" + repo;
+            string next;
+            var model = parser.DeserializeObject(GetText(api, out next)) as Dictionary<string, object>;
             string revision = StringValue(model, "sha");
-            if (string.IsNullOrWhiteSpace(revision) || revision == entry.Revision)
+            if (!Regex.IsMatch(revision ?? "", "^[0-9a-f]{40}$")) return;
+            string tree = api + "/tree/" + revision;
+            next = tree + "?expand=true";
+            for (int page = 0; page < 100 && next != null && missing.Count > 0; page++)
             {
-                return false;
-            }
-
-            string treeJson = GetModelApiText(
-                "api/models/" + entry.Repository + "/tree/" + revision);
-            var files = new JavaScriptSerializer().DeserializeObject(treeJson) as IList;
-            if (files == null) return false;
-
-            for (int i = 0; i < files.Count; i++)
-            {
-                var file = files[i] as Dictionary<string, object>;
-                if (file == null || StringValue(file, "path") != entry.FileName)
+                if (!next.StartsWith(tree + "?", StringComparison.Ordinal)) break;
+                var files = parser.DeserializeObject(GetText(next, out next)) as IList;
+                if (files == null) break;
+                foreach (var item in files)
                 {
-                    continue;
+                    var file = item as Dictionary<string, object>;
+                    string path = StringValue(file, "path");
+                    var entry = missing.Find(e => e.FileName == path);
+                    if (entry != null && ApplyFile(entry, file, revision, host == DownloadMirrors.HfMirror))
+                        missing.Remove(entry);
                 }
-                long length = LongValue(file, "size");
-                var lfs = file.ContainsKey("lfs")
-                    ? file["lfs"] as Dictionary<string, object> : null;
-                string digest = lfs == null ? null : StringValue(lfs, "oid");
-                if (length <= 0 || string.IsNullOrWhiteSpace(digest))
-                {
-                    return false;
-                }
-                string previousDigest = entry.Digest;
-                long previousLength = entry.Length;
-                entry.Revision = revision;
-                entry.Length = length;
-                entry.Digest = digest;
-                // A repository revision can move because a README or another
-                // file changed. Only flag the model when its own file changed.
-                bool changed = previousLength != length ||
-                    !string.Equals(previousDigest, digest, StringComparison.OrdinalIgnoreCase);
-                entry.UpdateAvailable = changed;
-                return changed;
             }
-            return false;
         }
 
-        /// <summary>
-        /// The hub API is consulted through the domestic mirror first. The
-        /// official API stays as a fallback; if both fail the caller keeps the
-        /// pinned metadata instead of showing an unverified revision.
-        /// </summary>
-        private static string GetModelApiText(string relative)
+        internal static bool ApplyFile(ModelCatalogEntry entry, Dictionary<string, object> file,
+            string revision, bool mirror)
         {
-            Exception mirrorError = null;
-            try
-            {
-                return GetText(DownloadMirrors.HfMirror + relative);
-            }
-            catch (Exception ex)
-            {
-                mirrorError = ex;
-            }
-
-            try
-            {
-                return GetText(DownloadMirrors.HfOfficial + relative);
-            }
-            catch (Exception officialError)
-            {
-                throw new InvalidOperationException("模型仓库接口不可用。",
-                    new AggregateException(mirrorError, officialError));
-            }
+            if (StringValue(file, "path") != entry.FileName) return false;
+            object lfs, commit;
+            if (!file.TryGetValue("lfs", out lfs) || !file.TryGetValue("lastCommit", out commit)) return false;
+            string digest = StringValue(lfs as Dictionary<string, object>, "oid");
+            var last = commit as Dictionary<string, object>;
+            string id = StringValue(last, "id");
+            string date = FormatModelDate(StringValue(last, "date"));
+            long length = LongValue(file, "size");
+            if (length <= 0 || !Regex.IsMatch(digest ?? "", "^[0-9a-f]{64}$") ||
+                !Regex.IsMatch(id ?? "", "^[0-9a-f]{40}$") || date == null) return false;
+            entry.LastCommitId = id;
+            entry.UpdatedAt = date;
+            entry.Revision = revision;
+            entry.Length = length;
+            entry.Digest = digest;
+            entry.CheckFailed = false;
+            entry.MirrorOnly = mirror;
+            return true;
         }
 
-        private static string GetText(string url)
+        private static string GetText(string url, out string next)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/3.1";
             request.Accept = "application/json";
-            request.Timeout = 15000;
-            request.ReadWriteTimeout = 15000;
+            request.Timeout = request.ReadWriteTimeout = 8000;
+            request.CachePolicy = new System.Net.Cache.RequestCachePolicy(
+                System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
             using (var response = (HttpWebResponse)request.GetResponse())
             using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
             {
+                var match = Regex.Match(response.Headers["Link"] ?? "", "<([^>]+)>;\\s*rel=\"next\"");
+                next = match.Success ? match.Groups[1].Value : null;
                 return reader.ReadToEnd();
             }
+        }
+
+        private static string FormatModelDate(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return null;
+            }
+            DateTimeOffset parsed;
+            // Hub commit timestamps are UTC. The commit page and its title use
+            // that same calendar date, so keep it instead of shifting by the
+            // viewer's timezone (which can move it to the next day).
+            return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal, out parsed)
+                ? parsed.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                : null;
         }
 
         private static string StringValue(Dictionary<string, object> map, string key)

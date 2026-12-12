@@ -155,7 +155,7 @@ namespace BasaltLauncher
                     case InstallFailureKind.RestartRequired:
                         return "请重启 Windows 后再次打开配置向导。";
                     case InstallFailureKind.CorruptEnvironment:
-                        return "点“立即在线配置”重建 Basalt 管理的环境；你自己的 .venv 不会被删除。";
+                        return "请在配置向导中安装或修复环境。已有的 .venv 会保留。";
                     case InstallFailureKind.MissingFiles:
                         return "请重新解压官方 ZIP，或重试在线配置；详细信息见运行日志。";
                     case InstallFailureKind.ImportValidation:

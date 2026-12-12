@@ -462,6 +462,7 @@ namespace BasaltLauncher
                 }
                 catch (Exception ex)
                 {
+                    cancel.ThrowIfCancellationRequested();
                     lastError = ex;
                     var web = ex as WebException;
                     if (web != null && web.Response is HttpWebResponse)
@@ -482,6 +483,55 @@ namespace BasaltLauncher
                 lastStatus);
         }
 
+        // .NET Framework does not follow HTTP 308. Reapply Range on every hop,
+        // including a mirror redirect to the hub and its signed CDN URL.
+        private static HttpWebResponse OpenDownload(string url, long offset, CancellationToken cancel,
+            out HttpWebRequest request)
+        {
+            Uri current = new Uri(url);
+            for (int hop = 0; hop <= 10; hop++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                request = (HttpWebRequest)WebRequest.Create(current);
+                request.UserAgent = "Basalt-Control-Panel/" + LauncherUpdateChecker.CurrentVersion;
+                request.AllowAutoRedirect = false;
+                request.Timeout = 15000;
+                request.ReadWriteTimeout = 20000;
+                if (offset > 0) request.AddRange(offset);
+                HttpWebResponse response;
+                try
+                {
+                    using (cancel.Register(request.Abort))
+                        response = (HttpWebResponse)request.GetResponse();
+                }
+                catch (WebException ex)
+                {
+                    var redirect = ex.Response as HttpWebResponse;
+                    if (redirect == null || (int)redirect.StatusCode != 308)
+                    {
+                        if (redirect != null) redirect.Close();
+                        throw;
+                    }
+                    response = redirect;
+                }
+                int status = (int)response.StatusCode;
+                if (status == 200 || status == 206) return response;
+                using (response)
+                {
+                    string location = response.Headers["Location"];
+                    Uri next;
+                    if ((status != 301 && status != 302 && status != 303 && status != 307 && status != 308) ||
+                        string.IsNullOrWhiteSpace(location) || !Uri.TryCreate(current, location, out next) ||
+                        (next.Scheme != Uri.UriSchemeHttps &&
+                            !(current.Scheme == Uri.UriSchemeHttp && next.Scheme == Uri.UriSchemeHttp)) ||
+                        !string.IsNullOrEmpty(next.UserInfo))
+                        throw new InvalidDataException("下载跳转无效（HTTP " + status + "）。");
+                    current = next;
+                }
+            }
+            throw new InvalidDataException("下载跳转次数过多。");
+        }
+
         private static DownloadOutcome DownloadOne(DownloadEndpoint endpoint, string targetPath,
             string partial, string meta, string expectedSha256, long expectedLength,
             CancellationToken cancel, Action<DownloadTick> tick, List<string> attempts)
@@ -494,16 +544,17 @@ namespace BasaltLauncher
                 offset = 0;
             }
 
-            var request = (HttpWebRequest)WebRequest.Create(endpoint.Url);
-            request.UserAgent = "Basalt-Control-Panel/" + LauncherUpdateChecker.CurrentVersion;
-            request.AllowAutoRedirect = true;
-            request.Timeout = 15000;
-            request.ReadWriteTimeout = 20000;
-            if (offset > 0) request.AddRange(offset);
-
+            HttpWebRequest request;
+            using (var response = OpenDownload(endpoint.Url, offset, cancel, out request))
             using (cancel.Register(request.Abort))
-            using (var response = (HttpWebResponse)request.GetResponse())
             {
+                string host = response.ResponseUri.Host;
+                if (endpoint.Mirror && endpoint.Url.StartsWith(DownloadMirrors.HfMirror, StringComparison.OrdinalIgnoreCase) &&
+                    (host == "huggingface.co" || host.EndsWith(".huggingface.co", StringComparison.OrdinalIgnoreCase) ||
+                     host == "hf.co" || host.EndsWith(".hf.co", StringComparison.OrdinalIgnoreCase)))
+                {
+                    endpoint = new DownloadEndpoint("Hugging Face CDN", endpoint.Url, false);
+                }
                 if (response.StatusCode == HttpStatusCode.PartialContent)
                 {
                     long start, end, total;
@@ -520,6 +571,9 @@ namespace BasaltLauncher
                     offset = 0;
                 }
 
+                if (expectedLength > 0 && response.ContentLength >= 0 &&
+                    response.ContentLength != expectedLength - offset)
+                    throw new InvalidDataException("下载源返回的文件长度与预期不符。");
                 long total2 = expectedLength > 0 ? expectedLength : response.ContentLength + offset;
                 if (offset == 0)
                 {

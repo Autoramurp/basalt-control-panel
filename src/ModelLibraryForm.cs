@@ -33,6 +33,7 @@ namespace BasaltLauncher
         private bool busy;
         private bool communityPage;
         private bool pageReady;
+        private readonly System.Windows.Forms.Timer catalogTimer = new System.Windows.Forms.Timer();
         private int scrollOffset;
 
         public bool InstalledAny { get; private set; }
@@ -87,7 +88,9 @@ namespace BasaltLauncher
             subtitleLabel = AddLabel(this, "", 24, 48, 652, 18, 8.2F,
                 Color.FromArgb(142, 156, 171), false);
             runtimeStatusLabel = AddLabel(this,
-                UiLanguage.T("环境已就绪（优先国内镜像）", "Runtime ready (CN mirror first)"),
+                DownloadMirrors.PreferOfficial
+                    ? UiLanguage.T("下载源 · 官方", "Source · Hugging Face")
+                    : UiLanguage.T("下载源 · 国内镜像优先", "Source · CN mirror first"),
                 0, 15, 0, 20, 7.4F, Color.FromArgb(96, 198, 157), false);
             runtimeStatusLabel.AutoSize = true;
             runtimeStatusLabel.TextAlign = ContentAlignment.MiddleRight;
@@ -140,7 +143,7 @@ namespace BasaltLauncher
             progressBar.Visible = false;
             Controls.Add(progressBar);
 
-            var openFolder = MakeFooterButton(UiLanguage.T("打开模型文件夹", "Open models folder"),
+            var openFolder = MakeFooterButton(UiLanguage.T("打开模型文件夹", "Models folder"),
                 24, 432, 140);
             openFolder.Icon = FlatIcon.Folder;
             openFolder.Click += delegate { OpenFolder(); };
@@ -174,15 +177,20 @@ namespace BasaltLauncher
                 }
             };
 
+            catalogTimer.Interval = 15 * 60 * 1000;
+            catalogTimer.Tick += async delegate { await CheckUpdatesAsync(false); };
+            Disposed += delegate { catalogTimer.Dispose(); };
             RefreshRows();
             ResizeRows();
         }
 
-        protected override void OnShown(EventArgs e)
+        protected override async void OnShown(EventArgs e)
         {
             base.OnShown(e);
             PositionRuntimeStatus();
             ResizeRows();
+            catalogTimer.Start();
+            await CheckUpdatesAsync(false);
         }
 
         protected override void OnUiScaleApplied()
@@ -208,6 +216,7 @@ namespace BasaltLauncher
             card.Location = new Point(0, index * 78);
             card.Size = new Size(650, 74);
             card.Visible = false;
+            card.NotesClicked += delegate { OpenExternal(entry.NotesUrl); };
             card.SourceClicked += delegate { OpenExternal(entry.SourceUrl); };
             card.MouseWheel += RowMouseWheel;
             card.Action.MouseWheel += RowMouseWheel;
@@ -403,17 +412,34 @@ namespace BasaltLauncher
             {
                 ModelRow row = pageRows[i];
                 bool installed = row.Entry.IsInstalled(modelsFolder);
-                bool sameSize = row.Entry.MatchesInstalledSize(modelsFolder);
-                bool update = installed && (row.Entry.UpdateAvailable || !sameSize);
+                bool update = installed && row.Entry.HasUpdate(modelsFolder);
                 bool partial = !installed && row.Entry.HasPartial(modelsFolder);
-                string status = installed
-                    ? UiLanguage.T("已安装", "Installed") + " · " + row.Entry.SizeText
-                    : partial
-                        ? UiLanguage.T("已暂停", "Paused") + " · " + row.Entry.SizeText
-                        : UiLanguage.T("未安装", "Not installed") + " · " + row.Entry.SizeText;
-                row.Card.SetStatus(status, installed
-                    ? (update ? Color.FromArgb(240, 188, 116) : Color.FromArgb(78, 211, 154))
-                    : partial ? Color.FromArgb(240, 188, 116) : Color.FromArgb(142, 156, 171));
+                string status;
+                Color statusColor;
+                if (update)
+                {
+                    status = UiLanguage.T(
+                        "有新版本 · " + row.Entry.SizeText,
+                        "Update available · " + row.Entry.SizeText);
+                    statusColor = Color.FromArgb(240, 188, 116);
+                }
+                else
+                {
+                    status = installed
+                        ? UiLanguage.T("已安装", "Installed") + " · " + row.Entry.SizeText
+                        : partial
+                            ? UiLanguage.T("已暂停", "Paused") + " · " + row.Entry.SizeText
+                            : UiLanguage.T("未安装", "Not installed") + " · " + row.Entry.SizeText;
+                    statusColor = installed
+                        ? Color.FromArgb(78, 211, 154)
+                        : partial ? Color.FromArgb(240, 188, 116) : Color.FromArgb(142, 156, 171);
+                }
+                if (row.Entry.CheckFailed)
+                    status += UiLanguage.T(" · 未核实", " · Unverified");
+                else if (!string.IsNullOrEmpty(row.Entry.UpdatedAt))
+                    status += (row.Entry.MirrorOnly ? UiLanguage.T(" · 镜像 ", " · Mirror ") :
+                        UiLanguage.T(" · 更新于 ", " · Updated ")) + row.Entry.UpdatedAt + " UTC ›";
+                row.Card.SetStatus(status, statusColor);
 
                 if (update)
                 {
@@ -454,17 +480,34 @@ namespace BasaltLauncher
                 return;
             }
 
-            bool exists = entry.IsInstalled(modelsFolder);
-            if (exists)
+            busy = true;
+            SetBusy(true);
+            footerStatus.Text = UiLanguage.T("正在核实模型版本…", "Verifying model version…");
+            try { await ModelCatalog.CheckAsync(modelsFolder, entry.CheckFailed); }
+            catch (Exception ex) { footerStatus.Text = ex.Message; return; }
+            finally
             {
-                DialogResult answer = MessageBox.Show(this,
-                    UiLanguage.T("将重新下载 " + entry.DisplayName + "（" + entry.SizeText + "），旧文件会保留备份。继续？",
-                        "Re-download " + entry.DisplayName + " (" + entry.SizeText + ")? The old file will be kept as a backup."),
-                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (answer != DialogResult.Yes)
-                {
-                    return;
-                }
+                busy = false;
+                if (!IsDisposed) { SetBusy(false); RefreshRows(); }
+            }
+            if (IsDisposed) return;
+            var snapshot = entry.Snapshot();
+            if (snapshot.CheckFailed && File.Exists(snapshot.FullPath(modelsFolder)))
+            {
+                footerStatus.Text = UiLanguage.T("未能核实文件版本，请重新检查更新。",
+                    "Could not verify the file version. Check for updates again.");
+                return;
+            }
+            if (snapshot.CheckFailed && MessageBox.Show(this,
+                UiLanguage.T("无法核实最新版本。是否下载已知版本并校验文件？",
+                    "Latest version unverified. Download and verify the known version?"),
+                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2)
+                != DialogResult.Yes) return;
+            footerStatus.Text = "";
+            if (snapshot.IsInstalled(modelsFolder))
+            {
+                if (!snapshot.HasUpdate(modelsFolder)) return;
+                if (!ModelUpdateDialog.Confirm(this, snapshot, true)) return;
             }
 
             busy = true;
@@ -480,8 +523,10 @@ namespace BasaltLauncher
             SetBusy(true);
             progressBar.ShowProgress(null);
             footerStatus.ForeColor = Color.FromArgb(142, 156, 171);
-            footerStatus.Text = UiLanguage.T("正在连接下载源（国内镜像优先）…",
-                "Connecting to a download source (domestic mirror first)…");
+            footerStatus.Text = DownloadMirrors.PreferOfficial
+                ? UiLanguage.T("正在连接官方源…", "Connecting to Hugging Face…")
+                : UiLanguage.T("正在连接下载源（国内镜像优先）…",
+                    "Connecting to a download source (domestic mirror first)…");
             ShowDownloadStats(false);
 
             var progress = new Progress<ModelDownloadProgress>(delegate(ModelDownloadProgress info)
@@ -527,7 +572,8 @@ namespace BasaltLauncher
                     if (activeRow != null)
                     {
                         activeRow.Card.SetStatus(
-                            UiLanguage.T("下载中", "Downloading") + " · " +
+                            (string.IsNullOrEmpty(info.Source) ? UiLanguage.T("下载中", "Downloading") :
+                                info.Source) + " · " +
                                 FormatPercent(info),
                             Color.FromArgb(240, 188, 116));
                     }
@@ -539,8 +585,10 @@ namespace BasaltLauncher
                 CancellationToken token = download.Token;
                 await Task.Run(delegate
                 {
-                    ModelDownload.Fetch(entry, modelsFolder, token, progress, true);
+                    ModelDownload.Fetch(snapshot, modelsFolder, token, progress, !snapshot.CheckFailed);
                 });
+                entry.UpdateAvailable = entry.Digest != snapshot.Digest;
+                entry.CheckedFolder = modelsFolder;
                 InstalledAny = true;
                 progressBar.ShowProgress(100);
                 ShowDownloadStats(false);
@@ -598,99 +646,36 @@ namespace BasaltLauncher
             }
         }
 
-        private async Task CheckUpdatesAsync()
+        private async Task CheckUpdatesAsync(bool force = true)
         {
-            if (busy)
-            {
-                return;
-            }
-
-            busy = true;
-            SetBusy(true);
-            progressBar.ShowProgress(null);
-            ShowDownloadStats(false);
+            if (busy || !checkButton.Enabled) return;
+            checkButton.Enabled = false;
             footerStatus.ForeColor = Color.FromArgb(142, 156, 171);
             footerStatus.Text = UiLanguage.T("正在检查模型仓库…", "Checking model repositories…");
-
-            int updates = 0;
-            int failures = 0;
-            bool networkFailure = false;
             try
             {
-                await Task.Run(delegate
-                {
-                    foreach (ModelCatalogEntry entry in ModelCatalog.All)
-                    {
-                        try
-                        {
-                            if (ModelCatalog.RefreshLatest(entry))
-                            {
-                                updates++;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            failures++;
-                            if (ModelDownload.LooksLikeNetworkFailure(ex))
-                            {
-                                networkFailure = true;
-                            }
-                        }
-                    }
-                    foreach (ModelCatalogEntry entry in ModelCatalog.Community)
-                    {
-                        try
-                        {
-                            if (ModelCatalog.RefreshLatest(entry))
-                            {
-                                updates++;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            failures++;
-                            if (ModelDownload.LooksLikeNetworkFailure(ex))
-                            {
-                                networkFailure = true;
-                            }
-                        }
-                    }
-                });
-                if (IsDisposed) return;
+                await ModelCatalog.CheckAsync(modelsFolder, force);
+                if (IsDisposed || busy) return;
                 RefreshRows();
-                if (updates > 0)
+                int updates = 0, failures = 0, mirrors = 0;
+                foreach (var entry in ModelCatalog.Entries)
                 {
-                    footerStatus.ForeColor = Color.FromArgb(240, 188, 116);
-                    footerStatus.Text = UiLanguage.T(
-                        "检查完成 · " + updates + " 个模型有更新",
-                        "Checked · " + updates + " update(s)");
+                    if (entry.HasUpdate(modelsFolder)) updates++;
+                    if (entry.CheckFailed) failures++;
+                    else if (entry.MirrorOnly) mirrors++;
                 }
-                else if (failures > 0)
-                {
-                    footerStatus.ForeColor = Color.FromArgb(224, 158, 126);
-                    footerStatus.Text = networkFailure
-                        ? UiLanguage.T(
-                            "网络不太好，模型检查没有全部完成，请检查网络后重试。",
-                            "The network connection is unstable; some model checks did not finish. Check your network and try again.")
-                        : UiLanguage.T(
-                            "部分模型检查失败，请稍后重试",
-                            "Some checks failed; try again later");
-                }
-                else
-                {
-                    footerStatus.ForeColor = Color.FromArgb(78, 211, 154);
-                    footerStatus.Text = UiLanguage.T("模型目录已是最新", "Model catalog is up to date");
-                }
+                footerStatus.ForeColor = failures + mirrors + updates > 0
+                    ? Color.FromArgb(240, 188, 116) : Color.FromArgb(78, 211, 154);
+                footerStatus.Text = UiLanguage.T("已安装模型可更新 " + updates, "Installed updates " + updates) +
+                    (failures > 0 ? UiLanguage.T(" · 未核实 ", " · Unverified ") + failures : "") +
+                    (mirrors > 0 ? UiLanguage.T(" · 仅镜像 ", " · Mirror only ") + mirrors : "") +
+                    UiLanguage.T(" · 点击日期查看文件提交", " · Click a date for its commit");
             }
-            finally
+            catch (Exception ex)
             {
-                if (!IsDisposed)
-                {
-                    busy = false;
-                    progressBar.HideProgress();
-                    SetBusy(false);
-                }
+                if (!IsDisposed && !busy) footerStatus.Text = ex.Message;
             }
+            finally { if (!IsDisposed && !busy) checkButton.Enabled = true; }
         }
 
         private ModelRow FindRow(ModelCatalogEntry entry)

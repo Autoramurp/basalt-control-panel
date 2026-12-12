@@ -37,7 +37,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: RELEASE_NOTES.md
           files: |
             dist/BasaltControlPanel-Setup-*.exe
             dist/SHA256SUMS.txt
-          generate_release_notes: true

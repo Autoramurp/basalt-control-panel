@@ -194,6 +194,13 @@ namespace BasaltLauncher
                 CacheName(Convert.ToString(selected["alias"])));
             var engine = Section(doc, "engine");
             ApplyModelProfile(root, preset, selected, engine, Path.GetFullPath(model), gpuCards);
+            // The console's auto-stop setting owns idle behavior. The engine's
+            // idle-unload only drops the model while leaving the server up,
+            // which looks like "the model unloaded even though auto-stop is
+            // off". Strip the old 300-second default from presets and never
+            // write it into the launch config.
+            selected.Remove("idle-unload");
+            engine.Remove("idle-unload");
             var tunedInfo = BasaltModelInspector.Inspect(model);
             foreach (string flag in new[] { "pool-workers", "conversation-cache-slots", "conversation-cache-min-free-mib" })
             {
@@ -239,7 +246,6 @@ namespace BasaltLauncher
             int ramReserve = BasaltModelInspector.DefaultRamReserve(info);
             if (ramReserve != 2048) entry["ram-reserve-mib"] = ramReserve;
             entry["fit-max-tokens"] = true;
-            entry["idle-unload"] = 300;
             if (BasaltModelInspector.MaxRunning(info) > 1) entry["max-running"] = 1;
             return entry;
         }
