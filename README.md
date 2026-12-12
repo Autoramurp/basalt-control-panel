@@ -14,8 +14,8 @@
 
 ## 适配范围
 
-- **系统**：Windows 11 x64 为本版实测环境；Windows 10 x64 仍在支持范围，需要 .NET Framework 4.8。
-- **显卡**：NVIDIA Blackwell（sm_120）主卡，覆盖 RTX 50 系列；本版实测 RTX 5070 Ti，其他型号未逐一实机验证。实际以模型、显存和启动预检为准。
+- **系统**：Windows 10/11 x64，需要 .NET Framework 4.8。
+- **显卡**：NVIDIA Blackwell（sm_120）主卡，覆盖 RTX 50 系列；实际可用性取决于模型、显存、上下文和启动前预检。
 - **不支持**：AMD / Intel 显卡、macOS、Linux。
 
 ## 功能
