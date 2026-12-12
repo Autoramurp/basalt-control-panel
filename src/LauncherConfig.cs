@@ -213,6 +213,23 @@ namespace BasaltLauncher
                 engine.Remove(flag);
             }
             doc["models"] = new[] { selected };
+            // The 1 GiB reserve shipped before 3.1.13 leaves a 12–16 GB card with
+            // an empty KV pool for a 12B FP8 model. Only the untouched default is
+            // adjusted; a reserve the user typed is theirs.
+            object reserveValue;
+            if (engine.TryGetValue("vram-reserve-mib", out reserveValue))
+            {
+                int configuredReserve;
+                if (int.TryParse(Convert.ToString(reserveValue, CultureInfo.InvariantCulture),
+                        NumberStyles.Integer, CultureInfo.InvariantCulture, out configuredReserve))
+                {
+                    int adjustedReserve = BasaltModelInspector.VramReserveForCard(configuredReserve);
+                    if (adjustedReserve != configuredReserve)
+                    {
+                        engine["vram-reserve-mib"] = adjustedReserve;
+                    }
+                }
+            }
             var server = Section(doc, "server");
             // The console owns the bind address: LAN sharing uses 0.0.0.0,
             // otherwise loopback. Do not reject an existing 0.0.0.0 config when

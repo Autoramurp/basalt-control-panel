@@ -23,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.12.0")]
-[assembly: AssemblyFileVersion("3.1.12.0")]
+[assembly: AssemblyVersion("3.1.13.0")]
+[assembly: AssemblyFileVersion("3.1.13.0")]
 
 namespace BasaltLauncher
 {
@@ -1507,6 +1507,14 @@ namespace BasaltLauncher
                 }
                 if (!portOpen)
                 {
+                    // While a start/stop is in flight that flow owns the UI and the
+                    // explanation. Flipping the card to "stopped" here used to show
+                    // "started, then stopped, then start again" two seconds into a
+                    // normal load, which read as a silent failure.
+                    if (busy && !force)
+                    {
+                        return;
+                    }
                     // The engine may have died after it had become ready. Confirm
                     // with a second probe so a slow frame cannot fake a crash, then
                     // tell the user why instead of silently flipping to "stopped".
@@ -3562,6 +3570,10 @@ namespace BasaltLauncher
                 ServerState state = null;
                 long nextPollMs = 0;
                 long lastLogProbeMs = -900;
+                Task<ServerState> pollTask = null;
+                long lastGrowthMs = 0;
+                long lastGrowthCheckMs = 0;
+                long lastGrowthLength = LogLength(Path.Combine(root, "launcher_run.log"));
                 while (startupClock.Elapsed.TotalSeconds < 300)
                 {
                     await Task.Delay(200);
@@ -3584,6 +3596,10 @@ namespace BasaltLauncher
                     }
                     if (exited)
                     {
+                        // The engine is gone; a wrapper that stayed alive would
+                        // keep its VRAM allocation and make the next attempt fail
+                        // for no visible reason.
+                        KillServerProcess();
                         DeleteLanKeyFile();
                         RestoreEndpointPort(previousPort, savePreferencesOnReady);
                         ReportStartupFailure(false, exitCode);
@@ -3591,10 +3607,48 @@ namespace BasaltLauncher
                     }
 
                     double elapsed = startupClock.Elapsed.TotalSeconds;
+                    // An engine that hangs without writing anything and never
+                    // answers would otherwise sit here for the full 300 s with a
+                    // frozen progress bar and no explanation.
+                    if (startupClock.ElapsedMilliseconds - lastGrowthCheckMs >= 2000)
+                    {
+                        lastGrowthCheckMs = startupClock.ElapsedMilliseconds;
+                        long grown = LogLength(Path.Combine(root, "launcher_run.log"));
+                        if (grown > lastGrowthLength)
+                        {
+                            lastGrowthLength = grown;
+                            lastGrowthMs = startupClock.ElapsedMilliseconds;
+                        }
+                    }
+                    // 120 s of complete silence, not 60: a very large model can
+                    // spend a minute in mmap/antivirus scanning before its first
+                    // line, and killing that would be a false alarm.
+                    if (elapsed > 130 && state == null &&
+                        startupClock.ElapsedMilliseconds - lastGrowthMs > 120000)
+                    {
+                        DiagnosticsLog.Error(DiagnosticsArea.Service, "启动服务", "启动卡住",
+                            "引擎 120 秒没有输出也不再响应，已判定卡住。",
+                            "no run-log growth for 120 s and no HTTP answer");
+                        KillServerProcess();
+                        DeleteLanKeyFile();
+                        RestoreEndpointPort(previousPort, savePreferencesOnReady);
+                        ReportStartupFailure(true, -1);
+                        return false;
+                    }
                     if (startupClock.ElapsedMilliseconds >= nextPollMs)
                     {
-                        state = await Task.Run(() => FetchState());
                         nextPollMs += 1000;
+                        // One probe in flight at a time. A half-open listener makes
+                        // FetchState block for seconds; launching a new one every
+                        // tick stacked them up until the pool ran dry, and the log
+                        // probe below stopped running — the engine died and the UI
+                        // silently fell back to "stopped".
+                        if (pollTask != null && pollTask.IsCompleted)
+                        {
+                            if (pollTask.Status == TaskStatus.RanToCompletion) state = pollTask.Result;
+                            pollTask = null;
+                        }
+                        if (pollTask == null) pollTask = Task.Run(() => FetchState());
                         if (state != null && (state.Status == "loaded" || state.Status == "unloaded" || state.Asleep))
                         {
                             if (YarnSelected(plan.Item1, selectedContext) &&
@@ -3998,6 +4052,14 @@ namespace BasaltLauncher
                     if (!await stop())
                     {
                         SetError("旧服务未停止，" + name + "未更改。");
+                        try
+                        {
+                            DiagnosticsLog.Warn(DiagnosticsArea.Service, name + "切换", "旧服务",
+                                "旧服务未能停止，设置没有应用", "");
+                        }
+                        catch
+                        {
+                        }
                         return;
                     }
                     running = loaded = requestBusy = false;
@@ -4010,7 +4072,24 @@ namespace BasaltLauncher
                     if (restart)
                     {
                         started = await start(false);
-                        if (!started) throw new InvalidOperationException("新配置启动失败");
+                        if (!started)
+                        {
+                            // A tier switch is a start attempt too: never fold it
+                            // into a footer line without the alert.
+                            if (lastStartupFailure == null)
+                            {
+                                try
+                                {
+                                    ReportStartupFailure(false, -1);
+                                }
+                                catch
+                                {
+                                }
+                            }
+                            throw new InvalidOperationException(
+                                lastStartupFailure != null && !string.IsNullOrWhiteSpace(lastStartupFailure.Cause)
+                                    ? lastStartupFailure.Cause : "新配置启动失败");
+                        }
                     }
                     if (!SavePreferences()) throw new IOException("无法保存" + name);
                     if (!restart) SetStopped();
@@ -4033,7 +4112,28 @@ namespace BasaltLauncher
                     ShowServiceRestart(true);
                     if (!await start(true))
                     {
+                        // The restore attempt is a real start attempt: if the
+                        // normal path did not explain itself, ask now instead of
+                        // leaving the window on a bare footer line.
+                        if (lastStartupFailure == null)
+                        {
+                            try
+                            {
+                                ReportStartupFailure(false, -1);
+                            }
+                            catch
+                            {
+                            }
+                        }
                         SetError(failure + "，已恢复原设置，但原服务启动失败。");
+                        try
+                        {
+                            DiagnosticsLog.Warn(DiagnosticsArea.Service, name + "切换", "恢复失败",
+                                "恢复原设置后服务仍未能启动", failure ?? "");
+                        }
+                        catch
+                        {
+                        }
                         return;
                     }
                 }
@@ -10785,7 +10885,9 @@ namespace BasaltLauncher
         private readonly Label folderLabel;
         private readonly Label statusLabel;
         private readonly Label emptyLabel;
-        private readonly FlowLayoutPanel listPanel;
+        private readonly Panel listPanel;
+        private readonly DarkScrollBar listScroll;
+        private int listScrollOffset;
         private readonly FlatButton loadButton;
         private ModelRow selectedRow;
 
@@ -10796,7 +10898,7 @@ namespace BasaltLauncher
             this.root = root;
             modelsFolder = SetupWizardForm.FindModelsFolder(root, false);
             Text = "切换模型";
-            ClientSize = new Size(520, 392);
+            ClientSize = new Size(520, 368);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -10843,38 +10945,9 @@ namespace BasaltLauncher
             subtitle.Text = "只扫描运行目录下 models 第一层；只显示通过文件头校验的模型";
             Controls.Add(subtitle);
 
-            var folderCard = new CardPanel();
-            folderCard.Location = new Point(20, 64);
-            folderCard.Size = new Size(480, 58);
-            folderCard.BackColor = Color.FromArgb(19, 25, 33);
-            folderCard.BorderColor = Color.FromArgb(40, 51, 63);
-            folderCard.Radius = 12;
-            Controls.Add(folderCard);
-
-            var folderCaption = new Label();
-            folderCaption.AutoSize = false;
-            folderCaption.Location = new Point(14, 7);
-            folderCaption.Size = new Size(200, 15);
-            folderCaption.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Bold, GraphicsUnit.Point);
-            folderCaption.ForeColor = Color.FromArgb(126, 139, 153);
-            folderCaption.BackColor = Color.Transparent;
-            folderCaption.Text = "模型目录（固定 · 仅第一层）";
-            folderCard.Controls.Add(folderCaption);
-
-            folderLabel = new Label();
-            folderLabel.AutoSize = false;
-            folderLabel.Location = new Point(14, 25);
-            folderLabel.Size = new Size(450, 22);
-            folderLabel.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
-            folderLabel.ForeColor = Color.FromArgb(208, 216, 225);
-            folderLabel.BackColor = Color.Transparent;
-            folderLabel.AutoEllipsis = true;
-            folderLabel.Text = "";
-            folderCard.Controls.Add(folderLabel);
-
             var listCard = new CardPanel();
-            listCard.Location = new Point(20, 132);
-            listCard.Size = new Size(480, 200);
+            listCard.Location = new Point(20, 64);
+            listCard.Size = new Size(480, 246);
             listCard.BackColor = Color.FromArgb(19, 25, 33);
             listCard.BorderColor = Color.FromArgb(40, 51, 63);
             listCard.Radius = 12;
@@ -10890,6 +10963,20 @@ namespace BasaltLauncher
             listCaption.Text = "通过文件校验";
             listCard.Controls.Add(listCaption);
 
+            // The folder is fixed, so it rides along as a caption line inside the
+            // list card instead of owning a card of its own: that gave the list
+            // 58 px more height and removed a block the user never reads.
+            folderLabel = new Label();
+            folderLabel.AutoSize = false;
+            folderLabel.Location = new Point(14, 24);
+            folderLabel.Size = new Size(440, 16);
+            folderLabel.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
+            folderLabel.ForeColor = Color.FromArgb(110, 123, 138);
+            folderLabel.BackColor = Color.Transparent;
+            folderLabel.AutoEllipsis = true;
+            folderLabel.Text = "";
+            listCard.Controls.Add(folderLabel);
+
             statusLabel = new Label();
             statusLabel.AutoSize = false;
             statusLabel.Location = new Point(268, 8);
@@ -10900,21 +10987,29 @@ namespace BasaltLauncher
             statusLabel.BackColor = Color.Transparent;
             listCard.Controls.Add(statusLabel);
 
-            listPanel = new FlowLayoutPanel();
-            listPanel.Location = new Point(10, 28);
-            listPanel.Size = new Size(460, 162);
-            listPanel.FlowDirection = FlowDirection.TopDown;
-            listPanel.WrapContents = false;
-            listPanel.AutoScroll = true;
+            listPanel = new Panel();
+            listPanel.Location = new Point(10, 46);
+            listPanel.Size = new Size(446, 190);
+            listPanel.AutoScroll = false;
             listPanel.BackColor = Color.FromArgb(17, 23, 30);
             listPanel.Padding = new Padding(0);
             listPanel.Margin = new Padding(0);
+            listPanel.MouseWheel += ListMouseWheel;
             listCard.Controls.Add(listPanel);
+
+            // The native AutoScroll bar is painted light grey by Windows and
+            // broke the dark theme, so the list scrolls through the same slim
+            // thumb the model library and the run log use.
+            listScroll = new DarkScrollBar();
+            listScroll.Location = new Point(461, 46);
+            listScroll.Size = new Size(8, 190);
+            listScroll.ValueChanged += delegate { ApplyListScroll(listScroll.Value); };
+            listCard.Controls.Add(listScroll);
 
             emptyLabel = new Label();
             emptyLabel.AutoSize = false;
-            emptyLabel.Location = new Point(20, 44);
-            emptyLabel.Size = new Size(440, 112);
+            emptyLabel.Location = new Point(20, 62);
+            emptyLabel.Size = new Size(440, 172);
             emptyLabel.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
             emptyLabel.ForeColor = Color.FromArgb(100, 114, 129);
             emptyLabel.BackColor = Color.Transparent;
@@ -10926,7 +11021,7 @@ namespace BasaltLauncher
 
             var note = new Label();
             note.AutoSize = false;
-            note.Location = new Point(20, 342);
+            note.Location = new Point(20, 318);
             note.Size = new Size(292, 34);
             note.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
             note.ForeColor = Color.FromArgb(100, 113, 127);
@@ -10936,7 +11031,7 @@ namespace BasaltLauncher
 
             var cancel = new FlatButton();
             cancel.Text = "取消";
-            cancel.Location = new Point(324, 346);
+            cancel.Location = new Point(324, 322);
             cancel.Size = new Size(76, 30);
             cancel.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular, GraphicsUnit.Point);
             cancel.NormalBack = Color.FromArgb(27, 34, 43);
@@ -10955,7 +11050,7 @@ namespace BasaltLauncher
 
             loadButton = new FlatButton();
             loadButton.Text = "加载模型";
-            loadButton.Location = new Point(408, 346);
+            loadButton.Location = new Point(408, 322);
             loadButton.Size = new Size(92, 30);
             loadButton.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Bold, GraphicsUnit.Point);
             loadButton.NormalBack = Color.FromArgb(240, 166, 58);
@@ -11037,8 +11132,9 @@ namespace BasaltLauncher
                         entry.Alias,
                         FormatSize(entry.Size),
                         isCurrent);
-                    row.Width = Math.Max(100, listPanel.ClientSize.Width - 8);
+                    row.Width = Math.Max(100, listPanel.ClientSize.Width);
                     row.Margin = new Padding(0, 0, 0, 6);
+                    row.MouseWheel += ListMouseWheel;
                     row.Click += delegate(object sender, EventArgs e)
                     {
                         SelectRow((ModelRow)sender);
@@ -11104,22 +11200,63 @@ namespace BasaltLauncher
         {
             if (rows == null || rows.Count == 0)
             {
-                listPanel.AutoScroll = false;
+                listScrollOffset = 0;
+                listScroll.Configure(0, listPanel.ClientSize.Height, 0);
                 return;
             }
 
             int rowHeight = Math.Max(1, rows[0].Height + rows[0].Margin.Bottom);
-            bool needScroll = rows.Count * rowHeight > listPanel.ClientSize.Height;
-            if (listPanel.AutoScroll != needScroll)
-            {
-                listPanel.AutoScroll = needScroll;
-                listPanel.PerformLayout();
-            }
+            int content = rows.Count * rowHeight;
+            int viewport = Math.Max(1, listPanel.ClientSize.Height);
 
-            int width = Math.Max(100, listPanel.ClientSize.Width - 8);
+            int width = Math.Max(100, listPanel.ClientSize.Width);
             foreach (ModelRow row in rows)
             {
                 row.Width = width;
+            }
+
+            listScroll.Configure(Math.Max(0, content - viewport), viewport, listScrollOffset);
+            ApplyListScroll(listScroll.Value);
+        }
+
+        private void ApplyListScroll(int offset)
+        {
+            int pitch = 0;
+            foreach (Control child in listPanel.Controls)
+            {
+                pitch = child.Height + child.Margin.Bottom;
+                break;
+            }
+            int content = listPanel.Controls.Count * Math.Max(1, pitch);
+            int maximum = Math.Max(0, content - listPanel.ClientSize.Height);
+            listScrollOffset = Math.Max(0, Math.Min(maximum, offset));
+            for (int i = 0; i < listPanel.Controls.Count; i++)
+            {
+                Control child = listPanel.Controls[i];
+                child.Left = 0;
+                child.Top = i * Math.Max(1, pitch) - listScrollOffset;
+            }
+            if (listScroll.Value != listScrollOffset)
+            {
+                listScroll.Value = listScrollOffset;
+            }
+        }
+
+        private void ListMouseWheel(object sender, MouseEventArgs e)
+        {
+            if (listScroll == null || !listScroll.Visible)
+            {
+                return;
+            }
+            int lines = SystemInformation.MouseWheelScrollLines;
+            int distance = lines > 0
+                ? Math.Max(24, lines * 24)
+                : Math.Max(24, listPanel.ClientSize.Height);
+            ApplyListScroll(listScrollOffset - Math.Sign(e.Delta) * distance);
+            var handled = e as HandledMouseEventArgs;
+            if (handled != null)
+            {
+                handled.Handled = true;
             }
         }
 

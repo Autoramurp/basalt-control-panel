@@ -35,6 +35,9 @@ namespace BasaltLauncher
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
+            // A failure notice must be what the user sees first; another app or
+            // the main window stealing focus used to hide it behind them.
+            TopMost = true;
             BackColor = Color.FromArgb(12, 16, 22);
             ForeColor = Color.FromArgb(235, 239, 244);
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);

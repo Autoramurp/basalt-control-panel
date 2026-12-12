@@ -65,6 +65,12 @@ namespace BasaltLauncher
         private static readonly Regex BadPython = new Regex(
             @"no module named|modulenotfounderror|importerror|python.*(not found|cannot|failed)",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex CudaRuntime = new Regex(
+            @"cuda error|cudaerror|illegal memory access|device-side assert|unspecified launch failure|misaligned address|an illegal instruction was encountered|gpu.*(hang|timeout|fell off the bus)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex BadArchitecture = new Regex(
+            @"unknown (model )?architecture|unsupported model (type|architecture)|unrecognized model|unknown model type|arch(itecture)? .*not (known|supported)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex LowSystemMemory = new Regex(
             @"out of system memory|cannot allocate memory|insufficient (system )?memory|memory allocation failed",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -300,8 +306,34 @@ namespace BasaltLauncher
                 }
                 Advice.Add(UiLanguage.T("或在“高级 → KV 精度”里改成 fp8（约省一半显存）",
                     "Or set KV precision to fp8 under Advanced (about half the VRAM)"));
-                Advice.Add(UiLanguage.T("关闭其它占用显存的程序后重试",
-                    "Close other apps that hold VRAM and retry"));
+                Advice.Add(UiLanguage.T("关闭动态壁纸、浏览器硬件加速等占显存的程序后重试",
+                    "Close dynamic wallpapers, GPU-accelerated browsers and retry"));
+                return;
+            }
+
+            if (CudaRuntime.IsMatch(text))
+            {
+                Cause = UiLanguage.T("显卡驱动或引擎在运行时崩溃（CUDA 报错）。",
+                    "The GPU driver or engine crashed at run time (CUDA error).");
+                Advice.Add(UiLanguage.T("关闭显卡超频/降压工具后重试",
+                    "Turn off GPU overclock or undervolt tools and retry"));
+                Advice.Add(UiLanguage.T("更新 NVIDIA 驱动（建议用 Studio 版）",
+                    "Update the NVIDIA driver (Studio build recommended)"));
+                Advice.Add(UiLanguage.T("降低上下文档位或改用 fp8 KV 减轻显存压力",
+                    "Lower the context or use fp8 KV to ease VRAM pressure"));
+                Advice.Add(UiLanguage.T("配置向导 → 在线修复，重装引擎文件",
+                    "Setup wizard → repair online to reinstall the engine"));
+                return;
+            }
+
+            if (BadArchitecture.IsMatch(text))
+            {
+                Cause = UiLanguage.T("当前引擎不认识这个模型的架构。",
+                    "The current engine does not recognise this model architecture.");
+                Advice.Add(UiLanguage.T("配置向导 → 在线修复，把引擎更新到最新版",
+                    "Setup wizard → repair online to get the newest engine"));
+                Advice.Add(UiLanguage.T("换一个该引擎支持列表里的模型",
+                    "Pick a model from the engine's supported list"));
                 return;
             }
 
@@ -496,14 +528,16 @@ namespace BasaltLauncher
 
             if (timedOut)
             {
-                Cause = UiLanguage.T("等了 5 分钟仍未就绪，加载可能卡住或过慢。",
-                    "Not ready after five minutes: loading may be stuck or too slow.");
+                // Reached either by the 120 s silence check or by the 300 s cap,
+                // so the wording must not promise one specific duration.
+                Cause = UiLanguage.T("等待服务就绪超时：加载可能卡住、被占用或过慢。",
+                    "Timed out waiting for the service: loading may be stuck, busy or too slow.");
                 Advice.Add(UiLanguage.T("打开“查看日志”确认停在哪一步",
                     "Open the log to see which step stalls"));
                 Advice.Add(UiLanguage.T("降低上下文档位后重试",
                     "Lower the context and retry"));
-                Advice.Add(UiLanguage.T("确认模型所在磁盘读取正常",
-                    "Check the disk that holds the model"));
+                Advice.Add(UiLanguage.T("关掉杀毒扫描或动态壁纸后重试",
+                    "Turn off antivirus scanning or dynamic wallpapers and retry"));
                 return;
             }
 
@@ -546,7 +580,7 @@ namespace BasaltLauncher
             if (Model.Length > 0) detail.AppendLine("模型: " + Model);
             if (Context.Length > 0) detail.AppendLine("档位: " + Context);
             detail.AppendLine("结果: " + (TimedOut
-                ? "等待 300 秒仍未就绪"
+                ? "等待服务就绪超时"
                 : "进程退出（退出码 " + exitCode + "）"));
             detail.AppendLine("原因: " + Cause);
             if (Advice.Count > 0)
@@ -626,9 +660,54 @@ namespace BasaltLauncher
             string logPath = string.IsNullOrWhiteSpace(root)
                 ? ""
                 : Path.Combine(root, "launcher_run.log");
-            string tail = ReadTail(logPath, fromOffset, 128 * 1024, Encoding.Default);
-            if (tail.Length == 0) return false;
-            return tail.IndexOf("[server] stopped", StringComparison.OrdinalIgnoreCase) >= 0;
+            // Match on raw bytes: the log is UTF-8, and decoding a slice that
+            // starts mid-character (or through the ANSI default encoding) ate
+            // the '[' before "server] stopped", so a dead engine was reported
+            // as alive and the UI went quiet.
+            byte[] slice = ReadRawTail(logPath, fromOffset, 128 * 1024);
+            return ByteIndexOf(slice, "[server] stopped") >= 0;
+        }
+
+        private static int ByteIndexOf(byte[] buffer, string ascii)
+        {
+            if (buffer == null || buffer.Length == 0) return -1;
+            byte[] needle = Encoding.ASCII.GetBytes(ascii);
+            int last = buffer.Length - needle.Length;
+            for (int i = 0; i <= last; i++)
+            {
+                int j = 0;
+                while (j < needle.Length && buffer[i + j] == needle[j]) j++;
+                if (j == needle.Length) return i;
+            }
+            return -1;
+        }
+
+        private static byte[] ReadRawTail(string path, long fromOffset, int maxBytes)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return Array.Empty<byte>();
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                           FileShare.ReadWrite | FileShare.Delete))
+                {
+                    long length = stream.Length;
+                    long start = (fromOffset > 0 && fromOffset <= length) ? fromOffset : 0;
+                    if (length - start > maxBytes) start = length - maxBytes;
+                    if (length <= start) return Array.Empty<byte>();
+                    stream.Seek(start, SeekOrigin.Begin);
+                    var buffer = new byte[length - start];
+                    int read = stream.Read(buffer, 0, buffer.Length);
+                    if (read <= 0) return Array.Empty<byte>();
+                    if (read == buffer.Length) return buffer;
+                    var exact = new byte[read];
+                    Array.Copy(buffer, exact, read);
+                    return exact;
+                }
+            }
+            catch
+            {
+                return Array.Empty<byte>();
+            }
         }
 
         private static string ReadTail(string path, long fromOffset, int maxBytes, Encoding encoding)

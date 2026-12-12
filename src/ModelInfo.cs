@@ -601,8 +601,46 @@ namespace BasaltLauncher
             if (IsFlashNext(info)) return 700;
             string architecture = (info.Architecture ?? "").Trim().ToLowerInvariant();
             if (architecture == "hy4flash") return 1536;
-            if (architecture == "gemma4" || architecture == "inkling2") return 1024;
+            // A 12–16 GB card spends almost all of its VRAM on the weights: a
+            // 12B FP8 load leaves roughly 1.5 GiB, so a 1 GiB reserve left the
+            // KV pool at 0 MiB and the same model that a 24 GB card serves at
+            // 256K refused to start. Half a GiB still covers the desktop and
+            // keeps the top context tier usable.
+            int largest = LargestGpuTotalMib();
+            if (largest > 0 && largest <= 20480) return 512;
             return 1024;
+        }
+
+        /// <summary>
+        /// The 1 GiB VRAM reserve that shipped before 3.1.13 is too big for a
+        /// 12–16 GB card: a 12B FP8 model leaves about 1.5 GiB free, so the
+        /// reserve left the KV pool at 0 MiB and 256K could not start even
+        /// though the card can serve it. Only the untouched default moves.
+        /// </summary>
+        internal static int VramReserveForCard(int configuredMib)
+        {
+            if (configuredMib != 1024) return configuredMib;
+            int largest = LargestGpuTotalMib();
+            if (largest > 0 && largest <= 20480) return 512;
+            return configuredMib;
+        }
+
+        private static int LargestGpuTotalMib()
+        {
+            try
+            {
+                List<GpuReading> rows = GpuInfo.Read();
+                double best = 0;
+                foreach (GpuReading row in rows)
+                {
+                    if (row != null && row.MemoryTotalMib > best) best = row.MemoryTotalMib;
+                }
+                return (int)Math.Round(best);
+            }
+            catch
+            {
+                return 0;
+            }
         }
 
         internal static int DefaultRamReserve(BasaltModelInfo info)
@@ -821,7 +859,11 @@ namespace BasaltLauncher
             {
                 return kv;
             }
-            if (!IsOne(kv, "fp16") || contextTokens <= 131072) return kv;
+            // 128K fp16 already needs ~2 GiB beside the weights; on a 12–16 GB
+            // card that is the difference between ready and an empty KV pool,
+            // so the launch copy drops to fp8 there as well. 64K and below keep
+            // the preset's own precision.
+            if (!IsOne(kv, "fp16") || contextTokens < 131072) return kv;
             if (cardMemoryMiB >= 24000) return kv;
             return "fp8";
         }
