@@ -687,7 +687,7 @@ namespace BasaltLauncher
             }
         }
 
-        private static string ExitCodeText(int code)
+        internal static string ExitCodeText(int code)
         {
             uint unsigned = unchecked((uint)code);
             switch (unsigned)

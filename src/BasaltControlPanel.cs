@@ -322,6 +322,7 @@ namespace BasaltLauncher
         private ModelPickerForm modelPicker;
         private bool modelPickerOpening;
         private bool startupDialogOpen;
+        private bool exitReported;
         private StartupFailure lastStartupFailure;
         private long startupLogOffset;
         private bool setupOpen;
@@ -1506,21 +1507,27 @@ namespace BasaltLauncher
                 }
                 if (!portOpen)
                 {
-                    // The engine died after it had become ready: tell the user
-                    // why instead of silently flipping to "stopped".
-                    if (wasRunning && !busy && serverProcess != null)
+                    // The engine may have died after it had become ready. Confirm
+                    // with a second probe so a slow frame cannot fake a crash, then
+                    // tell the user why instead of silently flipping to "stopped".
+                    if (wasRunning && !busy && !exitReported)
                     {
-                        bool exited = false;
-                        int exitCode = -1;
-                        try
+                        bool stillClosed = await Task.Run(() => !PortOpen());
+                        if (stillClosed && !busy)
                         {
-                            exited = serverProcess.HasExited;
-                            if (exited) exitCode = serverProcess.ExitCode;
+                            int exitCode = -1;
+                            try
+                            {
+                                if (serverProcess != null && serverProcess.HasExited)
+                                {
+                                    exitCode = serverProcess.ExitCode;
+                                }
+                            }
+                            catch
+                            {
+                            }
+                            ReportRuntimeCrash(exitCode);
                         }
-                        catch
-                        {
-                        }
-                        if (exited) ReportRuntimeCrash(exitCode);
                     }
                     running = false;
                     loaded = false;
@@ -2038,11 +2045,32 @@ namespace BasaltLauncher
         /// </summary>
         private void ReportRuntimeCrash(int exitCode)
         {
+            if (exitReported) return;
+            exitReported = true;
+            StartupFailure failure = null;
             try
             {
-                StartupFailure failure = StartupFailure.FromLog(root, StartupModelLabel(),
+                failure = StartupFailure.FromLog(root, StartupModelLabel(),
                     Contexts[selectedContext].Label, false, exitCode, startupLogOffset);
                 failure.Title = "服务异常退出";
+                if (string.IsNullOrWhiteSpace(failure.Cause) ||
+                    failure.Cause.StartsWith("引擎启动后立即退出", StringComparison.Ordinal))
+                {
+                    failure.Cause = exitCode >= 0
+                        ? UiLanguage.T("服务运行中意外停止（" + StartupFailure.ExitCodeText(exitCode) + "）。",
+                            "The service stopped unexpectedly (" + StartupFailure.ExitCodeText(exitCode) + ").")
+                        : UiLanguage.T("服务运行中意外停止，引擎没有留下错误输出。",
+                            "The service stopped unexpectedly with no engine error output.");
+                    if (failure.Advice.Count == 0)
+                    {
+                        failure.Advice.Add(UiLanguage.T("点“查看日志”看最后几行输出",
+                            "Open the log for the last lines"));
+                        failure.Advice.Add(UiLanguage.T("确认显存和内存没有被其它程序占满",
+                            "Make sure VRAM and RAM are not exhausted"));
+                        failure.Advice.Add(UiLanguage.T("配置向导 → 在线修复后重试",
+                            "Setup wizard → repair online, then retry"));
+                    }
+                }
                 running = false;
                 loaded = false;
                 requestBusy = false;
@@ -2060,6 +2088,25 @@ namespace BasaltLauncher
                 catch
                 {
                 }
+                // The notice matters more than the detailed classification.
+                if (failure == null)
+                {
+                    failure = new StartupFailure
+                    {
+                        Model = StartupModelLabel(),
+                        Context = Contexts[selectedContext].Label,
+                        Title = "服务异常退出",
+                        Cause = UiLanguage.T("服务已停止，但读取失败原因时出错：" + ex.Message,
+                            "The service stopped, and reading the cause failed: " + ex.Message)
+                    };
+                    failure.Advice.Add(UiLanguage.T("点“查看日志”确认最后输出",
+                        "Open the log for the last output"));
+                    failure.Advice.Add(UiLanguage.T("配置向导 → 在线修复后重试",
+                        "Setup wizard → repair online, then retry"));
+                }
+                SetStopped();
+                ShowStartupFailure(failure);
+                RecordStartupFailure(failure);
             }
         }
 
@@ -2070,9 +2117,10 @@ namespace BasaltLauncher
         /// </summary>
         private void ReportStartupFailure(bool timedOut, int exitCode)
         {
+            StartupFailure failure = null;
             try
             {
-                StartupFailure failure = StartupFailure.FromLog(root, StartupModelLabel(),
+                failure = StartupFailure.FromLog(root, StartupModelLabel(),
                     Contexts[selectedContext].Label, timedOut, exitCode, startupLogOffset);
                 ShowStartupFailure(failure);
                 RecordStartupFailure(failure);
@@ -2087,7 +2135,55 @@ namespace BasaltLauncher
                 catch
                 {
                 }
+                // Never leave the user with a silent stop: show a plain notice.
+                if (failure == null)
+                {
+                    failure = new StartupFailure
+                    {
+                        Model = StartupModelLabel(),
+                        Context = Contexts[selectedContext].Label,
+                        Title = "启动失败",
+                        Cause = UiLanguage.T("服务没有启动起来：" + ex.Message,
+                            "The service did not start: " + ex.Message)
+                    };
+                    failure.Advice.Add(UiLanguage.T("点“查看日志”看完整输出",
+                        "Open the log for the full output"));
+                    failure.Advice.Add(UiLanguage.T("用配置向导的“在线修复”检查运行时",
+                        "Check the runtime with the setup wizard"));
+                    ShowStartupFailure(failure);
+                    RecordStartupFailure(failure);
+                }
             }
+        }
+
+        /// <summary>
+        /// Any failure before the engine is spawned still gets the same
+        /// centered notice, so a start never fails silently.
+        /// </summary>
+        private void FailStart(string title, string cause, params string[] advice)
+        {
+            SetError(cause);
+            var failure = new StartupFailure
+            {
+                Model = StartupModelLabel(),
+                Context = Contexts[selectedContext].Label,
+                Title = string.IsNullOrWhiteSpace(title) ? "无法启动" : title,
+                Cause = cause ?? ""
+            };
+            if (advice != null)
+            {
+                foreach (string line in advice)
+                {
+                    if (!string.IsNullOrWhiteSpace(line)) failure.Advice.Add(line);
+                }
+            }
+            if (failure.Advice.Count == 0)
+            {
+                failure.Advice.Add(UiLanguage.T("点“查看日志”看完整输出",
+                    "Open the log for the full output"));
+            }
+            ShowStartupFailure(failure);
+            RecordStartupFailure(failure);
         }
 
         private void ShowLanFailure(Exception startError, string failure, bool started)
@@ -2790,18 +2886,24 @@ namespace BasaltLauncher
 
             if (!File.Exists(Path.Combine(root, "bin", "basalt.exe")))
             {
-                SetError("运行环境不完整。请点右下角“配置向导”，选择目录并生成配置。");
+                FailStart("无法启动", "运行环境不完整，找不到 bin\\basalt.exe。",
+                    "点右下角“配置向导”，安装或在线修复 Basalt 运行时",
+                    "确认 Basalt 目录选择正确");
                 return;
             }
             if (!Directory.Exists(Path.Combine(root, "serve")))
             {
-                SetError("缺少 serve 服务目录，请重新解压官方 ZIP 或点“配置向导”修复。");
+                FailStart("无法启动", "运行环境不完整，缺少 serve 服务目录。",
+                    "重新解压官方 ZIP，或在“配置向导”里点在线修复",
+                    "确认 Basalt 目录选择正确");
                 return;
             }
             string python = RuntimeEnvironment.Python(root);
             if (string.IsNullOrWhiteSpace(python) || !File.Exists(python))
             {
-                SetError("缺少 Python 环境。请打开“配置向导”，点“安装 Python 环境”。");
+                FailStart("无法启动", "运行环境不完整，找不到 Python。",
+                    "打开“配置向导”，点“安装 Python 环境”",
+                    "装好后重新启动服务");
                 return;
             }
             if (!string.IsNullOrWhiteSpace(selectedModelPath) &&
@@ -2809,7 +2911,9 @@ namespace BasaltLauncher
             {
                 // The user picked this model; do not silently start whatever
                 // other file happens to be in models instead.
-                SetError("所选模型不可用，文件可能已被移动或删除；请重新选择模型。");
+                FailStart("无法启动", "所选模型不可用，文件可能已被移动或删除。",
+                    "重新选择模型文件",
+                    "或把模型重新放进 models 文件夹");
                 return;
             }
             if (string.IsNullOrWhiteSpace(selectedModelPath))
@@ -2819,7 +2923,9 @@ namespace BasaltLauncher
             if (string.IsNullOrWhiteSpace(selectedModelPath) ||
                 !BasaltModelValidator.IsUsable(selectedModelPath))
             {
-                SetError("没有可用模型。请把 .basalt 放进 models 文件夹，再打开配置向导。");
+                FailStart("无法启动", "没有可用模型。",
+                    "把 .basalt 模型放进 models 文件夹",
+                    "打开“配置向导”选择模型");
                 return;
             }
 
@@ -2841,12 +2947,16 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                SetError("配置文件修复失败：" + ex.Message);
+                FailStart("配置失败", "配置文件修复失败：" + ex.Message,
+                    "打开“配置向导”重新生成配置",
+                    "确认 Basalt 目录有写入权限");
                 return;
             }
             if (!LauncherConfig.IsUsableConfig(configPath, out configError))
             {
-                SetError("配置文件不可用：" + configError);
+                FailStart("配置失败", "启动配置不可用：" + configError,
+                    "在“配置向导”里重新生成配置",
+                    "点“查看日志”看配置检查详情");
                 return;
             }
 
@@ -3300,6 +3410,7 @@ namespace BasaltLauncher
 
             int previousPort = ServerEndpoint.Port;
             lastStartupFailure = null;
+            exitReported = false;
             try
             {
                 string preflightText = "正在检查显卡与模型兼容性";
