@@ -52,24 +52,26 @@ namespace BasaltLauncher
                 int count = Math.Min(3, failure.Advice.Count);
                 for (int i = 0; i < count; i++)
                 {
-                    if (i > 0) adviceText.AppendLine();
+                    if (i > 0) adviceText.Append('\n');
                     adviceText.Append("· " + failure.Advice[i]);
                 }
             }
 
             const int width = 470;
             const int textWidth = 426;
-            AddLabel(this, title, 22, 8, 320, 28, 16F, true,
+            AddLabel(this, title, 22, 8, 320, 26, 16F, true,
                 Color.FromArgb(246, 248, 251));
-            AddLabel(this, subtitle, 22, 38, textWidth, 16, 8F, false,
+            AddLabel(this, subtitle, 22, 36, textWidth, 15, 8F, false,
                 Color.FromArgb(201, 161, 96));
+            AddLabel(this, HardwareLine(), 22, 53, textWidth, 14, 7.4F, false,
+                Color.FromArgb(126, 139, 153));
 
-            int causeHeight = MeasureHeight(cause, textWidth, 9.6F, false, 76);
-            AddLabel(this, cause, 22, 60, textWidth, causeHeight, 9.6F, false,
+            int causeHeight = MeasureHeight(cause, textWidth, 9.6F, false, 60);
+            AddLabel(this, cause, 22, 71, textWidth, causeHeight, 9.6F, false,
                 Color.FromArgb(242, 226, 226));
 
-            int y = 60 + causeHeight + 8;
-            int adviceHeight = MeasureHeight(adviceText.ToString(), textWidth, 8.4F, false, 102);
+            int y = 71 + causeHeight + 6;
+            int adviceHeight = MeasureHeight(adviceText.ToString(), textWidth, 8.4F, false, 78);
             if (adviceHeight > 0)
             {
                 AddLabel(this, adviceText.ToString(), 22, y, textWidth, adviceHeight, 8.4F, false,
@@ -78,8 +80,8 @@ namespace BasaltLauncher
             }
 
             AddLabel(this, "原因与建议已写入运行日志（配置向导左下角“运行日志”）。",
-                22, y, textWidth, 14, 7.2F, false, Color.FromArgb(126, 139, 153));
-            y += 20;
+                22, y, textWidth, 13, 7.2F, false, Color.FromArgb(126, 139, 153));
+            y += 13 + 12;
 
             var logButton = MakeButton("查看日志", 246, y, 110, 30, false);
             logButton.Click += delegate
@@ -99,6 +101,35 @@ namespace BasaltLauncher
             ClientSize = new Size(width, y + 42);
         }
 
+        private static string HardwareLine()
+        {
+            string gpuText = "显卡 —";
+            try
+            {
+                GpuReading best = null;
+                foreach (GpuReading card in GpuInfo.Read())
+                {
+                    if (best == null || card.MemoryTotalMib > best.MemoryTotalMib) best = card;
+                }
+                if (best != null && best.MemoryTotalMib > 0)
+                {
+                    gpuText = "显卡 " + GpuInfo.FormatGiB(best.MemoryTotalMib) +
+                        " · 已用 " + GpuInfo.FormatGiB(Math.Max(0, best.MemoryUsedMib));
+                }
+            }
+            catch
+            {
+            }
+            string ramText = "内存 —";
+            double total, free;
+            if (SystemMemory.TryRead(out total, out free))
+            {
+                ramText = "内存 " + SystemMemory.FormatGiB(total) +
+                    " · 已用 " + SystemMemory.FormatGiB(Math.Max(0, total - free));
+            }
+            return gpuText + "　|　" + ramText;
+        }
+
         private static int MeasureHeight(string text, int width, float size, bool bold, int cap)
         {
             if (string.IsNullOrEmpty(text)) return 0;
@@ -108,7 +139,7 @@ namespace BasaltLauncher
                 Size measured = TextRenderer.MeasureText(text, font,
                     new Size(width, int.MaxValue),
                     TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
-                return Math.Min(cap, Math.Max(18, measured.Height + 2));
+                return Math.Min(cap, Math.Max(16, measured.Height));
             }
         }
 

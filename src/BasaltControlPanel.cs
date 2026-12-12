@@ -1678,6 +1678,19 @@ namespace BasaltLauncher
             });
             UpdateSparkMetric(cpuMetric, sample.CpuPercent, FormatPercent(sample.CpuPercent), 100);
             UpdateGpuMetrics(sample);
+            double ramTotal, ramFree;
+            if (SystemMemory.TryRead(out ramTotal, out ramFree))
+            {
+                double ramUsed = Math.Max(0, ramTotal - ramFree);
+                ramMetric.Value = SystemMemory.FormatGiB(ramUsed) + " / " +
+                    SystemMemory.FormatGiB(ramTotal);
+                ramMetric.Ratio = ramTotal > 0 ? Math.Max(0, Math.Min(1, ramUsed / ramTotal)) : 0;
+            }
+            else
+            {
+                ramMetric.Value = "—";
+                ramMetric.Ratio = 0;
+            }
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -3435,6 +3448,10 @@ namespace BasaltLauncher
                             if (serverProcess != null && serverProcess.HasExited)
                             {
                                 RestoreEndpointPort(previousPort, savePreferencesOnReady);
+                                int readyExit = -1;
+                                try { readyExit = serverProcess.ExitCode; }
+                                catch { }
+                                ReportStartupFailure(false, readyExit);
                                 return false;
                             }
                             ApplyServerState(state, false);

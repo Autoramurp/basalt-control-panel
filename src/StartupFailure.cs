@@ -23,6 +23,7 @@ namespace BasaltLauncher
         internal string Detail = "";
         internal string Key = "";
         internal bool TimedOut;
+        internal double GpuTotalMib;
 
         internal string Headline
         {
@@ -121,6 +122,7 @@ namespace BasaltLauncher
                 ? ReadTail(enginePath, 0, 48 * 1024, Encoding.UTF8)
                 : "";
             string all = tail + "\n" + engineTail;
+            failure.GpuTotalMib = LargestGpuTotalMib();
             failure.Classify(all, timedOut, exitCode);
             failure.Detail = failure.BuildDetail(logPath, enginePath, tail, engineTail, exitCode);
             failure.Key = failure.Cause.Length > 0
@@ -244,23 +246,26 @@ namespace BasaltLauncher
                 if (match.Success) pool = Number(match.Groups[1].Value);
 
                 string context = string.IsNullOrWhiteSpace(Context) ? "当前" : Context;
+                string totalNote = GpuTotalMib > 0
+                    ? "（显卡总 " + Gigabytes((long)GpuTotalMib) + "）"
+                    : "";
                 if (need > 0 && free >= 0)
                 {
                     if (free <= 0)
                     {
                         Cause = UiLanguage.T(
                             context + " 上下文需要的 KV 缓存约 " + Gigabytes(need) +
-                                "，显卡已无剩余显存。",
+                                "，加载权重后显卡已无剩余显存" + totalNote + "。",
                             "The " + context + " context needs about " + Gigabytes(need) +
-                                " of KV cache; no VRAM is left.");
+                                " of KV cache; no VRAM is left after the weights.");
                     }
                     else
                     {
                         Cause = UiLanguage.T(
                             context + " 上下文需要的 KV 缓存约 " + Gigabytes(need) +
-                                "，显卡只剩 " + Gigabytes(free) + "。",
+                                "，加载权重后显卡仅剩 " + Gigabytes(free) + totalNote + "。",
                             "The " + context + " context needs about " + Gigabytes(need) +
-                                " of KV cache, only " + Gigabytes(free) + " free.");
+                                " of KV cache, only " + Gigabytes(free) + " free after the weights.");
                     }
                 }
                 else if (need > 0)
@@ -663,6 +668,23 @@ namespace BasaltLauncher
         {
             if (string.IsNullOrEmpty(text)) return "";
             return text.Length <= max ? text : text.Substring(0, max - 1) + "…";
+        }
+
+        private static double LargestGpuTotalMib()
+        {
+            try
+            {
+                double best = 0;
+                foreach (GpuReading card in GpuInfo.Read())
+                {
+                    if (card.MemoryTotalMib > best) best = card.MemoryTotalMib;
+                }
+                return best;
+            }
+            catch
+            {
+                return 0;
+            }
         }
 
         private static string ExitCodeText(int code)
