@@ -190,7 +190,7 @@ namespace BasaltLauncher
 
             var checkButtonLocal = MakeButton("重新检查", 220, 128, 96, 30, false);
             checkButton = checkButtonLocal;
-            checkButton.Click += delegate { RefreshEnvironment(); };
+            checkButton.Click += delegate { RefreshEnvironment(true); };
             envCard.Controls.Add(checkButton);
 
             openRootButton = MakeButton("打开目录", 326, 128, 92, 30, false);
@@ -541,18 +541,77 @@ namespace BasaltLauncher
         }
 
         private int environmentGeneration;
+        private const int RuntimeStatusRecheckSeconds = 300;
+        private static string runtimeStatusCacheRoot;
+        private static RuntimeEnvironmentStatus runtimeStatusCache;
+        private static DateTime runtimeStatusCacheUtc;
 
-        private async void CheckEnvironmentAsync(string root, int generation)
+        private static bool TryGetRuntimeStatusCache(string root,
+            out RuntimeEnvironmentStatus status, out int ageSeconds)
         {
-            await Task.Delay(350);
-            if (IsDisposed || Disposing || installing || generation != environmentGeneration) return;
+            status = null;
+            ageSeconds = 0;
+            if (string.IsNullOrWhiteSpace(root) || runtimeStatusCache == null ||
+                string.IsNullOrWhiteSpace(runtimeStatusCacheRoot))
+            {
+                return false;
+            }
+            bool same;
+            try
+            {
+                same = string.Equals(
+                    Path.GetFullPath(root).TrimEnd('\\'),
+                    Path.GetFullPath(runtimeStatusCacheRoot).TrimEnd('\\'),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                same = string.Equals(root.Trim(), runtimeStatusCacheRoot.Trim(),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            if (!same) return false;
+            status = runtimeStatusCache;
+            ageSeconds = Math.Max(0, (int)(DateTime.UtcNow - runtimeStatusCacheUtc).TotalSeconds);
+            return true;
+        }
+
+        private static void StoreRuntimeStatusCache(string root, RuntimeEnvironmentStatus status)
+        {
+            if (string.IsNullOrWhiteSpace(root) || status == null) return;
+            runtimeStatusCacheRoot = root.Trim();
+            runtimeStatusCache = status;
+            runtimeStatusCacheUtc = DateTime.UtcNow;
+        }
+
+        private static void InvalidateRuntimeStatusCache()
+        {
+            runtimeStatusCacheRoot = null;
+            runtimeStatusCache = null;
+            runtimeStatusCacheUtc = default(DateTime);
+        }
+
+        private async void CheckEnvironmentAsync(string root, int generation, bool silent)
+        {
+            await Task.Delay(silent ? 120 : 350);
+            if (IsDisposed || Disposing || installing || installPaused || generation != environmentGeneration) return;
             var status = await Task.Run(() => RuntimeEnvironment.Inspect(root, root, true));
-            if (IsDisposed || Disposing || installing || generation != environmentGeneration) return;
+            if (IsDisposed || Disposing || installing || installPaused || generation != environmentGeneration) return;
+            if (!IsBasaltRoot(root) || !File.Exists(RuntimeEnvironment.Python(root)))
+            {
+                RefreshEnvironment();
+                return;
+            }
+            StoreRuntimeStatusCache(root, status);
+            ApplyEnvironmentStatus(status, true);
+        }
+
+        private void ApplyEnvironmentStatus(RuntimeEnvironmentStatus status, bool fresh)
+        {
+            if (status == null) return;
             bool ok = status.PythonCompatible && status.CudaReady && status.EngineReady;
             SetStatus(venvStatus, ok, ok ? "Python " + status.PythonVersion :
                 UiLanguage.T("环境需要修复", "Repair needed"), true);
-            finishButton.Enabled = ok;
-            if (downloadButton != null) downloadButton.Enabled = ok;
+            finishButton.Enabled = ok && fresh;
             if (!ok)
             {
                 envNoteLabel.Text = !status.PythonCompatible
@@ -566,7 +625,7 @@ namespace BasaltLauncher
                 envNoteLabel.Text = "";
         }
 
-        private void RefreshEnvironment()
+        private void RefreshEnvironment(bool forceCheck = false)
         {
             if (rootBox == null || exeStatus == null || resolvingRootFolder)
             {
@@ -660,15 +719,45 @@ namespace BasaltLauncher
                     ? UiLanguage.T("解压本地包并配置", "Extract local ZIP")
                     : UiLanguage.T("立即在线配置", "Install online"));
             finishButton.Enabled = false;
-            if (valid && hasServe && hasVenv && !installing)
-            {
-                venvStatus.Text = UiLanguage.T("正在检查环境…", "Checking runtime…");
-                venvStatus.ForeColor = Color.FromArgb(150, 162, 176);
-                if (Visible) CheckEnvironmentAsync(root, generation);
-            }
+            bool readyForCheck = valid && hasServe && hasVenv && !installing && !installPaused;
             if (downloadButton != null)
             {
-                downloadButton.Enabled = false;
+                // The model library only needs a usable runtime folder, not the
+                // deep CUDA/engine probe below. Keeping it enabled avoids the
+                // button flashing grey every time this page is opened.
+                downloadButton.Enabled = readyForCheck;
+            }
+
+            RuntimeEnvironmentStatus cachedStatus;
+            int cacheAgeSeconds;
+            bool hasCachedStatus = TryGetRuntimeStatusCache(root, out cachedStatus, out cacheAgeSeconds);
+
+            if (hasCachedStatus && (!readyForCheck || forceCheck))
+            {
+                InvalidateRuntimeStatusCache();
+                hasCachedStatus = false;
+            }
+            bool fresh = hasCachedStatus && cacheAgeSeconds < RuntimeStatusRecheckSeconds;
+            if (readyForCheck)
+            {
+                if (forceCheck)
+                {
+                    // Only an explicit re-check shows the probing state; opening
+                    // the page keeps the last known (or basic) status on screen.
+                    venvStatus.Text = UiLanguage.T("正在检查环境…", "Checking runtime…");
+                    venvStatus.ForeColor = Color.FromArgb(150, 162, 176);
+                }
+                else if (!hasCachedStatus)
+                {
+                    venvStatus.Text = UiLanguage.T("验证中…", "Verifying…");
+                    venvStatus.ForeColor = Color.FromArgb(240, 188, 116);
+                }
+                if (Visible && !fresh)
+                {
+                    // A cached result is refreshed quietly in the background:
+                    // the old value stays on screen until a new one arrives.
+                    CheckEnvironmentAsync(root, generation, hasCachedStatus);
+                }
             }
             if (envNoteLabel != null)
             {
@@ -710,6 +799,14 @@ namespace BasaltLauncher
                         envNoteLabel.ForeColor = Color.FromArgb(150, 162, 176);
                     }
                 }
+            }
+
+            if (readyForCheck && hasCachedStatus)
+            {
+                // Reuse the last result so reopening the page paints the final
+                // state immediately instead of showing a grey "checking" line.
+                // Applied after the notes above so a repair warning stays visible.
+                ApplyEnvironmentStatus(cachedStatus, fresh);
             }
         }
 
@@ -896,12 +993,15 @@ namespace BasaltLauncher
 
         private void FinishSetup()
         {
+            if (installing || installPaused || !finishButton.Enabled) return;
             string root = rootBox.Text.Trim();
-            if (!IsBasaltRoot(root))
+            if (!IsBasaltRoot(root) || !File.Exists(RuntimeEnvironment.Python(root)))
             {
+                RefreshEnvironment();
                 MessageBox.Show(this,
-                    "这个目录还不是 Basalt 运行目录。\n请选择包含 bin\\basalt.exe 的目录，或点左侧的安装按钮。",
-                    "配置 Basalt", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    UiLanguage.T("运行目录或 Python 环境已发生变化，请重新检查或修复环境。",
+                        "The runtime folder or Python environment has changed. Recheck or repair it."),
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -1373,6 +1473,7 @@ namespace BasaltLauncher
             {
                 installing = false;
                 if (!installPaused) SetInstalling(false);
+                InvalidateRuntimeStatusCache();
                 RefreshEnvironment();
             }
         }
@@ -1466,6 +1567,7 @@ namespace BasaltLauncher
             {
                 installing = false;
                 if (!installPaused) SetInstalling(false);
+                InvalidateRuntimeStatusCache();
                 RefreshEnvironment();
                 RefreshModelChoices();
             }
@@ -1672,6 +1774,7 @@ namespace BasaltLauncher
                 }
                 installing = false;
                 if (!installPaused) SetInstalling(false);
+                InvalidateRuntimeStatusCache();
                 RefreshEnvironment();
             }
         }
@@ -1911,12 +2014,15 @@ namespace BasaltLauncher
 
         private void CompleteCancel()
         {
+            bool wasRunning = installing;
             installCanceled = false;
             installPaused = false;
             installing = false;
             SetInstalling(false);
             if (installButton != null) installButton.Enabled = true;
             RestoreEnvironmentActions();
+            // Active installs refresh in finally. Cancelling a paused install has no pending finally.
+            if (!wasRunning) RefreshEnvironment();
             if (progressLabel != null) progressLabel.Visible = false;
             if (progressBar != null) progressBar.Visible = false;
             lastInstallFailure = null;
@@ -2020,8 +2126,13 @@ namespace BasaltLauncher
             if (rescanButton != null) rescanButton.Enabled = !value;
             if (openRootButton != null) openRootButton.Enabled = !value;
             if (modelSelect != null) modelSelect.Enabled = !value;
-            if (downloadButton != null) downloadButton.Enabled = !value;
-            if (finishButton != null) finishButton.Enabled = !value;
+            if (value)
+            {
+                ++environmentGeneration;
+                InvalidateRuntimeStatusCache();
+            }
+            if (downloadButton != null) downloadButton.Enabled = false;
+            if (finishButton != null) finishButton.Enabled = false;
             if (rootBox != null) rootBox.ReadOnly = value;
             if (tuningButton != null) tuningButton.Enabled = !value;
             if (langButton != null) langButton.Enabled = !value;

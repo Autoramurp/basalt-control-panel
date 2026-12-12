@@ -855,6 +855,59 @@ internal static class RuntimeChecks
             "DeepSeek drops unsupported residency and PLE RAM flags");
     }
 
+    private static void WizardCacheChecks(string root)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "bin"));
+        Directory.CreateDirectory(Path.Combine(root, "serve"));
+        Directory.CreateDirectory(Path.Combine(root, ".venv", "Scripts"));
+        string python = Path.Combine(root, ".venv", "Scripts", "python.exe");
+        foreach (string name in new[] { "bin\\basalt.exe", "requirements.txt", ".venv\\pyvenv.cfg" })
+            File.WriteAllText(Path.Combine(root, name), "");
+        File.WriteAllText(python, "");
+        var type = typeof(SetupWizardForm);
+        var flags = System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static;
+        var status = new RuntimeEnvironmentStatus {
+            PythonCompatible = true, CudaReady = true, EngineReady = true, PythonVersion = "3.12"
+        };
+        Action cache = () => type.GetMethod("StoreRuntimeStatusCache", flags)
+            .Invoke(null, new object[] { root, status });
+        cache();
+        using (var form = new SetupWizardForm(root, 0))
+        {
+            var save = (Control)type.GetField("finishButton", flags).GetValue(form);
+            var library = (Control)type.GetField("downloadButton", flags).GetValue(form);
+            var label = (Control)type.GetField("venvStatus", flags).GetValue(form);
+            Action<bool> refresh = force => type.GetMethod("RefreshEnvironment", flags)
+                .Invoke(form, new object[] { force });
+            Assert(save.Enabled && library.Enabled, "Fresh successful cache enables both actions");
+            type.GetField("runtimeStatusCacheUtc", flags).SetValue(null, DateTime.UtcNow.AddMinutes(-6));
+            refresh(false);
+            Assert(!save.Enabled && library.Enabled && label.Text.Contains("3.12"), "Expired result is display only");
+            cache();
+            File.Delete(python);
+            refresh(false);
+            Assert(!save.Enabled && !library.Enabled && !label.Text.Contains("3.12"), "Missing Python overrides cache");
+            File.WriteAllText(python, "");
+            refresh(false);
+            Assert(!save.Enabled && library.Enabled, "Restored Python requires a new probe");
+            cache();
+            refresh(true);
+            refresh(false);
+            Assert(!save.Enabled && library.Enabled, "Forced check discards old success");
+            cache();
+            type.GetField("installPaused", flags).SetValue(form, true);
+            refresh(false);
+            Assert(!save.Enabled && !library.Enabled, "Paused installation blocks actions");
+            type.GetMethod("CompleteCancel", flags).Invoke(form, null);
+            Assert(!save.Enabled && library.Enabled, "Cancelling pause restores only eligible actions");
+            cache();
+            File.Delete(Path.Combine(root, "requirements.txt"));
+            refresh(false);
+            Assert(!save.Enabled && !library.Enabled && !label.Text.Contains("3.12"), "Invalid root overrides cache");
+        }
+    }
+
     private static void ModelCatalogChecks()
     {
         Assert(ModelCatalog.All.Length >= 12, "official catalog includes every published model");
@@ -2453,6 +2506,7 @@ internal static class RuntimeChecks
             DiagnosticsChecks(Path.Combine(root, "diagnostics"));
             LogRetention(Path.Combine(root, "retention"));
             SetupWizardLayout(Path.Combine(root, "wizard"));
+            WizardCacheChecks(Path.Combine(root, "wizard-cache"));
             LanShareChecks(Path.Combine(root, "lan"));
             RuntimeFallback(Path.Combine(root, "runtime"));
             Update(Path.Combine(root, "update"));

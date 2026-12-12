@@ -4,9 +4,9 @@
 
 启动器只负责启动、停止、监控和配置 Basalt，不包含 Basalt 引擎源码、Python 运行环境或模型文件。
 
-> 当前版本 `3.1.9`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
+> 当前版本 `3.1.10`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
 
-## 3.1.9 更新内容
+## 3.1.10 更新内容
 
 本次为体验优化版本，主要优化首页更新提示、模型库和自动停止设置的使用体验，并修复了一些细节问题。
 
@@ -132,7 +132,7 @@ powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
 输出：
 
 ```text
-dist\BasaltControlPanel-Setup-3.1.9.exe
+dist\BasaltControlPanel-Setup-3.1.10.exe
 dist\SHA256SUMS.txt
 ```
 

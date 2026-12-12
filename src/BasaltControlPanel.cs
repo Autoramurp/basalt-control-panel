@@ -23,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.9.0")]
-[assembly: AssemblyFileVersion("3.1.9.0")]
+[assembly: AssemblyVersion("3.1.10.0")]
+[assembly: AssemblyFileVersion("3.1.10.0")]
 
 namespace BasaltLauncher
 {
@@ -3787,7 +3787,7 @@ namespace BasaltLauncher
                 modelNoticeFolder = folder;
                 bool retry = false;
                 foreach (var entry in ModelCatalog.Entries)
-                    retry |= entry.CheckFailed || entry.MirrorOnly;
+                    retry |= entry.CheckFailed;
                 nextModelCheckUtc = DateTime.UtcNow.AddMinutes(retry ? 15 : 60);
                 RefreshUpdateNotice();
             }
@@ -3849,7 +3849,10 @@ namespace BasaltLauncher
                 foreach (var entry in ModelCatalog.Entries)
                 {
                     if (entry.CheckedFolder != modelNoticeFolder) continue;
-                    if (entry.CheckFailed || entry.MirrorOnly) uncertain++;
+                    // Only an installed model can tell the user whether an
+                    // update is waiting. Catalog rows that merely failed to
+                    // load must never inflate this into "N models unverified".
+                    if (entry.CheckFailed && entry.IsInstalled(modelNoticeFolder)) uncertain++;
                     if (!entry.HasUpdate(modelNoticeFolder)) continue;
                     count++;
                     if (newest == null || string.CompareOrdinal(entry.UpdatedAt, newest.UpdatedAt) > 0)
@@ -3858,7 +3861,10 @@ namespace BasaltLauncher
             }
             var parts = new List<string>();
             var urls = new List<string>();
-            bool compact = count + uncertain > 0;
+            // Catalog checks that fail or only reach the mirror say nothing
+            // about the selected model. Do not turn them into a header warning
+            // when no actual update was found.
+            bool compact = count > 0;
             if (consolePart != null)
             {
                 parts.Add(consolePart);
@@ -3869,12 +3875,12 @@ namespace BasaltLauncher
                 parts.Add(basaltPart);
                 urls.Add(basaltUrl);
             }
-            if (compact)
+            if (count > 0)
             {
-                string models = count == 0 ? "" : UiLanguage.T("模型更新 ", "Models ") + count +
+                string models = UiLanguage.T("模型更新 ", "Models ") + count +
                     " · " + newest.UpdatedAt + " UTC";
                 if (uncertain > 0)
-                    models += (count > 0 ? " · " : "") + UiLanguage.T("模型待核实 ", "Unverified ") + uncertain;
+                    models += " · " + UiLanguage.T("待核实 ", "unverified ") + uncertain;
                 parts.Add(models);
                 urls.Add(count == 1 && uncertain == 0 ? newest.NotesUrl : "models");
             }
@@ -3894,7 +3900,7 @@ namespace BasaltLauncher
                 separator = "  |  ";
                 for (int i = 0; i < parts.Count; i++)
                     parts[i] = parts[i].Replace("（更新于 ", " ").Replace("）", "")
-                        .Replace(" (updated ", " ").Replace(")", "").Replace("模型待核实 ", "待核实 ");
+                        .Replace(" (updated ", " ").Replace(")", "");
             }
             if (compact && TextRenderer.MeasureText(string.Join(separator, parts), launcherUpdateNotice.Font).Width >
                 launcherUpdateNotice.Width - 10)
