@@ -920,6 +920,29 @@ internal static class RuntimeChecks
         }
     }
 
+    // Rollback intentionally triggers a modal alert. Only dismiss that alert
+    // during the simulated failure, and verify that it was actually shown.
+    private static void ExpectStartupFailureDialog(Action exercise)
+    {
+        int seen = 0;
+        using (var timer = new System.Windows.Forms.Timer { Interval = 100 })
+        {
+            timer.Tick += delegate
+            {
+                foreach (Form window in Application.OpenForms)
+                {
+                    if (!(window is StartupFailureDialog) || !window.Visible) continue;
+                    seen++;
+                    window.Close();
+                    break;
+                }
+            };
+            timer.Start();
+            exercise();
+        }
+        Assert(seen == 1, "Failed startup displays exactly one alert");
+    }
+
     private static void SettingsSafetyChecks(string root)
     {
         Directory.CreateDirectory(root);
@@ -989,17 +1012,18 @@ internal static class RuntimeChecks
                 "Saving unrelated preferences preserves an unreadable credential");
             set("running", true);
             int stops = 0, starts = 0, notices = 0;
-            form.ChangeSettingsAsync("context", () => set("selectedContext", 2),
-                () => set("selectedContext", 0),
-                delegate { stops++; return System.Threading.Tasks.Task.FromResult(true); },
-                delegate(bool restoring)
-                {
-                    starts++;
-                    Assert((int)get("selectedContext") == (restoring ? 0 : 2), "Start uses expected context");
-                    Assert(LauncherStorage.ReadValue(prefs,"selected_context") == "0", "Pending context is not committed");
-                    set("running", restoring);
-                    return System.Threading.Tasks.Task.FromResult(restoring);
-                }, delegate { notices++; }).GetAwaiter().GetResult();
+            ExpectStartupFailureDialog(() =>
+                form.ChangeSettingsAsync("context", () => set("selectedContext", 2),
+                    () => set("selectedContext", 0),
+                    delegate { stops++; return System.Threading.Tasks.Task.FromResult(true); },
+                    delegate(bool restoring)
+                    {
+                        starts++;
+                        Assert((int)get("selectedContext") == (restoring ? 0 : 2), "Start uses expected context");
+                        Assert(LauncherStorage.ReadValue(prefs,"selected_context") == "0", "Pending context is not committed");
+                        set("running", restoring);
+                        return System.Threading.Tasks.Task.FromResult(restoring);
+                    }, delegate { notices++; }).GetAwaiter().GetResult());
             Assert(stops == 1 && starts == 2 && notices == 1 && (bool)get("running") &&
                 (int)get("selectedContext") == 0 && !(bool)get("busy"), "Failed startup restores the original service once");
             type.GetMethod("SetError", flags).Invoke(form, new object[] { "test" });
@@ -1729,7 +1753,11 @@ internal static class RuntimeChecks
         var defaults = EngineTuning.CreateDefaults(root);
         Assert(defaults.Kv == "int8" && defaults.KvResidentAuto && defaults.KvResidentTokens == -1,
             "Reset defaults keep adaptive KV resident");
-        Assert(defaults.VramReserveMib == 1024 && defaults.RamReserveMib == 2048 &&
+        // 3.1.13 dropped the untouched 1 GiB reserve to 512 MiB on cards of
+        // 20 GiB and below, so the same reset yields 512 there. Both are the
+        // recommended tuning for their card; anything else is a regression.
+        Assert((defaults.VramReserveMib == 1024 || defaults.VramReserveMib == 512) &&
+            defaults.RamReserveMib == 2048 &&
             defaults.Prefill == "auto" && defaults.Spec == -1 && defaults.SuffixDraft == 0 &&
             defaults.MaxRunning == 1 && defaults.PrefillCpuSharePercent == 60,
             "Reset defaults match the recommended tuning");
@@ -2087,17 +2115,18 @@ internal static class RuntimeChecks
                 "Saved tier, home chip and running context agree");
             int attempts = 0;
             set("running", true);
-            form.ChangeSettingsAsync("context",
-                () => { set("selectedContext", 2); set("yarnSelection", ""); },
-                () => { set("selectedContext", 4); set("yarnSelection", key); },
-                () => System.Threading.Tasks.Task.FromResult(true),
-                restoring => {
-                    attempts++;
-                    Assert((long)type.GetMethod("SelectedTokens", flags).Invoke(form, new object[] { info })
-                        == (restoring ? 524288L : 262144L), "Rollback uses the approved YaRN window");
-                    set("running", restoring);
-                    return System.Threading.Tasks.Task.FromResult(restoring);
-                }, message => { }).GetAwaiter().GetResult();
+            ExpectStartupFailureDialog(() =>
+                form.ChangeSettingsAsync("context",
+                    () => { set("selectedContext", 2); set("yarnSelection", ""); },
+                    () => { set("selectedContext", 4); set("yarnSelection", key); },
+                    () => System.Threading.Tasks.Task.FromResult(true),
+                    restoring => {
+                        attempts++;
+                        Assert((long)type.GetMethod("SelectedTokens", flags).Invoke(form, new object[] { info })
+                            == (restoring ? 524288L : 262144L), "Rollback uses the approved YaRN window");
+                        set("running", restoring);
+                        return System.Threading.Tasks.Task.FromResult(restoring);
+                    }, message => { }).GetAwaiter().GetResult());
             Assert(attempts == 2 && (bool)get("running") &&
                 LauncherStorage.ReadValue(prefs, "yarn_selection") == (string)key,
                 "Failed restart preserves the previous YaRN selection");
@@ -3477,7 +3506,10 @@ internal static class RuntimeChecks
         {
             Console.WriteLine("FAIL " + ex.GetType().FullName + ": " + ex.Message);
             Console.WriteLine(ex.StackTrace);
-            throw;
+            // Exit instead of rethrowing: an unhandled exception pops the Windows
+            // error dialog, and a headless CI runner then waits on it forever
+            // (the run sits in_progress instead of failing).
+            return 1;
         }
         finally { Directory.Delete(root, true); }
     }
