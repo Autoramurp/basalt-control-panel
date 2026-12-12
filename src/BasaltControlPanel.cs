@@ -74,7 +74,50 @@ namespace BasaltLauncher
                 DiagnosticsLog.Info(DiagnosticsArea.Startup, "启动控制台", "版本",
                     "Basalt 控制台 " + LauncherUpdateChecker.CurrentVersion +
                     " · 会话 " + DiagnosticsLog.SessionId);
+                TryCleanStaleUpdateStaging();
                 Application.Run(new ControlForm());
+            }
+        }
+
+        // A finished or interrupted update leaves its package in %TEMP%.
+        // Anything older than a day cannot belong to a running update, so it
+        // is safe to remove on the next start.
+        private static void TryCleanStaleUpdateStaging()
+        {
+            try
+            {
+                string temp = Path.GetTempPath();
+                DateTime cutoff = DateTime.UtcNow.AddDays(-1);
+                string[] patterns = { "basalt-launcher-update-*", "basalt-update-*" };
+                foreach (string pattern in patterns)
+                {
+                    string[] dirs;
+                    try
+                    {
+                        dirs = Directory.GetDirectories(temp, pattern);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                    foreach (string dir in dirs)
+                    {
+                        try
+                        {
+                            if (Directory.GetLastWriteTimeUtc(dir) > cutoff)
+                            {
+                                continue;
+                            }
+                            Directory.Delete(dir, true);
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -228,6 +271,13 @@ namespace BasaltLauncher
         private bool launcherUpdateCheckFailed;
         private int launcherStatusRevision;
         private int basaltStatusRevision;
+        // Update downloads can still be stopped from the window close button;
+        // once the installer/replace step starts the window has to stay open
+        // so the update is never left half applied.
+        private CancellationTokenSource updateCancelSource;
+        private bool updateCancelAllowed;
+        private bool closeAfterUpdateCancel;
+        private bool allowImmediateClose;
 
         private bool refreshing;
         private bool busy;
@@ -665,9 +715,47 @@ namespace BasaltLauncher
             pollTimer.Start();
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
+                if (allowImmediateClose)
+                {
+                    return;
+                }
+                if (launcherUpdateInProgress || updateInProgress)
+                {
+                    e.Cancel = true;
+                    if (!updateCancelAllowed)
+                    {
+                        // Installing or swapping files: closing now would leave a
+                        // half applied update, so the window stays open.
+                        return;
+                    }
+                    DialogResult stop = MessageBox.Show(this,
+                        "更新正在下载。关闭窗口会停止本次更新，已下载的临时文件会被删除。\n\n" +
+                        "是否停止更新并退出？",
+                        "Basalt 控制台 · 停止更新",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning);
+                    if (stop != DialogResult.Yes)
+                    {
+                        return;
+                    }
+                    if (updateCancelSource != null)
+                    {
+                        try
+                        {
+                            updateCancelSource.Cancel();
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    closeAfterUpdateCancel = true;
+                    footerLabel.Text = "正在停止更新…";
+                    footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                    return;
+                }
                 // Do not dispose the form while an async start/stop or update
                 // is still using its controls and child process handle.
-                if (updateInProgress || busy || setupOpen) e.Cancel = true;
+                if (busy || setupOpen) e.Cancel = true;
             };
 
             SyncButtonBackgrounds(this);
@@ -4502,7 +4590,7 @@ namespace BasaltLauncher
                 ReleaseDateLine(release.PublishedAt) +
                 "\n" +
                 "更新说明可在主界面顶部点版本号查看。\n\n" +
-                "是否现在下载并更新？更新会关闭当前控制台。",
+                "是否现在下载并更新？更新完成后会自动重新启动控制台。",
                 "Basalt 控制台 · 软件更新",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question);
@@ -4528,6 +4616,9 @@ namespace BasaltLauncher
             try
             {
                 bool installedCopy = IsInstalledLauncherCopy();
+                updateCancelSource = new CancellationTokenSource();
+                updateCancelAllowed = true;
+                CancellationToken cancelToken = updateCancelSource.Token;
                 SetUpdateBusy(
                     UiLanguage.T("正在更新控制台", "Updating control panel"),
                     UiLanguage.T("正在下载 " + release.Tag + " 更新包…",
@@ -4600,14 +4691,21 @@ namespace BasaltLauncher
                 };
 
                 prepared = await Task.Run(
-                    () => LauncherUpdater.Prepare(release, installedCopy, progress, status));
+                    () => LauncherUpdater.Prepare(release, installedCopy, progress, status, cancelToken));
+
+                updateCancelAllowed = false;
+                if (closeAfterUpdateCancel)
+                {
+                    // The user asked to stop; do not start the installer.
+                    throw new OperationCanceledException(cancelToken);
+                }
 
                 if (prepared.IsInstaller)
                 {
                     SetUpdateBusy(
                         UiLanguage.T("正在安装控制台", "Installing control panel"),
-                        UiLanguage.T("即将关闭控制台并运行安装程序…",
-                            "Closing and starting the installer…"));
+                        UiLanguage.T("即将运行安装程序，完成后会自动启动控制台…",
+                            "Starting the installer; the console will reopen afterwards…"));
                     launcherUpdateButton.Text = UiLanguage.T("安装 " + release.Tag + "…",
                         "Installing " + release.Tag + "…");
                     LauncherUpdater.StartInstaller(prepared);
@@ -4621,6 +4719,21 @@ namespace BasaltLauncher
                     LauncherUpdater.StartPortableSwap(prepared, Application.ExecutablePath);
                 }
                 exitAfterStart = true;
+            }
+            catch (OperationCanceledException)
+            {
+                Debug.WriteLine("launcher update stopped by user");
+                if (prepared != null)
+                {
+                    prepared.Cleanup();
+                    prepared = null;
+                }
+                launcherUpdateButton.Text = UiLanguage.T("更新已停止", "Update stopped");
+                launcherUpdateButton.ForeColor = Color.FromArgb(201, 161, 96);
+                launcherUpdateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                footerLabel.Text = UiLanguage.T("已停止更新，控制台文件没有改动。",
+                    "Update stopped; nothing was changed.");
             }
             catch (Exception ex)
             {
@@ -4644,6 +4757,12 @@ namespace BasaltLauncher
             }
             finally
             {
+                updateCancelAllowed = false;
+                if (updateCancelSource != null)
+                {
+                    updateCancelSource.Dispose();
+                    updateCancelSource = null;
+                }
                 launcherUpdateInProgress = false;
                 SetOperationBusy(previousBusy);
                 if (!exitAfterStart && !IsDisposed)
@@ -4659,6 +4778,10 @@ namespace BasaltLauncher
             {
                 Application.Exit();
             }
+            else if (closeAfterUpdateCancel)
+            {
+                CloseAfterStoppedUpdate();
+            }
             else if (!IsDisposed)
             {
                 try
@@ -4668,6 +4791,19 @@ namespace BasaltLauncher
                 catch
                 {
                 }
+            }
+        }
+
+        private void CloseAfterStoppedUpdate()
+        {
+            try
+            {
+                closeAfterUpdateCancel = false;
+                allowImmediateClose = true;
+                Close();
+            }
+            catch
+            {
             }
         }
 
@@ -4925,6 +5061,9 @@ namespace BasaltLauncher
             Color finalFooterColor = Color.Empty;
             try
             {
+                updateCancelSource = new CancellationTokenSource();
+                updateCancelAllowed = true;
+                CancellationToken cancelToken = updateCancelSource.Token;
                 SetUpdateBusy("正在在线更新", "正在获取官方 " + tag + " 更新包…");
                 updateButton.Text = "Basalt 准备更新…";
 
@@ -4987,7 +5126,13 @@ namespace BasaltLauncher
                 };
 
                 prepared = await Task.Run(
-                    () => BasaltUpdater.Prepare(tag, progress, root, dependencies));
+                    () => BasaltUpdater.Prepare(tag, progress, root, dependencies, cancelToken));
+
+                updateCancelAllowed = false;
+                if (closeAfterUpdateCancel)
+                {
+                    throw new OperationCanceledException(cancelToken);
+                }
 
                 if (wasRunning)
                 {
@@ -5075,6 +5220,15 @@ namespace BasaltLauncher
                     finalFooterColor = Color.FromArgb(78, 211, 154);
                 }
             }
+            catch (OperationCanceledException)
+            {
+                Debug.WriteLine("online update stopped by user");
+                updateButton.Text = "Basalt 更新已停止";
+                updateButton.ForeColor = Color.FromArgb(201, 161, 96);
+                updateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                finalFooter = "已停止更新，引擎文件没有改动。";
+                finalFooterColor = Color.FromArgb(201, 161, 96);
+            }
             catch (Exception ex)
             {
                 Debug.WriteLine("online update failed: " + ex.Message);
@@ -5096,10 +5250,22 @@ namespace BasaltLauncher
                 {
                     prepared.Cleanup();
                 }
+                updateCancelAllowed = false;
+                if (updateCancelSource != null)
+                {
+                    updateCancelSource.Dispose();
+                    updateCancelSource = null;
+                }
                 updateInProgress = false;
                 SetOperationBusy(false);
                 updateButton.Enabled = true;
                 launcherUpdateButton.Enabled = true;
+            }
+
+            if (closeAfterUpdateCancel)
+            {
+                CloseAfterStoppedUpdate();
+                return;
             }
 
             try
@@ -9468,7 +9634,8 @@ namespace BasaltLauncher
             catch
             {
                 prepared.ReleaseRuntime();
-                cancel.ThrowIfCancellationRequested();
+                // A download stopped from the window close button must not leave
+                // a multi-gigabyte staging folder behind.
                 try
                 {
                     if (Directory.Exists(staging))

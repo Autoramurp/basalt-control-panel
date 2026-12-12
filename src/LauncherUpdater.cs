@@ -4,6 +4,7 @@ using System.IO;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace BasaltLauncher
 {
@@ -41,12 +42,14 @@ namespace BasaltLauncher
             LauncherReleaseInfo release,
             bool installedCopy,
             Action<int, long, long> progress,
-            Action<string> status)
+            Action<string> status,
+            CancellationToken cancel = default(CancellationToken))
         {
             if (release == null || string.IsNullOrWhiteSpace(release.Tag))
             {
                 throw new InvalidOperationException("更新信息不完整");
             }
+            cancel.ThrowIfCancellationRequested();
 
             string preferred = installedCopy
                 ? (string.IsNullOrWhiteSpace(release.SetupUrl) ? release.PortableUrl : release.SetupUrl)
@@ -98,7 +101,8 @@ namespace BasaltLauncher
                 try
                 {
                     if (status != null) status("正在下载控制台更新包…");
-                    DownloadFile(url, target, progress);
+                    DownloadFile(url, target, progress, cancel);
+                    cancel.ThrowIfCancellationRequested();
 
                     if (status != null) status("正在校验控制台更新包…");
                     string actual = ComputeSha256(target);
@@ -120,6 +124,12 @@ namespace BasaltLauncher
                         IsInstaller = !string.IsNullOrWhiteSpace(release.SetupUrl) &&
                             url.Equals(release.SetupUrl, StringComparison.OrdinalIgnoreCase)
                     };
+                }
+                catch (OperationCanceledException)
+                {
+                    DiagnosticsLog.EndOperation(operationId, false,
+                        "用户停止下载控制台更新包：" + fileName);
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -247,7 +257,8 @@ namespace BasaltLauncher
         private static void DownloadFile(
             string url,
             string target,
-            Action<int, long, long> progress)
+            Action<int, long, long> progress,
+            CancellationToken cancel)
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             var request = (HttpWebRequest)WebRequest.Create(url);
@@ -268,6 +279,7 @@ namespace BasaltLauncher
                 long lastReport = Environment.TickCount;
                 while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                 {
+                    cancel.ThrowIfCancellationRequested();
                     output.Write(buffer, 0, read);
                     received += read;
                     int percent = total > 0 ? (int)Math.Min(100, received * 100 / total) : -1;
@@ -283,6 +295,7 @@ namespace BasaltLauncher
                 }
             }
 
+            cancel.ThrowIfCancellationRequested();
             if (File.Exists(target))
             {
                 File.Delete(target);
