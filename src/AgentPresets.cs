@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Sockets;
 using System.Text;
@@ -124,7 +125,8 @@ namespace BasaltLauncher
         }
 
         internal static AgentPresetOutcome Configure(
-            AgentPresetKind kind, string baseUrl, string apiKey, string model)
+            AgentPresetKind kind, string baseUrl, string apiKey, string model,
+            long contextWindow = 0)
         {
             try
             {
@@ -132,7 +134,7 @@ namespace BasaltLauncher
                 switch (kind)
                 {
                     case AgentPresetKind.DeepSeekHarness:
-                        return ConfigureDsh(baseUrl, apiKey, model);
+                        return ConfigureDsh(baseUrl, apiKey, model, contextWindow);
                     case AgentPresetKind.WorkBuddy:
                         return ConfigureWorkBuddy(baseUrl, apiKey, model);
                     default:
@@ -215,55 +217,71 @@ namespace BasaltLauncher
             RetargetWorkBuddy(Path.Combine(Home, ".workbuddy", "models.json"), oldPort, newPort);
         }
 
+        private const string ManagedByConsole = "_basaltConsoleManaged";
+
+        private static bool ManagedModel(Dictionary<string, object> entry)
+        {
+            object flag;
+            return entry != null && entry.TryGetValue(ManagedByConsole, out flag) && Equals(flag, true);
+        }
+
         private static void RetargetWorkBuddy(string file, int oldPort, int newPort)
         {
-            if (string.IsNullOrWhiteSpace(file) || !File.Exists(file))
-            {
-                return;
-            }
+            if (string.IsNullOrWhiteSpace(file) || !File.Exists(file)) return;
             try
             {
-                // models.json is strict JSON. Do not regex-edit a file that no
-                // longer parses: a broken optional config must not be made worse.
-                object parsed = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file));
-                if (!(parsed is IList))
+                var serializer = new JavaScriptSerializer();
+                string original = File.ReadAllText(file);
+                var models = serializer.DeserializeObject(original) as IList;
+                if (models == null) return;
+                bool changed = false;
+                foreach (object item in models)
                 {
-                    return;
+                    var entry = item as Dictionary<string, object>;
+                    if (!ManagedModel(entry) || !entry.ContainsKey("url")) continue;
+                    string url = Convert.ToString(entry["url"]);
+                    if (!Regex.IsMatch(url, @"(?i)^http://(?:127\.0\.0\.1|localhost):" + oldPort + @"/v1/?$")) continue;
+                    entry["url"] = url.Replace(":" + oldPort + "/", ":" + newPort + "/");
+                    changed = true;
                 }
+                if (changed) WriteRetargeted(file, original, serializer.Serialize(models));
             }
-            catch
-            {
-                return;
-            }
-            RetargetFile(file, oldPort, newPort);
+            catch { /* Optional integrations must not block startup. */ }
+        }
+
+        private static void WriteRetargeted(string file, string original, string updated)
+        {
+            if (original == updated || File.ReadAllText(file) != original) return;
+            Backup(file);
+            LauncherConfig.Write(file, updated);
         }
 
         private static void RetargetFile(string file, int oldPort, int newPort)
         {
-            if (string.IsNullOrWhiteSpace(file) || !File.Exists(file))
-            {
-                return;
-            }
+            if (string.IsNullOrWhiteSpace(file) || !File.Exists(file)) return;
             try
             {
                 string original = File.ReadAllText(file);
-                string updated = Regex.Replace(original,
-                    @"(?i)(?<host>127\.0\.0\.1|localhost):" + oldPort + @"(?![0-9])",
-                    "${host}:" + newPort);
-                if (string.Equals(original, updated, StringComparison.Ordinal))
-                {
-                    return;
-                }
-                Backup(file);
-                WriteUtf8(file, updated);
+                MatchCollection matches = DshBasaltProvider.Matches(original);
+                if (matches.Count != 1) return;
+                Match provider = matches[0];
+                string block = GetDshProviderBlock(original);
+                string field = provider.Groups["indent"].Value + "  ";
+                if (!Regex.IsMatch(block, "(?m)^" + field + @"apiKeyEnv:[ \t]*BASALT_API_KEY[ \t]*\r?$")) return;
+                var url = new Regex("(?im)^" + field +
+                    @"baseURL:[ \t]*[""']?http://(?:127\.0\.0\.1|localhost):(?<port>" + oldPort +
+                    @")/v1/?[""']?[ \t]*(?:#.*)?\r?$");
+                Match match = url.Match(block);
+                if (!match.Success || match.NextMatch().Success) return;
+                Group port = match.Groups["port"];
+                int index = provider.Index + port.Index;
+                WriteRetargeted(file, original, original.Remove(index, port.Length).Insert(index, newPort.ToString()));
             }
-            catch
-            {
-                // Agent configs are optional; never block the service start.
-            }
+            catch { /* Leave malformed or concurrently edited files alone. */ }
         }
 
-        private static AgentPresetOutcome ConfigureDsh(string baseUrl, string apiKey, string model)
+        private static AgentPresetOutcome ConfigureDsh(string baseUrl, string apiKey,
+            string model, long contextWindow)
         {
             string config = FindDshConfig();
             if (config == null)
@@ -284,7 +302,7 @@ namespace BasaltLauncher
 
             string original = File.ReadAllText(config);
             string updated = PatchDshDefaultModel(original, dshModel);
-            updated = PatchDshProvider(updated, baseUrl, dshModel);
+            updated = PatchDshProvider(updated, baseUrl, dshModel, contextWindow);
             if (!Regex.IsMatch(updated, @"(?m)^\s*basalt-qwen:\s*$"))
             {
                 return new AgentPresetOutcome
@@ -346,42 +364,21 @@ namespace BasaltLauncher
             foreach (object item in models)
             {
                 var entry = item as Dictionary<string, object>;
-                if (entry == null)
+                if (entry == null) continue;
+                if (ManagedModel(entry)) target = entry;
+                else if (entry.ContainsKey("id") &&
+                    string.Equals(Convert.ToString(entry["id"]), model, StringComparison.OrdinalIgnoreCase))
                 {
-                    continue;
-                }
-                string url = entry.ContainsKey("url") ? Convert.ToString(entry["url"]) : "";
-                if (IsBasaltUrl(url))
-                {
-                    target = entry;
-                    break;
+                    return new AgentPresetOutcome { Applied = false,
+                        Message = "WorkBuddy 中已有同名模型，无法确认归属。已保留原配置，请手动配置。" };
                 }
             }
-
-            if (target == null)
-            {
-                foreach (object item in models)
-                {
-                    var entry = item as Dictionary<string, object>;
-                    if (entry == null)
-                    {
-                        continue;
-                    }
-                    string id = entry.ContainsKey("id") ? Convert.ToString(entry["id"]) : "";
-                    if (string.Equals(id, model, StringComparison.OrdinalIgnoreCase))
-                    {
-                        target = entry;
-                        break;
-                    }
-                }
-            }
-
             if (target == null)
             {
                 target = new Dictionary<string, object>();
                 models.Add(target);
             }
-
+            target[ManagedByConsole] = true;
             target["id"] = model;
             target["name"] = model;
             target["vendor"] = "Custom";
@@ -544,7 +541,8 @@ namespace BasaltLauncher
             return prefix + block + suffix;
         }
 
-        private static string PatchDshProvider(string text, string baseUrl, string model)
+        internal static string PatchDshProvider(string text, string baseUrl, string model,
+            long contextWindow)
         {
             text = NormalizeDshProviderLayout(text);
             Match provider = DshBasaltProvider.Match(text);
@@ -556,7 +554,7 @@ namespace BasaltLauncher
                 string parent = indent >= 2
                     ? provider.Groups["indent"].Value.Substring(0, indent - 2)
                     : "";
-                string replacement = BuildDshProviderBlock(parent, baseUrl, model);
+                string replacement = BuildDshProviderBlock(parent, baseUrl, model, contextWindow);
                 return text.Substring(0, start) + replacement +
                        (end < text.Length ? "\n" : "") + text.Substring(end);
             }
@@ -566,7 +564,7 @@ namespace BasaltLauncher
             {
                 string parent = empty.Groups[1].Value;
                 string replacement = parent + "providers:\n" +
-                                     BuildDshProviderBlock(parent, baseUrl, model);
+                                     BuildDshProviderBlock(parent, baseUrl, model, contextWindow);
                 string suffix = text.Substring(empty.Index + empty.Length);
                 if (suffix.Length > 0 && !suffix.StartsWith("\n", StringComparison.Ordinal) &&
                     !suffix.StartsWith("\r", StringComparison.Ordinal))
@@ -580,7 +578,7 @@ namespace BasaltLauncher
             if (providers.Success)
             {
                 string parent = providers.Groups["indent"].Value;
-                string block = BuildDshProviderBlock(parent, baseUrl, model);
+                string block = BuildDshProviderBlock(parent, baseUrl, model, contextWindow);
                 string suffix = text.Substring(providers.Index + providers.Length);
                 if (suffix.Length > 0 && !suffix.StartsWith("\n", StringComparison.Ordinal) &&
                     !suffix.StartsWith("\r", StringComparison.Ordinal))
@@ -600,13 +598,17 @@ namespace BasaltLauncher
                 "$1providers: {}\n");
         }
 
-        private static string BuildDshProviderBlock(
-            string parentIndent, string baseUrl, string model)
+        internal static string BuildDshProviderBlock(
+            string parentIndent, string baseUrl, string model, long contextWindow)
         {
             string child = parentIndent + "  ";
             string field = child + "  ";
             bool qwen4 = IsQwen4Model(model);
             string effort = DefaultReasoningEffort(model);
+            long window = contextWindow > 0
+                ? contextWindow
+                : SetupWizardForm.ContextTokens[SetupWizardForm.DefaultContextIndex];
+            string windowText = window.ToString(CultureInfo.InvariantCulture);
             string levels = qwen4
                 ? field + "    low: low\n" +
                   field + "    high: high\n" +
@@ -623,7 +625,7 @@ namespace BasaltLauncher
                    field + "models:\n" +
                    field + "- id: " + YamlScalar(model) + "\n" +
                    field + "  name: " + YamlScalar(model) + "\n" +
-                   field + "  contextWindow: 524288\n" +
+                   field + "  contextWindow: " + windowText + "\n" +
                    field + "  maxOutputTokens: 65536\n" +
                    field + "  input: [text, image]\n" +
                    field + "  reasoningEfforts:\n" +
@@ -1123,7 +1125,7 @@ namespace BasaltLauncher
                     string url = entry.ContainsKey("url")
                         ? Convert.ToString(entry["url"])
                         : "";
-                    if (!IsBasaltUrl(url))
+                    if (!ManagedModel(entry) || !IsBasaltUrl(url))
                     {
                         continue;
                     }
@@ -1199,7 +1201,7 @@ namespace BasaltLauncher
                 string url = entry != null && entry.ContainsKey("url")
                     ? Convert.ToString(entry["url"])
                     : "";
-                if (entry != null && IsBasaltUrl(url))
+                if (ManagedModel(entry) && IsBasaltUrl(url))
                 {
                     removed = true;
                     continue;

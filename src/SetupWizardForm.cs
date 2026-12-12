@@ -94,7 +94,11 @@ namespace BasaltLauncher
         private int lastInstallStep = 1;
         private int currentEnginePercent;
         private string installTarget = "";
-        public bool TuningChanged { get; private set; }
+        private readonly Func<string, bool> confirmDiscard;
+        private EngineTuning originalTuning;
+        private EngineTuning pendingTuning;
+        private string tuningRoot, tuningModel, tuningAlias;
+        public bool TuningChanged { get { return pendingTuning != null; } }
         private OptionPopup modelMenu;
 
         public string SelectedRoot { get; private set; }
@@ -105,8 +109,9 @@ namespace BasaltLauncher
         public int GeneratedConfigCount { get; private set; }
 
         public SetupWizardForm(string initialRoot, int initialContext, string initialModel = null,
-            string initialAlias = null)
+            string initialAlias = null, Func<string, bool> discardPrompt = null)
         {
+            confirmDiscard = discardPrompt ?? ConfirmDiscard;
             launcherDir = LauncherStorage.LauncherDirectory;
             DownloadMirrors.UseAutomatic();
             SelectedRoot = initialRoot;
@@ -329,11 +334,7 @@ namespace BasaltLauncher
             Controls.Add(log);
 
             var cancel = MakeButton("取消", 482, 424, 80, 30, false);
-            cancel.Click += delegate
-            {
-                DialogResult = DialogResult.Cancel;
-                Close();
-            };
+            cancel.Click += delegate { Close(); };
             Controls.Add(cancel);
 
             finishButton = MakeButton("保存配置", 574, 423, 158, 32, true);
@@ -345,7 +346,18 @@ namespace BasaltLauncher
             Controls.Add(finishButton);
 
             rootBox.TextChanged += delegate { RefreshEnvironment(); RefreshModelChoices(); };
-            FormClosing += delegate(object sender, FormClosingEventArgs e) { if (installing) { e.Cancel = true; } };
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (installing) { e.Cancel = true; return; }
+                if (DialogResult == DialogResult.OK || !TuningChanged) return;
+                if (!confirmDiscard(UiLanguage.T(
+                    "确定放弃性能调优的修改并退出吗？\n\n确定：退出向导，不保存修改，也不重启服务。\n取消：返回向导，点击“保存配置”后应用修改。",
+                    "Discard tuning changes and exit?\n\nOK exits without saving or restarting.\nCancel returns to the wizard so you can click Save.")))
+                {
+                    e.Cancel = true;
+                    DialogResult = DialogResult.None;
+                }
+            };
 
             RefreshEnvironment();
             RefreshModelChoices();
@@ -1020,20 +1032,13 @@ namespace BasaltLauncher
             string modelPath = entry == null ? null : entry.Path;
             string alias = entry == null ? "local-model" : entry.Alias;
 
-            int contextIndex = selectedContext;
-            BasaltModelInfo info = modelPath == null ? null : BasaltModelInspector.Inspect(modelPath);
-            if (info != null && info.Valid && info.ContextLength > 0)
-            {
-                while (contextIndex > 0 && ContextTokens[contextIndex] > info.ContextLength)
-                {
-                    contextIndex--;
-                }
-            }
+            BasaltModelInfo info = modelPath == null ? null : ContextPresets.Inspect(modelPath);
+            int contextIndex = ContextPresets.Correct(info, selectedContext);
             if (contextIndex != selectedContext)
             {
                 selectedContext = contextIndex;
             }
-            int generated = modelPath == null ? 0 : EnsureConfigs(root, modelPath, alias);
+            if (!CheckTuningTarget(root, modelPath, alias)) return;
 
             SelectedRoot = Path.GetFullPath(root);
             SelectedModelPath = modelPath;
@@ -1044,37 +1049,73 @@ namespace BasaltLauncher
             {
                 SelectedContextIndex = DefaultContextIndex;
             }
-            GeneratedConfigCount = generated;
 
             DialogResult = DialogResult.OK;
             Close();
         }
 
+        // Called only after the main window has obtained any required restart consent.
+        internal void ApplyConfiguration()
+        {
+            if (!HasModel) return;
+            GeneratedConfigCount = EnsureConfigs(SelectedRoot, SelectedModelPath, SelectedModelAlias);
+            if (TuningChanged && pendingTuning.Save(SelectedRoot, SelectedModelPath, SelectedModelAlias) == 0)
+                throw new IOException(UiLanguage.T("没有找到可写入的性能配置。", "No matching performance configuration."));
+        }
+
+        private bool ConfirmDiscard(string message)
+        {
+            return MessageBox.Show(this, message, UiLanguage.T("尚未保存配置", "Unsaved configuration"),
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK;
+        }
+
+        private bool CheckTuningTarget(string target, string path, string alias)
+        {
+            if (!TuningChanged || (string.Equals(tuningRoot, Path.GetFullPath(target).TrimEnd('\\'),
+                    StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(tuningModel, path, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(tuningAlias, alias, StringComparison.OrdinalIgnoreCase))) return true;
+            if (!confirmDiscard(UiLanguage.T(
+                "运行目录或模型已切换。确定放弃此前暂存的性能调优修改吗？",
+                "The runtime or model changed. Discard the previous tuning changes?"))) return false;
+            pendingTuning = originalTuning = null;
+            UpdateTuningButton();
+            return true;
+        }
+
+        private void UpdateTuningButton()
+        {
+            tuningButton.Text = TuningChanged ? UiLanguage.T("性能调优 · 待保存", "Tuning · pending")
+                : UiLanguage.T("性能调优", "Performance tuning");
+        }
+
+        internal void StageTuning(string target, string path, string alias, EngineTuning initial, EngineTuning edited)
+        {
+            if (!TuningChanged) originalTuning = initial;
+            tuningRoot = Path.GetFullPath(target).TrimEnd('\\');
+            tuningModel = path;
+            tuningAlias = alias;
+            pendingTuning = originalTuning.SameSettings(edited) ? null : edited;
+            UpdateTuningButton();
+        }
+
         private void ShowEngineTuning()
         {
             string target = rootBox == null ? SelectedRoot : rootBox.Text.Trim();
-            if (string.IsNullOrWhiteSpace(target))
-            {
-                target = SelectedRoot;
-            }
+            if (string.IsNullOrWhiteSpace(target)) target = SelectedRoot;
             try
             {
-                using (var dialog = new EngineTuningForm(target,
-                    selectedModel == null ? null : selectedModel.Path, delegate
+                if (selectedModel == null)
                 {
-                    if (selectedModel != null) EnsureConfigs(target, selectedModel.Path, selectedModel.Alias);
-                }, selectedModel == null ? null : selectedModel.Alias))
+                    MessageBox.Show(this, UiLanguage.T("请先选择模型。", "Select a model first."), Text);
+                    return;
+                }
+                string path = selectedModel.Path, alias = selectedModel.Alias;
+                if (!CheckTuningTarget(target, path, alias)) return;
+                using (var dialog = new EngineTuningForm(target, path, pendingTuning, alias))
                 {
                     if (dialog.ShowDialog(this) == DialogResult.OK)
-                    {
-                        TuningChanged = true;
-                        if (envNoteLabel != null)
-                        {
-                            envNoteLabel.Text = UiLanguage.T("性能参数已保存，重启服务后生效",
-                                "Settings saved; restart the service.");
-                            envNoteLabel.ForeColor = Color.FromArgb(78, 211, 154);
-                        }
-                    }
+                        StageTuning(target, path, alias, dialog.InitialValues, dialog.EditedValues);
                 }
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
@@ -1116,6 +1157,44 @@ namespace BasaltLauncher
             RefreshModelChoices();
         }
 
+        // Keep one current copy per model, alias and context. Active presets
+        // stay authoritative; the archive is used only when leaving a model.
+        internal static string ProfilePath(string root, string model, string alias, string name)
+        {
+            string identity = Path.GetFullPath(model).ToLowerInvariant() + "|" +
+                (string.IsNullOrWhiteSpace(alias) ? Path.GetFileNameWithoutExtension(model) : alias.Trim()).ToLowerInvariant();
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                string key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(identity))).Replace("-", "").Substring(0, 24);
+                return Path.Combine(root, "console-profiles", key, name);
+            }
+        }
+
+        private static void ArchivePreset(string root, string path, string previous)
+        {
+            var models = LauncherConfig.Read(path)["models"] as IList;
+            if (models == null || models.Count != 1) return;
+            var entry = (Dictionary<string, object>)models[0];
+            string model = Path.GetFullPath(Path.Combine(root, Convert.ToString(entry["model"])));
+            string archive = ProfilePath(root, model, ModelIdentity.AliasOf(entry, root), Path.GetFileName(path));
+            Directory.CreateDirectory(Path.GetDirectoryName(archive));
+            LauncherConfig.Write(archive, previous);
+        }
+
+        internal static string SavedPreset(string root, string model, string alias, int index)
+        {
+            string file = ProfilePath(root, model, alias, ContextConfigs[index]);
+            if (!File.Exists(file)) return null;
+            string error;
+            string expected = string.IsNullOrWhiteSpace(alias) ? Path.GetFileNameWithoutExtension(model) : alias.Trim();
+            if (!LauncherConfig.IsUsableConfig(file, out error) ||
+                ((IList)LauncherConfig.Read(file)["models"]).Count != 1 ||
+                !ConfigUsesModel(root, file, model,
+                    BasaltModelInspector.ClampContext(BasaltModelInspector.Inspect(model), ContextTokens[index]), expected))
+                return null;
+            return file;
+        }
+
         internal static int EnsureConfigs(string root, string modelPath, string alias)
         {
             string modelRelative = ModelRelative(root, modelPath);
@@ -1144,18 +1223,8 @@ namespace BasaltLauncher
                     }
                     if (usable)
                     {
-                        // Keep a copy before replacing a valid config that
-                        // belongs to another model; never delete user edits.
-                        try
-                        {
-                            File.Copy(path, path + ".previous-" + Guid.NewGuid().ToString("N"));
-                        }
-                        catch (IOException)
-                        {
-                        }
-                        catch (UnauthorizedAccessException)
-                        {
-                        }
+                        // Abort before changing active files if the archive cannot be written.
+                        ArchivePreset(root, path, previous);
                     }
                     else
                     {
@@ -1179,7 +1248,8 @@ namespace BasaltLauncher
                         }
                     }
                 }
-                planned.Add(new PlannedConfig(path, previous, BuildConfig(
+                string saved = SavedPreset(root, modelPath, expectedAlias, i);
+                planned.Add(new PlannedConfig(path, previous, saved != null ? File.ReadAllText(saved) : BuildConfig(
                     modelRelative, expectedAlias, cacheDir,
                     BasaltModelInspector.ClampContext(info, ContextTokens[i]), info)));
             }

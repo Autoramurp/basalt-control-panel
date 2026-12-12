@@ -67,6 +67,15 @@ namespace BasaltLauncher
         private SetupSelect adaptSelect;
         private SetupSelect residentBudgetSelect;
         private SetupSelect pleInflightSelect;
+        private SetupSelect drafterSelect;
+        private SetupSelect draftExpertsSelect;
+        private SetupSelect mtpMaxTSelect;
+        private SetupSelect mtpWindowSelect;
+        private readonly int currentSpec;
+        private readonly Dictionary<SetupSelect, Label> rowDetails =
+            new Dictionary<SetupSelect, Label>();
+        private readonly Dictionary<SetupSelect, string> rowDetailDefaults =
+            new Dictionary<SetupSelect, string>();
 
         public string DrafterValue = "";
         public int DraftExpertsValue;
@@ -87,9 +96,11 @@ namespace BasaltLauncher
             int adaptSwaps, int residentBudgetGib, string pleIo, int pleInflight,
             int conversationCacheMib, int conversationCacheDiskMib,
             bool dmtpSupported = true, string root = null,
-            int poolWorkers = -1, int slots = -1, int minFreeMib = -1)
+            int poolWorkers = -1, int slots = -1, int minFreeMib = -1,
+            int currentSpec = -1)
         {
             this.info = info;
+            this.currentSpec = currentSpec;
             PoolWorkersValue = poolWorkers;
             ConversationSlotsValue = slots;
             ConversationMinFreeMibValue = minFreeMib;
@@ -394,16 +405,17 @@ namespace BasaltLauncher
             int row = 0;
             if (supportsDrafterChoice)
             {
-                AddRow(page, row++, total, UiLanguage.T("草稿器", "Drafter"),
+                drafterSelect = AddRow(page, row++, total, UiLanguage.T("草稿器", "Drafter"),
                     UiLanguage.T("单卡 DFlash2/DMTP", "DFlash2/DMTP, 1 card"),
                     drafterLabels, drafterIndex, delegate(int index)
                     {
                         drafterIndex = index;
+                        UpdateSpecRows();
                     });
             }
             if (supportsDraftExperts)
             {
-                AddRow(page, row++, total, UiLanguage.T("草稿专家", "Draft experts"),
+                draftExpertsSelect = AddRow(page, row++, total, UiLanguage.T("草稿专家", "Draft experts"),
                     DraftExpertsDetail(), draftExpertLabels, draftExpertIndex,
                     delegate(int index)
                     {
@@ -412,7 +424,7 @@ namespace BasaltLauncher
             }
             if (supportsMtpMaxT)
             {
-                AddRow(page, row++, total, UiLanguage.T("MTP 草稿上限", "MTP draft cap"),
+                mtpMaxTSelect = AddRow(page, row++, total, UiLanguage.T("MTP 草稿上限", "MTP draft cap"),
                     UiLanguage.T("0 = 跟随 spec", "0 = follow spec"),
                     mtpMaxTLabels, mtpMaxTIndex, delegate(int index)
                     {
@@ -421,12 +433,81 @@ namespace BasaltLauncher
             }
             if (supportsMtpWindow)
             {
-                AddRow(page, row++, total, UiLanguage.T("MTP 注意力窗口", "MTP attention window"),
+                mtpWindowSelect = AddRow(page, row++, total, UiLanguage.T("MTP 注意力窗口", "MTP attention window"),
                     UiLanguage.T("0 = 全部；默认 32768", "0 = all; default 32768"),
                     mtpWindowLabels, mtpWindowIndex, delegate(int index)
                     {
                         mtpWindowIndex = index;
                     });
+            }
+            UpdateSpecRows();
+        }
+
+        /// <summary>
+        /// The draft rows keep the user's values but say when the current
+        /// execution path will not use them: speculative decoding switched
+        /// off on the main page, or DFlash2 picked instead of the MTP path.
+        /// </summary>
+        private void UpdateSpecRows()
+        {
+            bool specOff = currentSpec == 0;
+            string drafterNow = drafterValues[
+                Math.Max(0, Math.Min(drafterValues.Length - 1, drafterIndex))];
+            bool mtpInactive = string.Equals(drafterNow, "dflash2",
+                StringComparison.OrdinalIgnoreCase);
+            string offHint = UiLanguage.T("投机解码已关闭，暂不使用",
+                "Speculative decoding is off");
+            string mtpHint = UiLanguage.T("仅启用 MTP 后生效",
+                "Only used with the MTP drafter");
+            if (drafterSelect != null)
+            {
+                drafterSelect.Enabled = !specOff;
+                SetRowDetail(drafterSelect, specOff ? offHint : null);
+            }
+            if (draftExpertsSelect != null)
+            {
+                draftExpertsSelect.Enabled = !specOff;
+                SetRowDetail(draftExpertsSelect, specOff ? offHint : null);
+            }
+            if (mtpMaxTSelect != null)
+            {
+                mtpMaxTSelect.Enabled = !specOff && !mtpInactive;
+                SetRowDetail(mtpMaxTSelect, specOff ? offHint : mtpInactive ? mtpHint : null);
+            }
+            if (mtpWindowSelect != null)
+            {
+                mtpWindowSelect.Enabled = !specOff && !mtpInactive;
+                SetRowDetail(mtpWindowSelect, specOff ? offHint : mtpInactive ? mtpHint : null);
+            }
+        }
+
+        private void SetRowDetail(SetupSelect select, string overrideText)
+        {
+            Label label;
+            if (select == null || !rowDetails.TryGetValue(select, out label))
+            {
+                return;
+            }
+            string original;
+            rowDetailDefaults.TryGetValue(select, out original);
+            bool overridden = !string.IsNullOrEmpty(overrideText);
+            label.Text = overridden ? overrideText : (original ?? "");
+            label.ForeColor = overridden
+                ? Color.FromArgb(201, 161, 96)
+                : Color.FromArgb(106, 119, 133);
+        }
+
+        internal bool DrafterRowEnabled
+        {
+            get { return drafterSelect != null && drafterSelect.Enabled; }
+        }
+
+        internal bool MtpRowsEnabled
+        {
+            get
+            {
+                return mtpMaxTSelect != null && mtpMaxTSelect.Enabled &&
+                    (mtpWindowSelect == null || mtpWindowSelect.Enabled);
             }
         }
 
@@ -616,8 +697,10 @@ namespace BasaltLauncher
                 });
             };
             page.Controls.Add(select);
-            AddLabel(page, detail, 312, top - 2, 122, 28, 6.7F,
+            var detailLabel = AddLabel(page, detail, 312, top - 2, 122, 28, 6.7F,
                 Color.FromArgb(106, 119, 133), false);
+            rowDetails[select] = detailLabel;
+            rowDetailDefaults[select] = detail ?? "";
             return select;
         }
 

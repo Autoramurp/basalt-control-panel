@@ -24,6 +24,16 @@ namespace BasaltLauncher
         internal string Digest;
         internal string PublishedAt;
         internal long Length;
+        /// <summary>
+        /// Context declared by the pinned package metadata. Zero means the
+        /// catalog has no verified value; the installed file is authoritative.
+        /// The value is bound to the exact file digest and length, not to a
+        /// repository commit, so a README-only or metadata-only revision keeps
+        /// the verified limit while an actual weight change clears it.
+        /// </summary>
+        internal long ContextLimit;
+        internal string ContextLimitDigest;
+        internal long ContextLimitLength;
         internal bool UpdateAvailable;
         internal bool CheckFailed;
         internal bool MirrorOnly;
@@ -383,6 +393,57 @@ namespace BasaltLauncher
             get { return All.Concat(Community); }
         }
 
+        /// <summary>
+        /// Context limits verified for the pinned package files. The values live
+        /// beside the catalog instead of in the download row so the three
+        /// places that show them (library, context menu, launch) all read one
+        /// number. Each value is bound to the file digest and byte length; a
+        /// repository revision that leaves both unchanged keeps the value, and
+        /// a changed weights file drops it until inspected locally.
+        /// </summary>
+        private static readonly Dictionary<string, long> VerifiedContextLimits =
+            new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "gemma-4-12b", 262144 },
+            { "gemma-4-26b-a4b", 262144 },
+            { "gemma-4-31b", 262144 },
+            { "inkling-2-mini", 1048576 },
+            { "qwen3.6-35b-a3b", 262144 },
+            { "qwen4-35b-a3b", 1048576 },
+            { "qwen4-35b-a3b-mxfp8", 1048576 },
+            { "qwen3.8-27b", 262144 },
+            { "qwen3.8-flash-next", 262144 },
+            { "deepseek-v4.1-flash", 1048576 },
+            { "hy4-flash", 1048576 },
+            { "ernie-5.5-flash", 1048576 },
+            { "community-qwen4-35b-abliterated", 1048576 },
+            { "community-qwen4-35b-uncensored", 1048576 },
+            { "community-qwen38-fn-uncensored-dq6", 262144 },
+            { "community-qwen38-fn-uncensored-dq8", 262144 },
+            { "community-gemma4-26b-heretic", 262144 },
+            { "community-inkling2-mini-uncensored", 1048576 },
+            { "community-gemma4-31b-heretic", 262144 }
+        };
+
+        static ModelCatalog()
+        {
+            foreach (ModelCatalogEntry entry in Entries)
+            {
+                long limit;
+                if (VerifiedContextLimits.TryGetValue(entry.Key, out limit) && limit > 0)
+                {
+                    entry.ContextLimit = limit;
+                    entry.ContextLimitDigest = entry.Digest;
+                    entry.ContextLimitLength = entry.Length;
+                }
+            }
+        }
+
+        internal static string FormatContext(long tokens)
+        {
+            return ContextPresets.FormatTokens(tokens);
+        }
+
         private static Task pending;
         private static string pendingFolder;
         private static DateTime lastCheck;
@@ -454,6 +515,9 @@ namespace BasaltLauncher
                 entry.Digest = e.Digest;
                 entry.Length = e.Length;
                 entry.Revision = e.Revision;
+                entry.ContextLimit = e.ContextLimit;
+                entry.ContextLimitDigest = e.ContextLimitDigest;
+                entry.ContextLimitLength = e.ContextLimitLength;
                 entry.CheckedFolder = folder;
                 entry.UpdateAvailable = e.UpdateAvailable;
             }
@@ -526,6 +590,22 @@ namespace BasaltLauncher
                 !Regex.IsMatch(id ?? "", "^[0-9a-f]{40}$") || date == null) return false;
             entry.LastCommitId = id;
             entry.UpdatedAt = date;
+            // The verified context limit belongs to the exact package file.
+            // A new repository commit that leaves the LFS digest and byte
+            // length unchanged (README-only update) keeps the verified value;
+            // a different digest or length is a different weights file and
+            // must drop the old claim until it is inspected locally.
+            if (entry.ContextLimit > 0 &&
+                (string.IsNullOrWhiteSpace(entry.ContextLimitDigest) ||
+                 entry.ContextLimitLength <= 0 ||
+                 !string.Equals(entry.ContextLimitDigest, digest,
+                     StringComparison.OrdinalIgnoreCase) ||
+                 entry.ContextLimitLength != length))
+            {
+                entry.ContextLimit = 0;
+                entry.ContextLimitDigest = null;
+                entry.ContextLimitLength = 0;
+            }
             entry.Revision = revision;
             entry.Length = length;
             entry.Digest = digest;

@@ -4,10 +4,10 @@
 ; Basalt runtime, Python environment and models are installed by the app wizard.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.1.10"
+  #define MyAppVersion "3.1.12"
 #endif
 #ifndef MyAppFileVersion
-  #define MyAppFileVersion "3.1.10.0"
+  #define MyAppFileVersion "3.1.12.0"
 #endif
 
 #define MyAppName "Basalt 控制台"

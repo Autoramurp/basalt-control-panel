@@ -10,8 +10,9 @@ namespace BasaltLauncher
 {
     /// <summary>
     /// The parts of a .basalt header and meta section that decide whether a
-    /// generated config can actually start. Reading is bounded to 64 KiB of
-    /// header + 64 KiB of meta, so scanning a 30 GB model is cheap.
+    /// generated config can actually start. The header stays bounded to 64 KiB;
+    /// meta is read in order up to a generous cap so a large legal JSON field
+    /// before gguf_kv cannot hide the architecture or context declaration.
     /// </summary>
     internal sealed class BasaltModelInfo
     {
@@ -20,6 +21,14 @@ namespace BasaltLauncher
         public bool Valid;
         public string Architecture = "";
         public long ContextLength;
+        /// <summary>
+        /// True when the meta section was larger than the scan cap and the
+        /// declared context could not be read. In that case zero means
+        /// "unverified", not "the pack declared no limit".
+        /// </summary>
+        public bool MetadataTruncated;
+        internal long MetaOffset;
+        internal int MetaBytesRead;
         public bool HasVision;
         public bool HasExperts;
         public bool HasDrafter;
@@ -36,7 +45,8 @@ namespace BasaltLauncher
 
     internal static class BasaltModelInspector
     {
-        private const int HeaderBytes = 65536;
+        internal const int HeaderBytes = 65536;
+        private const long MaximumMetaBytes = 16L * 1024L * 1024L;
         private const long MinimumBytes = 2L * 1024L * 1024L;
 
         internal static BasaltModelInfo Inspect(string path)
@@ -127,95 +137,7 @@ namespace BasaltLauncher
                     long[] meta;
                     if (sections.TryGetValue("meta", out meta) && meta[1] > 0)
                     {
-                        int limit = (int)Math.Min(meta[1], 65536L);
-                        byte[] buffer = new byte[limit];
-                        stream.Position = meta[0];
-                        int n = 0;
-                        while (n < limit)
-                        {
-                            int got = stream.Read(buffer, n, limit - n);
-                            if (got <= 0) break;
-                            n += got;
-                        }
-                        string text = Encoding.UTF8.GetString(buffer, 0, n);
-                        Match name = Regex.Match(text,
-                            "\"name\"\\s*:\\s*\"([^\"]+)\"");
-                        if (name.Success)
-                        {
-                            result.Name = name.Groups[1].Value;
-                        }
-                        Match architecture = Regex.Match(text,
-                            "\"general\\.architecture\"\\s*:\\s*\"([^\"]+)\"");
-                        if (architecture.Success)
-                        {
-                            result.Architecture = architecture.Groups[1].Value;
-                        }
-                        // Drafters are not always separate sections. Use the
-                        // pack's own metadata first; the architecture name alone
-                        // must not turn every Gemma pack into a speculative one.
-                        int drafterBlocks;
-                        if (TryPositiveInt(text, "gemma4.assistant.block_count", out drafterBlocks))
-                        {
-                            result.HasDrafter = true;
-                            result.DrafterBlockCount = drafterBlocks;
-                        }
-                        if (TryPositiveInt(text, "inkling2.dspark.block_count", out drafterBlocks))
-                        {
-                            result.HasDrafter = true;
-                            result.HasDspark = true;
-                            result.DrafterBlockCount = drafterBlocks;
-                        }
-                        if (TryPositiveInt(text, "inkling2.dflash2.block_count", out drafterBlocks))
-                        {
-                            result.HasDrafter = true;
-                            result.HasDflash2 = true;
-                            result.DrafterBlockCount = drafterBlocks;
-                        }
-                        if (TryPositiveInt(text, "qwen35.nextn_predict_layers", out drafterBlocks))
-                        {
-                            result.HasDrafter = true;
-                            result.HasMtp = true;
-                        }
-                        if (result.Architecture.Length > 0)
-                        {
-                            Match context = Regex.Match(text,
-                                "\"" + Regex.Escape(result.Architecture) +
-                                "\\.context_length\"\\s*:\\s*(\\d+)",
-                                RegexOptions.IgnoreCase);
-                            long value;
-                            if (context.Success && long.TryParse(context.Groups[1].Value,
-                                    NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
-                            {
-                                result.ContextLength = value;
-                            }
-                        }
-                        if (result.ContextLength <= 0 &&
-                            string.Equals((result.Architecture ?? "").Trim(),
-                                "hy4flash", StringComparison.OrdinalIgnoreCase))
-                        {
-                            // Hy4's published metadata uses the model key
-                            // hy_v4_flash, not the runtime architecture string.
-                            Match context = Regex.Match(text,
-                                "\"hy_v4_flash\\.context_length\"\\s*:\\s*(\\d+)",
-                                RegexOptions.IgnoreCase);
-                            long value;
-                            if (context.Success && long.TryParse(context.Groups[1].Value,
-                                    NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
-                            {
-                                result.ContextLength = value;
-                            }
-                        }
-                        if (result.ContextLength <= 0)
-                        {
-                            Match context = Regex.Match(text, "\"context_length\"\\s*:\\s*(\\d+)");
-                            long value;
-                            if (context.Success && long.TryParse(context.Groups[1].Value,
-                                    NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
-                            {
-                                result.ContextLength = value;
-                            }
-                        }
-                        ReadAttentionLayout(text, result);
+                        ReadMeta(stream, meta[0], meta[1], result);
                         result.ExpertFormat = FindExpertFormat(stream, meta[0], meta[1]);
                     }
                 }
@@ -239,6 +161,124 @@ namespace BasaltLauncher
                 }
             }
             return result;
+        }
+
+        private static void ReadMeta(Stream stream, long offset, long size,
+            BasaltModelInfo result)
+        {
+            long cap = Math.Min(size, MaximumMetaBytes);
+            int initialLimit = (int)Math.Min(cap, 1024L * 1024L);
+            byte[] initial = new byte[initialLimit];
+            int n = ReadBytes(stream, offset, initial);
+            string text = Encoding.UTF8.GetString(initial, 0, n);
+            ApplyMeta(text, result);
+
+            // Real packs keep the architecture and context keys near the start.
+            // Only a pack with a large legal prefix needs the longer scan. Keep
+            // reading to the cap so a key just past 64 KiB is still found, but
+            // do not treat an unread tail as "the pack declared no limit".
+            if ((result.Architecture.Length == 0 || result.ContextLength <= 0) &&
+                n < cap)
+            {
+                byte[] full = new byte[(int)cap];
+                Array.Copy(initial, full, n);
+                int more = ReadBytes(stream, offset + n, full, n);
+                n += more;
+                text = Encoding.UTF8.GetString(full, 0, n);
+                ApplyMeta(text, result);
+            }
+
+            result.MetaOffset = offset;
+            result.MetaBytesRead = n;
+            result.MetadataTruncated = n < size &&
+                (result.Architecture.Length == 0 || result.ContextLength <= 0);
+        }
+
+        private static int ReadBytes(Stream stream, long offset, byte[] buffer)
+        {
+            return ReadBytes(stream, offset, buffer, 0);
+        }
+
+        private static int ReadBytes(Stream stream, long offset, byte[] buffer, int start)
+        {
+            stream.Position = offset;
+            int read = start;
+            while (read < buffer.Length)
+            {
+                int got = stream.Read(buffer, read, buffer.Length - read);
+                if (got <= 0) break;
+                read += got;
+            }
+            return read - start;
+        }
+
+        private static void ApplyMeta(string text, BasaltModelInfo result)
+        {
+            Match name = Regex.Match(text,
+                "\"name\"\\s*:\\s*\"([^\"]+)\"");
+            if (name.Success)
+            {
+                result.Name = name.Groups[1].Value;
+            }
+            Match architecture = Regex.Match(text,
+                "\"general\\.architecture\"\\s*:\\s*\"([^\"]+)\"");
+            if (architecture.Success)
+            {
+                result.Architecture = architecture.Groups[1].Value;
+            }
+            // Drafters are not always separate sections. Use the
+            // pack's own metadata first; the architecture name alone
+            // must not turn every Gemma pack into a speculative one.
+            int drafterBlocks;
+            if (TryPositiveInt(text, "gemma4.assistant.block_count", out drafterBlocks))
+            {
+                result.HasDrafter = true;
+                result.DrafterBlockCount = drafterBlocks;
+            }
+            if (TryPositiveInt(text, "inkling2.dspark.block_count", out drafterBlocks))
+            {
+                result.HasDrafter = true;
+                result.HasDspark = true;
+                result.DrafterBlockCount = drafterBlocks;
+            }
+            if (TryPositiveInt(text, "inkling2.dflash2.block_count", out drafterBlocks))
+            {
+                result.HasDrafter = true;
+                result.HasDflash2 = true;
+                result.DrafterBlockCount = drafterBlocks;
+            }
+            if (TryPositiveInt(text, "qwen35.nextn_predict_layers", out drafterBlocks))
+            {
+                result.HasDrafter = true;
+                result.HasMtp = true;
+            }
+            // A read boundary can split an integer. Require a JSON delimiter
+            // before accepting it, so ReadMeta can retry with the larger buffer.
+            result.ContextLength = 0;
+            if (result.Architecture.Length > 0)
+            {
+                result.ContextLength = ReadContext(text, result.Architecture + ".context_length");
+            }
+            if (result.ContextLength <= 0 &&
+                string.Equals(result.Architecture.Trim(), "hy4flash", StringComparison.OrdinalIgnoreCase))
+            {
+                result.ContextLength = ReadContext(text, "hy_v4_flash.context_length");
+            }
+            if (result.ContextLength <= 0)
+            {
+                result.ContextLength = ReadContext(text, "context_length");
+            }
+            ReadAttentionLayout(text, result);
+        }
+
+        private static long ReadContext(string text, string key)
+        {
+            Match match = Regex.Match(text,
+                "\"" + Regex.Escape(key) + "\"\\s*:\\s*([0-9]+)\\s*[,}]",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            long value;
+            return match.Success && long.TryParse(match.Groups[1].Value, NumberStyles.None,
+                CultureInfo.InvariantCulture, out value) ? value : 0;
         }
 
         private static bool TryPositiveInt(string text, string key, out int value)
@@ -629,13 +669,6 @@ namespace BasaltLauncher
         internal static bool CanUseKvResident(BasaltModelInfo info, string kv)
         {
             if (!SupportsKvResident(info)) return false;
-            // k8v5 keeps each cell on one card but the engine does stream it
-            // with --kv-resident; the other packed layouts do not.
-            if (IsPackedKv(kv) &&
-                !string.Equals((kv ?? "").Trim(), "k8v5", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
             string architecture = (info.Architecture ?? "").Trim().ToLowerInvariant();
             if (architecture == "qwen35" || architecture == "qwen35moe")
             {
@@ -645,6 +678,27 @@ namespace BasaltLauncher
                 return string.IsNullOrWhiteSpace(kv) ||
                     string.Equals(kv.Trim(), "fp16", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(kv.Trim(), "int8", StringComparison.OrdinalIgnoreCase);
+            }
+            // Qwen4 / Flash-Next stream every KV layout from pinned RAM with
+            // --kv-resident: q4_0 and nvfp4 keep the fused shared-window
+            // decode, k8v4 and streamed fp16 take turns per slot but are
+            // still supported (official model guides).
+            return true;
+        }
+
+        /// <summary>
+        /// Whether the KV layout may run with a second card. Qwen3.8-27B's
+        /// nvfp4 and k8v5 are one-card formats: the engine refuses a second
+        /// card in either gpu-mode with these precisions (official guide).
+        /// </summary>
+        internal static bool SupportsKvOnSecondCard(BasaltModelInfo info, string kv)
+        {
+            if (info == null || !info.Valid || string.IsNullOrWhiteSpace(kv)) return true;
+            string architecture = (info.Architecture ?? "").Trim().ToLowerInvariant();
+            if (architecture == "qwen35" || architecture == "qwen35moe")
+            {
+                string format = kv.Trim().ToLowerInvariant();
+                return format != "nvfp4" && format != "k8v5";
             }
             return true;
         }

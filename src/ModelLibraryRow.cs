@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -20,10 +21,12 @@ namespace BasaltLauncher
         private string statusText = "";
         private Color statusColor = Color.FromArgb(142, 156, 171);
         private RectangleF sourceBounds;
+        private long contextLimit;
 
         internal ModelLibraryRow(ModelCatalogEntry entry)
         {
             Entry = entry;
+            contextLimit = entry.ContextLimit;
             Size = new Size(650, 74);
             BackColor = Color.FromArgb(21, 28, 36);
             FillColor = BackColor;
@@ -51,6 +54,49 @@ namespace BasaltLauncher
             statusText = text ?? "";
             statusColor = color;
             Invalidate();
+        }
+
+        internal void SetContextLimit(long tokens)
+        {
+            if (contextLimit == tokens)
+            {
+                return;
+            }
+            contextLimit = tokens;
+            Invalidate();
+        }
+
+        /// <summary>
+        /// The second-line note. Legacy catalog text such as "1M context" is
+        /// removed even when the current local file has no verified limit:
+        /// otherwise a revised or repaired package would keep advertising the
+        /// pinned package's old number.
+        /// </summary>
+        internal static string ContextNote(string fitNote, long contextLimit)
+        {
+            fitNote = fitNote ?? "";
+            if (fitNote.IndexOf(" context", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                var parts = new List<string>(fitNote.Split(
+                    new[] { " · " }, StringSplitOptions.None));
+                parts.RemoveAll(delegate(string part)
+                {
+                    return part.Trim().EndsWith(" context",
+                        StringComparison.OrdinalIgnoreCase);
+                });
+                fitNote = string.Join(" · ", parts.ToArray());
+            }
+            if (contextLimit > 0)
+            {
+                string limit = ModelCatalog.FormatContext(contextLimit);
+                if (!string.IsNullOrWhiteSpace(limit))
+                {
+                    string label = UiLanguage.T("最大上下文 " + limit,
+                        "Max context " + limit);
+                    fitNote = fitNote.Length == 0 ? label : label + " · " + fitNote;
+                }
+            }
+            return fitNote;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -119,7 +165,8 @@ namespace BasaltLauncher
 
                 var noteRect = new RectangleF(left + 250f * scale, 27f * scale,
                     Math.Max(0f, right - left - 250f * scale), 20f * scale);
-                e.Graphics.DrawString(Entry.FitNote, rightFont, noteBrush, noteRect, rightFormat);
+                string fitNote = ContextNote(Entry.FitNote, contextLimit);
+                e.Graphics.DrawString(fitNote, rightFont, noteBrush, noteRect, rightFormat);
 
                 sourceBounds = new RectangleF(left, sourceY - 2f * scale,
                     Math.Max(1f, sourceWidth), 22f * scale);

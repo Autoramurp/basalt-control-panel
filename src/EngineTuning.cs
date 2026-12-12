@@ -57,6 +57,29 @@ namespace BasaltLauncher
         public int DefaultVramReserveMib = 1024;
         public int MinKvResidentTokens;
 
+        internal EngineTuning Copy()
+        {
+            return (EngineTuning)MemberwiseClone();
+        }
+
+        internal bool SameSettings(EngineTuning other)
+        {
+            return other != null && Kv == other.Kv && VramReserveMib == other.VramReserveMib &&
+                RamReserveMib == other.RamReserveMib && Spec == other.Spec &&
+                SuffixDraft == other.SuffixDraft && Prefill == other.Prefill &&
+                MaxRunning == other.MaxRunning && PrefillCpuSharePercent == other.PrefillCpuSharePercent &&
+                KvResidentAuto == other.KvResidentAuto && KvResidentTokens == other.KvResidentTokens &&
+                Drafter == other.Drafter && DraftExperts == other.DraftExperts &&
+                MtpMaxT == other.MtpMaxT && MtpWindow == other.MtpWindow &&
+                ResidentExperts == other.ResidentExperts && AdaptSwaps == other.AdaptSwaps &&
+                ResidentBudgetGib == other.ResidentBudgetGib && PleIo == other.PleIo &&
+                PleInflight == other.PleInflight && PoolWorkers == other.PoolWorkers &&
+                ConversationSlots == other.ConversationSlots &&
+                ConversationMinFreeMib == other.ConversationMinFreeMib &&
+                ConversationCacheMib == other.ConversationCacheMib &&
+                ConversationCacheDiskMib == other.ConversationCacheDiskMib;
+        }
+
         public bool SupportsAdvancedSpec
         {
             get
@@ -219,8 +242,8 @@ namespace BasaltLauncher
             }
         }
 
-        private static bool ReadSavedKvResident(string root, BasaltModelInfo info,
-            string alias, out bool auto, out int tokens)
+        internal static bool ReadSavedKvResident(string root, BasaltModelInfo info,
+            string alias, out bool auto, out int tokens, bool migrateLegacy = true)
         {
             auto = true;
             tokens = -1;
@@ -261,7 +284,7 @@ namespace BasaltLauncher
                 "kv_resident_mode_" + legacyScope).Trim();
             if (string.Equals(legacyMode, "auto", StringComparison.OrdinalIgnoreCase))
             {
-                MigrateLegacyKvResident(root, info, alias, true, -1);
+                if (migrateLegacy) MigrateLegacyKvResident(root, info, alias, true, -1);
                 return true;
             }
             if (!string.Equals(legacyMode, "fixed", StringComparison.OrdinalIgnoreCase))
@@ -278,7 +301,7 @@ namespace BasaltLauncher
             }
             auto = false;
             tokens = legacyTokens;
-            MigrateLegacyKvResident(root, info, alias, false, legacyTokens);
+            if (migrateLegacy) MigrateLegacyKvResident(root, info, alias, false, legacyTokens);
             return true;
         }
 
@@ -434,7 +457,7 @@ namespace BasaltLauncher
         {
             if (KvResidentAuto)
             {
-                return GpuMemory.RecommendKvResidentTokens(kv);
+                return GpuMemory.RecommendKvResidentTokens(kv, ModelInfo);
             }
             return Math.Max(0, KvResidentTokens);
         }
@@ -1516,6 +1539,13 @@ namespace BasaltLauncher
                     return path;
                 }
             }
+            string saved = SetupWizardForm.SavedPreset(root, modelPath, alias, SetupWizardForm.DefaultContextIndex);
+            if (saved != null) return saved;
+            for (int i = 0; i < SetupWizardForm.ContextConfigs.Length; i++)
+            {
+                saved = SetupWizardForm.SavedPreset(root, modelPath, alias, i);
+                if (saved != null) return saved;
+            }
             return null;
         }
 
@@ -1592,7 +1622,9 @@ namespace BasaltLauncher
         private readonly string root;
         private readonly string modelPath;
         private readonly string modelAlias;
-        private readonly Action ensureConfigs;
+        private readonly EngineTuning source;
+        internal EngineTuning InitialValues { get; private set; }
+        internal EngineTuning EditedValues { get; private set; }
         private readonly BasaltModelInfo modelInfo;
         private readonly bool supportsSpec;
         private readonly bool supportsPrefill;
@@ -1643,23 +1675,13 @@ namespace BasaltLauncher
         private int conversationCacheDiskMib;
         private OptionPopup activePopup;
 
-        public EngineTuningForm(string root, Action ensureConfigs = null)
-            : this(root, null, ensureConfigs, null)
-        {
-        }
-
-        public EngineTuningForm(string root, string modelPath, Action ensureConfigs = null)
-            : this(root, modelPath, ensureConfigs, null)
-        {
-        }
-
-        public EngineTuningForm(string root, string modelPath, Action ensureConfigs,
-            string modelAlias)
+        public EngineTuningForm(string root, string modelPath = null,
+            EngineTuning draft = null, string modelAlias = null)
         {
             this.root = root;
             this.modelPath = modelPath;
             this.modelAlias = modelAlias;
-            this.ensureConfigs = ensureConfigs;
+
             Text = UiLanguage.T("性能调优", "Performance tuning");
             ClientSize = new Size(680, 470);
             StartPosition = FormStartPosition.CenterParent;
@@ -1690,8 +1712,8 @@ namespace BasaltLauncher
             AddLabel(this, UiLanguage.T("性能调优", "Performance tuning"),
                 18, 8, 400, 30, 15.5F, Color.FromArgb(246, 248, 251), true);
             AddLabel(this,
-                UiLanguage.T("显存、解码、预填充和并发分组；保存后下次启动生效。",
-                    "Memory, decode, prompt and concurrency; applied on the next start."),
+                UiLanguage.T("这里保存的修改会暂存，请在配置向导中点击“保存配置”。",
+                    "Changes stay in the wizard until you click Save configuration."),
                 22, 38, 640, 18, 7.4F, Color.FromArgb(126, 139, 153), false);
 
             var memoryCard = new CardPanel();
@@ -1715,7 +1737,7 @@ namespace BasaltLauncher
             AddLabel(speedCard, UiLanguage.T("速度与并发", "Speed & concurrency"),
                 14, 6, 286, 20, 9.4F, Color.FromArgb(240, 166, 58), true);
 
-            var tuning = EngineTuning.Load(root, modelPath, modelAlias);
+            var tuning = source = draft ?? EngineTuning.Load(root, modelPath, modelAlias);
             modelInfo = tuning.ModelInfo;
             supportsSpec = modelInfo != null && modelInfo.Valid && modelInfo.HasDrafter;
             supportsPrefill = BasaltModelInspector.SupportsPrefill(modelInfo);
@@ -1955,6 +1977,8 @@ namespace BasaltLauncher
             Controls.Add(cancel);
 
             var save = MakeButton(UiLanguage.T("保存", "Save"), 584, 416, 80, 32, true);
+            InitialValues = ReadValues(tuning.VramReserveMib, tuning.RamReserveMib,
+                tuning.MaxRunning, tuning.PrefillCpuSharePercent);
             save.Click += delegate { SaveAndClose(); };
             Controls.Add(save);
 
@@ -1997,8 +2021,8 @@ namespace BasaltLauncher
 
             UpdateKvResidentUi();
             UpdatePrefillDetail();
-            ShowStatus(UiLanguage.T("已恢复默认值，点击“保存”后生效。",
-                "Defaults restored. Save to apply."), false);
+            ShowStatus(UiLanguage.T("已恢复默认值，点击“保存”暂存修改。",
+                "Defaults restored. Save to keep changes in the wizard."), false);
         }
 
         private void ShowStatus(string text, bool error)
@@ -2042,7 +2066,15 @@ namespace BasaltLauncher
                 prefillCpuShareInput.Focus();
                 return;
             }
-            var tuning = new EngineTuning();
+            EditedValues = ReadValues(vram, ram, maxRunning, prefillCpuShare);
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        private EngineTuning ReadValues(int vram, int ram, int maxRunning, int prefillCpuShare)
+        {
+            var tuning = source.Copy();
+            tuning.ModelAlias = modelAlias;
             tuning.ModelInfo = modelInfo;
             tuning.Kv = kvValues[Math.Max(0, Math.Min(kvValues.Length - 1, kvIndex))];
             tuning.VramReserveMib = vram;
@@ -2078,26 +2110,7 @@ namespace BasaltLauncher
             tuning.SupportsPleInflight = supportsPleInflight;
             tuning.SupportsConversationCache = supportsConversationCache;
 
-            int count;
-            try
-            {
-                if (ensureConfigs != null) ensureConfigs();
-                tuning.ModelAlias = modelAlias;
-                count = tuning.Save(root, modelPath, modelAlias);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-            if (count == 0)
-            {
-                ShowStatus(UiLanguage.T("没有找到可写入的配置文件，请先保存运行环境。",
-                    "No config file to update. Save the runtime folder first."), true);
-                return;
-            }
-            DialogResult = DialogResult.OK;
-            Close();
+            return tuning;
         }
 
         private static string NormalizePrefill(string value)
@@ -2309,7 +2322,8 @@ namespace BasaltLauncher
                 residentBudgetGib, pleIo, pleInflight, conversationCacheMib,
                 conversationCacheDiskMib, modelInfo != null && modelInfo.HasDmtp &&
                     EngineCapabilities.SupportsDmtp(root), root,
-                poolWorkers, conversationSlots, conversationMinFreeMib))
+                poolWorkers, conversationSlots, conversationMinFreeMib,
+                specValues[Math.Max(0, Math.Min(specValues.Length - 1, specIndex))]))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
@@ -2403,7 +2417,7 @@ namespace BasaltLauncher
             if (residentIndex <= 0)
             {
                 return GpuMemory.RecommendKvResidentTokens(
-                    kvValues[Math.Max(0, Math.Min(kvValues.Length - 1, kvIndex))]);
+                    kvValues[Math.Max(0, Math.Min(kvValues.Length - 1, kvIndex))], modelInfo);
             }
             return residentValues[Math.Max(0, Math.Min(residentValues.Length - 1, residentIndex))];
         }
@@ -2429,7 +2443,7 @@ namespace BasaltLauncher
             residentSelect.Text = usable
                 ? ResidentDisplayLabel(residentIndex)
                 : packed
-                    ? UiLanguage.T("打包 KV 不支持", "Not with packed KV")
+                    ? UiLanguage.T("此精度不支持驻留", "Not with this KV layout")
                     : UiLanguage.T("该模型不支持", "Not supported");
             UpdateResidentDetail();
         }
@@ -2444,7 +2458,7 @@ namespace BasaltLauncher
             if (!ResidentUsable())
             {
                 residentDetailLabel.Text = BasaltModelInspector.IsPackedKv(precision)
-                    ? UiLanguage.T("打包 KV 不支持", "Not with packed KV")
+                    ? UiLanguage.T("该模型此精度不支持 KV 驻留", "This model cannot pin this KV layout")
                     : UiLanguage.T("该模型不支持 KV 驻留", "KV resident not supported");
                 residentDetailLabel.ForeColor = Color.FromArgb(106, 119, 133);
                 return;
@@ -2475,8 +2489,8 @@ namespace BasaltLauncher
                     UiLanguage.T(" · 按档位推荐上限", " · tier suggestion");
                 return;
             }
-            bool aboveRecommended = GpuMemory.RecommendKvResidentTokens(precision) > 0 &&
-                tokens > GpuMemory.RecommendKvResidentTokens(precision);
+            bool aboveRecommended = GpuMemory.RecommendKvResidentTokens(precision, modelInfo) > 0 &&
+                tokens > GpuMemory.RecommendKvResidentTokens(precision, modelInfo);
             string text = amount + (mib > 0
                 ? UiLanguage.T(" 主模型 KV", " KV")
                 : "");
@@ -2489,6 +2503,16 @@ namespace BasaltLauncher
                 // launcher drops the flag at start when it is below the
                 // preset's context, so say why before the user saves it.
                 text += UiLanguage.T(" · 多卡需整段", " · full 2 cards");
+            }
+            else if (modelInfo != null && modelInfo.Valid &&
+                string.Equals((modelInfo.Architecture ?? "").Trim(), "qwen4exp",
+                    StringComparison.OrdinalIgnoreCase) &&
+                string.Equals((precision ?? "").Trim(), "k8v4",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                // k8v4 streams from pinned RAM but has no shared-window
+                // kernel; the slots take turns (official model guide).
+                text += UiLanguage.T(" · 槽位轮流，速度略降", " · slots take turns");
             }
             else if (aboveRecommended)
             {
@@ -2674,7 +2698,7 @@ namespace BasaltLauncher
             return labels;
         }
 
-        private static void BuildSpecOptions(EngineTuning tuning, BasaltModelInfo info,
+        internal static void BuildSpecOptions(EngineTuning tuning, BasaltModelInfo info,
             List<int> specs, List<int> suffixes, List<string> labels)
         {
             bool hasDrafter = info != null && info.Valid && info.HasDrafter;
@@ -2697,8 +2721,11 @@ namespace BasaltLauncher
             int defaultSuffix = BasaltModelInspector.DefaultSuffix(info);
             if (defaultSpec > 0)
             {
+                // The console's suggested window is a fixed value and can
+                // differ from the engine's own default (e.g. Gemma 4 vs 7).
+                // Name it "fixed window" so it is not mistaken for "auto".
                 AddSpecOption(specs, suffixes, labels, defaultSpec, defaultSuffix,
-                    UiLanguage.T("默认 ", "Default "));
+                    UiLanguage.T("固定窗口 ", "Fixed window "));
             }
             else
             {
@@ -2745,13 +2772,13 @@ namespace BasaltLauncher
             return false;
         }
 
-        private static string SpecDetail(int spec, int suffix)
+        internal static string SpecDetail(int spec, int suffix)
         {
-            if (spec < 0) return UiLanguage.T("不写入 spec，使用引擎默认值", "Omit spec; use the engine default");
+            if (spec < 0) return UiLanguage.T("不写入 spec，由引擎按模型自动决定", "Omit spec; the engine picks its own default");
             if (spec <= 0) return UiLanguage.T("关闭投机解码", "Disable speculative decoding");
             string suffixText = suffix > 0 ? suffix.ToString() : "—";
-            return UiLanguage.T("验证窗口 " + spec + "，suffix " + suffixText,
-                "Verify window " + spec + ", suffix " + suffixText);
+            return UiLanguage.T("固定验证窗口 " + spec + "（不随引擎默认变化），suffix " + suffixText,
+                "Fixed verify window " + spec + " (not the engine default), suffix " + suffixText);
         }
 
         private void ShowChoiceMenu(SetupSelect anchor, string[] labels, Action<int> chosen)
@@ -2772,9 +2799,20 @@ namespace BasaltLauncher
             if (anchor == kvSelect)
             {
                 details = new string[labels.Length];
+                bool peerSaved = GpuCardPreferenceCount() >= 2;
                 for (int i = 0; i < details.Length; i++)
                 {
                     details[i] = KvDetail(kvValues[i]);
+                    if (peerSaved && modelInfo != null && modelInfo.Valid &&
+                        !BasaltModelInspector.SupportsKvOnSecondCard(modelInfo, kvValues[i]))
+                    {
+                        // One-card layout on a saved peer pair: the launch
+                        // copy falls back to the model default precision.
+                        string fallback = BasaltModelInspector.DefaultKv(modelInfo);
+                        details[i] += UiLanguage.T(
+                            " · 仅单卡；双卡启动回退 " + fallback,
+                            " · one card only; peer falls back to " + fallback);
+                    }
                 }
             }
             else if (anchor == residentSelect)
@@ -2928,9 +2966,21 @@ namespace BasaltLauncher
 
         internal static int RecommendKvResidentTokens(string kv)
         {
+            return RecommendKvResidentTokens(kv, null);
+        }
+
+        internal static int RecommendKvResidentTokens(string kv, BasaltModelInfo info)
+        {
             bool k8v5 = string.Equals((kv ?? "").Trim(), "k8v5",
                 StringComparison.OrdinalIgnoreCase);
-            if (BasaltModelInspector.IsPackedKv(kv) && !k8v5)
+            string format = (kv ?? "").Trim().ToLowerInvariant();
+            // Qwen4 / Flash-Next stream every layout from pinned RAM, so the
+            // packed formats get a suggestion there too; on Qwen3.8/3.6 the
+            // packed layouts cannot be resident at all.
+            bool qwen4 = info != null && info.Valid &&
+                string.Equals((info.Architecture ?? "").Trim(), "qwen4exp",
+                    StringComparison.OrdinalIgnoreCase);
+            if (BasaltModelInspector.IsPackedKv(kv) && !k8v5 && !qwen4)
             {
                 return 0;
             }
@@ -2976,6 +3026,16 @@ namespace BasaltLauncher
             else if (k8v5)
             {
                 tokens = (int)Math.Round(tokens * 0.88);
+            }
+            else if (qwen4 && (format == "nvfp4" || format == "q4_0"))
+            {
+                // 528 vs 1056 bytes per cell against the int8 baseline.
+                tokens *= 2;
+            }
+            else if (qwen4 && format == "k8v4")
+            {
+                // 816 vs 1056 bytes per cell against the int8 baseline.
+                tokens = (int)Math.Round(tokens * 1.29);
             }
             return tokens;
         }
@@ -3194,8 +3254,25 @@ namespace BasaltLauncher
             detailFont = UiScale.CreateFont("Microsoft YaHei UI", 6.7F, FontStyle.Regular, scale);
 
             int rowHeight = S(44);
+            // Size the popup to its longest label/detail so hints like the
+            // one-card KV conflict or the fixed-window note are not cut off
+            // by the single-line ellipsis.
+            int contentWidth = Math.Max(S(190), anchor.Width);
+            using (Graphics measure = anchor.CreateGraphics())
+            {
+                for (int i = 0; i < this.labels.Length; i++)
+                {
+                    Size labelSize = TextRenderer.MeasureText(measure, this.labels[i], itemFont);
+                    contentWidth = Math.Max(contentWidth, labelSize.Width + S(64));
+                    if (i < this.details.Length && !string.IsNullOrEmpty(this.details[i]))
+                    {
+                        Size detailSize = TextRenderer.MeasureText(measure, this.details[i], detailFont);
+                        contentWidth = Math.Max(contentWidth, detailSize.Width + S(64));
+                    }
+                }
+            }
             ClientSize = new Size(
-                Math.Max(S(190), anchor.Width),
+                Math.Min(contentWidth, S(420)),
                 S(8) + rowHeight * Math.Max(1, this.labels.Length) + S(8));
             UpdateRegion();
 

@@ -412,6 +412,7 @@ namespace BasaltLauncher
             {
                 ModelRow row = pageRows[i];
                 bool installed = row.Entry.IsInstalled(modelsFolder);
+                row.Card.SetContextLimit(ResolveContextLimit(row.Entry, installed));
                 bool update = installed && row.Entry.HasUpdate(modelsFolder);
                 bool partial = !installed && row.Entry.HasPartial(modelsFolder);
                 string status;
@@ -471,6 +472,38 @@ namespace BasaltLauncher
                 }
                 row.Card.Invalidate();
             }
+        }
+
+        /// <summary>
+        /// The verified catalog value is used before download. Once a local
+        /// file exists, its own metadata wins so an updated package is never
+        /// described with an older package's limit.
+        /// </summary>
+        private long ResolveContextLimit(ModelCatalogEntry entry, bool installed)
+        {
+            if (entry == null)
+            {
+                return 0;
+            }
+            if (installed)
+            {
+                try
+                {
+                    BasaltModelInfo info = ContextPresets.Inspect(entry.FullPath(modelsFolder));
+                    if (info != null && info.Valid)
+                    {
+                        // The local file wins even when its header does not
+                        // declare a limit: an unknown local value must not be
+                        // filled from a catalog note for another revision.
+                        return info.ContextLength > 0 ? info.ContextLength : 0;
+                    }
+                }
+                catch
+                {
+                }
+                return 0;
+            }
+            return entry.ContextLimit;
         }
 
         private async Task DownloadAsync(ModelCatalogEntry entry)

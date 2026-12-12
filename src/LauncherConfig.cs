@@ -157,9 +157,9 @@ namespace BasaltLauncher
         }
 
         internal static string ForLaunch(string root, string preset, string model, string alias,
-            int port, bool lanShare = false, IList<int> gpuCards = null)
+            int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false)
         {
-            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards);
+            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards, useYarn);
             string file = Path.Combine(root, ".basalt-launch.json");
             Write(file, Serialize(doc));
             return file;
@@ -170,7 +170,7 @@ namespace BasaltLauncher
         /// can validate exactly the settings that will be written on start.
         /// </summary>
         internal static Dictionary<string, object> DocumentForLaunch(string root, string preset, string model,
-            string alias, int port, bool lanShare = false, IList<int> gpuCards = null)
+            string alias, int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false)
         {
             if (port < 1 || port > 65535)
             {
@@ -193,7 +193,8 @@ namespace BasaltLauncher
             selected["conversation-cache-dir"] = Path.Combine(root, "cache", "conversations",
                 CacheName(Convert.ToString(selected["alias"])));
             var engine = Section(doc, "engine");
-            ApplyModelProfile(root, preset, selected, engine, Path.GetFullPath(model), gpuCards);
+            var tunedInfo = BasaltModelInspector.Inspect(Path.GetFullPath(model));
+            ApplyModelProfile(root, preset, selected, engine, tunedInfo, gpuCards, useYarn);
             // The console's auto-stop setting owns idle behavior. The engine's
             // idle-unload only drops the model while leaving the server up,
             // which looks like "the model unloaded even though auto-stop is
@@ -201,7 +202,6 @@ namespace BasaltLauncher
             // write it into the launch config.
             selected.Remove("idle-unload");
             engine.Remove("idle-unload");
-            var tunedInfo = BasaltModelInspector.Inspect(model);
             foreach (string flag in new[] { "pool-workers", "conversation-cache-slots", "conversation-cache-min-free-mib" })
             {
                 if (!selected.ContainsKey(flag) && !engine.ContainsKey(flag)) continue;
@@ -364,18 +364,62 @@ namespace BasaltLauncher
             entry.Remove("resident-budget-gib");
         }
 
+        private static bool HasYarnMode(Dictionary<string, object> section)
+        {
+            foreach (var pair in section)
+            {
+                if (string.Equals(pair.Key.Replace('_', '-'), "rope-scaling", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(Convert.ToString(pair.Value), "yarn", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private static void ClearYarnFlags(Dictionary<string, object> section)
+        {
+            foreach (string key in new List<string>(section.Keys))
+            {
+                string flag = key.Replace('_', '-').ToLowerInvariant();
+                if (flag.StartsWith("yarn-", StringComparison.Ordinal) ||
+                    flag == "rope-scaling" || flag == "rope-scale" ||
+                    flag == "rope-freq-scale" || flag == "max-context")
+                    section.Remove(key);
+            }
+        }
+
         private static void ApplyModelProfile(string root, string preset,
             Dictionary<string, object> selected, Dictionary<string, object> engine,
-            string modelPath, IList<int> gpuCards)
+            BasaltModelInfo info, IList<int> gpuCards, bool useYarn)
         {
-            BasaltModelInfo info = BasaltModelInspector.Inspect(modelPath);
-            if (!info.Valid) return;
-
             long requested = SetupWizardForm.ContextTokensForConfig(preset);
-            if (requested > 0)
+            // Older hand-edited presets may specify scaling in either section.
+            // Normalize the temporary launch copy only for supported models.
+            if (useYarn || (requested > 0 && ContextPresets.SupportsYarn(info) &&
+                (HasYarnMode(selected) || HasYarnMode(engine))))
+            {
+                ClearYarnFlags(selected);
+                ClearYarnFlags(engine);
+            }
+            if (useYarn)
+            {
+                decimal scale = ContextPresets.YarnScale(info, requested);
+                if (scale == 0 || !ContextPresets.EngineSupportsYarn(root))
+                    throw new InvalidDataException("当前模型或引擎无法使用所选 YaRN 档位，请重新选择上下文。");
+
+                // Only the transient launch document receives scaling. The
+                // seven stored presets remain usable by native-only engines.
+                selected["max-context"] = requested;
+                selected["rope-scaling"] = "yarn";
+                selected["rope-scale"] = scale;
+                selected["conversation-cache-dir"] = Path.Combine(
+                    Convert.ToString(selected["conversation-cache-dir"]),
+                    "yarn-" + requested.ToString(CultureInfo.InvariantCulture));
+            }
+            else if (requested > 0 && info.Valid)
             {
                 selected["max-context"] = BasaltModelInspector.ClampContext(info, requested);
             }
+            if (!info.Valid) return;
             // The selected cards are authoritative even for an unknown
             // architecture: a stale peer mode from an earlier model must not
             // leak into a single-card launch.
@@ -438,6 +482,21 @@ namespace BasaltLauncher
                 // selector can otherwise override the row being launched.
                 selected["kv"] = kv;
                 engine.Remove("kv");
+            }
+            object peerMode;
+            bool kvPeerPair = selected.TryGetValue("gpu-mode", out peerMode) &&
+                string.Equals(Convert.ToString(peerMode), "peer",
+                    StringComparison.OrdinalIgnoreCase);
+            if (kvPeerPair && !string.IsNullOrWhiteSpace(kv) &&
+                !BasaltModelInspector.SupportsKvOnSecondCard(info, kv) &&
+                !string.IsNullOrWhiteSpace(fallback))
+            {
+                // Qwen3.8-27B's nvfp4/k8v5 refuse a second card in either
+                // gpu-mode. The launch copy falls back to the dialect default
+                // instead of handing the engine a config it rejects; the
+                // saved preset keeps the user's precision for single-card use.
+                selected["kv"] = fallback;
+                kv = fallback;
             }
 
             object visionValue;
@@ -758,6 +817,16 @@ namespace BasaltLauncher
                             CultureInfo.InvariantCulture, out resident) && resident > 0)
                     {
                         long maxContext = 0;
+                        if (useYarn && resident == info.ContextLength)
+                        {
+                            // A fixed ceiling above the native length was
+                            // clipped when saving the portable preset.
+                            bool auto;
+                            int ceiling;
+                            if (EngineTuning.ReadSavedKvResident(root, info, Convert.ToString(selected["alias"]),
+                                out auto, out ceiling, false) && !auto && ceiling > resident)
+                                resident = ceiling;
+                        }
                         object contextValue;
                         if (selected.TryGetValue("max-context", out contextValue))
                         {
