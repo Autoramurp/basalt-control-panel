@@ -146,6 +146,21 @@ namespace BasaltLauncher
                 failure.Advice.Add(UiLanguage.T("重新选择模型文件，或重新下载该模型",
                     "Pick the model again, or download it again"));
             }
+            else if (message.IndexOf("显卡", StringComparison.Ordinal) >= 0 ||
+                     lower.IndexOf("gpu", StringComparison.Ordinal) >= 0 ||
+                     lower.IndexOf("cuda", StringComparison.Ordinal) >= 0)
+            {
+                failure.Advice.Add(UiLanguage.T("打开“多卡配置”确认显卡已选中",
+                    "Open the multi-GPU settings and select the card"));
+                failure.Advice.Add(UiLanguage.T("更新显卡驱动后重试",
+                    "Update the GPU driver and retry"));
+            }
+            else if (message.IndexOf("上下文", StringComparison.Ordinal) >= 0 ||
+                     lower.IndexOf("context", StringComparison.Ordinal) >= 0)
+            {
+                failure.Advice.Add(UiLanguage.T("把上下文档位降一档后重试",
+                    "Lower the context preset and retry"));
+            }
             if (failure.Advice.Count == 0)
             {
                 failure.Advice.Add(UiLanguage.T("点“查看日志”看完整输出",
