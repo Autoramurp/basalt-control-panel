@@ -34,9 +34,18 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($version)) { $version = '3.0.0' }
           ./build-installer.ps1 -Version $version -FileVersion "$version.0"
 
+      - name: Set release name
+        id: release_name
+        shell: pwsh
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          if ([string]::IsNullOrWhiteSpace($version)) { $version = '3.0.0' }
+          "name=Basalt 控制台 $version" >> $env:GITHUB_OUTPUT
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ steps.release_name.outputs.name }}
           body_path: RELEASE_NOTES.md
           files: |
             dist/BasaltControlPanel-Setup-*.exe
