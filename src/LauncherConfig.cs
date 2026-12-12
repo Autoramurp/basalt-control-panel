@@ -364,6 +364,27 @@ namespace BasaltLauncher
             entry.Remove("resident-budget-gib");
         }
 
+        /// <summary>
+        /// The fp16 KV pool check needs the card that carries the weights.
+        /// GpuInfo caches its reading, so this does not run nvidia-smi again.
+        /// </summary>
+        private static double LargestCardMemoryMiB()
+        {
+            try
+            {
+                double best = 0;
+                foreach (GpuReading card in GpuInfo.Read())
+                {
+                    if (card.MemoryTotalMib > best) best = card.MemoryTotalMib;
+                }
+                return best;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         private static bool HasYarnMode(Dictionary<string, object> section)
         {
             foreach (var pair in section)
@@ -497,6 +518,28 @@ namespace BasaltLauncher
                 // saved preset keeps the user's precision for single-card use.
                 selected["kv"] = fallback;
                 kv = fallback;
+            }
+            if (!string.IsNullOrWhiteSpace(kv))
+            {
+                long launchContext = requested;
+                object contextValue;
+                long parsed;
+                if (selected.TryGetValue("max-context", out contextValue) &&
+                    long.TryParse(Convert.ToString(contextValue, CultureInfo.InvariantCulture),
+                        NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                {
+                    launchContext = parsed;
+                }
+                string fit = BasaltModelInspector.KvForContext(info, kv, launchContext,
+                    LargestCardMemoryMiB());
+                if (!string.Equals(fit, kv, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Gemma 4 at 256K cannot hold an fp16 pool on a 16 GiB
+                    // card; the engine refuses the start. Use the compressed
+                    // dialect for this launch only.
+                    selected["kv"] = fit;
+                    kv = fit;
+                }
             }
 
             object visionValue;

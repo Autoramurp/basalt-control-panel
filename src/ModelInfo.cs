@@ -803,6 +803,29 @@ namespace BasaltLauncher
                 "qwen4exp", StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>
+        /// Gemma 4 packs declare 256K, but the 12B pack on a 16 GiB card holds
+        /// that many tokens only with fp8 KV. Measured on a 5070 Ti: 256K with
+        /// fp16 needs 8.2 GiB beside the weights and the engine refuses to
+        /// start ("lower --max-context or --kv fp8"), while fp8 reaches ready;
+        /// 128K with fp16 still starts. Switch only the launch copy, and only
+        /// when the card is too small for the fp16 pool, so a preset the user
+        /// wrote keeps its own precision.
+        /// </summary>
+        internal static string KvForContext(BasaltModelInfo info, string kv, long contextTokens,
+            double cardMemoryMiB)
+        {
+            if (info == null || !info.Valid || string.IsNullOrWhiteSpace(kv)) return kv;
+            if (!string.Equals((info.Architecture ?? "").Trim(), "gemma4",
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return kv;
+            }
+            if (!IsOne(kv, "fp16") || contextTokens <= 131072) return kv;
+            if (cardMemoryMiB >= 24000) return kv;
+            return "fp8";
+        }
+
         internal static long ClampContext(BasaltModelInfo info, long requested)
         {
             if (info != null && info.Valid && info.ContextLength > 0 &&
