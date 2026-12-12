@@ -83,7 +83,7 @@ namespace BasaltLauncher
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         internal static StartupFailure FromLog(string root, string model, string context,
-            bool timedOut, int exitCode)
+            bool timedOut, int exitCode, long fromOffset = 0)
         {
             var failure = new StartupFailure
             {
@@ -94,19 +94,19 @@ namespace BasaltLauncher
             string logPath = string.IsNullOrWhiteSpace(root)
                 ? ""
                 : Path.Combine(root, "launcher_run.log");
-            string tail = ReadTail(logPath, 96 * 1024, Encoding.Default);
+            string tail = ReadTail(logPath, fromOffset, 256 * 1024, Encoding.Default);
             string enginePath = "";
-            Match engineMatch = EngineLogPath.Match(tail);
+            Match engineMatch = LastMatch(EngineLogPath, tail);
             if (engineMatch.Success)
             {
                 enginePath = engineMatch.Groups[1].Value.Trim();
             }
             string engineTail = enginePath.Length > 0
-                ? ReadTail(enginePath, 48 * 1024, Encoding.UTF8)
+                ? ReadTail(enginePath, 0, 48 * 1024, Encoding.UTF8)
                 : "";
             string all = tail + "\n" + engineTail;
             failure.Classify(all, timedOut, exitCode);
-            failure.Detail = failure.BuildDetail(logPath, enginePath, tail, exitCode);
+            failure.Detail = failure.BuildDetail(logPath, enginePath, tail, engineTail, exitCode);
             failure.Key = failure.Cause.Length > 0
                 ? failure.Cause.Substring(0, Math.Min(40, failure.Cause.Length))
                 : "startup";
@@ -194,16 +194,16 @@ namespace BasaltLauncher
                 long need = 0;
                 long free = -1;
                 long pool = -1;
-                Match match = NeedMiB.Match(text);
+                Match match = LastMatch(NeedMiB, text);
                 if (match.Success) need = Number(match.Groups[1].Value);
                 if (need <= 0)
                 {
-                    match = ParenMiB.Match(text);
+                    match = LastMatch(ParenMiB, text);
                     if (match.Success) need = Number(match.Groups[1].Value);
                 }
-                match = FreeMiB.Match(text);
+                match = LastMatch(FreeMiB, text);
                 if (match.Success) free = Number(match.Groups[1].Value);
-                match = PoolMiB.Match(text);
+                match = LastMatch(PoolMiB, text);
                 if (match.Success) pool = Number(match.Groups[1].Value);
 
                 string context = string.IsNullOrWhiteSpace(Context) ? "当前" : Context;
@@ -430,7 +430,8 @@ namespace BasaltLauncher
                 "Update the GPU driver and retry"));
         }
 
-        private string BuildDetail(string logPath, string enginePath, string tail, int exitCode)
+        private string BuildDetail(string logPath, string enginePath, string tail,
+            string engineTail, int exitCode)
         {
             var detail = new StringBuilder();
             detail.AppendLine("时间: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
@@ -465,6 +466,21 @@ namespace BasaltLauncher
                     detail.AppendLine(tailLines[i]);
                 }
             }
+            string[] engineLines = (engineTail ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            var engineTailLines = new List<string>();
+            for (int i = Math.Max(0, engineLines.Length - 40); i < engineLines.Length; i++)
+            {
+                string line = engineLines[i].TrimEnd();
+                if (line.Length > 0) engineTailLines.Add(Shorten(line, 400));
+            }
+            if (engineTailLines.Count > 0)
+            {
+                detail.AppendLine("---- 引擎日志末尾 ----");
+                for (int i = 0; i < engineTailLines.Count; i++)
+                {
+                    detail.AppendLine(engineTailLines[i]);
+                }
+            }
             return detail.ToString();
         }
 
@@ -489,7 +505,7 @@ namespace BasaltLauncher
             return "";
         }
 
-        private static string ReadTail(string path, int maxBytes, Encoding encoding)
+        private static string ReadTail(string path, long fromOffset, int maxBytes, Encoding encoding)
         {
             try
             {
@@ -498,7 +514,18 @@ namespace BasaltLauncher
                            FileShare.ReadWrite | FileShare.Delete))
                 {
                     long length = stream.Length;
-                    long start = Math.Max(0, length - maxBytes);
+                    long start;
+                    if (fromOffset > 0 && fromOffset <= length)
+                    {
+                        // Only the lines this attempt wrote; a previous start's
+                        // KV error must not be read as this one's reason.
+                        start = fromOffset;
+                    }
+                    else
+                    {
+                        start = Math.Max(0, length - maxBytes);
+                    }
+                    if (length - start > maxBytes) start = length - maxBytes;
                     stream.Seek(start, SeekOrigin.Begin);
                     var buffer = new byte[length - start];
                     int read = stream.Read(buffer, 0, buffer.Length);
@@ -509,6 +536,12 @@ namespace BasaltLauncher
             {
                 return "";
             }
+        }
+
+        private static Match LastMatch(Regex regex, string text)
+        {
+            MatchCollection matches = regex.Matches(text ?? "");
+            return matches.Count == 0 ? Match.Empty : matches[matches.Count - 1];
         }
 
         private static long Number(string text)

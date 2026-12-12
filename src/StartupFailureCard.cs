@@ -19,6 +19,7 @@ namespace BasaltLauncher
         private readonly Label adviceLabel;
         private readonly LinkLabel logLink;
         private readonly Label recordedLabel;
+        private readonly ToolTip tip = new ToolTip();
         private readonly Font causeFont = new Font("Microsoft YaHei UI", 8.6F,
             FontStyle.Regular, GraphicsUnit.Point);
         private readonly Font adviceFont = new Font("Microsoft YaHei UI", 8.2F,
@@ -132,6 +133,9 @@ namespace BasaltLauncher
                 }
             }
             adviceLabel.Text = advice.ToString();
+            tip.SetToolTip(titleLabel, titleLabel.Text);
+            tip.SetToolTip(causeLabel, causeLabel.Text);
+            tip.SetToolTip(adviceLabel, adviceLabel.Text);
             LayoutCard();
         }
 
@@ -212,6 +216,7 @@ namespace BasaltLauncher
             if (disposing)
             {
                 if (host != null) host.Resize -= OnHostResize;
+                tip.Dispose();
                 causeFont.Dispose();
                 adviceFont.Dispose();
             }

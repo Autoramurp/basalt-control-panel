@@ -323,6 +323,7 @@ namespace BasaltLauncher
         private bool modelPickerOpening;
         private StartupFailureCard startupFailureCard;
         private StartupFailure lastStartupFailure;
+        private long startupLogOffset;
         private bool setupOpen;
         private bool mainLayoutReady;
         private bool serviceDiscoveryDone;
@@ -2010,7 +2011,7 @@ namespace BasaltLauncher
             try
             {
                 StartupFailure failure = StartupFailure.FromLog(root, StartupModelLabel(),
-                    Contexts[selectedContext].Label, timedOut, exitCode);
+                    Contexts[selectedContext].Label, timedOut, exitCode, startupLogOffset);
                 ShowStartupFailure(failure);
                 RecordStartupFailure(failure);
             }
@@ -5883,6 +5884,19 @@ namespace BasaltLauncher
             return lanApiKey;
         }
 
+        private static long LogLength(string path)
+        {
+            try
+            {
+                var file = new FileInfo(path);
+                return file.Exists ? file.Length : 0;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         private static void RotateLog(string path)
         {
             try
@@ -5914,6 +5928,7 @@ namespace BasaltLauncher
                 selectedModelPath, selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards,
                 YarnSelected(launchInfo, selectedContext));
             RotateLog(Path.Combine(root, "launcher_run.log"));
+            startupLogOffset = LogLength(Path.Combine(root, "launcher_run.log"));
             DeleteLanKeyFile();
             string arguments = "/d /v:off /s /c \"\"%BASALT_CONSOLE_PYTHON%\" -B -m serve.server --engine-bin \"%BASALT_CONSOLE_ENGINE%\" --config \"%BASALT_CONSOLE_CONFIG%\"";
             if (lanShareEnabled)
