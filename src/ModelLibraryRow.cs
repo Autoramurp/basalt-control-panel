@@ -91,9 +91,7 @@ namespace BasaltLauncher
                     "Source · Hugging Face · ") + Entry.Repository;
                 string publishedText = string.IsNullOrWhiteSpace(Entry.PublishedAt)
                     ? null
-                    : (ModelCatalog.IsCommunity(Entry)
-                        ? UiLanguage.T("包发布 ", "Pack ")
-                        : UiLanguage.T("开源 ", "Open ")) + "· " + Entry.PublishedAt;
+                    : UiLanguage.T("开源 ", "Open ") + "· " + Entry.PublishedAt;
                 float textRight = Math.Max(left + 80f * scale, Action.Left - 12f * scale);
                 float publishedWidth = string.IsNullOrWhiteSpace(publishedText)
                     ? 0f

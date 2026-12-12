@@ -100,9 +100,8 @@ namespace BasaltLauncher
     internal static class ModelCatalog
     {
         // Length and Digest always describe the exact pinned Basalt file.
-        // For official entries PublishedAt is the base model's open-weight
-        // release date, not the later Basalt repack date. For community
-        // entries it is the first commit of that exact third-party pack.
+        // PublishedAt is the first public weight release of the upstream
+        // model or the community variant. Use null if unverified.
         internal static readonly ModelCatalogEntry[] All =
         {
             new ModelCatalogEntry(
@@ -126,7 +125,7 @@ namespace BasaltLauncher
                 "47b5c5a4fcabee663544a4a6b1f7551bfe780b4925b02b6f1cd0ff5ae8e2db9d",
                 "26B MoE · 4B 激活 · NVFP4-F8 · 带视觉",
                 "26B A4B · NVFP4",
-                "2026-03-31"),
+                "2026-04-02"),
             new ModelCatalogEntry(
                 "gemma-4-31b",
                 "Gemma 4 31B",
@@ -137,7 +136,7 @@ namespace BasaltLauncher
                 "acafc6548e0ce2ca604c5940c961d114fa126100c2a74376312ced42b0040e2c",
                 "31B dense · NVFP4-F8 · 带视觉",
                 "31B · dense",
-                "2026-03-31"),
+                "2026-04-02"),
             new ModelCatalogEntry(
                 "inkling-2-mini",
                 "Inkling 2 Mini",
@@ -225,7 +224,7 @@ namespace BasaltLauncher
                 "f719c779ed92235e74c40cbb5b1555d6007cf51c073d43ca8ff4eb7e9b340178",
                 "Hy4-flash · MoE · NVFP4 · 带视觉",
                 "MoE · 1M context",
-                "2026-11-17"),
+                "2026-11-18"),
             new ModelCatalogEntry(
                 "ernie-5.5-flash",
                 "ERNIE 5.5 Flash",
@@ -254,7 +253,7 @@ namespace BasaltLauncher
                 "75c5399dafda59944137ffc470882b0e9fb006957697ee32deadefb84ed36edf",
                 "社区 Qwen4 35B · 非官方 abliterated 版本",
                 "NVFP4 · 社区包",
-                "2026-12-08"),
+                "2026-12-04"),
             new ModelCatalogEntry(
                 "community-qwen4-35b-uncensored",
                 "Qwen4-35B-A3B Uncensored",
@@ -265,7 +264,7 @@ namespace BasaltLauncher
                 "431352ddd13caeceae9613a6f33ddb7cff24a68b182b0bc177c85ac479b6bc20",
                 "社区 Qwen4 35B · 非官方 uncensored 版本",
                 "NVFP4 · 社区包",
-                "2026-12-08"),
+                "2026-12-04"),
             new ModelCatalogEntry(
                 "community-qwen38-fn-uncensored-dq6",
                 "Qwen3.8 Flash-Next Uncensored · DQ6_K",
@@ -276,7 +275,7 @@ namespace BasaltLauncher
                 "3fda8f4c1b1399bdd2502c66c8c5d1129fe0edccc5fb4963fd69f5a8174e9b33",
                 "社区 Flash-Next · 非官方 uncensored · DQ6_K",
                 "MoE · 长上下文 · 社区包",
-                "2026-11-05"),
+                "2026-08-26"),
             new ModelCatalogEntry(
                 "community-qwen38-fn-uncensored-dq8",
                 "Qwen3.8 Flash-Next Uncensored · DQ8",
@@ -287,7 +286,7 @@ namespace BasaltLauncher
                 "d7a0bcf4c7831c7ce8cae387d316f7db48e5c46007141f6b58ba2053b9be9f05",
                 "社区 Flash-Next · 非官方 uncensored · DQ8",
                 "MoE · 长上下文 · 社区包",
-                "2026-11-05"),
+                "2026-08-26"),
             new ModelCatalogEntry(
                 "community-gemma4-26b-heretic",
                 "Gemma 4 26B A4B Uncensored (Heretic)",
@@ -298,7 +297,7 @@ namespace BasaltLauncher
                 "4bff20da720b02746495d25fb4b764c4cce611265e9c8b4f537deedc9726be42",
                 "社区 Gemma 4 26B A4B · 非官方 uncensored heretic",
                 "26B A4B · NVFP4 · 社区包",
-                "2026-11-29"),
+                "2026-04-07"),
             new ModelCatalogEntry(
                 "community-inkling2-mini-uncensored",
                 "Inkling 2 Mini Uncensored",
@@ -309,7 +308,7 @@ namespace BasaltLauncher
                 "765a43b7047e9bdbb2a27bd624c5200feeb5d0ed63ec65dfd1f093da85af3c36",
                 "社区 Inkling 2 Mini · 非官方 uncensored · DFlash2",
                 "NVFP4-MX8 · 社区包",
-                "2026-11-30"),
+                "2026-11-20"),
             new ModelCatalogEntry(
                 "community-gemma4-31b-heretic",
                 "Gemma 4 31B Uncensored (Heretic v2)",
@@ -320,21 +319,12 @@ namespace BasaltLauncher
                 "b6b316ab0b9bba0cbd15238975b0a66c5c5c486a809d0a3000c14bcc15e9b126",
                 "社区 Gemma 4 31B · 非官方 uncensored heretic v2",
                 "31B dense · 社区包",
-                "2026-12-08")
+                "2026-10-17")
         };
 
         internal static ModelCatalogEntry[] ForPage(bool community)
         {
             return community ? Community : All;
-        }
-
-        internal static bool IsCommunity(ModelCatalogEntry entry)
-        {
-            for (int i = 0; i < Community.Length; i++)
-            {
-                if (ReferenceEquals(Community[i], entry)) return true;
-            }
-            return false;
         }
 
         internal static string FormatSize(long bytes)

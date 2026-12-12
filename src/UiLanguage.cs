@@ -64,7 +64,6 @@ namespace BasaltLauncher
             { "Hugging Face  ›", "Hugging Face  ›" },
             { "ModelScope  ›", "ModelScope  ›" },
             { "开源 ", "Open " },
-            { "包发布 ", "Pack " },
             { "官方下载：github.com/jesdga95/basalt/releases  ›",
               "Official download: github.com/jesdga95/basalt/releases  ›" },
             { ".venv（可选）", ".venv (optional)" },
