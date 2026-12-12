@@ -2035,8 +2035,8 @@ namespace BasaltLauncher
             StartupFailure failure = StartupFailure.FromException(StartupModelLabel(),
                 Contexts[selectedContext].Label, error);
             failure.Title = title;
-            ShowStartupFailure(failure);
             RecordStartupFailure(failure);
+            ShowStartupFailure(failure);
         }
 
         /// <summary>
@@ -2075,8 +2075,10 @@ namespace BasaltLauncher
                 loaded = false;
                 requestBusy = false;
                 SetStopped();
-                ShowStartupFailure(failure);
+                // Record first: the notice is modal, and the log must already
+                // carry the reason even if the app is closed while it is open.
                 RecordStartupFailure(failure);
+                ShowStartupFailure(failure);
             }
             catch (Exception ex)
             {
@@ -2105,8 +2107,8 @@ namespace BasaltLauncher
                         "Setup wizard → repair online, then retry"));
                 }
                 SetStopped();
-                ShowStartupFailure(failure);
                 RecordStartupFailure(failure);
+                ShowStartupFailure(failure);
             }
         }
 
@@ -2122,8 +2124,8 @@ namespace BasaltLauncher
             {
                 failure = StartupFailure.FromLog(root, StartupModelLabel(),
                     Contexts[selectedContext].Label, timedOut, exitCode, startupLogOffset);
-                ShowStartupFailure(failure);
                 RecordStartupFailure(failure);
+                ShowStartupFailure(failure);
             }
             catch (Exception ex)
             {
@@ -2150,8 +2152,8 @@ namespace BasaltLauncher
                         "Open the log for the full output"));
                     failure.Advice.Add(UiLanguage.T("用配置向导的“在线修复”检查运行时",
                         "Check the runtime with the setup wizard"));
-                    ShowStartupFailure(failure);
                     RecordStartupFailure(failure);
+                    ShowStartupFailure(failure);
                 }
             }
         }
@@ -2182,8 +2184,8 @@ namespace BasaltLauncher
                 failure.Advice.Add(UiLanguage.T("点“查看日志”看完整输出",
                     "Open the log for the full output"));
             }
-            ShowStartupFailure(failure);
             RecordStartupFailure(failure);
+            ShowStartupFailure(failure);
         }
 
         private void ShowLanFailure(Exception startError, string failure, bool started)
@@ -2207,8 +2209,8 @@ namespace BasaltLauncher
                 "Make sure the client key matches the service"));
             notice.Advice.Add(UiLanguage.T("点“查看日志”看监听与鉴权输出",
                 "Open the log for listener and auth output"));
-            ShowStartupFailure(notice);
             RecordStartupFailure(notice);
+            ShowStartupFailure(notice);
         }
 
         private void RecordStartupFailure(StartupFailure failure)
@@ -2216,8 +2218,21 @@ namespace BasaltLauncher
             if (failure == null) return;
             try
             {
+                // The engine prints one progress line per weight chunk; keep the
+                // run log readable by dropping those before it is stored.
+                string detail = failure.Detail ?? "";
+                if (detail.IndexOf("basalt load:", StringComparison.Ordinal) >= 0)
+                {
+                    var kept = new List<string>();
+                    foreach (string line in detail.Split('\n'))
+                    {
+                        if (line.IndexOf("basalt load:", StringComparison.Ordinal) >= 0) continue;
+                        kept.Add(line.TrimEnd('\r'));
+                    }
+                    detail = string.Join("\n", kept.ToArray());
+                }
                 DiagnosticsLog.Error(DiagnosticsArea.Service, "启动服务", "启动失败",
-                    failure.Headline, failure.Detail);
+                    failure.Headline, detail);
             }
             catch
             {
@@ -2964,10 +2979,31 @@ namespace BasaltLauncher
             try
             {
                 SetBusy("正在启动 " + Contexts[selectedContext].Label);
+                try
+                {
+                    DiagnosticsLog.Info(DiagnosticsArea.Service, "启动服务", "开始",
+                        "档位 " + Contexts[selectedContext].Label + " · 模型 " + (selectedModelAlias ?? ""));
+                }
+                catch
+                {
+                }
                 startButton.Text = UiLanguage.T("启动中…", "Starting…");
                 bool ok = await StartServerInternalAsync();
                 if (!ok)
                 {
+                    // Safety net: any start path that came back without a notice
+                    // still has to explain itself. lastStartupFailure is set by
+                    // the reporting path, so this never double-asks the user.
+                    if (lastStartupFailure == null)
+                    {
+                        try
+                        {
+                            ReportStartupFailure(false, -1);
+                        }
+                        catch
+                        {
+                        }
+                    }
                     SetError("启动失败 · 原因与建议见弹窗。");
                 }
                 else if (openWebOnStart)
@@ -3525,16 +3561,31 @@ namespace BasaltLauncher
                 var startupClock = Stopwatch.StartNew();
                 ServerState state = null;
                 long nextPollMs = 0;
+                long lastLogProbeMs = -900;
                 while (startupClock.Elapsed.TotalSeconds < 300)
                 {
                     await Task.Delay(200);
-                    if (serverProcess != null && serverProcess.HasExited)
+                    bool exited = false;
+                    int exitCode = -1;
+                    try
+                    {
+                        exited = serverProcess != null && serverProcess.HasExited;
+                        if (exited) exitCode = serverProcess.ExitCode;
+                    }
+                    catch
+                    {
+                    }
+                    // The wrapper (cmd/python) can outlive the engine, so the
+                    // handle alone is not proof of life. The run log is.
+                    if (!exited && startupClock.ElapsedMilliseconds - lastLogProbeMs >= 900)
+                    {
+                        lastLogProbeMs = startupClock.ElapsedMilliseconds;
+                        exited = await Task.Run(() => StartupFailure.LogShowsStopped(root, startupLogOffset));
+                    }
+                    if (exited)
                     {
                         DeleteLanKeyFile();
                         RestoreEndpointPort(previousPort, savePreferencesOnReady);
-                        int exitCode = -1;
-                        try { exitCode = serverProcess.ExitCode; }
-                        catch { }
                         ReportStartupFailure(false, exitCode);
                         return false;
                     }

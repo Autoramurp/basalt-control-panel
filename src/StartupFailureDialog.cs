@@ -7,11 +7,25 @@ namespace BasaltLauncher
 {
     /// <summary>
     /// Centered, modal failure notice. The user must close it before continuing.
-    /// Shares the dark chrome and DPI scaling of the other dialogs.
+    /// Layout is recomputed after every DPI change so each text block gets the
+    /// height its scaled font really needs instead of leaving empty bands.
     /// </summary>
     internal sealed class StartupFailureDialog : ScaledForm
     {
+        private const int DesignWidth = 470;
+        private const int TextLeft = 22;
+        private const int TextWidth = 426;
+
         internal event EventHandler LogRequested;
+
+        private readonly Label titleLabel;
+        private readonly Label subtitleLabel;
+        private readonly Label hardwareLabel;
+        private readonly Label causeLabel;
+        private readonly Label adviceLabel;
+        private readonly Label logNote;
+        private readonly FlatButton logButton;
+        private readonly FlatButton okButton;
 
         internal StartupFailureDialog(StartupFailure failure)
         {
@@ -57,48 +71,84 @@ namespace BasaltLauncher
                 }
             }
 
-            const int width = 470;
-            const int textWidth = 426;
-            AddLabel(this, title, 22, 8, 320, 26, 16F, true,
-                Color.FromArgb(246, 248, 251));
-            AddLabel(this, subtitle, 22, 36, textWidth, 15, 8F, false,
-                Color.FromArgb(201, 161, 96));
-            AddLabel(this, HardwareLine(), 22, 53, textWidth, 14, 7.4F, false,
-                Color.FromArgb(126, 139, 153));
+            titleLabel = AddLabel(this, title, 16F, true, Color.FromArgb(246, 248, 251));
+            subtitleLabel = AddLabel(this, subtitle, 8F, false, Color.FromArgb(201, 161, 96));
+            hardwareLabel = AddLabel(this, HardwareLine(), 7.4F, false, Color.FromArgb(126, 139, 153));
+            causeLabel = AddLabel(this, cause, 9.6F, false, Color.FromArgb(242, 226, 226));
+            adviceLabel = AddLabel(this, adviceText.ToString(), 8.4F, false,
+                Color.FromArgb(178, 191, 204));
+            logNote = AddLabel(this, "原因与建议已写入运行日志（配置向导左下角“运行日志”）。",
+                7.2F, false, Color.FromArgb(126, 139, 153));
 
-            int causeHeight = MeasureHeight(cause, textWidth, 9.6F, false, 60);
-            AddLabel(this, cause, 22, 71, textWidth, causeHeight, 9.6F, false,
-                Color.FromArgb(242, 226, 226));
-
-            int y = 71 + causeHeight + 6;
-            int adviceHeight = MeasureHeight(adviceText.ToString(), textWidth, 8.4F, false, 78);
-            if (adviceHeight > 0)
-            {
-                AddLabel(this, adviceText.ToString(), 22, y, textWidth, adviceHeight, 8.4F, false,
-                    Color.FromArgb(178, 191, 204));
-                y += adviceHeight + 6;
-            }
-
-            AddLabel(this, "原因与建议已写入运行日志（配置向导左下角“运行日志”）。",
-                22, y, textWidth, 13, 7.2F, false, Color.FromArgb(126, 139, 153));
-            y += 13 + 12;
-
-            var logButton = MakeButton("查看日志", 246, y, 110, 30, false);
+            logButton = MakeButton(this, "查看日志", false);
             logButton.Click += delegate
             {
                 if (LogRequested != null) LogRequested(this, EventArgs.Empty);
             };
-            Controls.Add(logButton);
 
-            var okButton = MakeButton("知道了", 366, y, 82, 30, true);
+            okButton = MakeButton(this, "知道了", true);
             okButton.Click += delegate
             {
                 DialogResult = DialogResult.OK;
                 Close();
             };
-            Controls.Add(okButton);
 
-            ClientSize = new Size(width, y + 42);
+            LayoutContent(1f);
+        }
+
+        protected override void OnUiScaleApplied()
+        {
+            LayoutContent(EffectiveScale <= 0 ? 1f : EffectiveScale);
+        }
+
+        /// <summary>
+        /// Places every block with the scaled font at the scaled width, so the
+        /// measured height is what the label actually draws.
+        /// </summary>
+        private void LayoutContent(float scale)
+        {
+            int left = Px(TextLeft, scale);
+            int width = Px(TextWidth, scale);
+            int y = Px(9, scale);
+
+            y = Place(titleLabel, left, y, width, Px(26, scale));
+            y = Place(subtitleLabel, left, y, width, Px(15, scale));
+            y = Place(hardwareLabel, left, y, width, Px(13, scale));
+            y += Px(3, scale);
+            y = Place(causeLabel, left, y, width, 0);
+            y += Px(5, scale);
+            y = Place(adviceLabel, left, y, width, 0);
+            y += Px(6, scale);
+            y = Place(logNote, left, y, width, Px(12, scale));
+            y += Px(9, scale);
+
+            int buttonHeight = Px(30, scale);
+            okButton.SetBounds(Px(366, scale), y, Px(82, scale), buttonHeight);
+            logButton.SetBounds(Px(246, scale), y, Px(110, scale), buttonHeight);
+
+            ClientSize = new Size(Px(DesignWidth, scale), y + buttonHeight + Px(12, scale));
+        }
+
+        private static int Place(Label label, int left, int y, int width, int fixedHeight)
+        {
+            int height = fixedHeight > 0
+                ? fixedHeight
+                : MeasuredHeight(label.Text, label.Font, width);
+            label.SetBounds(left, y, width, height);
+            return y + height;
+        }
+
+        private static int MeasuredHeight(string text, Font font, int width)
+        {
+            if (string.IsNullOrEmpty(text)) return 0;
+            Size measured = TextRenderer.MeasureText(text, font, new Size(width, int.MaxValue),
+                TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+            return Math.Max(1, measured.Height);
+        }
+
+        private static int Px(int value, float scale)
+        {
+            return (int)Math.Round(value * scale);
         }
 
         private static string HardwareLine()
@@ -130,44 +180,27 @@ namespace BasaltLauncher
             return gpuText + "　|　" + ramText;
         }
 
-        private static int MeasureHeight(string text, int width, float size, bool bold, int cap)
-        {
-            if (string.IsNullOrEmpty(text)) return 0;
-            using (var font = new Font("Microsoft YaHei UI", size,
-                bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point))
-            {
-                Size measured = TextRenderer.MeasureText(text, font,
-                    new Size(width, int.MaxValue),
-                    TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
-                return Math.Min(cap, Math.Max(16, measured.Height));
-            }
-        }
-
-        private static Label AddLabel(Control parent, string text, int x, int y, int width,
-            int height, float size, bool bold, Color color)
+        private static Label AddLabel(Control parent, string text, float size, bool bold,
+            Color color)
         {
             var label = new Label();
             label.AutoSize = false;
-            label.Location = new Point(x, y);
-            label.Size = new Size(width, height);
             label.Font = new Font("Microsoft YaHei UI", size,
                 bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
             label.ForeColor = color;
             label.BackColor = Color.Transparent;
-            label.Text = text;
+            label.Text = text ?? "";
             label.UseMnemonic = false;
             label.TextAlign = ContentAlignment.TopLeft;
             parent.Controls.Add(label);
             return label;
         }
 
-        private static FlatButton MakeButton(string text, int x, int y, int width, int height,
-            bool accent)
+        private static FlatButton MakeButton(Control parent, string text, bool accent)
         {
             var button = new FlatButton();
             button.Text = text;
-            button.Location = new Point(x, y);
-            button.Size = new Size(width, height);
+            button.Size = new Size(96, 30);
             button.Font = new Font("Microsoft YaHei UI", 8.2F,
                 accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
             if (accent)
@@ -187,6 +220,7 @@ namespace BasaltLauncher
                 button.ForeColor = Color.FromArgb(190, 200, 211);
             }
             button.BackColor = Color.Transparent;
+            parent.Controls.Add(button);
             return button;
         }
     }

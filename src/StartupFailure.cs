@@ -613,6 +613,24 @@ namespace BasaltLauncher
             return "";
         }
 
+        /// <summary>
+        /// True when the run-log slice written since <paramref name="fromOffset"/>
+        /// already shows the launcher/engine giving up ("[server] stopped",
+        /// "engine log ... stopped"). The console uses this instead of only the
+        /// process handle: when the engine is started through a cmd/python
+        /// wrapper the handle can stay alive long after the engine died, which
+        /// used to flip the UI back to "stopped" with no notice.
+        /// </summary>
+        internal static bool LogShowsStopped(string root, long fromOffset)
+        {
+            string logPath = string.IsNullOrWhiteSpace(root)
+                ? ""
+                : Path.Combine(root, "launcher_run.log");
+            string tail = ReadTail(logPath, fromOffset, 128 * 1024, Encoding.Default);
+            if (tail.Length == 0) return false;
+            return tail.IndexOf("[server] stopped", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static string ReadTail(string path, long fromOffset, int maxBytes, Encoding encoding)
         {
             try
