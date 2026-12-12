@@ -321,6 +321,8 @@ namespace BasaltLauncher
         private bool agentDialogOpening;
         private ModelPickerForm modelPicker;
         private bool modelPickerOpening;
+        private StartupFailureCard startupFailureCard;
+        private StartupFailure lastStartupFailure;
         private bool setupOpen;
         private bool mainLayoutReady;
         private bool serviceDiscoveryDone;
@@ -1958,6 +1960,99 @@ namespace BasaltLauncher
             }
         }
 
+        private string StartupModelLabel()
+        {
+            if (!string.IsNullOrWhiteSpace(selectedModelAlias)) return selectedModelAlias;
+            return string.IsNullOrWhiteSpace(selectedModelPath)
+                ? "" : Path.GetFileNameWithoutExtension(selectedModelPath);
+        }
+
+        /// <summary>
+        /// A compact card, not a modal box: the cause and the advice stay on
+        /// screen while the user fixes the setting that failed.
+        /// </summary>
+        private void ShowStartupFailure(StartupFailure failure)
+        {
+            if (failure == null) return;
+            lastStartupFailure = failure;
+            if (startupFailureCard == null)
+            {
+                startupFailureCard = new StartupFailureCard();
+                startupFailureCard.LogRequested += delegate { OpenRunLog(); };
+                Controls.Add(startupFailureCard);
+            }
+            startupFailureCard.Bind(failure);
+            startupFailureCard.PlaceOn(this, 380);
+            startupFailureCard.Visible = true;
+            startupFailureCard.BringToFront();
+        }
+
+        private void HideStartupFailure()
+        {
+            if (startupFailureCard != null) startupFailureCard.Visible = false;
+        }
+
+        private void ShowStartupException(Exception error)
+        {
+            StartupFailure failure = StartupFailure.FromException(StartupModelLabel(),
+                Contexts[selectedContext].Label, error);
+            ShowStartupFailure(failure);
+            RecordStartupFailure(failure);
+        }
+
+        /// <summary>
+        /// Reads the log tail the failed engine left behind, shows the card,
+        /// and writes one ERROR entry with the raw lines so the run-log window
+        /// keeps the reason after the engine log rotates.
+        /// </summary>
+        private void ReportStartupFailure(bool timedOut, int exitCode)
+        {
+            try
+            {
+                StartupFailure failure = StartupFailure.FromLog(root, StartupModelLabel(),
+                    Contexts[selectedContext].Label, timedOut, exitCode);
+                ShowStartupFailure(failure);
+                RecordStartupFailure(failure);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    DiagnosticsLog.Warn(DiagnosticsArea.Service, "启动服务", "启动失败",
+                        "无法生成失败说明：" + ex.Message, ex.ToString());
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private void RecordStartupFailure(StartupFailure failure)
+        {
+            if (failure == null) return;
+            try
+            {
+                DiagnosticsLog.Error(DiagnosticsArea.Service, "启动服务", "启动失败",
+                    failure.Headline, failure.Detail);
+            }
+            catch
+            {
+            }
+        }
+
+        private void OpenRunLog()
+        {
+            try
+            {
+                LogTableForm.Show(this, DiagnosticsLog.LastOperationId,
+                    DiagnosticsLog.LauncherLogPath(root));
+            }
+            catch (Exception ex)
+            {
+                SetError("打开运行日志失败：" + ex.Message);
+            }
+        }
+
         private void SetOperationBusy(bool value)
         {
             busy = value;
@@ -2671,7 +2766,7 @@ namespace BasaltLauncher
                 bool ok = await StartServerInternalAsync();
                 if (!ok)
                 {
-                    SetError("启动失败，请在“配置向导”里点“运行日志”查看原因。");
+                    SetError("启动失败 · 原因与建议见提示卡片。");
                 }
                 else if (openWebOnStart)
                 {
@@ -2680,7 +2775,8 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                ShowActionError("启动失败：" + ex.Message);
+                ShowStartupException(ex);
+                SetError("启动失败：" + ex.Message);
             }
             finally
             {
@@ -3111,6 +3207,8 @@ namespace BasaltLauncher
             }
 
             int previousPort = ServerEndpoint.Port;
+            lastStartupFailure = null;
+            HideStartupFailure();
             try
             {
                 string preflightText = "正在检查显卡与模型兼容性";
@@ -3232,6 +3330,10 @@ namespace BasaltLauncher
                     {
                         DeleteLanKeyFile();
                         RestoreEndpointPort(previousPort, savePreferencesOnReady);
+                        int exitCode = -1;
+                        try { exitCode = serverProcess.ExitCode; }
+                        catch { }
+                        ReportStartupFailure(false, exitCode);
                         return false;
                     }
 
@@ -3281,6 +3383,7 @@ namespace BasaltLauncher
                 }
                 KillServerProcess();
                 RestoreEndpointPort(previousPort, savePreferencesOnReady);
+                ReportStartupFailure(true, -1);
                 return false;
             }
             catch
@@ -3676,7 +3779,11 @@ namespace BasaltLauncher
                 else SetStopped();
                 footerLabel.Text = "已恢复原设置";
                 footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
-                notify(failure + (restart ? "，已恢复原设置并重新启动服务。" : "，已恢复原设置。"));
+                string cause = lastStartupFailure == null ||
+                    string.IsNullOrWhiteSpace(lastStartupFailure.Cause)
+                    ? "" : "（" + lastStartupFailure.Cause + "）";
+                notify(failure + cause +
+                    (restart ? "，已恢复原设置并重新启动服务。" : "，已恢复原设置。"));
             }
             catch (Exception ex) { ShowActionError(name + "应用或恢复失败：" + ex.Message); }
             finally
@@ -4049,12 +4156,14 @@ namespace BasaltLauncher
                     bool started = await StartServerInternalAsync(false);
                     if (!started)
                     {
+                        StartupFailure failed = lastStartupFailure;
                         ModelRestoreOutcome result = await RestorePreviousModelAsync(
                             previousPath, previousAlias, true, previousContext, presets);
                         SetError(result.Complete
-                            ? "新模型启动失败，已恢复原模型。请在“配置向导”里点“运行日志”查看原因。"
+                            ? "新模型启动失败，已恢复原模型 · 原因与建议见提示卡片。"
                             : RestoreFailureText("新模型启动失败", result,
                                 "请在“配置向导”里查看日志。"));
+                        if (failed != null) ShowStartupFailure(failed);
                         return;
                     }
                     if (!SavePreferences() || !PreferencesPointTo(path, alias))
@@ -4093,7 +4202,8 @@ namespace BasaltLauncher
                 {
                     ModelRestoreOutcome result = await RestorePreviousModelAsync(
                         previousPath, previousAlias, wasRunning, previousContext, presets);
-                    ShowActionError(result.Complete
+                    ShowStartupException(unexpected);
+                    SetError(result.Complete
                         ? "切换模型失败，已恢复原模型：" + unexpected.Message
                         : RestoreFailureText("切换模型失败", result, unexpected.Message));
                     unexpectedShown = true;
@@ -4107,7 +4217,8 @@ namespace BasaltLauncher
             }
             if (unexpected != null && !unexpectedShown)
             {
-                ShowActionError("切换模型失败：" + unexpected.Message);
+                ShowStartupException(unexpected);
+                SetError("切换模型失败：" + unexpected.Message);
             }
         }
 

@@ -191,6 +191,26 @@ namespace BasaltLauncher
             Error(area, operation, stage, message, error, null, null, null, lastOperationId);
         }
 
+        /// <summary>
+        /// A failure with no exception of its own, such as an engine that
+        /// exited after printing its reason. The detail carries the raw tail
+        /// so the run-log window can show what the engine said.
+        /// </summary>
+        internal static void Error(string area, string operation, string stage, string message,
+            string detail)
+        {
+            Write(new DiagnosticsEntry
+            {
+                Level = "ERROR",
+                Area = area,
+                Operation = operation,
+                Stage = stage,
+                Message = message,
+                Detail = detail,
+                OperationId = lastOperationId
+            });
+        }
+
         internal static void Error(string area, string operation, string stage, string message,
             Exception error, string source, string code, string detail, string operationId)
         {
