@@ -52,6 +52,13 @@ namespace BasaltLauncher
             Text = "Basalt 控制台 · 运行日志";
             ClientSize = new Size(1000, 640);
             StartPosition = FormStartPosition.CenterParent;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            KeyPreview = true;
+            KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) Close();
+            };
             BackColor = Color.FromArgb(12, 16, 22);
             ForeColor = Color.FromArgb(235, 239, 244);
             Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Regular,
@@ -107,6 +114,11 @@ namespace BasaltLauncher
             dateMenu.ShowImageMargin = false;
             dateMenu.RenderMode = ToolStripRenderMode.Professional;
             dateMenu.Renderer = new ToolStripProfessionalRenderer(new DarkMenuColors());
+            dateMenu.Opening += delegate
+            {
+                dateMenu.BackColor = UiTheme.Surface(Color.FromArgb(22, 30, 39));
+                dateMenu.ForeColor = UiTheme.Ink(Color.FromArgb(226, 233, 240));
+            };
 
             allButton = MakeButton("全部", 434, 86, 58, 30, false);
             allButton.SelectedBack = Color.FromArgb(62, 48, 27);
@@ -209,6 +221,7 @@ namespace BasaltLauncher
             tableCard.Controls.Add(grid);
 
             vScroll = new DarkScrollBar(false);
+            vScroll.LineMode = true;
             vScroll.BackColor = Color.FromArgb(17, 23, 30);
             vScroll.ValueChanged += delegate { ScrollGridVertical(); };
             tableCard.Controls.Add(vScroll);
@@ -262,6 +275,7 @@ namespace BasaltLauncher
             detailCard.Controls.Add(detailBox);
 
             detailScroll = new DarkScrollBar(false);
+            detailScroll.LineMode = true;
             detailScroll.BackColor = Color.FromArgb(17, 23, 30);
             detailScroll.ValueChanged += delegate { ScrollDetailTo(detailScroll.Value); };
             detailCard.Controls.Add(detailScroll);
@@ -782,22 +796,24 @@ namespace BasaltLauncher
             DataGridViewRow row = grid.Rows[e.RowIndex];
             if (row.Selected)
             {
-                e.CellStyle.ForeColor = Color.FromArgb(246, 249, 252);
+                e.CellStyle.ForeColor = UiTheme.IsLight
+                    ? Color.FromArgb(18, 25, 34)
+                    : Color.FromArgb(246, 249, 252);
                 return;
             }
             string level = Convert.ToString(row.Cells[1].Value,
                 CultureInfo.InvariantCulture);
             if (level == "错误")
             {
-                e.CellStyle.ForeColor = Color.FromArgb(238, 150, 150);
+                e.CellStyle.ForeColor = UiTheme.Ink(Color.FromArgb(238, 150, 150));
             }
             else if (level == "警告")
             {
-                e.CellStyle.ForeColor = Color.FromArgb(240, 190, 110);
+                e.CellStyle.ForeColor = UiTheme.Ink(Color.FromArgb(240, 190, 110));
             }
             else
             {
-                e.CellStyle.ForeColor = Color.FromArgb(190, 201, 212);
+                e.CellStyle.ForeColor = UiTheme.Ink(Color.FromArgb(190, 201, 212));
             }
         }
 
@@ -836,14 +852,35 @@ namespace BasaltLauncher
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show(this, "导出失败：" + ex.Message, "运行日志",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    FailureDialog.ShowError(this, UiLanguage.T("导出运行日志失败", "Failed to export log"),
+                        dialog.FileName, ex, DiagnosticsArea.Ui, launcherLogPath);
                 }
             }
         }
 
+        private Dictionary<DateTime, string> ExportEvents()
+        {
+            var failures = new List<DateTime>();
+            foreach (DataGridViewRow item in grid.Rows)
+            {
+                var row = item.Tag as LogRow;
+                if (row != null && row.Level == "ERROR" && row.Time != DateTime.MinValue &&
+                    (row.Area == DiagnosticsArea.Service || row.Operation == "未处理异常"))
+                    failures.Add(row.Time);
+            }
+            return ServiceDiagnostics.CrashEvidence(failures);
+        }
+
+        private static string ExportDetail(LogRow row, Dictionary<DateTime, string> events)
+        {
+            string evidence;
+            return row.Level == "ERROR" && events.TryGetValue(row.Time, out evidence)
+                ? row.Detail + "\n" + evidence : row.Detail;
+        }
+
         private void WriteText(string path)
         {
+            var events = ExportEvents();
             using (var writer = new StreamWriter(path, false, new UTF8Encoding(true)))
             {
                 writer.WriteLine("Basalt 控制台 · 运行日志");
@@ -853,32 +890,38 @@ namespace BasaltLauncher
                 writer.WriteLine("筛选: 级别=" + LevelFilterLabel() +
                     "　日期=" + (SelectedDate().Length == 0 ? "全部" : SelectedDate()) +
                     "　搜索=" + (searchBox.Text.Trim().Length == 0
-                        ? "无" : searchBox.Text.Trim()));
+                        ? "无" : "已应用（隐藏关键词）"));
                 writer.WriteLine("条数: " + grid.Rows.Count);
                 writer.WriteLine(new string('-', 78));
                 for (int i = 0; i < grid.Rows.Count; i++)
                 {
                     LogRow row = grid.Rows[i].Tag as LogRow;
                     if (row == null) continue;
-                    writer.WriteLine("[" + row.TimeText + "] " + row.LevelText +
+                    writer.WriteLine(DiagnosticsLog.ForSharing("[" + ExportTime(row) + "] " + row.LevelText +
                         "  " + row.AreaText +
-                        (row.OperationId.Length == 0 ? "" : "  op=" + row.OperationId));
+                        (row.OperationId.Length == 0 ? "" : "  op=" + row.OperationId)));
                     WriteTextField(writer, "操作", row.Operation);
                     WriteTextField(writer, "步骤", row.Stage);
                     WriteTextField(writer, "来源", row.Source);
                     WriteTextField(writer, "代码", row.Code);
                     WriteTextField(writer, "消息", row.Message);
-                    WriteTextField(writer, "详情", row.Detail);
+                    WriteTextField(writer, "详情", ExportDetail(row, events));
                     WriteTextField(writer, "堆栈", row.Stack);
                     writer.WriteLine();
                 }
             }
         }
 
+        private static string ExportTime(LogRow row)
+        {
+            return row.Time == DateTime.MinValue ? row.TimeText :
+                row.Time.ToString("yyyy-MM-dd HH:mm:ss.fff zzz", CultureInfo.InvariantCulture);
+        }
+
         private static void WriteTextField(TextWriter writer, string name, string value)
         {
             if (string.IsNullOrWhiteSpace(value)) return;
-            string[] lines = value.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            string[] lines = DiagnosticsLog.ForSharing(value).Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
             writer.WriteLine("  " + name + ": " + lines[0]);
             for (int i = 1; i < lines.Length; i++)
             {
@@ -888,6 +931,7 @@ namespace BasaltLauncher
 
         private void WriteCsv(string path)
         {
+            var events = ExportEvents();
             using (var writer = new StreamWriter(path, false, new UTF8Encoding(true)))
             {
                 writer.WriteLine("时间,级别,类别,操作,步骤,来源,代码,消息,详情,堆栈,操作ID");
@@ -897,9 +941,9 @@ namespace BasaltLauncher
                     if (row == null) continue;
                     writer.WriteLine(string.Join(",", new string[]
                     {
-                        Csv(row.TimeText), Csv(row.LevelText), Csv(row.AreaText),
+                        Csv(ExportTime(row)), Csv(row.LevelText), Csv(row.AreaText),
                         Csv(row.Operation), Csv(row.Stage), Csv(row.Source),
-                        Csv(row.Code), Csv(row.Message), Csv(row.Detail),
+                        Csv(row.Code), Csv(row.Message), Csv(ExportDetail(row, events)),
                         Csv(row.Stack), Csv(row.OperationId)
                     }));
                 }
@@ -908,8 +952,10 @@ namespace BasaltLauncher
 
         private static string Csv(string value)
         {
-            string text = value == null ? "" : value.Replace("\r\n", " | ")
+            string text = DiagnosticsLog.ForSharing(value).Replace("\r\n", " | ")
                 .Replace('\r', ' ').Replace('\n', ' ');
+            string trimmed = text.TrimStart();
+            if (trimmed.Length > 0 && "=+-@".IndexOf(trimmed[0]) >= 0) text = "'" + text;
             return "\"" + text.Replace("\"", "\"\"") + "\"";
         }
 
@@ -1022,37 +1068,37 @@ namespace BasaltLauncher
         {
             public override Color ToolStripDropDownBackground
             {
-                get { return Color.FromArgb(22, 30, 39); }
+                get { return UiTheme.Surface(Color.FromArgb(22, 30, 39)); }
             }
 
             public override Color MenuItemSelected
             {
-                get { return Color.FromArgb(48, 60, 73); }
+                get { return UiTheme.IsLight ? Color.FromArgb(232, 239, 248) : Color.FromArgb(48, 60, 73); }
             }
 
             public override Color MenuItemSelectedGradientBegin
             {
-                get { return Color.FromArgb(48, 60, 73); }
+                get { return UiTheme.IsLight ? Color.FromArgb(232, 239, 248) : Color.FromArgb(48, 60, 73); }
             }
 
             public override Color MenuItemSelectedGradientEnd
             {
-                get { return Color.FromArgb(48, 60, 73); }
+                get { return UiTheme.IsLight ? Color.FromArgb(232, 239, 248) : Color.FromArgb(48, 60, 73); }
             }
 
             public override Color MenuItemBorder
             {
-                get { return Color.FromArgb(201, 161, 96); }
+                get { return UiTheme.IsLight ? Color.FromArgb(217, 138, 22) : Color.FromArgb(201, 161, 96); }
             }
 
             public override Color MenuBorder
             {
-                get { return Color.FromArgb(52, 64, 78); }
+                get { return UiTheme.Border(Color.FromArgb(52, 64, 78)); }
             }
 
             public override Color ToolStripBorder
             {
-                get { return Color.FromArgb(52, 64, 78); }
+                get { return UiTheme.Border(Color.FromArgb(52, 64, 78)); }
             }
 
             public override Color ImageMarginGradientBegin

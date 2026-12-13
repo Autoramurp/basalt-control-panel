@@ -652,15 +652,15 @@ namespace BasaltLauncher
             };
         }
 
-        private static long PreparePartial(string partial, string meta, string expectedSha256,
-            long expectedLength)
+        internal static long PreparePartial(string partial, string meta, string expectedSha256,
+            long expectedLength, bool clean = true)
         {
             try
             {
                 if (!File.Exists(partial)) return 0;
                 if (!File.Exists(meta))
                 {
-                    DeleteQuiet(partial);
+                    if (clean) DeleteQuiet(partial);
                     return 0;
                 }
                 string[] lines = File.ReadAllLines(meta);
@@ -680,8 +680,8 @@ namespace BasaltLauncher
                 if (!string.Equals(sha, expectedSha256 ?? "", StringComparison.OrdinalIgnoreCase) ||
                     (expectedLength > 0 && length != expectedLength))
                 {
-                    DeleteQuiet(partial);
-                    DeleteQuiet(meta);
+                    if (clean) DeleteQuiet(partial);
+                    if (clean) DeleteQuiet(meta);
                     return 0;
                 }
                 return new FileInfo(partial).Length;

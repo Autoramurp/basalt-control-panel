@@ -27,6 +27,8 @@ namespace BasaltLauncher
         NameResolution,
         ProxyAuth,
         Certificate,
+        HttpUnauthorized,
+        HttpNotFound,
         HttpForbidden,
         HttpRateLimited,
         HttpServerError,
@@ -111,7 +113,8 @@ namespace BasaltLauncher
                     case InstallFailureKind.CorruptEnvironment:
                         return "Python 环境缺少必要文件，需要修复。";
                     case InstallFailureKind.ImportValidation:
-                        return "Python 环境验证失败，请打开运行日志查看详情。";
+                        return (RawDetail ?? "").Contains("No module named 'model_file'")
+                            ? "运行包缺少模型读取模块 model_file。" : "Python 依赖导入或版本检查失败。";
                     case InstallFailureKind.RestartRequired:
                         return "Microsoft 运行库已安装，需要重启 Windows 后才能继续。";
                     case InstallFailureKind.Unsupported:
@@ -138,20 +141,24 @@ namespace BasaltLauncher
                         return "请检查系统代理的用户名和密码，或暂时关闭代理后重试。";
                     case InstallFailureKind.Certificate:
                         return "请检查系统时间、代理或安全软件是否拦截了 HTTPS 连接。";
+                    case InstallFailureKind.HttpUnauthorized:
+                        return "请核对下载源的登录凭据和访问权限。代理认证失败对应 HTTP 407。";
+                    case InstallFailureKind.HttpNotFound:
+                        return "请刷新版本列表，确认目标文件仍在该版本中。";
                     case InstallFailureKind.HttpForbidden:
-                        return "可以稍后重试，或开启网络加速器后再试。";
+                        return "请确认下载源允许访问该文件，检查仓库权限或切换下载源。";
                     case InstallFailureKind.HttpRateLimited:
-                        return "请等待几分钟后重试，或开启网络加速器后再试。";
+                        return "请等待限流解除后重试，避免短时间内反复请求。";
                     case InstallFailureKind.HttpServerError:
-                        return "请稍后重试，或开启网络加速器后再试。";
+                        return "下载站暂时不可用，请稍后重试或切换下载源。";
                     case InstallFailureKind.HashMismatch:
-                        return "请重试；若反复失败，可开启网络加速器后再试。";
+                        return "请重新下载。若校验仍失败，请切换到官方源并核对版本。";
                     case InstallFailureKind.DiskSpace:
                         return "请清理磁盘空间后重试。";
                     case InstallFailureKind.Permission:
-                        return "请换一个可写目录，或以管理员身份运行。";
+                        return "请检查目标目录的写入权限，或换到当前用户可写的目录。";
                     case InstallFailureKind.InstallLocked:
-                        return "请关闭另一个正在安装的 Basalt 后重试。";
+                        return "请先关闭正在占用目标文件的程序，再重试。";
                     case InstallFailureKind.RestartRequired:
                         return "请重启 Windows 后再次打开配置向导。";
                     case InstallFailureKind.CorruptEnvironment:
@@ -159,7 +166,9 @@ namespace BasaltLauncher
                     case InstallFailureKind.MissingFiles:
                         return "请重新解压官方 ZIP，或重试在线配置；详细信息见运行日志。";
                     case InstallFailureKind.ImportValidation:
-                        return "请打开运行日志查看详细输出，然后重试。";
+                        return (RawDetail ?? "").Contains("No module named 'model_file'")
+                            ? "请从同版本运行包补齐 tools/model_file.py，或在线修复运行包。"
+                            : "查看日志中缺少的模块或版本要求，再用配置向导修复 Python 环境。";
                     case InstallFailureKind.CudaLoad:
                         return "请更新 NVIDIA 显卡驱动，或重试配置显卡加速组件。";
                     case InstallFailureKind.ProcessExit:
@@ -189,6 +198,10 @@ namespace BasaltLauncher
                     return "代理认证失败";
                 case InstallFailureKind.Certificate:
                     return "HTTPS 证书验证失败";
+                case InstallFailureKind.HttpUnauthorized:
+                    return "下载源要求身份验证（HTTP 401）";
+                case InstallFailureKind.HttpNotFound:
+                    return "下载源找不到目标文件（HTTP 404）";
                 case InstallFailureKind.HttpForbidden:
                     return "下载请求被拒绝（HTTP 403）";
                 case InstallFailureKind.HttpRateLimited:
@@ -204,7 +217,7 @@ namespace BasaltLauncher
                 case InstallFailureKind.Permission:
                     return "目录不可写";
                 case InstallFailureKind.InstallLocked:
-                    return "安装目录正被另一个安装进程占用";
+                    return "目标文件或安装目录正在使用中";
                 case InstallFailureKind.RestartRequired:
                     return "Microsoft 运行库已安装，需要重启 Windows";
                 case InstallFailureKind.CorruptEnvironment:
@@ -344,6 +357,7 @@ namespace BasaltLauncher
                 kind == InstallFailureKind.NameResolution ||
                 kind == InstallFailureKind.ProxyAuth ||
                 kind == InstallFailureKind.Certificate ||
+                kind == InstallFailureKind.HttpUnauthorized || kind == InstallFailureKind.HttpNotFound ||
                 kind == InstallFailureKind.HttpForbidden ||
                 kind == InstallFailureKind.HttpRateLimited ||
                 kind == InstallFailureKind.HttpServerError ||
@@ -374,6 +388,19 @@ namespace BasaltLauncher
             }
         }
 
+        private static InstallFailureKind HttpKind(int status)
+        {
+            switch (status)
+            {
+                case 401: return InstallFailureKind.HttpUnauthorized;
+                case 403: return InstallFailureKind.HttpForbidden;
+                case 404: return InstallFailureKind.HttpNotFound;
+                case 407: return InstallFailureKind.ProxyAuth;
+                case 429: return InstallFailureKind.HttpRateLimited;
+                default: return status >= 500 && status <= 599 ? InstallFailureKind.HttpServerError : InstallFailureKind.Unknown;
+            }
+        }
+
         private static InstallFailureKind DetectKind(Exception error, SetupStage stage)
         {
             if (error == null) return InstallFailureKind.Unknown;
@@ -383,6 +410,11 @@ namespace BasaltLauncher
                 ? download.InnerException
                 : error;
 
+            if (download != null && download.HttpStatus > 0)
+            {
+                var http = HttpKind(download.HttpStatus);
+                if (http != InstallFailureKind.Unknown) return http;
+            }
             var auth = Find<AuthenticationException>(source);
             if (auth != null) return InstallFailureKind.Certificate;
 
@@ -392,12 +424,8 @@ namespace BasaltLauncher
                 var response = web.Response as HttpWebResponse;
                 if (response != null)
                 {
-                    int status = (int)response.StatusCode;
-                    if (status == 407) return InstallFailureKind.ProxyAuth;
-                    if (status == 401) return InstallFailureKind.ProxyAuth;
-                    if (status == 403) return InstallFailureKind.HttpForbidden;
-                    if (status == 429) return InstallFailureKind.HttpRateLimited;
-                    if (status >= 500) return InstallFailureKind.HttpServerError;
+                    var kind = HttpKind((int)response.StatusCode);
+                    if (kind != InstallFailureKind.Unknown) return kind;
                 }
                 switch (web.Status)
                 {
@@ -458,11 +486,22 @@ namespace BasaltLauncher
             {
                 return InstallFailureKind.StageTimeout;
             }
-            if (Find<FileNotFoundException>(error) != null &&
-                (stage == SetupStage.Check || stage == SetupStage.Python ||
-                 stage == SetupStage.Verify))
+            var fileMissing = Find<FileNotFoundException>(error);
+            if (fileMissing != null)
             {
-                return InstallFailureKind.CorruptEnvironment;
+                if (stage == SetupStage.Python || stage == SetupStage.Verify)
+                {
+                    return InstallFailureKind.CorruptEnvironment;
+                }
+                if (stage == SetupStage.Check)
+                {
+                    string text = ((fileMissing.Message ?? "") + " " + (fileMissing.FileName ?? "")).ToLowerInvariant();
+                    if (text.Contains("python") || text.Contains(".venv") || text.Contains("pyvenv") ||
+                        text.Contains("tools") || text.Contains("serve") || text.Contains("basalt.exe"))
+                    {
+                        return InstallFailureKind.CorruptEnvironment;
+                    }
+                }
             }
             return InstallFailureKind.Unknown;
         }

@@ -96,7 +96,7 @@ namespace BasaltLauncher
                 BasaltUpdater.ExtractZipSafely(ZipPath, staging);
                 string root = Path.Combine(staging, RootPrefix.Replace('/', Path.DirectorySeparatorChar));
                 if (!File.Exists(Path.Combine(root, "bin", "basalt.exe")) ||
-                    !Directory.Exists(Path.Combine(root, "serve")) ||
+                    !RuntimeLayout.HasServer(root) ||
                     !File.Exists(Path.Combine(root, "requirements.txt")))
                 {
                     throw new InvalidDataException("压缩包缺少 bin\\basalt.exe、serve 或 requirements.txt。");
@@ -182,7 +182,8 @@ namespace BasaltLauncher
                             ? "serve/" : prefix + "/serve/";
                         string requirements = string.IsNullOrWhiteSpace(prefix)
                             ? "requirements.txt" : prefix + "/requirements.txt";
-                        if (name.StartsWith(serve, StringComparison.OrdinalIgnoreCase))
+                        if (name.Equals(serve + "server.py", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals(serve + "server/__main__.py", StringComparison.OrdinalIgnoreCase))
                             hasServe = true;
                         if (string.Equals(name, requirements, StringComparison.OrdinalIgnoreCase))
                             hasRequirements = true;

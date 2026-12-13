@@ -262,9 +262,12 @@ namespace BasaltLauncher
             entry.Detail = Redact(entry.Detail);
             entry.Stack = Redact(entry.Stack);
             entry.Source = Redact(entry.Source);
+            entry.Stage = Redact(entry.Stage);
+            entry.Code = Redact(entry.Code);
+            entry.Operation = Redact(entry.Operation);
             lock (Gate)
             {
-                string signature = entry.Level + "|" + entry.Area + "|" + entry.Operation + "|" +
+                string signature = entry.OperationId + "|" + entry.Level + "|" + entry.Area + "|" + entry.Operation + "|" +
                     entry.Stage + "|" + entry.Code + "|" + entry.Message;
                 if (entry.Level == "ERROR")
                 {
@@ -696,6 +699,9 @@ namespace BasaltLauncher
             {
                 text.Append(depth == 0 ? "" : "--> ").Append(current.GetType().FullName)
                     .Append(": ").AppendLine(current.Message ?? "");
+                text.Append("    HRESULT=0x").AppendLine(current.HResult.ToString("X8"));
+                var native = current as System.ComponentModel.Win32Exception;
+                if (native != null) text.Append("    Win32=").AppendLine(native.NativeErrorCode.ToString());
                 var web = current as System.Net.WebException;
                 if (web != null)
                 {
@@ -719,7 +725,7 @@ namespace BasaltLauncher
         // Redaction
         // ---------------------------------------------------------------
         private static readonly Regex CredentialPair = new Regex(
-            @"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|token|secret|password|passwd|pwd|authorization)\s*([:=])\s*(""[^""]*""|'[^']*'|[^\s,;&}]+)",
+            @"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|token|secret|password|passwd|pwd|authorization|x-api-key|cookie|signature|sig)[""']*\s*([:=])\s*(""[^""]*""|'[^']*'|[^\s,;&}]+)",
             RegexOptions.Compiled);
 
         private static readonly Regex Bearer = new Regex(
@@ -729,7 +735,7 @@ namespace BasaltLauncher
             @"(?i)\b(https?|socks5?|ftp)://[^/\s:@]+:[^/\s@]+@", RegexOptions.Compiled);
 
         private static readonly Regex KnownKey = new Regex(
-            @"\b(hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})",
+            @"\b(hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})",
             RegexOptions.Compiled);
 
         internal static string Redact(string value)
@@ -738,11 +744,13 @@ namespace BasaltLauncher
             string text = value;
             try
             {
+                text = Bearer.Replace(text, "Bearer ***");
+                text = Regex.Replace(text, @"(?im)\b(authorization|cookie|set-cookie)\s*:[^\r\n]*", "$1: ***");
+                text = Regex.Replace(text, @"(?i)(--(?:api-key|token|password|secret)\s+)(""[^""]*""|'[^']*'|\S+)", "$1***");
                 text = CredentialPair.Replace(text, delegate(Match match)
                 {
                     return match.Groups[1].Value + match.Groups[2].Value + "***";
                 });
-                text = Bearer.Replace(text, "Bearer ***");
                 text = UrlCredentials.Replace(text, "$1://***:***@");
                 text = KnownKey.Replace(text, "***");
             }
@@ -753,6 +761,12 @@ namespace BasaltLauncher
         }
 
         // ---------------------------------------------------------------
+        internal static string ForSharing(string value)
+        {
+            string text = Redact(value ?? "");
+            return Regex.Replace(text, @"(?i)([a-z]:[\\/]+Users[\\/]+)[^\\/\r\n]+(?=[\\/])", "$1<user>");
+        }
+
         // Reporting
         // ---------------------------------------------------------------
         internal static string BuildReport(string operationId, string launcherLogPath)
@@ -805,7 +819,7 @@ namespace BasaltLauncher
                 report.AppendLine("---- launcher_run.log 末尾 ----");
                 report.AppendLine(ReadTail(launcherLogPath, 60));
             }
-            return Redact(report.ToString());
+            return ForSharing(report.ToString());
         }
 
         private static void AppendEnvironment(StringBuilder report)
@@ -1268,7 +1282,7 @@ namespace BasaltLauncher
                 entry.Level = LauncherLevel(line);
                 entry.Area = "launcher";
                 entry.Operation = "引擎输出";
-                entry.Message = line;
+                entry.Message = Redact(line);
                 entry.TimeUtc = ParseLineTime(line);
                 target.Add(entry);
             }

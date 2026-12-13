@@ -138,6 +138,7 @@ namespace BasaltLauncher
             card.Location = new Point(20, 66);
             card.Size = new Size(480, cardHeight);
             card.BackColor = Color.FromArgb(19, 25, 33);
+            card.FillColor = Color.FromArgb(19, 25, 33);
             card.BorderColor = Color.FromArgb(40, 51, 63);
             card.Radius = 14;
             Controls.Add(card);
@@ -283,15 +284,8 @@ namespace BasaltLauncher
             }
             NormalizeSelection();
             RefreshRoles();
-            KeyPreview = true;
-            KeyDown += delegate(object sender, KeyEventArgs e)
-            {
-                if (e.KeyCode == Keys.Escape)
-                {
-                    DialogResult = DialogResult.Cancel;
-                    Close();
-                }
-            };
+            AcceptButton = save;
+            CancelButton = cancel;
         }
 
         private string SubtitleText()

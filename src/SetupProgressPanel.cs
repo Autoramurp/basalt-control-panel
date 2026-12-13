@@ -74,7 +74,6 @@ namespace BasaltLauncher
             closeButton.PressedBack = Color.FromArgb(30, 39, 49);
             closeButton.BorderColor = Color.FromArgb(55, 67, 81);
             closeButton.ForeColor = Color.FromArgb(196, 207, 219);
-            closeButton.ShowFocusCue = false;
             closeButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             closeButton.Click += delegate
             {
@@ -278,7 +277,9 @@ namespace BasaltLauncher
             {
                 e.Graphics.FillPath(brush, path);
             }
-            using (var highlight = new Pen(Color.FromArgb(30, 235, 240, 246), 1f))
+            using (var highlight = new Pen(UiTheme.IsLight
+                ? Color.FromArgb(14, 20, 32, 46)
+                : Color.FromArgb(30, 235, 240, 246), 1f))
             {
                 e.Graphics.DrawLine(highlight, Radius + 8, 2, Width - Radius - 8, 2);
             }

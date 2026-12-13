@@ -213,23 +213,11 @@ namespace BasaltLauncher
                 engine.Remove(flag);
             }
             doc["models"] = new[] { selected };
-            // The 1 GiB reserve shipped before 3.1.13 leaves a 12–16 GB card with
-            // an empty KV pool for a 12B FP8 model. Only the untouched default is
-            // adjusted; a reserve the user typed is theirs.
-            object reserveValue;
-            if (engine.TryGetValue("vram-reserve-mib", out reserveValue))
-            {
-                int configuredReserve;
-                if (int.TryParse(Convert.ToString(reserveValue, CultureInfo.InvariantCulture),
-                        NumberStyles.Integer, CultureInfo.InvariantCulture, out configuredReserve))
-                {
-                    int adjustedReserve = BasaltModelInspector.VramReserveForCard(configuredReserve);
-                    if (adjustedReserve != configuredReserve)
-                    {
-                        engine["vram-reserve-mib"] = adjustedReserve;
-                    }
-                }
-            }
+            // Defaults are chosen when creating presets. An existing 1024 MiB value
+            // may have been chosen explicitly, so preserve it on launch.
+            if (!selected.ContainsKey("vram-reserve-mib") && !engine.ContainsKey("vram-reserve-mib") &&
+                BasaltModelInspector.IsKnownArchitecture(tunedInfo))
+                engine["vram-reserve-mib"] = BasaltModelInspector.DefaultVramReserve(tunedInfo);
             var server = Section(doc, "server");
             // The console owns the bind address: LAN sharing uses 0.0.0.0,
             // otherwise loopback. Do not reject an existing 0.0.0.0 config when
@@ -385,21 +373,12 @@ namespace BasaltLauncher
         /// The fp16 KV pool check needs the card that carries the weights.
         /// GpuInfo caches its reading, so this does not run nvidia-smi again.
         /// </summary>
-        private static double LargestCardMemoryMiB()
+        internal static double PrimaryMemory(GpuDeviceView view, IList<int> cards)
         {
-            try
-            {
-                double best = 0;
-                foreach (GpuReading card in GpuInfo.Read())
-                {
-                    if (card.MemoryTotalMib > best) best = card.MemoryTotalMib;
-                }
-                return best;
-            }
-            catch
-            {
-                return 0;
-            }
+            int ordinal = cards != null && cards.Count > 0 ? cards[0] : 0;
+            foreach (var card in view.Visible)
+                if (view.OrdinalOf(card) == ordinal) return card.MemoryTotalMib;
+            return 0;
         }
 
         private static bool HasYarnMode(Dictionary<string, object> section)
@@ -548,7 +527,7 @@ namespace BasaltLauncher
                     launchContext = parsed;
                 }
                 string fit = BasaltModelInspector.KvForContext(info, kv, launchContext,
-                    LargestCardMemoryMiB());
+                    PrimaryMemory(GpuDeviceView.FromEnvironment(GpuInfo.Read()), gpuCards));
                 if (!string.Equals(fit, kv, StringComparison.OrdinalIgnoreCase))
                 {
                     // Gemma 4 at 256K cannot hold an fp16 pool on a 16 GiB

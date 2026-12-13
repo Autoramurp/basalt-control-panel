@@ -77,7 +77,7 @@ namespace BasaltLauncher
                 link.Size = new Size(220, 18);
                 link.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular,
                     GraphicsUnit.Point);
-                link.TabStop = false;
+                link.TabStop = true;
                 link.ForeColor = Color.FromArgb(240, 166, 58);
                 link.LinkColor = Color.FromArgb(240, 166, 58);
                 link.ActiveLinkColor = Color.FromArgb(247, 183, 89);
@@ -114,23 +114,10 @@ namespace BasaltLauncher
                 Close();
             };
             Controls.Add(cancelButton);
+            AcceptButton = confirmButton;
+            CancelButton = cancelButton;
 
             ClientSize = new Size(440, buttonY + 40);
-
-            KeyPreview = true;
-            KeyDown += delegate(object sender, KeyEventArgs e)
-            {
-                if (e.KeyCode == Keys.Escape)
-                {
-                    DialogResult = DialogResult.Cancel;
-                    Close();
-                }
-                else if (e.KeyCode == Keys.Enter)
-                {
-                    DialogResult = DialogResult.OK;
-                    Close();
-                }
-            };
         }
 
         internal static bool Confirm(IWin32Window owner, ModelCatalogEntry entry, bool update)

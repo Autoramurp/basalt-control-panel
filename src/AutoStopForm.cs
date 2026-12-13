@@ -151,6 +151,8 @@ namespace BasaltLauncher
             var save = MakeButton(UiLanguage.T("保存", "Save"), 272, 210, 74, 28, true);
             save.Click += delegate { SaveAndClose(); };
             Controls.Add(save);
+            AcceptButton = save;
+            CancelButton = cancel;
 
             SetAutoStopMode(currentMinutes <= 0);
 
@@ -190,17 +192,13 @@ namespace BasaltLauncher
 
         private static void StyleModeButton(FlatButton button, bool selected)
         {
-            button.NormalBack = selected
-                ? Color.FromArgb(240, 166, 58) : Color.FromArgb(29, 37, 46);
-            button.HoverBack = selected
-                ? Color.FromArgb(247, 183, 89) : Color.FromArgb(42, 53, 65);
-            button.PressedBack = selected
-                ? Color.FromArgb(219, 148, 46) : Color.FromArgb(23, 30, 38);
-            button.BorderColor = selected
-                ? Color.Transparent : Color.FromArgb(44, 55, 68);
-            button.ForeColor = selected
-                ? Color.FromArgb(27, 20, 9) : Color.FromArgb(190, 200, 211);
-            button.Invalidate();
+            button.AnimatePalette(
+                selected ? Color.FromArgb(240, 166, 58) : Color.FromArgb(29, 37, 46),
+                selected ? Color.FromArgb(247, 183, 89) : Color.FromArgb(42, 53, 65),
+                selected ? Color.FromArgb(219, 148, 46) : Color.FromArgb(23, 30, 38),
+                selected ? Color.FromArgb(27, 20, 9) : Color.FromArgb(190, 200, 211),
+                selected ? Color.Transparent : Color.FromArgb(44, 55, 68),
+                160);
         }
 
         private void SaveAndClose()

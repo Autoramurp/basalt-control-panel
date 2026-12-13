@@ -17,6 +17,9 @@ namespace BasaltLauncher
         internal event EventHandler SourceClicked;
         internal event EventHandler NotesClicked;
         private RectangleF notesBounds;
+        private readonly Color restFill = Color.FromArgb(21, 28, 36);
+        private readonly Color restBorder = Color.FromArgb(40, 51, 63);
+        private float hoverT;
 
         private string statusText = "";
         private Color statusColor = Color.FromArgb(142, 156, 171);
@@ -28,9 +31,9 @@ namespace BasaltLauncher
             Entry = entry;
             contextLimit = entry.ContextLimit;
             Size = new Size(650, 74);
-            BackColor = Color.FromArgb(21, 28, 36);
-            FillColor = BackColor;
-            BorderColor = Color.FromArgb(40, 51, 63);
+            BackColor = restFill;
+            FillColor = restFill;
+            BorderColor = restBorder;
             Radius = 14;
 
             Action = new FlatButton();
@@ -47,6 +50,42 @@ namespace BasaltLauncher
             Action.BackColor = Color.Transparent;
             Action.Cursor = Cursors.Hand;
             Controls.Add(Action);
+
+            Action.MouseEnter += delegate { SetHover(true); };
+            Action.MouseLeave += delegate { ReleaseHoverIfOutside(); };
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            SetHover(true);
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            Cursor = Cursors.Default;
+            ReleaseHoverIfOutside();
+            base.OnMouseLeave(e);
+        }
+
+        private void ReleaseHoverIfOutside()
+        {
+            if (!ClientRectangle.Contains(PointToClient(Cursor.Position)))
+            {
+                SetHover(false);
+            }
+        }
+
+        private void SetHover(bool over)
+        {
+            UiMotion.Animate(this, "row-hover", hoverT, over ? 1f : 0f,
+                over ? 140 : 190, delegate(float amount)
+                {
+                    hoverT = amount;
+                    FillColor = UiMotion.Blend(restFill, Color.FromArgb(27, 35, 45), amount);
+                    BorderColor = UiMotion.Blend(restBorder, Color.FromArgb(58, 71, 86), amount);
+                    Invalidate();
+                });
         }
 
         internal void SetStatus(string text, Color color)
@@ -110,19 +149,19 @@ namespace BasaltLauncher
             float descY = 29f * scale;
             float sourceY = 52f * scale;
 
-            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
             using (Font nameFont = MakeFont(10.2f, FontStyle.Bold, scale))
             using (Font descFont = MakeFont(7.8f, FontStyle.Regular, scale))
             using (Font sourceFont = MakeFont(7.4f, FontStyle.Regular, scale))
             using (Font updateFont = MakeFont(7.2f, FontStyle.Regular, scale))
             using (Font rightFont = MakeFont(7.5f, FontStyle.Regular, scale))
-            using (var nameBrush = new SolidBrush(Color.FromArgb(245, 248, 251)))
-            using (var descBrush = new SolidBrush(Color.FromArgb(142, 156, 171)))
-            using (var sourceBrush = new SolidBrush(Color.FromArgb(218, 177, 110)))
-            using (var updateBrush = new SolidBrush(Color.FromArgb(132, 147, 162)))
-            using (var statusBrush = new SolidBrush(statusColor))
-            using (var noteBrush = new SolidBrush(Color.FromArgb(122, 137, 152)))
+            using (var nameBrush = new SolidBrush(UiTheme.Ink(Color.FromArgb(245, 248, 251))))
+            using (var descBrush = new SolidBrush(UiTheme.Ink(Color.FromArgb(142, 156, 171))))
+            using (var sourceBrush = new SolidBrush(UiTheme.Ink(Color.FromArgb(218, 177, 110))))
+            using (var updateBrush = new SolidBrush(UiTheme.Ink(Color.FromArgb(132, 147, 162))))
+            using (var statusBrush = new SolidBrush(UiTheme.Ink(statusColor)))
+            using (var noteBrush = new SolidBrush(UiTheme.Ink(Color.FromArgb(122, 137, 152))))
             using (var rightFormat = new StringFormat(StringFormatFlags.NoWrap))
             using (var leftFormat = new StringFormat(StringFormatFlags.NoWrap))
             {
@@ -177,12 +216,6 @@ namespace BasaltLauncher
         {
             base.OnMouseMove(e);
             Cursor = sourceBounds.Contains(e.Location) || notesBounds.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            Cursor = Cursors.Default;
-            base.OnMouseLeave(e);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)

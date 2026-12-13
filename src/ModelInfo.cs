@@ -51,6 +51,16 @@ namespace BasaltLauncher
 
         internal static BasaltModelInfo Inspect(string path)
         {
+            return InspectFile(path, false);
+        }
+
+        internal static bool HasValidHeader(string path)
+        {
+            return InspectFile(path, true).Valid;
+        }
+
+        private static BasaltModelInfo InspectFile(string path, bool headerOnly)
+        {
             var result = new BasaltModelInfo();
             result.Path = path;
             try
@@ -83,12 +93,17 @@ namespace BasaltLauncher
                         int position = 64 + i * 128;
                         if (position + 80 > read) return result;
                         string name = Encoding.ASCII.GetString(header, position, 64).TrimEnd('\0');
-                        if (name.Length == 0 || sections.ContainsKey(name)) return result;
+                        if (string.IsNullOrWhiteSpace(name) || sections.ContainsKey(name)) return result;
                         long offset = BitConverter.ToInt64(header, position + 64);
                         long size = BitConverter.ToInt64(header, position + 72);
                         if (offset < HeaderBytes || size <= 0 || offset > result.Length - size) return result;
                         sections.Add(name, new[] { offset, size });
                     }
+
+                    var ranges = new List<long[]>(sections.Values);
+                    ranges.Sort((left, right) => left[0].CompareTo(right[0]));
+                    for (int i = 1; i < ranges.Count; i++)
+                        if (ranges[i - 1][0] + ranges[i - 1][1] > ranges[i][0]) return result;
 
                     long[] metaSection;
                     long[] ggufSection;
@@ -106,6 +121,7 @@ namespace BasaltLauncher
                     if (!hasTokenizer) return result;
 
                     result.Valid = true;
+                    if (headerOnly) return result;
                     foreach (string name in sections.Keys)
                     {
                         if (name.Equals("vision/mmproj", StringComparison.OrdinalIgnoreCase)) result.HasVision = true;
@@ -150,7 +166,7 @@ namespace BasaltLauncher
             {
                 // A pack name is a secondary signal only when the header has
                 // no checkpoint metadata (older packs and test fixtures).
-                string fileName = Path.GetFileName(path ?? "");
+                string fileName = result.Valid ? Path.GetFileName(path ?? "") : "";
                 if (fileName.IndexOf("MXFP8", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     result.ExpertFormat = "mxfp8";
@@ -407,9 +423,28 @@ namespace BasaltLauncher
                 StringComparison.OrdinalIgnoreCase);
         }
 
+        internal static bool IsStqOrExl3(BasaltModelInfo info)
+        {
+            if (info == null || !info.Valid)
+            {
+                return false;
+            }
+            string format = (info.ExpertFormat ?? "").Trim().ToLowerInvariant();
+            if (format == "stq" || format == "pair1" || format == "exl3")
+            {
+                return true;
+            }
+            string fileName = string.IsNullOrEmpty(info.Path) ? "" : Path.GetFileName(info.Path);
+            string text = ((info.Name ?? "") + " " + fileName).ToLowerInvariant();
+            return text.IndexOf("-stq-", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("stq-", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("-stq.", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("exl3", StringComparison.Ordinal) >= 0;
+        }
+
         internal static bool SupportsPeerMode(BasaltModelInfo info)
         {
-            if (info == null || !info.Valid || HasMxfp8Experts(info))
+            if (info == null || !info.Valid || HasMxfp8Experts(info) || IsStqOrExl3(info))
             {
                 return false;
             }
@@ -604,25 +639,11 @@ namespace BasaltLauncher
             // A 12–16 GB card spends almost all of its VRAM on the weights: a
             // 12B FP8 load leaves roughly 1.5 GiB, so a 1 GiB reserve left the
             // KV pool at 0 MiB and the same model that a 24 GB card serves at
-            // 256K refused to start. Half a GiB still covers the desktop and
-            // keeps the top context tier usable.
+            // 256K refused to start. Even the smaller reserve may be too
+            // large when other applications are using VRAM.
             int largest = LargestGpuTotalMib();
             if (largest > 0 && largest <= 20480) return 512;
             return 1024;
-        }
-
-        /// <summary>
-        /// The 1 GiB VRAM reserve that shipped before 3.1.13 is too big for a
-        /// 12–16 GB card: a 12B FP8 model leaves about 1.5 GiB free, so the
-        /// reserve left the KV pool at 0 MiB and 256K could not start even
-        /// though the card can serve it. Only the untouched default moves.
-        /// </summary>
-        internal static int VramReserveForCard(int configuredMib)
-        {
-            if (configuredMib != 1024) return configuredMib;
-            int largest = LargestGpuTotalMib();
-            if (largest > 0 && largest <= 20480) return 512;
-            return configuredMib;
         }
 
         private static int LargestGpuTotalMib()
@@ -864,7 +885,7 @@ namespace BasaltLauncher
             // so the launch copy drops to fp8 there as well. 64K and below keep
             // the preset's own precision.
             if (!IsOne(kv, "fp16") || contextTokens < 131072) return kv;
-            if (cardMemoryMiB >= 24000) return kv;
+            if (cardMemoryMiB <= 0 || cardMemoryMiB >= 24000) return kv;
             return "fp8";
         }
 

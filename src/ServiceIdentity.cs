@@ -29,7 +29,7 @@ namespace BasaltLauncher
                 try
                 {
                     bool server = false, engine = false;
-                    string expected = Path.GetFullPath(Path.Combine(root, "bin", "basalt.exe"));
+                    string expected = Path.GetFullPath(RuntimeLayout.Engine(root));
                     string previous = "";
                     for (int i = 0; i < count; i++)
                     {

@@ -10,7 +10,11 @@ namespace BasaltLauncher
     {
         internal static float Fit(int dpi, Size design, Size available)
         {
-            float requested = dpi / 96f;
+            return Fit(dpi / 96f, design, available);
+        }
+
+        internal static float Fit(float requested, Size design, Size available)
+        {
             return Math.Min(requested, Math.Min(
                 Math.Max(1, available.Width) / (float)design.Width,
                 Math.Max(1, available.Height) / (float)design.Height));
@@ -65,6 +69,12 @@ namespace BasaltLauncher
         private bool windowShown;
         private int layoutEpoch;
         internal float EffectiveScale { get; private set; }
+        internal string TrayStatus;
+        protected internal virtual bool AllowCloseToTray { get { return true; } }
+        // User zoom is a multiplier on the DPI scale. A window that must keep
+        // its designed size regardless of the zoom setting overrides this.
+        protected internal virtual float UiZoomFactor { get { return UiZoom.Factor; } }
+        protected override bool ShowWithoutActivation { get { return TrayHost.Background; } }
 
         protected ScaledForm()
         {
@@ -92,15 +102,26 @@ namespace BasaltLauncher
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            UiMotion.DisableWindowTransitions(Handle);
-            ApplyDarkTitleBar();
+            // A recreated handle loses the DWM attribute: keep the first
+            // frame transition-free, but restore the minimize animation for
+            // an already visible main window.
+            if (windowShown && ShowInTaskbar)
+            {
+                UiMotion.EnableWindowTransitions(Handle);
+            }
+            else
+            {
+                UiMotion.DisableWindowTransitions(Handle);
+            }
+            ApplyWindowTheme();
         }
 
-        private void ApplyDarkTitleBar()
+        internal void ApplyWindowTheme()
         {
+            if (!IsHandleCreated) return;
             try
             {
-                int enabled = 1;
+                int enabled = UiTheme.IsLight ? 0 : 1;
                 // Windows 10 20H1+; 19 is the older fallback.
                 if (DwmSetWindowAttribute(Handle, 20, ref enabled, sizeof(int)) != 0)
                 {
@@ -108,15 +129,15 @@ namespace BasaltLauncher
                 }
 
                 // Windows 11: match the non-client caption and text to the
-                // dark app surface so sub-windows do not flash a white bar.
-                int caption = ColorTranslator.ToWin32(Color.FromArgb(12, 16, 22));
+                // active app surface so sub-windows never flash the opposite bar.
+                int caption = ColorTranslator.ToWin32(UiTheme.WindowBack);
                 DwmSetWindowAttribute(Handle, 35, ref caption, sizeof(int));
-                int captionText = ColorTranslator.ToWin32(Color.FromArgb(235, 239, 244));
+                int captionText = ColorTranslator.ToWin32(UiTheme.TitleBarText);
                 DwmSetWindowAttribute(Handle, 36, ref captionText, sizeof(int));
-                int border = ColorTranslator.ToWin32(Color.FromArgb(32, 40, 50));
+                int border = ColorTranslator.ToWin32(UiTheme.TitleBarBorder);
                 DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int));
-                // Make sure the dark non-client attributes are committed
-                // before the first visible frame reaches the compositor.
+                // Make sure the non-client attributes are committed before
+                // the first visible frame reaches the compositor.
                 DwmFlush();
             }
             catch
@@ -139,6 +160,7 @@ namespace BasaltLauncher
                 CaptureLayout(this);
                 ApplyUiScale(Owner ?? this, true, null, null);
             }
+            UiTheme.ApplyToForm(this);
             base.OnLoad(e);
         }
 
@@ -152,6 +174,16 @@ namespace BasaltLauncher
             refreshQueued = false;
             fitPositionOnRefresh = false;
             windowShown = true;
+            // The first frame must appear without a DWM fade, so the
+            // transition stays disabled until the window is already on
+            // screen. From then on the main window keeps the native
+            // minimize/restore transition: that is the animation which
+            // visibly collapses it into its own taskbar button.
+            if (ShowInTaskbar)
+            {
+                UiMotion.EnableWindowTransitions(Handle);
+            }
+            TrayHost.Shown(this);
             base.OnShown(e);
         }
 
@@ -183,6 +215,23 @@ namespace BasaltLauncher
             }
         }
 
+        internal static void RefreshAllOpenForms()
+        {
+            var open = new List<Form>();
+            foreach (Form form in Application.OpenForms)
+            {
+                open.Add(form);
+            }
+            foreach (Form form in open)
+            {
+                var scaled = form as ScaledForm;
+                if (scaled != null && !scaled.IsDisposed && scaled.IsHandleCreated)
+                {
+                    scaled.RefreshUiScale(true);
+                }
+            }
+        }
+
         internal void RefreshUiScale()
         {
             RefreshUiScale(false);
@@ -192,22 +241,31 @@ namespace BasaltLauncher
         {
             if (designFont != null && IsHandleCreated && WindowState != FormWindowState.Minimized)
             {
-                ApplyUiScale(this, false, null, fitPosition ? (Point?)Location : null);
+                ApplyUiScale(this, false, null, null, fitPosition);
             }
         }
 
-        private void ApplyUiScale(Control monitorSource, bool initial, int? newDpi, Point? suggestedLocation)
+        private float ComputeTargetScale(Control monitorSource, int? newDpi, out Rectangle work)
         {
-            Rectangle work = Screen.FromControl(monitorSource).WorkingArea;
+            work = Screen.FromControl(monitorSource).WorkingArea;
             Size chrome = SizeFromClientSize(Size.Empty);
             var available = new Size(work.Width - chrome.Width - 12, work.Height - chrome.Height - 12);
-            float scale = UiScale.Fit(newDpi ?? UiScale.Dpi(monitorSource), designSize, available);
+            float requested = (newDpi ?? UiScale.Dpi(monitorSource)) / 96f * UiZoomFactor;
+            return UiScale.Fit(requested, designSize, available);
+        }
+
+        private void ApplyUiScale(Control monitorSource, bool initial, int? newDpi,
+            Point? suggestedLocation, bool fitPosition = false)
+        {
+            Rectangle work;
+            float scale = ComputeTargetScale(monitorSource, newDpi, out work);
             bool sizeChanged = initial || Math.Abs(scale - EffectiveScale) > 0.0001f;
-            if (!sizeChanged && !suggestedLocation.HasValue)
+            if (!sizeChanged && !suggestedLocation.HasValue && !fitPosition)
             {
                 return;
             }
 
+            Size oldSize = Size;
             applyingScale = true;
             try
             {
@@ -232,7 +290,21 @@ namespace BasaltLauncher
                     StartPosition = FormStartPosition.Manual;
                 }
 
-                Point origin = suggestedLocation ?? Location;
+                Point origin;
+                if (suggestedLocation.HasValue)
+                {
+                    origin = suggestedLocation.Value;
+                }
+                else if (!initial && sizeChanged)
+                {
+                    origin = new Point(
+                        Location.X + (oldSize.Width - Width) / 2,
+                        Location.Y + (oldSize.Height - Height) / 2);
+                }
+                else
+                {
+                    origin = Location;
+                }
                 Location = new Point(
                     Math.Max(work.Left, Math.Min(origin.X, work.Right - Width)),
                     Math.Max(work.Top, Math.Min(origin.Y, work.Bottom - Height)));
@@ -256,6 +328,10 @@ namespace BasaltLauncher
             try
             {
                 Font = ScaledFont(designFont);
+                // An earlier scale may have pinned MinimumSize to the old,
+                // larger window. Clear it so a lower zoom can actually shrink
+                // the form; the owner restores its own minimum afterwards.
+                MinimumSize = Size.Empty;
                 ClientSize = new Size(Pixels(designSize.Width, scale), Pixels(designSize.Height, scale));
                 foreach (ControlLayout layout in layouts)
                 {
@@ -290,6 +366,21 @@ namespace BasaltLauncher
             QueueScaleRefresh(false);
         }
 
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (windowShown && !applyingScale && designFont != null &&
+                IsHandleCreated && WindowState != FormWindowState.Minimized)
+            {
+                Rectangle work;
+                float targetScale = ComputeTargetScale(this, null, out work);
+                if (Math.Abs(targetScale - EffectiveScale) > 0.0001f)
+                {
+                    QueueScaleRefresh(true);
+                }
+            }
+        }
+
         private void QueueScaleRefresh(bool fitPosition)
         {
             if (!windowShown || applyingScale || designFont == null ||
@@ -319,6 +410,7 @@ namespace BasaltLauncher
 
         protected override void WndProc(ref Message message)
         {
+            if (TrayHost.Handle(this, ref message)) { message.Result = IntPtr.Zero; return; }
             const int dpiChanged = 0x02E0;
             const int displayChanged = 0x007E;
             const int settingChanged = 0x001A;
@@ -335,8 +427,30 @@ namespace BasaltLauncher
             base.WndProc(ref message);
             if (message.Msg == displayChanged || message.Msg == settingChanged)
             {
+                if (message.Msg == settingChanged &&
+                    UiTheme.Mode == UiThemeMode.System &&
+                    UiTheme.RefreshSystemTheme())
+                {
+                    UiTheme.ApplyToAllOpenForms();
+                }
                 QueueScaleRefresh(true);
             }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (TrayHost.HandleClosing(this, e))
+            {
+                e.Cancel = true;
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            TrayHost.Closed(this);
+            base.OnFormClosed(e);
         }
 
         protected override void Dispose(bool disposing)

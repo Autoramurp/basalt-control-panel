@@ -38,17 +38,99 @@ namespace BasaltLauncher
 
         public bool InstalledAny { get; private set; }
 
+        // The library is a modeless tool window: downloads keep running and
+        // the console or wizard stays usable while it is open. One instance
+        // is shared by every entry point.
+        private static ModelLibraryForm current;
+
+        internal static ModelLibraryForm Current
+        {
+            get { return current != null && !current.IsDisposed ? current : null; }
+        }
+
+        internal static void ShowLibrary(string modelsFolder, Action onClosed)
+        {
+            ModelLibraryForm existing = Current;
+            if (existing != null)
+            {
+                existing.BringForward();
+                return;
+            }
+
+            var library = new ModelLibraryForm(modelsFolder);
+            current = library;
+            library.FormClosed += delegate
+            {
+                if (current == library) current = null;
+                if (onClosed != null) onClosed();
+            };
+            library.Show();
+            library.Activate();
+        }
+
+        internal void BringForward()
+        {
+            if (WindowState == FormWindowState.Minimized)
+            {
+                WindowState = FormWindowState.Normal;
+            }
+            Show();
+            EnsureEnabled();
+            Activate();
+            BringToFront();
+        }
+
+        // A modal wizard disables the other top-level windows when it opens.
+        // The library is a tool window and must stay clickable behind it.
+        internal void EnsureEnabled()
+        {
+            if (IsHandleCreated && !IsWindowEnabled(Handle))
+            {
+                EnableWindow(Handle, true);
+            }
+        }
+
+        protected override void OnActivated(EventArgs e)
+        {
+            EnsureEnabled();
+            base.OnActivated(e);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            // ShowDialog disables every other top-level window, including this
+            // one. The library is deliberately modeless (downloads must keep
+            // running and stay manageable), so immediately undo that disable.
+            if (m.Msg == 0x000A && m.WParam == IntPtr.Zero && IsHandleCreated)
+            {
+                try
+                {
+                    BeginInvoke(new Action(EnsureEnabled));
+                }
+                catch (InvalidOperationException) { }
+            }
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool IsWindowEnabled(IntPtr hWnd);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool EnableWindow(IntPtr hWnd, bool enable);
+
         public ModelLibraryForm(string modelsFolder)
         {
             this.modelsFolder = modelsFolder;
 
             Text = UiLanguage.T("模型库", "Model library");
             ClientSize = new Size(700, 468);
-            StartPosition = FormStartPosition.CenterParent;
+            StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            MinimizeBox = false;
-            ShowInTaskbar = false;
+            MinimizeBox = true;
+            // A modeless window must own a taskbar button, otherwise a
+            // minimized library would have no way back.
+            ShowInTaskbar = true;
             BackColor = Color.FromArgb(12, 16, 22);
             ForeColor = Color.FromArgb(235, 239, 244);
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
@@ -159,6 +241,14 @@ namespace BasaltLauncher
             {
                 if (download != null)
                 {
+                    if (MessageBox.Show(this, UiLanguage.T(
+                            "下载尚未完成。取消会删除临时文件，确定继续吗？",
+                            "The download is not finished. Cancelling deletes the temporary file. Continue?"),
+                        UiLanguage.T("取消下载", "Cancel download"),
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                    {
+                        return;
+                    }
                     CancelActiveDownload(true);
                 }
                 else
@@ -170,11 +260,23 @@ namespace BasaltLauncher
 
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
-                if (download != null)
+                if (download == null)
                 {
-                    CancelActiveDownload(false);
-                    e.Cancel = true;
+                    return;
                 }
+                if (TrayHost.IsUserClose(e.CloseReason))
+                {
+                    // Keep the download alive without hiding the entire app.
+                    // The library owns a taskbar button, so minimizing is a
+                    // recoverable, Windows-native action.
+                    e.Cancel = true;
+                    WindowState = FormWindowState.Minimized;
+                    footerStatus.Text = UiLanguage.T(
+                        "下载在后台继续；完成后可关闭窗口。",
+                        "Download continues in the background; close it when finished.");
+                    return;
+                }
+                CancelActiveDownload(false);
             };
 
             catalogTimer.Interval = 15 * 60 * 1000;
@@ -246,6 +348,7 @@ namespace BasaltLauncher
 
             communityPage = community;
             rows = community ? communityRows : officialRows;
+            UiPaint.Suspend(this);
             SuspendLayout();
             rowsPanel.SuspendLayout();
             try
@@ -261,6 +364,7 @@ namespace BasaltLauncher
                         "Third-party community builds, not official Basalt releases; verify source, license and safety.")
                     : UiLanguage.T("从 Hugging Face 下载官方 Basalt 模型到 models 文件夹。",
                         "Download official Basalt models from Hugging Face into the models folder.");
+                FadeSubtitle();
 
                 UpdateTabStyle();
                 scrollOffset = 0;
@@ -276,8 +380,21 @@ namespace BasaltLauncher
             {
                 rowsPanel.ResumeLayout(true);
                 ResumeLayout(true);
+                UiPaint.Resume(this);
                 rowsPanel.Invalidate(true);
             }
+        }
+
+        private void FadeSubtitle()
+        {
+            Color surface = Color.FromArgb(12, 16, 22);
+            Color target = Color.FromArgb(142, 156, 171);
+            subtitleLabel.ForeColor = surface;
+            UiMotion.Animate(subtitleLabel, "subtitle", 0f, 1f, 200,
+                delegate(float amount)
+                {
+                    subtitleLabel.ForeColor = UiMotion.Blend(surface, target, amount);
+                });
         }
 
         private void UpdateTabStyle()
@@ -292,19 +409,13 @@ namespace BasaltLauncher
 
         private static void ApplyTabStyle(FlatButton tab, bool selected)
         {
-            tab.NormalBack = selected
-                ? Color.FromArgb(240, 166, 58)
-                : Color.FromArgb(29, 37, 46);
-            tab.HoverBack = selected
-                ? Color.FromArgb(247, 183, 89)
-                : Color.FromArgb(42, 53, 65);
-            tab.PressedBack = selected
-                ? Color.FromArgb(219, 148, 46)
-                : Color.FromArgb(23, 30, 38);
-            tab.ForeColor = selected
-                ? Color.FromArgb(27, 20, 9)
-                : Color.FromArgb(190, 200, 211);
-            tab.Invalidate();
+            tab.AnimatePalette(
+                selected ? Color.FromArgb(240, 166, 58) : Color.FromArgb(29, 37, 46),
+                selected ? Color.FromArgb(247, 183, 89) : Color.FromArgb(42, 53, 65),
+                selected ? Color.FromArgb(219, 148, 46) : Color.FromArgb(23, 30, 38),
+                selected ? Color.FromArgb(27, 20, 9) : Color.FromArgb(190, 200, 211),
+                selected ? Color.Transparent : Color.FromArgb(44, 55, 68),
+                160);
         }
 
         private void ResizeRows()
@@ -531,16 +642,26 @@ namespace BasaltLauncher
                     "Could not verify the file version. Check for updates again.");
                 return;
             }
+            if (snapshot.CheckFailed) TrayHost.RestoreIfBackground();
             if (snapshot.CheckFailed && MessageBox.Show(this,
                 UiLanguage.T("无法核实最新版本。是否下载已知版本并校验文件？",
                     "Latest version unverified. Download and verify the known version?"),
                 Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2)
                 != DialogResult.Yes) return;
             footerStatus.Text = "";
+            bool replace = File.Exists(snapshot.FullPath(modelsFolder));
             if (snapshot.IsInstalled(modelsFolder))
             {
                 if (!snapshot.HasUpdate(modelsFolder)) return;
                 if (!ModelUpdateDialog.Confirm(this, snapshot, true)) return;
+            }
+            else if (replace)
+            {
+                TrayHost.RestoreIfBackground();
+                if (MessageBox.Show(this, UiLanguage.T(
+                    "同名文件未通过结构检查或暂时无法读取。是否重新下载？校验成功后会备份原文件。",
+                    "The existing file is invalid or unreadable. Download again and back up the original after verification?"),
+                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             }
 
             busy = true;
@@ -569,6 +690,7 @@ namespace BasaltLauncher
                 {
                     ShowDownloadStats(false);
                     progressBar.ShowProgress(null);
+                    TrayHost.Update(this, UiLanguage.T("校验模型", "Verifying model"));
                     footerStatus.Text = UiLanguage.T(entry.DisplayName + " · 正在校验模型…",
                         entry.DisplayName + " · Verifying model…");
                     if (activeRow != null)
@@ -579,6 +701,7 @@ namespace BasaltLauncher
                 }
                 else
                 {
+                    TrayHost.Update(this, info.Percent + "% · " + entry.DisplayName);
                     progressBar.ShowProgress(info.Percent);
                     ShowDownloadStats(true);
                     downloadAmount.Text = UiLanguage.T("已下载 ", "Downloaded ") +
@@ -618,11 +741,12 @@ namespace BasaltLauncher
                 CancellationToken token = download.Token;
                 await Task.Run(delegate
                 {
-                    ModelDownload.Fetch(snapshot, modelsFolder, token, progress, !snapshot.CheckFailed);
+                    ModelDownload.Fetch(snapshot, modelsFolder, token, progress, replace);
                 });
                 entry.UpdateAvailable = entry.Digest != snapshot.Digest;
                 entry.CheckedFolder = modelsFolder;
                 InstalledAny = true;
+                TrayHost.Notify(UiLanguage.T("模型下载完成", "Download complete") + " · " + entry.DisplayName);
                 progressBar.ShowProgress(100);
                 ShowDownloadStats(false);
                 footerStatus.ForeColor = Color.FromArgb(78, 211, 154);
@@ -638,9 +762,9 @@ namespace BasaltLauncher
                     footerStatus.ForeColor = Color.FromArgb(240, 188, 116);
                     if (discardOnCancel)
                     {
-                        ModelDownload.DiscardPartial(entry, modelsFolder);
-                        footerStatus.Text = UiLanguage.T("已取消下载，临时文件已删除。",
-                            "Download cancelled; temporary file removed.");
+                        footerStatus.Text = ModelDownload.DiscardPartial(snapshot, modelsFolder)
+                            ? UiLanguage.T("已取消下载，临时文件已删除。", "Download cancelled; temporary file removed.")
+                            : UiLanguage.T("已取消下载，部分临时文件未能删除。", "Cancelled; some temporary files remain.");
                     }
                     else
                     {
@@ -650,16 +774,10 @@ namespace BasaltLauncher
                 }
                 else
                 {
-                    bool networkFailure = ModelDownload.LooksLikeNetworkFailure(ex);
-                    string message = networkFailure
-                        ? UiLanguage.T(
-                            "网络不太好，下载没有完成。已下载的部分会保留，请检查网络后继续下载。",
-                            "The network connection is unstable, so the download did not finish. Downloaded data is kept; check your network and resume.")
-                        : ex.Message;
                     footerStatus.ForeColor = Color.FromArgb(224, 132, 132);
-                    footerStatus.Text = message;
-                    MessageBox.Show(this, message, networkFailure ? "网络连接" : Text,
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    footerStatus.Text = UiLanguage.T("下载未完成，请查看运行日志。", "Download failed. See the log.");
+                    FailureDialog.ShowError(this, UiLanguage.T("模型下载失败", "Model download failed"),
+                        entry.DisplayName, ex, DiagnosticsArea.Model, null);
                 }
             }
             finally
@@ -671,6 +789,7 @@ namespace BasaltLauncher
                 }
                 busy = false;
                 activeRow = null;
+                TrayHost.Update(this, Text);
                 discardOnCancel = false;
                 progressBar.HideProgress();
                 ShowDownloadStats(false);
@@ -822,7 +941,7 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                FailureDialog.ShowError(this, "打开模型目录失败", modelsFolder, ex, DiagnosticsArea.Model, null);
             }
         }
 

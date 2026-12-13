@@ -23,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.13.0")]
-[assembly: AssemblyFileVersion("3.1.13.0")]
+[assembly: AssemblyVersion("3.1.14.0")]
+[assembly: AssemblyFileVersion("3.1.14.0")]
 
 namespace BasaltLauncher
 {
@@ -61,6 +61,8 @@ namespace BasaltLauncher
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                UiTheme.Load();
+                UiTheme.StartSystemWatcher();
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
                 {
@@ -75,7 +77,9 @@ namespace BasaltLauncher
                     "Basalt 控制台 " + LauncherUpdateChecker.CurrentVersion +
                     " · 会话 " + DiagnosticsLog.SessionId);
                 TryCleanStaleUpdateStaging();
-                Application.Run(new ControlForm());
+                using (var main = new ControlForm())
+                using (var tray = new TrayHost(main))
+                    Application.Run(main);
             }
         }
 
@@ -134,13 +138,38 @@ namespace BasaltLauncher
             if (error == null) return;
             try
             {
-                MessageBox.Show(
-                    "程序遇到一个未处理的错误：" + error.Message +
-                    "\n\n详细信息已写入运行日志。可以打开“配置向导”，点“运行日志”查看。",
-                    "Basalt 控制台", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Form host = Form.ActiveForm;
+                if (host == null && Application.OpenForms.Count > 0) host = Application.OpenForms[0];
+                if (host != null && !host.IsDisposed && host.InvokeRequired)
+                {
+                    host.BeginInvoke(new Action(delegate
+                    {
+                        try
+                        {
+                            FailureDialog.ShowError(host, UiLanguage.T("程序运行错误", "Runtime error"),
+                                thread, error, DiagnosticsArea.Ui, null);
+                        }
+                        catch
+                        {
+                        }
+                    }));
+                    return;
+                }
+                FailureDialog.ShowError(host, UiLanguage.T("程序运行错误", "Runtime error"),
+                    thread, error, DiagnosticsArea.Ui, null);
             }
             catch
             {
+                try
+                {
+                    MessageBox.Show(
+                        "程序遇到一个未处理的错误：" + error.Message +
+                        "\n\n详细信息已写入运行日志。",
+                        "Basalt 控制台", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                catch
+                {
+                }
             }
         }
 
@@ -173,13 +202,19 @@ namespace BasaltLauncher
 
         private static void BringExistingToFront()
         {
+#if BASALT_GPU_SIMULATION
+            IntPtr hwnd = FindWindow(null, "Basalt 控制台 · GPU 模拟测试");
+#else
             IntPtr hwnd = FindWindow(null, "Basalt 控制台");
+            if (hwnd == IntPtr.Zero) hwnd = FindWindow(null, "Basalt Console");
             if (hwnd == IntPtr.Zero)
             {
                 hwnd = FindWindow(null, "Basalt 512K 控制台");
             }
+#endif
             if (hwnd != IntPtr.Zero)
             {
+                if (TrayHost.RestoreMessage != 0 && TrayHost.PostMessage(hwnd, TrayHost.RestoreMessage, IntPtr.Zero, IntPtr.Zero)) return;
                 ShowWindow(hwnd, 9);
                 SetForegroundWindow(hwnd);
             }
@@ -220,6 +255,7 @@ namespace BasaltLauncher
         private readonly Label prefillNoteLabel;
         private readonly StartupProgressBar startupProgress;
         private readonly PhaseReadout phaseReadout;
+        private readonly SpeedTrendPanel speedTrend;
         private readonly StatusDot statusDot;
         private readonly Label titleLabel;
         private readonly Panel headerDivider;
@@ -278,6 +314,7 @@ namespace BasaltLauncher
         private bool updateCancelAllowed;
         private bool closeAfterUpdateCancel;
         private bool allowImmediateClose;
+        protected internal override bool AllowCloseToTray { get { return !allowImmediateClose; } }
 
         private bool refreshing;
         private bool busy;
@@ -288,6 +325,8 @@ namespace BasaltLauncher
         private int selectedContext = SetupWizardForm.DefaultContextIndex;
         private string yarnSelection = "";
         private long liveContextTokens;
+        private long overlayContextUsed;
+        private long overlayContextMax;
         private bool contextPreferenceNeedsSave;
         private string modelId = "Qwen4-35B-A3B";
         private string modelDisplayName = "Qwen4-35B-A3B-NVFP4";
@@ -325,6 +364,9 @@ namespace BasaltLauncher
         private bool exitReported;
         private StartupFailure lastStartupFailure;
         private long startupLogOffset;
+        private DateTime? startupLogStart;
+        private ServiceDiagnostics serviceTrace;
+        private bool lazyLaunch;
         private bool setupOpen;
         private bool mainLayoutReady;
         private bool serviceDiscoveryDone;
@@ -343,7 +385,7 @@ namespace BasaltLauncher
 #if BASALT_GPU_SIMULATION
             Text = "Basalt 控制台 · GPU 模拟测试";
 #endif
-            ClientSize = new Size(760, 496);
+            ClientSize = new Size(790, 484);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
@@ -369,8 +411,8 @@ namespace BasaltLauncher
             Controls.Add(accent);
 
             var logoBox = new PictureBox();
-            logoBox.Location = new Point(28, 15);
-            logoBox.Size = new Size(60, 60);
+            logoBox.Location = new Point(25, 11);
+            logoBox.Size = new Size(66, 66);
             logoBox.SizeMode = PictureBoxSizeMode.Zoom;
             logoBox.BackColor = Color.Transparent;
             Controls.Add(logoBox);
@@ -468,7 +510,7 @@ namespace BasaltLauncher
 
             mainCard = new CardPanel();
             mainCard.Location = new Point(28, 94);
-            mainCard.Size = new Size(704, 272);
+            mainCard.Size = new Size(734, 290);
             mainCard.BackColor = Color.FromArgb(19, 25, 33);
             mainCard.BorderColor = Color.FromArgb(40, 51, 63);
             mainCard.Radius = 16;
@@ -482,13 +524,18 @@ namespace BasaltLauncher
 
             phaseReadout = new PhaseReadout();
             phaseReadout.Location = new Point(48, 7);
-            phaseReadout.Size = new Size(664, 54);
+            phaseReadout.Size = new Size(678, 51);
             mainCard.Controls.Add(phaseReadout);
+
+            speedTrend = new SpeedTrendPanel();
+            speedTrend.Location = new Point(48, 58);
+            speedTrend.Size = new Size(678, 34);
+            mainCard.Controls.Add(speedTrend);
 
             detailLabel = new Label();
             detailLabel.AutoSize = false;
             detailLabel.AutoEllipsis = true;
-            detailLabel.Location = new Point(48, 65);
+            detailLabel.Location = new Point(48, 94);
             detailLabel.Size = new Size(299, 16);
             detailLabel.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
@@ -496,11 +543,11 @@ namespace BasaltLauncher
             detailLabel.Text = "正在读取 " + ServerEndpoint.Port + " 状态…";
             mainCard.Controls.Add(detailLabel);
 
-            int prefillLeft = 48 + (int)Math.Round(664 * 280f / 590f) + 16;
+            int prefillLeft = 48 + (int)Math.Round(678 * 280f / 590f) + 16;
             prefillNoteLabel = new Label();
             prefillNoteLabel.AutoSize = false;
-            prefillNoteLabel.Location = new Point(prefillLeft, 65);
-            prefillNoteLabel.Size = new Size(48 + 664 - prefillLeft, 16);
+            prefillNoteLabel.Location = new Point(prefillLeft, 94);
+            prefillNoteLabel.Size = new Size(48 + 678 - prefillLeft, 16);
             prefillNoteLabel.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
             prefillNoteLabel.ForeColor = Color.FromArgb(128, 140, 153);
             prefillNoteLabel.BackColor = Color.Transparent;
@@ -510,13 +557,13 @@ namespace BasaltLauncher
             prefillNoteLabel.BringToFront();
 
             startupProgress = new StartupProgressBar();
-            startupProgress.Location = new Point(48, 82);
+            startupProgress.Location = new Point(48, 110);
             startupProgress.Size = new Size(664, 3);
             startupProgress.Visible = false;
             mainCard.Controls.Add(startupProgress);
 
             mainCardDivider = new Panel();
-            mainCardDivider.Location = new Point(24, 87);
+            mainCardDivider.Location = new Point(24, 112);
             mainCardDivider.Size = new Size(656, 1);
             mainCardDivider.BackColor = Color.FromArgb(34, 44, 55);
             mainCard.Controls.Add(mainCardDivider);
@@ -525,12 +572,12 @@ namespace BasaltLauncher
             cpuMetric.ShowRatio = false;
             cpuMetric.ShowSparkline = true;
             cpuMetric.SparkMax = 100;
-            cpuMetric.Location = new Point(24, 92);
+            cpuMetric.Location = new Point(24, 117);
             cpuMetric.Size = new Size(155, 72);
             mainCard.Controls.Add(cpuMetric);
 
             ramMetric = new MetricTile("内存", "RAM");
-            ramMetric.Location = new Point(191, 92);
+            ramMetric.Location = new Point(191, 117);
             ramMetric.Size = new Size(155, 72);
             mainCard.Controls.Add(ramMetric);
 
@@ -538,12 +585,12 @@ namespace BasaltLauncher
             gpuTempMetric.ShowRatio = false;
             gpuTempMetric.ShowSparkline = true;
             gpuTempMetric.SparkMax = 100;
-            gpuTempMetric.Location = new Point(358, 92);
+            gpuTempMetric.Location = new Point(358, 117);
             gpuTempMetric.Size = new Size(155, 72);
             mainCard.Controls.Add(gpuTempMetric);
 
             backgroundMetric = new MetricTile("上下文占用", "CONTEXT USED");
-            backgroundMetric.Location = new Point(525, 92);
+            backgroundMetric.Location = new Point(525, 117);
             backgroundMetric.Size = new Size(155, 72);
             mainCard.Controls.Add(backgroundMetric);
 
@@ -551,12 +598,12 @@ namespace BasaltLauncher
             gpuMetric.ShowRatio = false;
             gpuMetric.ShowSparkline = true;
             gpuMetric.SparkMax = 100;
-            gpuMetric.Location = new Point(24, 172);
+            gpuMetric.Location = new Point(24, 193);
             gpuMetric.Size = new Size(155, 72);
             mainCard.Controls.Add(gpuMetric);
 
             vramMetric = new MetricTile("显存", "VRAM");
-            vramMetric.Location = new Point(191, 172);
+            vramMetric.Location = new Point(191, 193);
             vramMetric.Size = new Size(155, 72);
             mainCard.Controls.Add(vramMetric);
 
@@ -564,36 +611,51 @@ namespace BasaltLauncher
             gpuPowerMetric.ShowRatio = false;
             gpuPowerMetric.ShowSparkline = true;
             gpuPowerMetric.SparkMax = 300;
-            gpuPowerMetric.Location = new Point(358, 172);
+            gpuPowerMetric.Location = new Point(358, 193);
             gpuPowerMetric.Size = new Size(155, 72);
             mainCard.Controls.Add(gpuPowerMetric);
 
             expertMetric = new MetricTile("专家", "EXPERTS");
-            expertMetric.Location = new Point(525, 172);
+            expertMetric.Location = new Point(525, 193);
             expertMetric.Size = new Size(155, 72);
             mainCard.Controls.Add(expertMetric);
 
             gpuMonitor = new GpuMonitorTile();
-            gpuMonitor.Location = new Point(358, 92);
+            gpuMonitor.Location = new Point(358, 117);
             gpuMonitor.Size = new Size(310, 148);
             gpuMonitor.Visible = false;
             mainCard.Controls.Add(gpuMonitor);
 
             addressLabel = new Label();
             addressLabel.AutoSize = false;
-            addressLabel.Location = new Point(24, 252);
+            addressLabel.Location = new Point(24, 272);
             addressLabel.Size = new Size(440, 16);
             addressLabel.Font = new Font("Microsoft YaHei UI", 7.4F, FontStyle.Regular, GraphicsUnit.Point);
-            addressLabel.ForeColor = Color.FromArgb(91, 103, 117);
+            addressLabel.ForeColor = Color.FromArgb(116, 129, 144);
             addressLabel.BackColor = Color.Transparent;
+            addressLabel.Cursor = Cursors.Hand;
+            addressLabel.AccessibleRole = AccessibleRole.Link;
             addressLabel.Text = UiLanguage.T(
                 ServerEndpoint.ApiBaseUrl + "    ·    关闭窗口不会释放模型",
                 ServerEndpoint.ApiBaseUrl + "    ·    Closing the window keeps the model loaded");
+            addressLabel.Click += delegate
+            {
+                try
+                {
+                    Clipboard.SetText(ServerEndpoint.ApiBaseUrl);
+                    footerLabel.Text = UiLanguage.T("已复制 API 地址", "API URL copied");
+                }
+                catch (System.Runtime.InteropServices.ExternalException)
+                {
+                    footerLabel.Text = UiLanguage.T("无法复制 API 地址", "Could not copy the API URL");
+                }
+            };
             mainCard.Controls.Add(addressLabel);
 
             openWebToggle = new MiniToggle("启动时打开 Web UI");
-            openWebToggle.Location = new Point(480, 240);
-            openWebToggle.Size = new Size(200, 24);
+            openWebToggle.AlignContentRight = true;
+            openWebToggle.Location = new Point(480, 262);
+            openWebToggle.Size = new Size(136, 24);
             openWebToggle.Checked = openWebOnStart;
             openWebToggle.CheckedChanged += delegate
             {
@@ -612,7 +674,7 @@ namespace BasaltLauncher
             mainCard.Controls.Add(openWebToggle);
 
             lanShareButton = new FlatButton();
-            lanShareButton.Location = new Point(356, 240);
+            lanShareButton.Location = new Point(356, 262);
             lanShareButton.Size = new Size(104, 24);
             lanShareButton.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
             lanShareButton.NormalBack = Color.FromArgb(25, 33, 42);
@@ -625,25 +687,25 @@ namespace BasaltLauncher
             mainCard.Controls.Add(lanShareButton);
             UpdateLanShareButton();
 
-            startButton = MakeButton(UiLanguage.T("启动服务", "Start service"), 28, 388, 168, Color.FromArgb(240, 166, 58), Color.FromArgb(27, 20, 9));
+            startButton = MakeButton(UiLanguage.T("启动服务", "Start service"), 28, 396, 168, Color.FromArgb(240, 166, 58), Color.FromArgb(27, 20, 9));
             startButton.BorderColor = Color.Transparent;
             startButton.Icon = FlatIcon.Play;
             startButton.Click += async delegate { await ToggleServiceAsync(); };
             Controls.Add(startButton);
 
-            gpuButton = MakeButton("多卡配置", 206, 388, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
+            gpuButton = MakeButton("多卡配置", 206, 396, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
             gpuButton.BorderColor = Color.FromArgb(46, 58, 71);
             gpuButton.Icon = FlatIcon.Sliders;
             gpuButton.Click += async delegate { await ShowGpuConfigAsync(); };
             Controls.Add(gpuButton);
 
-            agentButton = MakeButton("Agent 配置", 384, 388, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
+            agentButton = MakeButton("Agent 配置", 384, 396, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
             agentButton.BorderColor = Color.FromArgb(46, 58, 71);
             agentButton.Icon = FlatIcon.Sliders;
             agentButton.Click += async delegate { await ShowAgentConfigAsync(); };
             Controls.Add(agentButton);
 
-            openButton = MakeButton("打开 Web UI", 562, 388, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
+            openButton = MakeButton("打开 Web UI", 562, 396, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
             openButton.BorderColor = Color.FromArgb(46, 58, 71);
             openButton.Icon = FlatIcon.Globe;
             openButton.Click += delegate { Program.OpenBrowser(); };
@@ -676,15 +738,23 @@ namespace BasaltLauncher
             // Long status lines wrap to a second line instead of being clipped
             // with an ellipsis; the footer row is tall enough for two lines.
             footerLabel.AutoEllipsis = false;
-            footerLabel.Location = new Point(484, 436);
+            footerLabel.Location = new Point(484, 440);
             footerLabel.Size = new Size(130, 34);
             footerLabel.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
             footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
-            footerLabel.BackColor = Color.FromArgb(15, 21, 29);
+            footerLabel.BackColor = Color.Transparent;
             footerLabel.TextAlign = ContentAlignment.MiddleRight;
             footerLabel.Text = "";
             Controls.Add(footerLabel);
             footerTip = new ToolTip();
+            footerTip.SetToolTip(addressLabel, UiLanguage.T(
+                "点击复制 API 地址", "Click to copy the API URL"));
+            footerTip.SetToolTip(autoStopButton, UiLanguage.T(
+                "设置自动停止服务", "Set automatic service stop"));
+            footerTip.SetToolTip(launcherUpdateButton, UiLanguage.T(
+                "检查控制台更新", "Check for console updates"));
+            footerTip.SetToolTip(updateButton, UiLanguage.T(
+                "检查引擎更新", "Check for engine updates"));
             footerLabel.TextChanged += delegate
             {
                 footerExpiresUtc = DateTime.UtcNow.AddSeconds(8);
@@ -762,12 +832,18 @@ namespace BasaltLauncher
                 if (busy || setupOpen) e.Cancel = true;
             };
 
+            TrayHost.CanPromptCloseChoice = delegate
+            {
+                return !busy && !setupOpen && !gpuDialogOpen &&
+                    !updateInProgress && !launcherUpdateInProgress;
+            };
             SyncButtonBackgrounds(this);
             UpdateContextSelection();
             ApplyLanguage();
             SetInitializingState();
             Shown += async delegate
             {
+                if (startButton != null) ActiveControl = startButton;
                 try
                 {
                     if (contextPreferenceNeedsSave)
@@ -783,21 +859,43 @@ namespace BasaltLauncher
                     {
                         await ShowSetupWizardAsync();
                     }
+                    // The overlay is optional and independent of the service;
+                    // create it after the first-run wizard so it cannot cover
+                    // the setup dialog on a fresh install.
+                    PerformanceOverlayForm.SetAnchor(this);
+                    PerformanceOverlayForm.ApplyPreference();
                     // Local CPU/GPU values do not depend on the service and
                     // can paint immediately, so the first frame is not a grey
                     // empty grid while the status request is in flight.
+                    Task versionTask = RefreshLocalBasaltVersionAsync();
                     initialRefreshTask = RefreshAsync(true);
                     UpdateLocalMetricsForFirstFrame();
                     await initialRefreshTask;
+                    await versionTask;
                 }
                 finally
                 {
                     initialRefreshComplete = true;
                 }
-                await RefreshLocalBasaltVersionAsync();
                 await CheckForUpdatesAsync(false);
                 await CheckLauncherUpdateAsync(false);
             };
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            const int WmSysCommand = 0x0112;
+            const int ScMinimize = 0xF020;
+            if (message.Msg == WmSysCommand &&
+                (message.WParam.ToInt64() & 0xFFF0) == ScMinimize &&
+                WindowState != FormWindowState.Minimized)
+            {
+                // ScaledForm disables DWM transitions to avoid a fade-in on
+                // open. Re-enable them for this window just before minimizing
+                // so Windows can play its native collapse-to-taskbar motion.
+                UiMotion.EnableWindowTransitions(Handle);
+            }
+            base.WndProc(ref message);
         }
 
         protected override void OnLoad(EventArgs e)
@@ -808,6 +906,17 @@ namespace BasaltLauncher
             // The size the window opens at is the user's minimum size. It can
             // grow freely, but cannot be dragged smaller than this snapshot.
             MinimumSize = Size;
+        }
+
+        protected override void OnUiScaleApplied()
+        {
+            base.OnUiScaleApplied();
+            // Zoom changes rebuild the window at a new scale; re-pin the
+            // minimum to that size instead of the previous (larger) one.
+            if (mainLayoutReady)
+            {
+                MinimumSize = Size;
+            }
         }
 
         protected override void OnResize(EventArgs e)
@@ -833,8 +942,7 @@ namespace BasaltLauncher
             }
 
             int clientWidth = ClientSize.Width;
-            int extraWidth = Math.Max(0, clientWidth - Px(760));
-            int extraHeight = Math.Max(0, ClientSize.Height - Px(496));
+            int extraHeight = Math.Max(0, ClientSize.Height - Px(484));
             int left = Px(28);
             int contentWidth = clientWidth - left - Px(28);
 
@@ -852,23 +960,29 @@ namespace BasaltLauncher
             // Main card grows in both directions. The extra height is given
             // to the two metric rows so the card does not become an empty box.
             int cardWidth = contentWidth;
-            int cardHeight = Px(272) + extraHeight;
+            int cardHeight = Px(290) + extraHeight;
             mainCard.SetBounds(left, Px(94), cardWidth, cardHeight);
             int innerLeft = Px(24);
             int innerWidth = cardWidth - Px(48);
-            mainCardDivider.SetBounds(innerLeft, Px(87), innerWidth, Px(1));
+            mainCardDivider.SetBounds(innerLeft, Px(112), innerWidth, Px(1));
 
             statusDot.SetBounds(Px(21), Px(27), Px(20), Px(20));
             int readoutWidth = Math.Max(Px(200), cardWidth - Px(56));
-            phaseReadout.SetBounds(Px(48), Px(7), readoutWidth, Px(54));
-            detailLabel.SetBounds(Px(48), Px(65), readoutWidth, Px(16));
-            startupProgress.SetBounds(Px(48), Px(82), readoutWidth, Px(3));
+            phaseReadout.SetBounds(Px(48), Px(7), readoutWidth, Px(51));
+            speedTrend.SetBounds(Px(48), Px(58), readoutWidth, Px(34));
+            int prefillLeft = Px(48) +
+                (int)Math.Round(readoutWidth * 280f / 590f) + Px(16);
+            detailLabel.SetBounds(Px(48), Px(94),
+                Math.Max(Px(80), prefillLeft - Px(48) - Px(8)), Px(16));
+            startupProgress.SetBounds(Px(48), Px(110), readoutWidth, Px(3));
+            prefillNoteLabel.SetBounds(prefillLeft, Px(94),
+                Math.Max(Px(40), Px(48) + readoutWidth - prefillLeft), Px(16));
 
             int metricGap = Px(12);
             int metricWidth = Math.Max(Px(80), (innerWidth - metricGap * 3) / 4);
-            int metricHeight = Px(68) + extraHeight / 2;
-            int rowOne = Px(92);
-            int rowTwo = rowOne + metricHeight + Px(8);
+            int metricHeight = Px(66) + extraHeight / 2;
+            int rowOne = Px(115);
+            int rowTwo = rowOne + metricHeight + Px(7);
             SetMetricBounds(cpuMetric, innerLeft, rowOne, metricWidth, metricHeight);
             SetMetricBounds(ramMetric, innerLeft + metricWidth + metricGap, rowOne, metricWidth, metricHeight);
             if (dualGpuView)
@@ -876,7 +990,7 @@ namespace BasaltLauncher
                 SetMetricBounds(backgroundMetric, innerLeft, rowTwo, metricWidth, metricHeight);
                 SetMetricBounds(expertMetric, innerLeft + metricWidth + metricGap, rowTwo, metricWidth, metricHeight);
                 SetMetricBounds(gpuMonitor, innerLeft + (metricWidth + metricGap) * 2, rowOne,
-                    metricWidth * 2 + metricGap, metricHeight * 2 + metricGap);
+                    metricWidth * 2 + metricGap, metricHeight * 2 + Px(7));
             }
             else
             {
@@ -898,16 +1012,25 @@ namespace BasaltLauncher
             gpuPowerMetric.Visible = !dualGpuView;
             vramMetric.Visible = !dualGpuView;
 
-            addressLabel.SetBounds(innerLeft, cardHeight - Px(18),
-                Math.Max(Px(140), cardWidth - Px(24) - Px(200) - Px(10) - Px(104) - Px(8) - innerLeft),
+            int lanWidth = Px(104);
+            int webWidth = Px(136);
+            int footerRightInset = Px(24);
+            int webX = cardWidth - footerRightInset - webWidth;
+            // Align the LAN card's right edge with the third card in the
+            // second metric row (GPU power in the normal single-GPU view).
+            int thirdMetricRight = innerLeft + (metricWidth + metricGap) * 2 + metricWidth;
+            int lanX = thirdMetricRight - lanWidth;
+
+            addressLabel.SetBounds(innerLeft, cardHeight - Px(24),
+                Math.Max(Px(140), lanX - Px(8) - innerLeft),
                 Px(15));
-            lanShareButton.SetBounds(
-                cardWidth - Px(24) - Px(200) - Px(10) - Px(104),
-                cardHeight - Px(28), Px(104), Px(22));
-            openWebToggle.SetBounds(cardWidth - Px(24) - Px(200), cardHeight - Px(28), Px(200), Px(22));
+            lanShareButton.SetBounds(lanX, cardHeight - Px(28),
+                lanWidth, Px(22));
+            openWebToggle.SetBounds(webX, cardHeight - Px(28),
+                webWidth, Px(22));
 
             // Action row and footer stay anchored to the bottom edge.
-            int actionY = Px(388) + extraHeight;
+            int actionY = Px(396) + extraHeight;
             int actionGap = Px(10);
             int actionWidth = Math.Max(Px(100), (contentWidth - actionGap * 3) / 4);
             startButton.SetBounds(left, actionY, actionWidth, Px(38));
@@ -921,7 +1044,7 @@ namespace BasaltLauncher
             autoStopButton.SetBounds(Px(364), footerY, Px(112), Px(26));
             int setupX = clientWidth - Px(28) - Px(110);
             setupButton.SetBounds(setupX, footerY, Px(110), Px(26));
-            footerLabel.SetBounds(Px(484), footerY - Px(8),
+            footerLabel.SetBounds(Px(484), footerY - Px(4),
                 Math.Max(Px(20), setupX - Px(8) - Px(484)), Px(34));
         }
 
@@ -958,13 +1081,13 @@ namespace BasaltLauncher
 
         private bool NeedsSetup()
         {
-            if (!IsBasaltRoot(root))
+            if (!RuntimeLayout.IsRoot(root))
             {
                 return true;
             }
             try
             {
-                if (!File.Exists(RuntimeEnvironment.Python(root)) || !Directory.Exists(Path.Combine(root, "serve")) ||
+                if (!File.Exists(RuntimeEnvironment.Python(root)) || !RuntimeLayout.HasServer(root) ||
                     !File.Exists(Path.Combine(root, Contexts[selectedContext].Config)))
                 {
                     return true;
@@ -1031,8 +1154,10 @@ namespace BasaltLauncher
                     if (!await StopServerInternalAsync())
                     {
                         SetError("无法停止当前服务，本次修改未保存。");
-                        MessageBox.Show(this, "无法停止当前服务，本次修改未保存。", Text,
-                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        FailureDialog.ShowNotice(this, UiLanguage.T("无法应用配置", "Cannot apply setup"),
+                            "", "无法停止当前服务，本次修改未保存。",
+                            DiagnosticsLog.LauncherLogPath(root),
+                            UiLanguage.T("请先手动停止正在运行的服务后再试。", "Stop the running service manually and retry."));
                         return;
                     }
                     running = loaded = false;
@@ -1076,10 +1201,12 @@ namespace BasaltLauncher
                     footerLabel.Text = UiLanguage.T("恢复失败，请检查日志", "Recovery failed");
                     footerLabel.ForeColor = Color.FromArgb(219, 132, 132);
                 }
-                MessageBox.Show(this, failure + "\n" + (restored
-                    ? (restart ? "已恢复原配置并重新启动服务。" : "已恢复原配置。")
-                    : "未能完整恢复，请检查配置和运行日志。" + error),
-                    Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                FailureDialog.ShowNotice(this, UiLanguage.T("应用配置失败", "Failed to apply configuration"), "",
+                    failure + "\n" + (restored
+                        ? (restart ? "已恢复原配置并重新启动服务。" : "已恢复原配置。")
+                        : "未能完整恢复，请检查配置和运行日志。" + error),
+                    DiagnosticsLog.LauncherLogPath(root),
+                    UiLanguage.T("点“查看日志”核对保存或重启阶段的异常记录。", "Open the run log to inspect the failure details."));
             }
             finally
             {
@@ -1095,8 +1222,12 @@ namespace BasaltLauncher
                 StringComparison.OrdinalIgnoreCase);
             SaveLauncherRoot(pathsPath, newRoot);
             root = newRoot;
-            localBasaltVersion = null;
-            latestReleaseTag = null;
+            if (!sameRoot)
+            {
+                localBasaltVersion = null;
+                latestReleaseTag = null;
+                basaltUpdateAvailable = false;
+            }
             int previousTier = selectedContext;
             selectedContext = wizard.SelectedContextIndex;
             if (selectedContext < 0 || selectedContext >= Contexts.Count)
@@ -1171,7 +1302,13 @@ namespace BasaltLauncher
                 using (var wizard = new SetupWizardForm(root, selectedContext,
                     selectedModelPath, selectedModelAlias))
                 {
-                    if (wizard.ShowDialog(this) != DialogResult.OK)
+                    DialogResult wizardResult = wizard.ShowDialog(this);
+                    // The wizard's settings can change the language, the zoom
+                    // level and the close button behavior; apply them even
+                    // when setup is cancelled or saved without a restart.
+                    ApplyLanguage();
+                    RefreshUiScale();
+                    if (wizardResult != DialogResult.OK)
                     {
                         return;
                     }
@@ -1195,6 +1332,7 @@ namespace BasaltLauncher
                     bool needsRestart = change || wizard.TuningChanged;
                     bool listenerFound = needsRestart && !running && await Task.Run(() => HasBasaltListener());
                     bool restart = needsRestart && (running || listenerFound);
+                    if (restart) TrayHost.RestoreIfBackground();
                     if (restart && !wizard.HasModel)
                     {
                         MessageBox.Show(this, UiLanguage.T(
@@ -1212,7 +1350,12 @@ namespace BasaltLauncher
                     await ApplyWizardAsync(wizard, newRoot, restart);
                 }
             }
-            catch (Exception ex) { SetError(ex.Message); }
+            catch (Exception ex)
+            {
+                SetError(ex.Message);
+                FailureDialog.ShowError(this, UiLanguage.T("配置向导异常", "Setup wizard error"),
+                    "", ex, DiagnosticsArea.Config, DiagnosticsLog.LauncherLogPath(root));
+            }
             finally
             {
                 LoadAutoStopPreference();
@@ -1221,6 +1364,11 @@ namespace BasaltLauncher
                     modelNoticeFolder = SetupWizardForm.FindModelsFolder(root, false);
                 nextModelCheckUtc = DateTime.MinValue;
                 RefreshUpdateNotice();
+                ApplyBasaltVersionLabel();
+                if (string.IsNullOrWhiteSpace(localBasaltVersion))
+                {
+                    Task _ = RefreshLocalBasaltVersionAsync();
+                }
                 setupButton.Enabled = true;
             }
             try
@@ -1230,7 +1378,7 @@ namespace BasaltLauncher
             catch
             {
             }
-            if (!IsBasaltRoot(root))
+            if (!RuntimeLayout.IsRoot(root))
             {
                 footerLabel.Text = "默认目录已设置 · 点“配置向导”";
                 footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
@@ -1246,8 +1394,9 @@ namespace BasaltLauncher
                 return;
             }
 
-            using (var backdrop = new LinearGradientBrush(rect,
-                       Color.FromArgb(11, 15, 21), Color.FromArgb(16, 22, 30), 90f))
+            Color bgTop = UiTheme.IsLight ? Color.FromArgb(243, 245, 248) : Color.FromArgb(11, 15, 21);
+            Color bgBottom = UiTheme.IsLight ? Color.FromArgb(234, 239, 245) : Color.FromArgb(16, 22, 30);
+            using (var backdrop = new LinearGradientBrush(rect, bgTop, bgBottom, 90f))
             {
                 e.Graphics.FillRectangle(backdrop, rect);
             }
@@ -1257,7 +1406,7 @@ namespace BasaltLauncher
                 glowPath.AddEllipse(-210, -260, 760, 560);
                 using (var glow = new PathGradientBrush(glowPath))
                 {
-                    glow.CenterColor = Color.FromArgb(30, 240, 166, 58);
+                    glow.CenterColor = Color.FromArgb(UiTheme.IsLight ? 22 : 30, 240, 166, 58);
                     glow.SurroundColors = new[] { Color.Transparent };
                     e.Graphics.FillPath(glow, glowPath);
                 }
@@ -1507,6 +1656,7 @@ namespace BasaltLauncher
                 }
                 if (!portOpen)
                 {
+                    bool runtimeStopped = false;
                     // While a start/stop is in flight that flow owns the UI and the
                     // explanation. Flipping the card to "stopped" here used to show
                     // "started, then stopped, then start again" two seconds into a
@@ -1523,6 +1673,25 @@ namespace BasaltLauncher
                         bool stillClosed = await Task.Run(() => !PortOpen());
                         if (stillClosed && !busy)
                         {
+                            // AI/debug tooling often stops and replaces the engine
+                            // in one go. Give the endpoint a short window to come
+                            // back before reporting a stop.
+                            bool recovered = false;
+                            for (int i = 0; i < 8; i++)
+                            {
+                                await Task.Delay(250);
+                                if (PortOpen())
+                                {
+                                    recovered = true;
+                                    break;
+                                }
+                            }
+                            if (recovered)
+                            {
+                                // The next timed refresh will pick up the new
+                                // process and its metrics. Do not flash "stopped".
+                                return;
+                            }
                             int exitCode = -1;
                             try
                             {
@@ -1534,7 +1703,13 @@ namespace BasaltLauncher
                             catch
                             {
                             }
-                            ReportRuntimeCrash(exitCode);
+                            runtimeStopped = true;
+                            // A runtime stop is reported inline, never as a modal
+                            // dialog. External AI/debug tools routinely replace
+                            // the service; blocking the whole console with an
+                            // "unexpected exit" window is not useful and looks
+                            // like the user's request failed.
+                            RecordRuntimeStop(exitCode);
                         }
                     }
                     running = false;
@@ -1547,6 +1722,13 @@ namespace BasaltLauncher
                     if (wasRunning || !idleMetricsInitialized || restoreUi || !startButton.Enabled)
                     {
                         SetStopped();
+                        if (runtimeStopped)
+                        {
+                            detailLabel.Text = UiLanguage.T(
+                                "已停止 · 服务已退出，详情见运行日志。",
+                                "Stopped · service exited; details are in the run log.");
+                            detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
+                        }
                     }
                     idleMetricsInitialized = true;
                     await UpdateLocalMetricsAsync();
@@ -1580,6 +1762,7 @@ namespace BasaltLauncher
                         openButton.Enabled = false;
                         gpuButton.Enabled = agentButton.Enabled = setupButton.Enabled = true;
                         SetContextButtonsEnabled(!busy);
+                        UpdatePerformanceOverlay(null);
                         return;
                     }
                     running = false;
@@ -1614,6 +1797,9 @@ namespace BasaltLauncher
             modelId = state.ModelId;
             bool completed = lastState != null && lastState.CompletedRequests != state.CompletedRequests;
             lastState = state;
+            if (serviceTrace != null && !busy)
+                serviceTrace.State(state.Status, state.LiveState, state.Context, state.ContextUsed,
+                    state.Queued, state.CompletedRequests, state.Gpus);
             loaded = state.Status == "loaded" && !state.Asleep;
             requestBusy = state.LiveState == "reading" || state.LiveState == "generating" || state.Queued > 0;
             if (completed || requestBusy || state.Status == "loading" || state.LiveState == "loading")
@@ -1642,6 +1828,11 @@ namespace BasaltLauncher
                     UiLanguage.T("首次加载通常需要 6–10 秒。",
                         "First load usually takes 6–10 s."),
                     state);
+            }
+            else if (state.Status == "failed" || state.Status == "error")
+            {
+                SetStatus(UiLanguage.T("模型加载失败", "Model load failed"), Color.FromArgb(224, 132, 132),
+                    ServiceDiagnostics.Bounded(state.LoadError, 160), state);
             }
             else if (!loaded)
             {
@@ -1706,6 +1897,51 @@ namespace BasaltLauncher
                 ramMetric.Value = "—";
                 ramMetric.Ratio = 0;
             }
+            UpdatePerformanceOverlay(sample);
+        }
+
+        private void UpdatePerformanceOverlay(ServerState state)
+        {
+            var snapshot = new PerformanceOverlaySnapshot();
+            snapshot.ContextUsed = overlayContextUsed;
+            snapshot.ContextMax = overlayContextMax;
+            snapshot.ServiceRunning = running;
+            snapshot.Loaded = loaded;
+            if (state != null)
+            {
+                snapshot.DecodeTokS = state.DecodeLive ? state.TokS : state.LastDecodeTokS;
+                snapshot.DecodeLive = state.DecodeLive;
+                snapshot.PrefillTokS = state.PrefillTokS;
+                snapshot.PrefillLive = state.PrefillLive;
+                snapshot.PrefillAvailable = state.PrefillAvailable;
+                snapshot.CpuPercent = state.CpuPercent;
+                snapshot.GpuPercent = state.GpuPercent;
+                snapshot.GpuTemp = state.GpuTemp;
+                snapshot.GpuPower = state.GpuPower;
+                snapshot.ModelName = state.ModelId;
+                if (state.Gpus != null && state.Gpus.Count > 0)
+                {
+                    if (state.Gpus.Count == 1)
+                    {
+                        snapshot.GpuUsedMib = state.Gpus[0].MemoryUsedMib;
+                        snapshot.GpuTotalMib = state.Gpus[0].MemoryTotalMib;
+                    }
+                    else
+                    {
+                        double usedSum = 0;
+                        double totalSum = 0;
+                        foreach (GpuReading gpu in state.Gpus)
+                        {
+                            if (gpu == null) continue;
+                            if (gpu.MemoryUsedMib > 0) usedSum += gpu.MemoryUsedMib;
+                            if (gpu.MemoryTotalMib > 0) totalSum += gpu.MemoryTotalMib;
+                        }
+                        snapshot.GpuUsedMib = usedSum;
+                        snapshot.GpuTotalMib = totalSum;
+                    }
+                }
+            }
+            PerformanceOverlayForm.UpdateSnapshot(snapshot);
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -1842,6 +2078,7 @@ namespace BasaltLauncher
         private void SetStatus(string text, Color color, string detail, ServerState state)
         {
             HideStartupProgress();
+            TrayHost.Update(this, text);
             statusDot.DotColor = color;
             Color activeGold = Color.FromArgb(246, 183, 89);
             Color idleValue = Color.FromArgb(226, 232, 240);
@@ -1870,10 +2107,21 @@ namespace BasaltLauncher
                 loaded ? FormatRate1(decodeTokS) : "—",
                 loaded && state.PrefillAvailable ? FormatRate(state.PrefillTokS) : "—",
                 decodeLabel, prefillLabel, decodeColor, prefillColor);
+            speedTrend.SetSample(
+                decodeTokS,
+                state.PrefillAvailable ? state.PrefillTokS : 0,
+                loaded,
+                state.DecodeLive,
+                state.PrefillLive);
             prefillNoteLabel.Text = loaded && state.LastPromptTokens > 0
-                ? "最后提示 " + state.LastPromptTokens.ToString("N0") + " token · "
-                    + (state.LastPromptMs / 1000.0).ToString("F2") + " 秒"
-                    + (promptCachePercent >= 0 ? " · " + promptCachePercent + "% 缓存" : "")
+                ? string.Format(
+                    UiLanguage.T("最后提示 {0} token · {1} 秒", "Last prompt {0} tok · {1}s"),
+                    state.LastPromptTokens.ToString("N0"),
+                    (state.LastPromptMs / 1000.0).ToString("F2"))
+                    + (promptCachePercent >= 0
+                        ? UiLanguage.T(" · " + promptCachePercent + "% 缓存",
+                            " · " + promptCachePercent + "% cached")
+                        : "")
                 : "";
             detailLabel.Text = text;
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
@@ -1907,6 +2155,8 @@ namespace BasaltLauncher
                 : SelectedTokens(ContextPresets.Inspect(selectedModelPath));
             long contextUsed = loaded ? Math.Max(0, state.ContextUsed) : 0;
             double contextRatio = contextMax > 0 ? (double)contextUsed / contextMax : 0;
+            overlayContextUsed = loaded ? contextUsed : 0;
+            overlayContextMax = loaded ? contextMax : 0;
             backgroundMetric.Value = loaded
                 ? FormatCompact(contextUsed) + " / " + FormatContextSize(contextMax)
                     + " · " + Math.Round(contextRatio * 100) + "%"
@@ -1914,6 +2164,7 @@ namespace BasaltLauncher
             backgroundMetric.Ratio = loaded ? contextRatio : 0;
             UpdateSparkMetric(cpuMetric, state.CpuPercent, FormatPercent(state.CpuPercent), 100);
             UpdateGpuMetrics(state);
+            UpdatePerformanceOverlay(state);
         }
 
         private void SetInitializingState()
@@ -1941,6 +2192,7 @@ namespace BasaltLauncher
 
         private void SetStopped()
         {
+            TrayHost.Update(this, UiLanguage.T("已停止", "Stopped"));
             liveContextTokens = 0;
             HideStartupProgress();
             statusDot.DotColor = Color.FromArgb(86, 98, 112);
@@ -1966,6 +2218,7 @@ namespace BasaltLauncher
         private void SetError(string message)
         {
             HideStartupProgress();
+            TrayHost.Update(this, message);
             statusDot.DotColor = Color.FromArgb(240, 106, 106);
             phaseReadout.SetReadout("—", "—",
                 Color.FromArgb(240, 106, 106),
@@ -2011,7 +2264,7 @@ namespace BasaltLauncher
             {
                 using (var dialog = new StartupFailureDialog(failure))
                 {
-                    dialog.LogRequested += delegate { OpenRunLog(); };
+                    dialog.LogRequested += delegate { OpenRunLog(dialog); };
                     dialog.ShowDialog(this);
                 }
             }
@@ -2048,10 +2301,13 @@ namespace BasaltLauncher
         }
 
         /// <summary>
-        /// The engine died after it had become ready. Surface the reason the
-        /// same way as a failed start instead of silently showing "stopped".
+        /// The engine stopped after it had become ready. Keep the reason in the
+        /// run log and let the main card explain it inline. A runtime stop is
+        /// deliberately not modal: external AI/debug tools replace the service
+        /// as part of normal work, and a blocking "unexpected exit" window
+        /// makes the whole console look broken.
         /// </summary>
-        private void ReportRuntimeCrash(int exitCode)
+        private void RecordRuntimeStop(int exitCode)
         {
             if (exitReported) return;
             exitReported = true;
@@ -2059,64 +2315,36 @@ namespace BasaltLauncher
             try
             {
                 failure = StartupFailure.FromLog(root, StartupModelLabel(),
-                    Contexts[selectedContext].Label, false, exitCode, startupLogOffset);
-                failure.Title = "服务异常退出";
+                    Contexts[selectedContext].Label, false, exitCode, startupLogOffset, startupLogStart);
+                failure.Title = "服务已停止";
                 if (string.IsNullOrWhiteSpace(failure.Cause) ||
                     failure.Cause.StartsWith("引擎启动后立即退出", StringComparison.Ordinal))
                 {
                     failure.Cause = exitCode >= 0
-                        ? UiLanguage.T("服务运行中意外停止（" + StartupFailure.ExitCodeText(exitCode) + "）。",
-                            "The service stopped unexpectedly (" + StartupFailure.ExitCodeText(exitCode) + ").")
-                        : UiLanguage.T("服务运行中意外停止，引擎没有留下错误输出。",
-                            "The service stopped unexpectedly with no engine error output.");
-                    if (failure.Advice.Count == 0)
-                    {
-                        failure.Advice.Add(UiLanguage.T("点“查看日志”看最后几行输出",
-                            "Open the log for the last lines"));
-                        failure.Advice.Add(UiLanguage.T("确认显存和内存没有被其它程序占满",
-                            "Make sure VRAM and RAM are not exhausted"));
-                        failure.Advice.Add(UiLanguage.T("配置向导 → 在线修复后重试",
-                            "Setup wizard → repair online, then retry"));
-                    }
+                        ? UiLanguage.T("服务运行中停止（" + StartupFailure.ExitCodeText(exitCode) + "）。",
+                            "The service stopped while running (" + StartupFailure.ExitCodeText(exitCode) + ").")
+                        : UiLanguage.T("服务运行中停止，引擎没有留下错误输出。",
+                            "The service stopped while running with no engine error output.");
                 }
-                running = false;
-                loaded = false;
-                requestBusy = false;
-                SetStopped();
-                // Record first: the notice is modal, and the log must already
-                // carry the reason even if the app is closed while it is open.
-                RecordStartupFailure(failure);
-                ShowStartupFailure(failure);
+                // A runtime stop is a warning, not an error: external AI tools
+                // replace the service on purpose. Keep the detail for support
+                // without turning the run log red.
+                string detail = (serviceTrace == null ? "" : serviceTrace.Snapshot() + "\n") +
+                    failure.Detail;
+                DiagnosticsLog.Warn(DiagnosticsArea.Service, "服务运行", "已停止",
+                    failure.Headline + " · " + failure.Cause, detail);
             }
             catch (Exception ex)
             {
                 try
                 {
-                    DiagnosticsLog.Warn(DiagnosticsArea.Service, "服务运行", "异常退出",
-                        "无法生成失败说明：" + ex.Message, ex.ToString());
+                    DiagnosticsLog.Warn(DiagnosticsArea.Service, "服务运行", "已停止",
+                        "无法生成停止原因，退出码 " + exitCode + "：" + ex.Message,
+                        ex.ToString());
                 }
                 catch
                 {
                 }
-                // The notice matters more than the detailed classification.
-                if (failure == null)
-                {
-                    failure = new StartupFailure
-                    {
-                        Model = StartupModelLabel(),
-                        Context = Contexts[selectedContext].Label,
-                        Title = "服务异常退出",
-                        Cause = UiLanguage.T("服务已停止，但读取失败原因时出错：" + ex.Message,
-                            "The service stopped, and reading the cause failed: " + ex.Message)
-                    };
-                    failure.Advice.Add(UiLanguage.T("点“查看日志”确认最后输出",
-                        "Open the log for the last output"));
-                    failure.Advice.Add(UiLanguage.T("配置向导 → 在线修复后重试",
-                        "Setup wizard → repair online, then retry"));
-                }
-                SetStopped();
-                RecordStartupFailure(failure);
-                ShowStartupFailure(failure);
             }
         }
 
@@ -2131,7 +2359,7 @@ namespace BasaltLauncher
             try
             {
                 failure = StartupFailure.FromLog(root, StartupModelLabel(),
-                    Contexts[selectedContext].Label, timedOut, exitCode, startupLogOffset);
+                    Contexts[selectedContext].Label, timedOut, exitCode, startupLogOffset, startupLogStart);
                 RecordStartupFailure(failure);
                 ShowStartupFailure(failure);
             }
@@ -2226,37 +2454,34 @@ namespace BasaltLauncher
             if (failure == null) return;
             try
             {
-                // The engine prints one progress line per weight chunk; keep the
-                // run log readable by dropping those before it is stored.
-                string detail = failure.Detail ?? "";
-                if (detail.IndexOf("basalt load:", StringComparison.Ordinal) >= 0)
-                {
-                    var kept = new List<string>();
-                    foreach (string line in detail.Split('\n'))
-                    {
-                        if (line.IndexOf("basalt load:", StringComparison.Ordinal) >= 0) continue;
-                        kept.Add(line.TrimEnd('\r'));
-                    }
-                    detail = string.Join("\n", kept.ToArray());
-                }
-                DiagnosticsLog.Error(DiagnosticsArea.Service, "启动服务", "启动失败",
-                    failure.Headline, detail);
+                bool crash = failure.Title == "服务异常退出";
+                bool runtimeStop = failure.Title == "服务已停止";
+                bool runtime = crash || runtimeStop;
+                string detail = (serviceTrace == null ? "" : serviceTrace.Snapshot() + "\n") + failure.Detail;
+                DiagnosticsLog.Record(new DiagnosticsEntry {
+                    Level = "ERROR", Area = DiagnosticsArea.Service, OperationId = serviceTrace == null ? null : serviceTrace.Id,
+                    Operation = runtime ? "服务运行" : "启动服务",
+                    Stage = runtimeStop ? "已停止" : (crash ? "异常退出" : "启动失败"),
+                    Message = failure.Headline, Detail = detail, Code = failure.ExitStatus
+                });
             }
             catch
             {
             }
         }
 
-        private void OpenRunLog()
+        private void OpenRunLog(Form owner)
         {
             try
             {
-                LogTableForm.Show(this, DiagnosticsLog.LastOperationId,
+                LogTableForm.Show(owner, serviceTrace == null ? DiagnosticsLog.LastOperationId : serviceTrace.Id,
                     DiagnosticsLog.LauncherLogPath(root));
             }
             catch (Exception ex)
             {
                 SetError("打开运行日志失败：" + ex.Message);
+                FailureDialog.ShowError(owner ?? this, UiLanguage.T("打开运行日志失败", "Failed to open log"),
+                    DiagnosticsLog.FilePath, ex, DiagnosticsArea.Ui, DiagnosticsLog.LauncherLogPath(root));
             }
         }
 
@@ -2317,6 +2542,8 @@ namespace BasaltLauncher
 
         private void ClearMetrics()
         {
+            overlayContextUsed = 0;
+            overlayContextMax = 0;
             ramMetric.Value = "—";
             ramMetric.Ratio = 0;
             expertMetric.Value = "—";
@@ -2339,6 +2566,7 @@ namespace BasaltLauncher
             vramMetric.Ratio = 0;
             gpuMonitor.Clear();
             phaseReadout.ClearValues();
+            speedTrend.ClearHistory();
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
         }
 
@@ -2352,6 +2580,7 @@ namespace BasaltLauncher
             startupProgress.Value = rounded;
             startupProgress.Visible = true;
             detailLabel.Text = (restartPrefix ?? "") + text + " · " + rounded + "%";
+            TrayHost.Update(this, detailLabel.Text);
             detailLabel.ForeColor = Color.FromArgb(201, 161, 96);
         }
 
@@ -2825,9 +3054,8 @@ namespace BasaltLauncher
                         footerLabel.Text = UiLanguage.T("显卡组合未通过验证。",
                             "The GPU combination did not pass validation.");
                         footerLabel.ForeColor = Color.FromArgb(240, 151, 151);
-                        MessageBox.Show(this, reason,
-                            UiLanguage.T("显卡配置验证失败", "GPU validation failed"),
-                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        ShowStartupException(new InvalidOperationException(reason),
+                            UiLanguage.T("显卡配置验证失败", "GPU validation failed"));
                         dialogSelection = proposed;
                         continue;
                     }
@@ -2907,16 +3135,16 @@ namespace BasaltLauncher
                 }
             }
 
-            if (!File.Exists(Path.Combine(root, "bin", "basalt.exe")))
+            if (!File.Exists(RuntimeLayout.Engine(root)))
             {
-                FailStart("无法启动", "运行环境不完整，找不到 bin\\basalt.exe。",
+                FailStart("无法启动", "运行环境不完整，找不到 basalt.exe。",
                     "点右下角“配置向导”，安装或在线修复 Basalt 运行时",
                     "确认 Basalt 目录选择正确");
                 return;
             }
-            if (!Directory.Exists(Path.Combine(root, "serve")))
+            if (!RuntimeLayout.HasServer(root))
             {
-                FailStart("无法启动", "运行环境不完整，缺少 serve 服务目录。",
+                FailStart("无法启动", "运行环境不完整，缺少 serve/server.py 服务入口。",
                     "重新解压官方 ZIP，或在“配置向导”里点在线修复",
                     "确认 Basalt 目录选择正确");
                 return;
@@ -2987,14 +3215,6 @@ namespace BasaltLauncher
             try
             {
                 SetBusy("正在启动 " + Contexts[selectedContext].Label);
-                try
-                {
-                    DiagnosticsLog.Info(DiagnosticsArea.Service, "启动服务", "开始",
-                        "档位 " + Contexts[selectedContext].Label + " · 模型 " + (selectedModelAlias ?? ""));
-                }
-                catch
-                {
-                }
                 startButton.Text = UiLanguage.T("启动中…", "Starting…");
                 bool ok = await StartServerInternalAsync();
                 if (!ok)
@@ -3032,13 +3252,13 @@ namespace BasaltLauncher
         }
 
         private bool CheckGpuReady(BasaltModelInfo info, IList<int> physicalCards,
-            IList<int> launchCards, Dictionary<string, object> launchDoc, out string message)
+            IList<int> launchCards, Dictionary<string, object> launchDoc, out string message, ServiceDiagnostics trace = null)
         {
             message = null;
-            string engine = Path.Combine(root, "bin", "basalt.exe");
+            string engine = RuntimeLayout.Engine(root);
             if (!File.Exists(engine))
             {
-                message = "缺少 bin\\basalt.exe，请先通过配置向导安装或修复 Basalt 运行时。";
+                message = "缺少 basalt.exe，请先通过配置向导安装或修复 Basalt 运行时。";
                 return false;
             }
             if (physicalCards == null || physicalCards.Count == 0 ||
@@ -3089,6 +3309,7 @@ namespace BasaltLauncher
             var argument = new StringBuilder();
             argument.Append("--gpu-plan --model ");
             argument.Append(RuntimeEnvironment.Quote(Path.GetFullPath(selectedModelPath)));
+            int flagsStart = argument.Length;
             AppendPlanFlags(argument, launchDoc);
             if (launchDoc == null)
             {
@@ -3107,6 +3328,8 @@ namespace BasaltLauncher
                 argument.Append(" --gpu-mode peer");
             }
 
+            if (trace != null) trace.Step("GPU 预检", "物理卡=" + string.Join(",", physicalCards) +
+                " CUDA序号=" + string.Join(",", launchCards), argument.ToString().Substring(flagsStart));
             try
             {
                 var psi = new ProcessStartInfo(engine, argument.ToString())
@@ -3126,7 +3349,7 @@ namespace BasaltLauncher
                 {
                     if (process == null)
                     {
-                        message = "无法启动引擎 GPU 预检，请检查 bin\\basalt.exe 是否完整。";
+                        message = "无法启动引擎 GPU 预检，请检查 basalt.exe 是否完整。";
                         return false;
                     }
                     // Drain both pipes while the engine runs. An invalid flag
@@ -3153,12 +3376,17 @@ namespace BasaltLauncher
                         try { process.Kill(); } catch { }
                         try { outputThread.Join(1000); } catch { }
                         try { errorThread.Join(1000); } catch { }
+                        if (trace != null) trace.Step("预检进程", "超时 20000ms",
+                            "stdout=" + output + "\nstderr=" + error);
                         message = "GPU 预检超时。请确认显卡驱动正常，且没有其他程序占满显卡。";
                         return false;
                     }
                     outputThread.Join(2000);
                     errorThread.Join(2000);
 
+                    if (trace != null) trace.Step("预检进程", "exit=" + process.ExitCode +
+                        " (0x" + process.ExitCode.ToString("X8") + ")", "stdout=" +
+                        ServiceDiagnostics.Bounded(output, 4000) + "\nstderr=" + ServiceDiagnostics.Bounded(error, 2400));
                     string detail = (output + " " + error).Trim();
                     if (detail.Length > 900) detail = detail.Substring(0, 900) + "…";
                     string loaderError = EngineCapabilities.LoaderError(process.ExitCode);
@@ -3210,6 +3438,7 @@ namespace BasaltLauncher
                         }
                     }
 
+                    if (string.IsNullOrWhiteSpace(output)) failed = true;
                     string mappingError = "";
                     if (!failed && string.IsNullOrWhiteSpace(gpuError))
                     {
@@ -3232,7 +3461,20 @@ namespace BasaltLauncher
                             for (int i = 0; i < launchCards.Count; i++)
                             {
                                 int smi = CardSmi(cards[i]);
-                                if (smi >= 0 && smi != physicalCards[i])
+                                if (smi < 0)
+                                {
+                                    // Older plans can give a visible ordinal without an nvidia-smi index.
+                                    var planned = cards[i] as Dictionary<string, object>;
+                                    object visible;
+                                    int ordinal;
+                                    if (planned != null && planned.TryGetValue("visible", out visible) &&
+                                        int.TryParse(Convert.ToString(visible), out ordinal) && ordinal == launchCards[i])
+                                        continue;
+                                    failed = true;
+                                    mappingError = "无法确认所选 GPU 的物理编号，请检查预检日志。";
+                                    break;
+                                }
+                                if (smi != physicalCards[i])
                                 {
                                     failed = true;
                                     mappingError = UiLanguage.T(
@@ -3250,51 +3492,13 @@ namespace BasaltLauncher
                         return true;
                     }
 
-                    string hint = "GPU 预检失败";
-                    string all = (gpuError + " " + mappingError + " " + detail).ToLowerInvariant();
-                    if (all.Contains("mxfp8"))
-                    {
-                        hint = "MXFP8 专家包仅支持单卡，不能使用 peer 副卡";
-                    }
-                    else if (all.Contains("would hold nothing") ||
-                        all.Contains("no work") ||
-                        all.Contains("does not fit"))
-                    {
-                        hint = "副卡没有可分担当的工作，或所选卡放不下该模型";
-                    }
-                    else if (all.Contains("out of memory") || all.Contains("vram") ||
-                        all.Contains("memory"))
-                    {
-                        hint = "所选显卡的显存不足以承载该模型";
-                    }
-                    else if (all.Contains("sm_") || all.Contains("blackwell") ||
-                        all.Contains("main card") || all.Contains("ada") ||
-                        all.Contains("architecture"))
-                    {
-                        hint = "主卡架构不支持：主卡必须是 Blackwell (sm_120)";
-                    }
-                    else if (all.Contains("visible") || all.Contains("cuda") ||
-                        all.Contains("no gpu") || all.Contains("device") ||
-                        all.Contains("ordinal"))
-                    {
-                        hint = "CUDA 可见显卡不足、设备序号不一致或驱动不可用";
-                    }
-                    else if (all.Contains("does not run") || all.Contains("gpu-mode") ||
-                        all.Contains("gpu names") || all.Contains("refused") ||
-                        all.Contains("peer"))
-                    {
-                        hint = "当前引擎构建或模型拒绝副卡/该显卡模式";
-                    }
-                    else if (all.Contains("cudart") || all.Contains("cublas") ||
-                        all.Contains("dll"))
-                    {
-                        message = "CUDA 运行库缺失或无法加载，请通过配置向导修复运行环境。\n" + detail;
-                        return false;
-                    }
+                    // Device names, flag names and available memory are normal plan fields.
+                    // Use the actual failure, never infer an architecture or CUDA error from them.
+                    string hint = PlanFailureReason(mappingError, gpuError, error, process.ExitCode);
                     string selected = DescribeCards(physicalCards, GpuInfo.Read());
                     message = "GPU 预检失败：" + hint + "。\n\n" +
                         "将使用：" + selected + "\n" +
-                        "请打开“多卡配置”重新选择主卡/副卡，或降低上下文与显存占用。\n\n" +
+                        "请查看预检输出和运行日志。\n\n" +
                         "引擎输出：" + (string.IsNullOrWhiteSpace(detail) ? "（无）" : detail);
                     return false;
                 }
@@ -3305,6 +3509,15 @@ namespace BasaltLauncher
                     "\n\n请确认已安装 NVIDIA 显卡驱动；Python 和 CUDA 运行库由配置向导安装。";
                 return false;
             }
+        }
+
+        internal static string PlanFailureReason(string mapping, string error, string stderr, int code)
+        {
+            if (!string.IsNullOrWhiteSpace(mapping)) return mapping;
+            string reason = !string.IsNullOrWhiteSpace(error) ? error : stderr;
+            if (!string.IsNullOrWhiteSpace(reason)) return ServiceDiagnostics.Bounded(reason.Trim(), 240);
+            return code == 0 ? "引擎未返回有效的显卡计划" :
+                "引擎未提供明确原因（退出码 " + code + "）";
         }
 
         private static int CardSmi(object card)
@@ -3439,6 +3652,9 @@ namespace BasaltLauncher
                 return false;
             }
 #endif
+            serviceTrace = new ServiceDiagnostics();
+            startupLogStart = null;
+            startupLogOffset = LogLength(Path.Combine(root, "launcher_run.log"));
             // The selected preset index and the model's declared limit must
             // agree before the GPU preflight builds its launch document. This
             // is a no-op for a legal choice and never asks for a restart here;
@@ -3470,6 +3686,7 @@ namespace BasaltLauncher
                 {
                     BasaltModelInfo launchInfo = BasaltModelInspector.Inspect(selectedModelPath);
                     List<GpuReading> all = GpuInfo.Read();
+                    serviceTrace.Begin(root, localBasaltVersion, launchInfo, Contexts[selectedContext].Label, all);
                     GpuDeviceView view = GpuDeviceView.FromEnvironment(all);
                     List<int> cards = ResolveGpuCards(launchInfo, all, view);
                     var launchCards = new List<int>();
@@ -3504,7 +3721,7 @@ namespace BasaltLauncher
                                 root, Contexts[selectedContext].Config, selectedModelPath,
                                 selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards,
                                 YarnSelected(launchInfo, selectedContext));
-                            ready = CheckGpuReady(launchInfo, cards, launchCards, launchDoc, out message);
+                            ready = CheckGpuReady(launchInfo, cards, launchCards, launchDoc, out message, serviceTrace);
                         }
                         catch (Exception ex)
                         {
@@ -3569,6 +3786,7 @@ namespace BasaltLauncher
                 var startupClock = Stopwatch.StartNew();
                 ServerState state = null;
                 long nextPollMs = 0;
+                int unloadedPolls = 0;
                 long lastLogProbeMs = -900;
                 Task<ServerState> pollTask = null;
                 long lastGrowthMs = 0;
@@ -3577,6 +3795,7 @@ namespace BasaltLauncher
                 while (startupClock.Elapsed.TotalSeconds < 300)
                 {
                     await Task.Delay(200);
+                    serviceTrace.Sample(null);
                     bool exited = false;
                     int exitCode = -1;
                     try
@@ -3596,6 +3815,8 @@ namespace BasaltLauncher
                     }
                     if (exited)
                     {
+                        serviceTrace.Step("启动中断", exitCode == -1 ? "检测到服务停止标记或退出码不可用" : "包装进程已退出",
+                            "等待=" + startupClock.ElapsedMilliseconds + "ms");
                         // The engine is gone; a wrapper that stayed alive would
                         // keep its VRAM allocation and make the next attempt fail
                         // for no visible reason.
@@ -3626,6 +3847,7 @@ namespace BasaltLauncher
                     if (elapsed > 130 && state == null &&
                         startupClock.ElapsedMilliseconds - lastGrowthMs > 120000)
                     {
+                        serviceTrace.Step("启动超时", "持续 120 秒无日志增长且 HTTP 无响应", "日志字节=" + lastGrowthLength);
                         DiagnosticsLog.Error(DiagnosticsArea.Service, "启动服务", "启动卡住",
                             "引擎 120 秒没有输出也不再响应，已判定卡住。",
                             "no run-log growth for 120 s and no HTTP answer");
@@ -3645,11 +3867,24 @@ namespace BasaltLauncher
                         // silently fell back to "stopped".
                         if (pollTask != null && pollTask.IsCompleted)
                         {
-                            if (pollTask.Status == TaskStatus.RanToCompletion) state = pollTask.Result;
+                            state = pollTask.Status == TaskStatus.RanToCompletion ? pollTask.Result : null;
+                            unloadedPolls = state != null && state.Status == "unloaded" ? unloadedPolls + 1 : 0;
+                            if (state != null) serviceTrace.State(state.Status, state.LiveState, state.Context,
+                                state.ContextUsed, state.Queued, state.CompletedRequests, state.Gpus);
                             pollTask = null;
                         }
+                        if (state != null && (state.Status == "failed" || state.Status == "error" ||
+                            (!lazyLaunch && !state.Asleep && unloadedPolls >= 5)))
+                        {
+                            serviceTrace.Step("模型加载失败", state.Status, state.LoadError);
+                            KillServerProcess();
+                            DeleteLanKeyFile();
+                            RestoreEndpointPort(previousPort, savePreferencesOnReady);
+                            ReportStartupFailure(false, -1);
+                            return false;
+                        }
                         if (pollTask == null) pollTask = Task.Run(() => FetchState());
-                        if (state != null && (state.Status == "loaded" || state.Status == "unloaded" || state.Asleep))
+                        if (state != null && IsReadyForLaunch(state.Status, state.Asleep, lazyLaunch))
                         {
                             if (YarnSelected(plan.Item1, selectedContext) &&
                                 state.Context != Contexts[selectedContext].Tokens)
@@ -3672,6 +3907,7 @@ namespace BasaltLauncher
                             }
                             ApplyServerState(state, false);
                             int readyPort = ServerEndpoint.Port;
+                            serviceTrace.Step("服务就绪", "端口 " + readyPort, "status=" + state.Status + " context=" + state.Context);
                             if (readyPort != previousPort)
                             {
                                 await Task.Run(() => AgentPresets.Retarget(previousPort, readyPort));
@@ -3692,6 +3928,7 @@ namespace BasaltLauncher
                         : (state != null && state.Status == "loading" ? "模型加载中" : "正在加载模型");
                     ShowStartupProgress(Math.Min(92, percent), stage);
                 }
+                serviceTrace.Step("启动超时", "达到 300 秒上限", "日志字节=" + lastGrowthLength);
                 KillServerProcess();
                 RestoreEndpointPort(previousPort, savePreferencesOnReady);
                 ReportStartupFailure(true, -1);
@@ -3703,6 +3940,11 @@ namespace BasaltLauncher
                 RestoreEndpointPort(previousPort, savePreferencesOnReady);
                 throw;
             }
+        }
+
+        internal static bool IsReadyForLaunch(string status, bool asleep, bool lazy)
+        {
+            return status == "loaded" || (status == "unloaded" && (lazy || asleep));
         }
 
         private void RestoreEndpointPort(int previousPort, bool savePreferences = true)
@@ -3786,6 +4028,7 @@ namespace BasaltLauncher
                 footerLabel.Text = UiLanguage.T("已按设置自动停止服务",
                     "Service stopped automatically");
                 footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                TrayHost.Notify(footerLabel.Text);
             }
         }
 
@@ -3825,8 +4068,9 @@ namespace BasaltLauncher
                 loaded = false;
                 requestBusy = false;
                 SetStopped();
-                DiagnosticsLog.Info(DiagnosticsArea.Service, "停止服务", "完成",
-                    "端口 " + ServerEndpoint.Port);
+                DiagnosticsLog.Record(new DiagnosticsEntry { OperationId = serviceTrace == null ? null : serviceTrace.Id,
+                    Level = "INFO", Area = DiagnosticsArea.Service, Operation = "停止服务", Stage = "完成",
+                    Message = "端口 " + ServerEndpoint.Port });
             }
             finally
             {
@@ -4036,7 +4280,8 @@ namespace BasaltLauncher
         private Task ApplyServiceSettingsAsync(string name, Action apply, Action undo)
         {
             return ChangeSettingsAsync(name, apply, undo, StopServerInternalAsync, StartServerInternalAsync,
-                message => MessageBox.Show(this, message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning));
+                message => FailureDialog.ShowNotice(this, UiLanguage.T(name + "切换失败", name + " change failed"),
+                    "", message, DiagnosticsLog.LauncherLogPath(root), null));
         }
 
         internal async Task ChangeSettingsAsync(string name, Action apply, Action undo,
@@ -4141,7 +4386,8 @@ namespace BasaltLauncher
                 footerLabel.Text = "已恢复原设置";
                 footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
                 string cause = lastStartupFailure == null ||
-                    string.IsNullOrWhiteSpace(lastStartupFailure.Cause)
+                    string.IsNullOrWhiteSpace(lastStartupFailure.Cause) ||
+                    string.Equals(failure, lastStartupFailure.Cause, StringComparison.Ordinal)
                     ? "" : "（" + lastStartupFailure.Cause + "）";
                 notify(failure + cause +
                     (restart ? "，已恢复原设置并重新启动服务。" : "，已恢复原设置。"));
@@ -4445,6 +4691,8 @@ namespace BasaltLauncher
             catch (Exception ex)
             {
                 SetError("切换模型失败：无法读取当前预设，未修改任何文件。" + ex.Message);
+                FailureDialog.ShowError(this, UiLanguage.T("切换模型失败", "Model switch failed"),
+                    alias, ex, DiagnosticsArea.Config, DiagnosticsLog.LauncherLogPath(root));
                 return;
             }
 
@@ -4801,9 +5049,13 @@ namespace BasaltLauncher
                 if (manual)
                 {
                     footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
-                    footerLabel.Text = UiLanguage.T(
-                        "控制台已是最新版本 " + LauncherUpdateChecker.CurrentVersion,
-                        "Control panel is up to date (" + LauncherUpdateChecker.CurrentVersion + ")");
+                    footerLabel.Text = comparison < 0
+                        ? UiLanguage.T(
+                            "本地控制台版本较新 (v" + LauncherUpdateChecker.CurrentVersion + ")",
+                            "Local console is newer (v" + LauncherUpdateChecker.CurrentVersion + ")")
+                        : UiLanguage.T(
+                            "控制台已是最新版本 v" + LauncherUpdateChecker.CurrentVersion,
+                            "Control panel is up to date (v" + LauncherUpdateChecker.CurrentVersion + ")");
                 }
                 return false;
             }
@@ -4875,8 +5127,7 @@ namespace BasaltLauncher
             string url = e.Link == null ? null : e.Link.LinkData as string;
             if (url == "models" && modelNoticeFolder != null)
             {
-                using (var library = new ModelLibraryForm(modelNoticeFolder)) library.ShowDialog(this);
-                RefreshUpdateNotice();
+                ModelLibraryForm.ShowLibrary(modelNoticeFolder, RefreshUpdateNotice);
                 return;
             }
             if (!string.IsNullOrWhiteSpace(url))
@@ -5087,6 +5338,7 @@ namespace BasaltLauncher
             SetOperationBusy(true);
             LauncherPreparedUpdate prepared = null;
             bool exitAfterStart = false;
+            Exception updateError = null;
             try
             {
                 bool installedCopy = IsInstalledLauncherCopy();
@@ -5119,6 +5371,7 @@ namespace BasaltLauncher
                             launcherUpdateButton.Text = percent >= 0
                                 ? UiLanguage.T("下载 " + percent + "%", "Download " + percent + "%")
                                 : UiLanguage.T("下载中…", "Downloading…");
+                            TrayHost.Update(this, launcherUpdateButton.Text);
                             if (slow == DownloadSlowState.Slow)
                             {
                                 footerLabel.Text = UiLanguage.T(
@@ -5203,6 +5456,7 @@ namespace BasaltLauncher
                     prepared = null;
                 }
                 launcherUpdateButton.Text = UiLanguage.T("更新已停止", "Update stopped");
+                TrayHost.Update(this, launcherUpdateButton.Text);
                 launcherUpdateButton.ForeColor = Color.FromArgb(201, 161, 96);
                 launcherUpdateButton.BorderColor = Color.FromArgb(92, 68, 35);
                 footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
@@ -5212,6 +5466,7 @@ namespace BasaltLauncher
             catch (Exception ex)
             {
                 Debug.WriteLine("launcher update failed: " + ex.Message);
+                updateError = ex;
                 if (prepared != null)
                 {
                     prepared.Cleanup();
@@ -5222,6 +5477,7 @@ namespace BasaltLauncher
                     reason = ex.Message;
                 }
                 launcherUpdateButton.Text = UiLanguage.T("更新失败 · 重试", "Update failed · Retry");
+                TrayHost.Update(this, launcherUpdateButton.Text);
                 launcherUpdateButton.ForeColor = Color.FromArgb(224, 158, 126);
                 launcherUpdateButton.BorderColor = Color.FromArgb(92, 58, 46);
                 footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
@@ -5246,6 +5502,12 @@ namespace BasaltLauncher
                     updateButton.Enabled = true;
                     updateButton.Invalidate();
                 }
+            }
+
+            if (updateError != null && !IsDisposed && !closeAfterUpdateCancel)
+            {
+                FailureDialog.ShowError(this, UiLanguage.T("控制台更新失败", "Control panel update failed"),
+                    release.Tag, updateError, DiagnosticsArea.Update, DiagnosticsLog.LauncherLogPath(root));
             }
 
             if (exitAfterStart)
@@ -5451,6 +5713,13 @@ namespace BasaltLauncher
                         : BasaltVersionLabel() + " → " + release.Tag;
                     updateButton.ForeColor = Color.FromArgb(246, 183, 89);
                     updateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                    if (manual)
+                    {
+                        footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                        footerLabel.Text = UiLanguage.T(
+                            "发现 Basalt 新版本 " + release.Tag,
+                            "Basalt update " + release.Tag + " available");
+                    }
                 }
                 else if (manual)
                 {
@@ -5460,11 +5729,20 @@ namespace BasaltLauncher
                         updateButton.Text = BasaltVersionLabel() + (UiLanguage.English
                             ? " · Local is newer"
                             : " · 本地较新");
+                        ResetBasaltStatusLater(revision);
+                        footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+                        footerLabel.Text = UiLanguage.T(
+                            "本地 Basalt 版本较新 (" + local + ")",
+                            "Local Basalt is newer (" + local + ")");
                     }
                     else
                     {
                         updateButton.Text = BasaltLatestVersionLabel();
                         ResetBasaltStatusLater(revision);
+                        footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+                        footerLabel.Text = UiLanguage.T(
+                            "Basalt 已是最新版本 " + local,
+                            "Basalt is up to date (" + local + ")");
                     }
                     updateButton.ForeColor = Color.FromArgb(146, 158, 172);
                     updateButton.BorderColor = Color.Transparent;
@@ -5472,12 +5750,6 @@ namespace BasaltLauncher
                 else
                 {
                     ApplyBasaltVersionLabel();
-                }
-
-                if (manual)
-                {
-                    footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
-                    footerLabel.Text = "";
                 }
             }
             catch (Exception ex)
@@ -5492,8 +5764,8 @@ namespace BasaltLauncher
                     updateButton.BorderColor = Color.FromArgb(92, 58, 46);
                     footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
                     footerLabel.Text = UiLanguage.English
-                        ? "Update check failed: " + reason + ". Click Check updates to retry."
-                        : "更新检查失败：" + reason + "，点“Basalt 更新”重试";
+                        ? "Update check failed: " + reason + ". Click the Basalt button to retry."
+                        : "更新检查失败：" + reason + "，点 Basalt 按钮重试";
                 }
             }
             finally
@@ -5533,6 +5805,7 @@ namespace BasaltLauncher
             BasaltPreparedUpdate prepared = null;
             string finalFooter = null;
             Color finalFooterColor = Color.Empty;
+            Exception updateError = null;
             try
             {
                 updateCancelSource = new CancellationTokenSource();
@@ -5592,6 +5865,7 @@ namespace BasaltLauncher
                                 footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
                             }
                             detailLabel.Text = text;
+                            TrayHost.Update(this, text);
                         }));
                     }
                     catch
@@ -5610,6 +5884,7 @@ namespace BasaltLauncher
 
                 if (wasRunning)
                 {
+                    TrayHost.RestoreIfBackground();
                     DialogResult answer = MessageBox.Show(
                         this,
                         "在线更新需要停止当前 Basalt 服务，更新完成后会自动重启。继续吗？",
@@ -5641,6 +5916,7 @@ namespace BasaltLauncher
 
                 SetUpdateBusy("正在安装更新", "正在替换 " + tag + " 引擎文件…");
                 updateButton.Text = "Basalt 安装 " + tag + "…";
+                TrayHost.Update(this, updateButton.Text);
                 await Task.Run(() => BasaltUpdater.Install(
                     prepared,
                     root,
@@ -5702,11 +5978,13 @@ namespace BasaltLauncher
                     finalFooter = "已在线更新到 " + tag + "；当前服务未启动";
                     finalFooterColor = Color.FromArgb(78, 211, 154);
                 }
+                TrayHost.Notify(UiLanguage.T("Basalt 在线更新完成", "Basalt update complete") + " · " + tag);
             }
             catch (OperationCanceledException)
             {
                 Debug.WriteLine("online update stopped by user");
                 updateButton.Text = "Basalt 更新已停止";
+                TrayHost.Update(this, updateButton.Text);
                 updateButton.ForeColor = Color.FromArgb(201, 161, 96);
                 updateButton.BorderColor = Color.FromArgb(92, 68, 35);
                 finalFooter = "已停止更新，引擎文件没有改动。";
@@ -5715,6 +5993,7 @@ namespace BasaltLauncher
             catch (Exception ex)
             {
                 Debug.WriteLine("online update failed: " + ex.Message);
+                updateError = ex;
                 string reason = DescribeUpdateError(ex);
                 if (string.IsNullOrWhiteSpace(reason) ||
                     reason == "无法读取 GitHub 更新信息")
@@ -5722,6 +6001,7 @@ namespace BasaltLauncher
                     reason = ex.Message;
                 }
                 updateButton.Text = "Basalt 更新失败 · 重试";
+                TrayHost.Update(this, updateButton.Text);
                 updateButton.ForeColor = Color.FromArgb(224, 158, 126);
                 updateButton.BorderColor = Color.FromArgb(92, 58, 46);
                 finalFooter = "在线更新失败：" + reason + "";
@@ -5743,6 +6023,12 @@ namespace BasaltLauncher
                 SetOperationBusy(false);
                 updateButton.Enabled = true;
                 launcherUpdateButton.Enabled = true;
+            }
+
+            if (updateError != null && !IsDisposed && !closeAfterUpdateCancel)
+            {
+                FailureDialog.ShowError(this, UiLanguage.T("Basalt 在线更新失败", "Basalt update failed"),
+                    tag, updateError, DiagnosticsArea.Update, DiagnosticsLog.LauncherLogPath(root));
             }
 
             if (closeAfterUpdateCancel)
@@ -5800,6 +6086,7 @@ namespace BasaltLauncher
             if (percent >= 0)
             {
                 updateButton.Text = "Basalt 下载 " + percent + "%";
+                TrayHost.Update(this, updateButton.Text);
                 detailLabel.Text = "更新包 " +
                     (received / 1048576.0).ToString("0.0") + " / " +
                     (total <= 0 ? "?" : (total / 1048576.0).ToString("0.0")) + " MB";
@@ -5939,7 +6226,7 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                FailureDialog.ShowError(this, "Agent 配置失败", "", ex, DiagnosticsArea.Config, DiagnosticsLog.LauncherLogPath(root));
             }
             finally
             {
@@ -6302,7 +6589,9 @@ namespace BasaltLauncher
             string config = LauncherConfig.ForLaunch(root, Contexts[selectedContext].Config,
                 selectedModelPath, selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards,
                 YarnSelected(launchInfo, selectedContext));
+            lazyLaunch = Bool(Get(LauncherConfig.Read(config), "server"), "lazy");
             RotateLog(Path.Combine(root, "launcher_run.log"));
+            startupLogStart = DateTime.Now;
             startupLogOffset = LogLength(Path.Combine(root, "launcher_run.log"));
             DeleteLanKeyFile();
             string arguments = "/d /v:off /s /c \"\"%BASALT_CONSOLE_PYTHON%\" -B -m serve.server --engine-bin \"%BASALT_CONSOLE_ENGINE%\" --config \"%BASALT_CONSOLE_CONFIG%\"";
@@ -6324,8 +6613,10 @@ namespace BasaltLauncher
             // Redirect through cmd so the server can keep its log open after the GUI exits.
             // Only validated paths are passed through environment variables, never model text or shell fragments.
             var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), arguments);
+            psi.EnvironmentVariables["PYTHONNOUSERSITE"] = "1";
+            psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
             psi.EnvironmentVariables["BASALT_CONSOLE_PYTHON"] = python;
-            psi.EnvironmentVariables["BASALT_CONSOLE_ENGINE"] = Path.Combine(root, "bin", "basalt.exe");
+            psi.EnvironmentVariables["BASALT_CONSOLE_ENGINE"] = RuntimeLayout.Engine(root);
             psi.EnvironmentVariables["BASALT_CONSOLE_CONFIG"] = config;
             if (!string.IsNullOrWhiteSpace(lanKeyFilePath))
             {
@@ -6337,10 +6628,10 @@ namespace BasaltLauncher
             psi.CreateNoWindow = true;
             if (serverProcess != null) serverProcess.Dispose();
             serverProcess = EngineCapabilities.StartProbe(psi);
-            DiagnosticsLog.Info(DiagnosticsArea.Service, "启动服务", "进程",
-                "端口 " + ServerEndpoint.Port +
-                (string.IsNullOrWhiteSpace(selectedModelAlias)
-                    ? "" : " · 模型 " + selectedModelAlias));
+            if (serviceTrace != null)
+                serviceTrace.Step("进程", "端口 " + ServerEndpoint.Port + " LAN=" + lanShareEnabled,
+                    "启动包装进程 PID=" + (serverProcess == null ? "未知" : serverProcess.Id.ToString()) +
+                    " 日志起始偏移=" + startupLogOffset);
         }
 
         private static bool PortOpen()
@@ -6628,6 +6919,7 @@ namespace BasaltLauncher
                 var state = new ServerState();
                 state.ModelId = Str(first, "id");
                 state.Status = Str(Get(first, "status"), "value");
+                state.LoadError = Str(Get(first, "status"), "error");
                 state.Asleep = Bool(first, "asleep");
                 state.Context = Long(Get(first, "meta"), "n_ctx");
                 state.CompletedRequests = Long(Get(metrics, "totals"), "requests");
@@ -7039,19 +7331,6 @@ namespace BasaltLauncher
             return (value ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
         }
 
-        private static bool IsBasaltRoot(string path)
-        {
-            try
-            {
-                return !string.IsNullOrWhiteSpace(path) &&
-                    File.Exists(Path.Combine(Path.GetFullPath(path), "bin", "basalt.exe"));
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
         private static string ReadLauncherRoot(string path)
         {
             try
@@ -7086,13 +7365,7 @@ namespace BasaltLauncher
 
         private string ResolveBasaltRoot()
         {
-            // 1. 启动器就在 Basalt 根目录里：优先当前目录。
-            if (IsBasaltRoot(launcherDir))
-            {
-                return launcherDir;
-            }
-
-            // 2. 读取上次手动选择的 Basalt 目录。
+            // Always honor an explicitly selected installation first.
             string configured = ReadLauncherRoot(LauncherStorage.PathsReadPath);
             try
             {
@@ -7104,10 +7377,12 @@ namespace BasaltLauncher
             catch
             {
             }
-            if (IsBasaltRoot(configured))
+            if (RuntimeLayout.IsRoot(configured))
             {
                 return Path.GetFullPath(configured);
             }
+
+            if (RuntimeLayout.IsRoot(launcherDir)) return launcherDir;
 
             // 3. 启动器与 Basalt 目录并排时，自动识别。
             try
@@ -7120,7 +7395,7 @@ namespace BasaltLauncher
                     foreach (string name in new[] { "Basalt", "basalt" })
                     {
                         string sibling = Path.Combine(parent, name);
-                        if (IsBasaltRoot(sibling))
+                        if (RuntimeLayout.IsRoot(sibling))
                         {
                             try { SaveLauncherRoot(pathsPath, sibling); } catch { }
                             return Path.GetFullPath(sibling);
@@ -7171,6 +7446,7 @@ namespace BasaltLauncher
             gpuCardUuidPreference = null;
             gpuPreferenceWarning = "";
             UiLanguage.English = false;
+            UiZoom.Load();
             ServerEndpoint.Use(ServerEndpoint.DefaultPort);
             string savedModel = null;
             string savedModelAlias = null;
@@ -7476,9 +7752,7 @@ namespace BasaltLauncher
 
         private static string LauncherLatestVersionLabel()
         {
-            return UiLanguage.T(
-                "控制台 v" + LauncherUpdateChecker.CurrentVersion + " 已是最新版本",
-                "Console v" + LauncherUpdateChecker.CurrentVersion + " is up to date");
+            return LauncherUpdateLabel() + UiLanguage.T(" · 最新", " · latest");
         }
 
         private void ShowLauncherLatestStatus()
@@ -7663,7 +7937,7 @@ namespace BasaltLauncher
                 ServerEndpoint.ApiBaseUrl + "    ·    Closing the window keeps the model loaded");
         }
 
-        private void ApplyLanguage()
+        internal void ApplyLanguage()
         {
             UiLanguage.Apply(this);
             UpdateEndpointText();
@@ -7712,9 +7986,32 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "Basalt 控制台",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                FailureDialog.ShowError(this, UiLanguage.T("打开运行日志失败", "Failed to open log"),
+                    DiagnosticsLog.FilePath, ex, DiagnosticsArea.Ui, DiagnosticsLog.LauncherLogPath(root));
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (pollTimer != null)
+                {
+                    pollTimer.Stop();
+                    pollTimer.Dispose();
+                }
+                if (footerTip != null)
+                {
+                    footerTip.Dispose();
+                }
+                if (updateCancelSource != null)
+                {
+                    updateCancelSource.Dispose();
+                    updateCancelSource = null;
+                }
+                PerformanceOverlayForm.Shutdown();
+            }
+            base.Dispose(disposing);
         }
 
         private sealed class ContextOption
@@ -7735,6 +8032,7 @@ namespace BasaltLauncher
         {
             public string ModelId = "Qwen4-35B-A3B";
             public string Status = "";
+            public string LoadError = "";
             public long CompletedRequests, Queued;
             public string LiveState = "";
             public bool Asleep;
@@ -7774,47 +8072,47 @@ namespace BasaltLauncher
     {
         public override Color ToolStripDropDownBackground
         {
-            get { return Color.FromArgb(21, 27, 35); }
+            get { return UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(21, 27, 35); }
         }
         public override Color ImageMarginGradientBegin
         {
-            get { return Color.FromArgb(21, 27, 35); }
+            get { return UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(21, 27, 35); }
         }
         public override Color ImageMarginGradientMiddle
         {
-            get { return Color.FromArgb(21, 27, 35); }
+            get { return UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(21, 27, 35); }
         }
         public override Color ImageMarginGradientEnd
         {
-            get { return Color.FromArgb(21, 27, 35); }
+            get { return UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(21, 27, 35); }
         }
         public override Color MenuBorder
         {
-            get { return Color.FromArgb(45, 56, 69); }
+            get { return UiTheme.IsLight ? Color.FromArgb(208, 216, 226) : Color.FromArgb(45, 56, 69); }
         }
         public override Color MenuItemBorder
         {
-            get { return Color.FromArgb(45, 56, 69); }
+            get { return UiTheme.IsLight ? Color.FromArgb(196, 206, 218) : Color.FromArgb(45, 56, 69); }
         }
         public override Color MenuItemSelected
         {
-            get { return Color.FromArgb(39, 47, 58); }
+            get { return UiTheme.IsLight ? Color.FromArgb(234, 240, 247) : Color.FromArgb(39, 47, 58); }
         }
         public override Color MenuItemSelectedGradientBegin
         {
-            get { return Color.FromArgb(39, 47, 58); }
+            get { return UiTheme.IsLight ? Color.FromArgb(234, 240, 247) : Color.FromArgb(39, 47, 58); }
         }
         public override Color MenuItemSelectedGradientEnd
         {
-            get { return Color.FromArgb(39, 47, 58); }
+            get { return UiTheme.IsLight ? Color.FromArgb(234, 240, 247) : Color.FromArgb(39, 47, 58); }
         }
         public override Color SeparatorDark
         {
-            get { return Color.FromArgb(45, 56, 69); }
+            get { return UiTheme.IsLight ? Color.FromArgb(220, 227, 236) : Color.FromArgb(45, 56, 69); }
         }
         public override Color SeparatorLight
         {
-            get { return Color.FromArgb(45, 56, 69); }
+            get { return UiTheme.IsLight ? Color.FromArgb(220, 227, 236) : Color.FromArgb(45, 56, 69); }
         }
     }
 
@@ -7851,7 +8149,8 @@ namespace BasaltLauncher
         private int activeIndex = -1;
         private bool readyToClose;
 
-        private const int BaseWidth = 216;
+        private const int BaseWidth = 136;
+        private const int MaxBaseWidth = 216;
         private const int BaseHeader = 6;
         private const int BaseRow = 46;
         private const int BaseFooter = 30;
@@ -7900,8 +8199,9 @@ namespace BasaltLauncher
                 activeIndex = 0;
             }
 
+            int popupWidth = ComputePopupWidth(anchor);
             ClientSize = new Size(
-                S(BaseWidth),
+                popupWidth,
                 S(BaseHeader + BaseRow * Math.Max(1, items.Count) + BaseFooter));
             UpdateRegion();
 
@@ -7911,6 +8211,46 @@ namespace BasaltLauncher
                 Activate();
                 Focus();
             };
+        }
+
+        private int ComputePopupWidth(Control anchor)
+        {
+            int targetWidth = anchor != null && !anchor.IsDisposed && anchor.Width > 0
+                ? anchor.Width
+                : S(BaseWidth);
+            int maxWidth = Math.Max(targetWidth, S(MaxBaseWidth));
+            int needed = targetWidth;
+
+            // RowBounds insets by S(10) and OnPaint reserves S(48) for dot/checkmark padding.
+            int labelPadding = S(60);
+            for (int i = 0; i < items.Count; i++)
+            {
+                string label = items[i].Label;
+                if (string.IsNullOrEmpty(label))
+                {
+                    continue;
+                }
+                int labelWidth = TextRenderer.MeasureText(
+                    label, itemFont, new Size(int.MaxValue, int.MaxValue),
+                    TextFormatFlags.NoPrefix).Width + labelPadding;
+                if (labelWidth > needed)
+                {
+                    needed = labelWidth;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(footerText))
+            {
+                int footerWidth = TextRenderer.MeasureText(
+                    footerText, footFont, new Size(int.MaxValue, int.MaxValue),
+                    TextFormatFlags.NoPrefix).Width + S(26);
+                if (footerWidth > needed)
+                {
+                    needed = footerWidth;
+                }
+            }
+
+            return Math.Min(maxWidth, needed);
         }
 
         protected override CreateParams CreateParams
@@ -8066,21 +8406,26 @@ namespace BasaltLauncher
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            e.Graphics.Clear(BackColor);
+            e.Graphics.Clear(UiTheme.Surface(BackColor));
 
             Rectangle bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+            Color bgTop = UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(27, 34, 43);
+            Color bgBot = UiTheme.IsLight ? Color.FromArgb(246, 248, 251) : Color.FromArgb(13, 18, 25);
+            Color borderColor = UiTheme.IsLight ? Color.FromArgb(196, 206, 219) : Color.FromArgb(58, 71, 86);
             using (GraphicsPath path = CardPanel.RoundRect(bounds, S(14)))
-            using (var fill = new LinearGradientBrush(bounds,
-                       Color.FromArgb(27, 34, 43), Color.FromArgb(13, 18, 25), 90f))
-            using (var border = new Pen(Color.FromArgb(58, 71, 86), Math.Max(1f, scale * 0.8f)))
+            using (var fill = new LinearGradientBrush(bounds, bgTop, bgBot, 90f))
+            using (var border = new Pen(borderColor, Math.Max(1f, scale * 0.8f)))
             {
                 e.Graphics.FillPath(fill, path);
                 e.Graphics.DrawPath(border, path);
             }
 
-            using (var topLight = new Pen(Color.FromArgb(42, 53, 66), Math.Max(1f, scale * 0.7f)))
+            if (!UiTheme.IsLight)
             {
-                e.Graphics.DrawLine(topLight, S(18), S(1), Width - S(18), S(1));
+                using (var topLight = new Pen(Color.FromArgb(42, 53, 66), Math.Max(1f, scale * 0.7f)))
+                {
+                    e.Graphics.DrawLine(topLight, S(18), S(1), Width - S(18), S(1));
+                }
             }
 
             for (int i = 0; i < items.Count; i++)
@@ -8092,16 +8437,20 @@ namespace BasaltLauncher
 
                 if (hover || current || active)
                 {
+                    Color r1 = UiTheme.IsLight
+                        ? (hover ? Color.FromArgb(254, 241, 218) : Color.FromArgb(252, 246, 234))
+                        : (hover ? Color.FromArgb(48, 39, 25) : Color.FromArgb(34, 31, 24));
+                    Color r2 = UiTheme.IsLight
+                        ? (hover ? Color.FromArgb(251, 233, 200) : Color.FromArgb(248, 239, 222))
+                        : (hover ? Color.FromArgb(35, 30, 22) : Color.FromArgb(25, 24, 20));
                     using (GraphicsPath rowPath = CardPanel.RoundRect(row, S(9)))
-                    using (var rowFill = new LinearGradientBrush(row,
-                               hover ? Color.FromArgb(48, 39, 25) : Color.FromArgb(34, 31, 24),
-                               hover ? Color.FromArgb(35, 30, 22) : Color.FromArgb(25, 24, 20), 0f))
+                    using (var rowFill = new LinearGradientBrush(row, r1, r2, 0f))
                     {
                         e.Graphics.FillPath(rowFill, rowPath);
                     }
                     using (var accent = new SolidBrush(hover
                                ? Color.FromArgb(240, 166, 58)
-                               : Color.FromArgb(124, 96, 54)))
+                               : (UiTheme.IsLight ? Color.FromArgb(204, 134, 34) : Color.FromArgb(124, 96, 54))))
                     {
                         e.Graphics.FillRectangle(accent, row.X + S(1), row.Y + S(11),
                             S(2), row.Height - S(22));
@@ -8112,25 +8461,29 @@ namespace BasaltLauncher
                 int dotY = row.Top + row.Height / 2;
                 using (var dot = new SolidBrush(hover || current || active
                            ? Color.FromArgb(240, 166, 58)
-                           : Color.FromArgb(78, 92, 108)))
+                           : (UiTheme.IsLight ? Color.FromArgb(164, 178, 196) : Color.FromArgb(78, 92, 108))))
                 {
                     e.Graphics.FillEllipse(dot, dotX, dotY - S(2), S(4), S(4));
                 }
 
-                TextRenderer.DrawText(e.Graphics, items[i].Label, itemFont,
-                    new Rectangle(row.X + S(21), row.Y, row.Width - S(48), row.Height),
-                    hover ? Color.FromArgb(255, 242, 218)
+                Color itemInk = UiTheme.IsLight
+                    ? (hover || active || current ? Color.FromArgb(148, 78, 8) : Color.FromArgb(30, 40, 52))
+                    : (hover ? Color.FromArgb(255, 242, 218)
                         : active ? Color.FromArgb(246, 231, 205)
                         : current ? Color.FromArgb(236, 222, 198)
-                        : Color.FromArgb(226, 233, 241),
+                        : Color.FromArgb(226, 233, 241));
+                TextRenderer.DrawText(e.Graphics, items[i].Label, itemFont,
+                    new Rectangle(row.X + S(21), row.Y, row.Width - S(48), row.Height),
+                    itemInk,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                     TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
                 int cx = row.Right - S(16);
                 int cy = row.Top + row.Height / 2;
+                Color accentInk = UiTheme.IsLight ? Color.FromArgb(200, 118, 18) : Color.FromArgb(240, 166, 58);
                 if (current)
                 {
-                    using (var check = new Pen(Color.FromArgb(240, 166, 58),
+                    using (var check = new Pen(accentInk,
                                Math.Max(1.2f, scale * 1.15f)))
                     {
                         check.StartCap = LineCap.Round;
@@ -8145,7 +8498,7 @@ namespace BasaltLauncher
                 }
                 else if (hover)
                 {
-                    using (var arrow = new Pen(Color.FromArgb(240, 166, 58), Math.Max(1f, scale)))
+                    using (var arrow = new Pen(accentInk, Math.Max(1f, scale)))
                     {
                         e.Graphics.DrawLine(arrow, cx - S(3), cy - S(3), cx, cy);
                         e.Graphics.DrawLine(arrow, cx, cy, cx - S(3), cy + S(3));
@@ -8154,7 +8507,8 @@ namespace BasaltLauncher
 
                 if (i < items.Count - 1)
                 {
-                    using (var sep = new Pen(Color.FromArgb(31, 40, 51), Math.Max(1f, scale * 0.7f)))
+                    Color sepColor = UiTheme.IsLight ? Color.FromArgb(226, 232, 240) : Color.FromArgb(31, 40, 51);
+                    using (var sep = new Pen(sepColor, Math.Max(1f, scale * 0.7f)))
                     {
                         e.Graphics.DrawLine(sep, row.X + S(14), row.Bottom - S(1),
                             row.Right - S(14), row.Bottom - S(1));
@@ -8167,7 +8521,7 @@ namespace BasaltLauncher
                 int footerTop = S(BaseHeader + BaseRow * items.Count);
                 TextRenderer.DrawText(e.Graphics, footerText, footFont,
                     new Rectangle(S(12), footerTop, Width - S(24), S(BaseFooter - 6)),
-                    Color.FromArgb(126, 140, 155),
+                    UiTheme.Ink(Color.FromArgb(126, 140, 155)),
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                     TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
@@ -8361,27 +8715,23 @@ namespace BasaltLauncher
             note.Text = "API Key 填 local 即可；一键配置会先备份，取消接入会移除 Basalt 配置。";
             Controls.Add(note);
 
-            var close = new Button();
+            var close = new FlatButton();
             close.Text = "关闭";
             close.Location = new Point(384, 318);
             close.Size = new Size(76, 28);
             close.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular, GraphicsUnit.Point);
-            close.FlatStyle = FlatStyle.Flat;
-            close.FlatAppearance.BorderSize = 1;
-            close.FlatAppearance.BorderColor = Color.FromArgb(44, 55, 68);
-            close.FlatAppearance.MouseOverBackColor = Color.FromArgb(40, 49, 61);
-            close.FlatAppearance.MouseDownBackColor = Color.FromArgb(22, 28, 36);
-            close.BackColor = Color.FromArgb(27, 34, 43);
+            close.NormalBack = Color.FromArgb(27, 34, 43);
+            close.HoverBack = Color.FromArgb(40, 49, 61);
+            close.PressedBack = Color.FromArgb(22, 28, 36);
+            close.BorderColor = Color.FromArgb(44, 55, 68);
             close.ForeColor = Color.FromArgb(170, 181, 193);
-            close.UseVisualStyleBackColor = false;
-            close.TabStop = false;
+            close.BackColor = Color.Transparent;
+            close.TabStop = true;
             close.Cursor = Cursors.Hand;
-            close.DialogResult = DialogResult.Cancel;
-            close.SizeChanged += delegate
+            close.Click += delegate
             {
-                int radius = Math.Max(4, (int)Math.Round(8 * UiScale.For(close)));
-                close.Region = new Region(CardPanel.RoundRect(
-                    new Rectangle(0, 0, close.Width, close.Height), radius));
+                DialogResult = DialogResult.Cancel;
+                Close();
             };
             close.MouseEnter += delegate
             {
@@ -8397,8 +8747,8 @@ namespace BasaltLauncher
 
             copyStatus = new Label();
             copyStatus.AutoSize = false;
-            copyStatus.Location = new Point(20, 338);
-            copyStatus.Size = new Size(440, 16);
+            copyStatus.Location = new Point(20, 320);
+            copyStatus.Size = new Size(354, 24);
             copyStatus.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
             copyStatus.ForeColor = Color.FromArgb(78, 211, 154);
             copyStatus.BackColor = Color.Transparent;
@@ -8675,7 +9025,8 @@ namespace BasaltLauncher
         Folder,
         Check,
         Copy,
-        Close
+        Close,
+        Gear
     }
 
     internal sealed class StatusDot : Control
@@ -8737,7 +9088,8 @@ namespace BasaltLauncher
             {
                 e.Graphics.FillEllipse(ring, cx - unit * 0.30f, cy - unit * 0.30f, unit * 0.60f, unit * 0.60f);
             }
-            using (var core = new SolidBrush(Enabled ? shownColor : Color.FromArgb(84, 95, 108)))
+            using (var core = new SolidBrush(Enabled ? UiTheme.Ink(shownColor)
+                       : (UiTheme.IsLight ? Color.FromArgb(154, 166, 180) : Color.FromArgb(84, 95, 108))))
             {
                 e.Graphics.FillEllipse(core, cx - unit * 0.16f, cy - unit * 0.16f, unit * 0.32f, unit * 0.32f);
             }
@@ -8782,24 +9134,47 @@ namespace BasaltLauncher
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
             int width = Math.Max(0, Width);
             int height = Math.Max(1, Height);
-            using (var track = new SolidBrush(Color.FromArgb(38, 49, 61)))
+            if (width <= 0) return;
+            Rectangle trackRect = new Rectangle(0, 0, width, height);
+            Color trackColor = UiTheme.IsLight
+                ? Color.FromArgb(218, 226, 236)
+                : Color.FromArgb(36, 46, 58);
+            using (var track = new SolidBrush(trackColor))
             {
-                e.Graphics.FillRectangle(track, 0, 0, width, height);
+                if (height >= 4 && width >= height)
+                {
+                    using (GraphicsPath tp = CardPanel.RoundRect(trackRect, height / 2))
+                        e.Graphics.FillPath(track, tp);
+                }
+                else
+                {
+                    e.Graphics.FillRectangle(track, trackRect);
+                }
             }
             int filled = (int)Math.Round(width * (displayValue / 100.0));
             if (filled <= 0)
             {
                 return;
             }
+            Rectangle fillRect = new Rectangle(0, 0, filled, height);
             using (var fill = new LinearGradientBrush(
                 new Rectangle(0, 0, Math.Max(1, filled), height),
                 Color.FromArgb(240, 166, 58),
-                Color.FromArgb(247, 183, 89),
+                Color.FromArgb(247, 188, 96),
                 LinearGradientMode.Horizontal))
             {
-                e.Graphics.FillRectangle(fill, 0, 0, filled, height);
+                if (height >= 4 && filled >= height)
+                {
+                    using (GraphicsPath fp = CardPanel.RoundRect(fillRect, height / 2))
+                        e.Graphics.FillPath(fill, fp);
+                }
+                else
+                {
+                    e.Graphics.FillRectangle(fill, fillRect);
+                }
             }
         }
     }
@@ -8860,18 +9235,21 @@ namespace BasaltLauncher
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
             int dividerX = (int)Math.Round(Width * 280f / 590f);
-            using (var divider = new Pen(Color.FromArgb(35, 45, 56), Math.Max(1f, S(1))))
+            Color dividerColor = UiTheme.IsLight
+                ? Color.FromArgb(218, 226, 236)
+                : Color.FromArgb(35, 45, 56);
+            using (var divider = new Pen(dividerColor, Math.Max(1f, S(1))))
             {
                 e.Graphics.DrawLine(divider, dividerX, S(1), dividerX, Height - S(1));
             }
 
-            DrawGroup(e.Graphics, 0, UiLanguage.T("解码", "DECODE"), decodeValue,
-                decodeLabelColor, decodeValueColor);
-            DrawGroup(e.Graphics, dividerX + S(16), UiLanguage.T("预填充", "PREFILL"), prefillValue,
-                prefillLabelColor, prefillValueColor);
+            DrawGroup(e.Graphics, 0, dividerX - S(8), UiLanguage.T("解码", "DECODE"), decodeValue,
+                UiTheme.Ink(decodeLabelColor), UiTheme.Ink(decodeValueColor));
+            DrawGroup(e.Graphics, dividerX + S(16), Width, UiLanguage.T("预填充", "PREFILL"), prefillValue,
+                UiTheme.Ink(prefillLabelColor), UiTheme.Ink(prefillValueColor));
         }
 
-        private void DrawGroup(Graphics graphics, int x, string label, string value,
+        private void DrawGroup(Graphics graphics, int x, int maxRight, string label, string value,
             Color labelColor, Color valueColor)
         {
             const TextFormatFlags measureFlags = TextFormatFlags.NoPadding |
@@ -8884,14 +9262,14 @@ namespace BasaltLauncher
                 new Size(10000, Math.Max(1, Height)), measureFlags);
             int labelWidth = Math.Max(1, labelSize.Width + S(2));
             TextRenderer.DrawText(graphics, label, UiScale.FontFor(this, labelFont),
-                new Rectangle(x, 0, labelWidth, Height), labelColor, drawFlags);
+                new Rectangle(x, 0, Math.Min(labelWidth, Math.Max(1, maxRight - x)), Height), labelColor, drawFlags);
 
             int valueX = x + labelWidth + S(10);
-            if (valueX >= Width)
+            if (valueX >= maxRight)
             {
                 return;
             }
-            int available = Width - valueX;
+            int available = maxRight - valueX;
             Font valueFace = UiScale.FontFor(this, valueFont);
             Size needed = TextRenderer.MeasureText(graphics, value, valueFace,
                 new Size(10000, Math.Max(1, Height)), measureFlags);
@@ -8918,13 +9296,350 @@ namespace BasaltLauncher
         }
     }
 
+    internal sealed class SpeedTrendPanel : Control
+    {
+        private const int Capacity = 60;
+        private const int MinimumSampleMilliseconds = 1000;
+        private readonly List<float> decodeHistory = new List<float>();
+        private readonly List<float> prefillHistory = new List<float>();
+        private readonly Color activeLine = Color.FromArgb(246, 183, 89);
+        private readonly Color idleLine = Color.FromArgb(196, 205, 216);
+        private readonly Font axisFont = new Font("Consolas", 7.2F,
+            FontStyle.Regular, GraphicsUnit.Point);
+        private long lastSampleTick;
+        private bool decodeActive;
+        private bool prefillActive;
+        private double shownDecode;
+        private double shownPrefill;
+
+        public SpeedTrendPanel()
+        {
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.SupportsTransparentBackColor |
+                     ControlStyles.ResizeRedraw, true);
+            BackColor = Color.Transparent;
+        }
+
+        public void SetSample(double decode, double prefill, bool loaded,
+            bool decodeLive, bool prefillLive)
+        {
+            if (!loaded)
+            {
+                ClearHistory();
+                return;
+            }
+
+            decode = Sanitize(decode);
+            prefill = Sanitize(prefill);
+            shownDecode = decode;
+            shownPrefill = prefill;
+            bool wasDecodeActive = decodeActive;
+            bool wasPrefillActive = prefillActive;
+            decodeActive = decodeLive;
+            prefillActive = prefillLive;
+
+            long now = Stopwatch.GetTimestamp();
+            bool newSlot = lastSampleTick == 0 ||
+                (now - lastSampleTick) * 1000.0 / Stopwatch.Frequency >=
+                MinimumSampleMilliseconds;
+            if (newSlot)
+            {
+                // Idle time is sampled as zero, so the rolling line stays
+                // continuous across gaps between requests instead of breaking
+                // into disconnected fragments. The official Web history
+                // behaves the same way: a flat bottom run with the request
+                // bumps still visible when the chart is idle.
+                AddSample(decodeHistory, decodeActive ? (float)decode : 0f);
+                AddSample(prefillHistory, prefillActive ? (float)prefill : 0f);
+                lastSampleTick = now;
+            }
+            else
+            {
+                // Within the current second, keep the newest active slot live.
+                if (decodeActive)
+                {
+                    ReplaceLast(decodeHistory, (float)decode);
+                }
+                if (prefillActive)
+                {
+                    ReplaceLast(prefillHistory, (float)prefill);
+                }
+            }
+
+            if (newSlot || decodeActive || prefillActive ||
+                wasDecodeActive != decodeActive || wasPrefillActive != prefillActive)
+            {
+                Invalidate();
+            }
+        }
+
+        public void ClearHistory()
+        {
+            bool hadHistory = decodeHistory.Count > 0 || prefillHistory.Count > 0 ||
+                decodeActive || prefillActive || lastSampleTick != 0;
+            decodeHistory.Clear();
+            prefillHistory.Clear();
+            decodeActive = false;
+            prefillActive = false;
+            shownDecode = 0;
+            shownPrefill = 0;
+            lastSampleTick = 0;
+            if (hadHistory)
+            {
+                Invalidate();
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+
+            int dividerX = (int)Math.Round(Width * 280f / 590f);
+            Color dividerColor = UiTheme.IsLight
+                ? Color.FromArgb(218, 226, 236)
+                : Color.FromArgb(35, 45, 56);
+            using (var divider = new Pen(dividerColor, Math.Max(1f, S(1))))
+            {
+                e.Graphics.DrawLine(divider, dividerX, S(1), dividerX, Height - S(1));
+            }
+
+            int gap = S(16);
+            int chartTop = S(1);
+            int chartHeight = Math.Max(S(18), Height - S(2));
+            int leftWidth = Math.Max(S(30), dividerX - gap);
+            DrawChart(e.Graphics,
+                new Rectangle(0, chartTop, leftWidth, chartHeight),
+                decodeHistory, decodeActive, shownDecode);
+            int rightX = dividerX + gap;
+            int rightWidth = Math.Max(S(30), Width - rightX);
+            DrawChart(e.Graphics,
+                new Rectangle(rightX, chartTop, rightWidth, chartHeight),
+                prefillHistory, prefillActive, shownPrefill);
+        }
+
+        private void DrawChart(Graphics graphics, Rectangle bounds, List<float> samples,
+            bool active, double shown)
+        {
+            if (bounds.Width < S(24) || bounds.Height < S(16))
+            {
+                return;
+            }
+
+            GraphicsState state = graphics.Save();
+            graphics.SetClip(bounds);
+
+            // Port of the official Web hero chart: a 60 s rolling series, a
+            // quiet baseline at the bottom, and the axis maximum in a right
+            // gutter so the latest point never collides with the tick label.
+            int tickGutter = S(30);
+            float left = bounds.Left + S(1);
+            float right = Math.Max(left + S(20), bounds.Right - tickGutter);
+            float baseline = bounds.Bottom - S(1);
+            float top = bounds.Top + S(3);
+            float plotWidth = Math.Max(1f, right - left);
+
+            float maximum = 40f;
+            for (int i = 0; i < samples.Count; i++)
+            {
+                float value = samples[i];
+                if (!float.IsNaN(value) && value > maximum)
+                {
+                    maximum = value;
+                }
+            }
+            // Scale to the samples that are actually drawn, not to the larger
+            // headline value, so the curve uses the full chart height.
+            maximum = TightMaximum(maximum);
+
+            int offset = Capacity - samples.Count;
+            var segments = new List<List<PointF>>();
+            List<PointF> segment = null;
+            for (int i = 0; i < samples.Count; i++)
+            {
+                float value = samples[i];
+                if (float.IsNaN(value))
+                {
+                    segment = null;
+                    continue;
+                }
+                float x = left + plotWidth * (offset + i) / (Capacity - 1f);
+                float y = baseline - (baseline - top) *
+                    Math.Min(value, maximum) / maximum;
+                if (segment == null)
+                {
+                    segment = new List<PointF>();
+                    segments.Add(segment);
+                }
+                segment.Add(new PointF(x, y));
+            }
+
+            Color lineColor = UiTheme.IsLight
+                ? (active ? Color.FromArgb(204, 116, 12) : Color.FromArgb(100, 116, 139))
+                : (active ? activeLine : idleLine);
+            using (var fill = new LinearGradientBrush(
+                new Rectangle((int)left, (int)top, Math.Max(1, (int)plotWidth),
+                    Math.Max(1, (int)(baseline - top))),
+                Color.FromArgb(active ? 38 : 18, lineColor),
+                Color.FromArgb(0, lineColor), 90f))
+            {
+                for (int s = 0; s < segments.Count; s++)
+                {
+                    List<PointF> points = segments[s];
+                    if (points.Count < 2)
+                    {
+                        continue;
+                    }
+                    using (var area = new GraphicsPath())
+                    {
+                        area.AddLines(points.ToArray());
+                        area.AddLine(points[points.Count - 1].X, baseline,
+                            points[0].X, baseline);
+                        area.CloseFigure();
+                        graphics.FillPath(fill, area);
+                    }
+                }
+            }
+
+            using (var basePen = new Pen(UiTheme.IsLight
+                ? Color.FromArgb(115, 130, 148, 168)
+                : Color.FromArgb(70, 205, 214, 224),
+                Math.Max(1f, S(0.8f))))
+            {
+                graphics.DrawLine(basePen, left, baseline, right, baseline);
+            }
+
+            using (var line = new Pen(lineColor, Math.Max(1.2f, S(1.35f))))
+            {
+                line.StartCap = LineCap.Round;
+                line.EndCap = LineCap.Round;
+                line.LineJoin = LineJoin.Round;
+                for (int s = 0; s < segments.Count; s++)
+                {
+                    List<PointF> points = segments[s];
+                    if (points.Count == 1)
+                    {
+                        graphics.DrawLine(line, points[0].X, points[0].Y,
+                            Math.Min(right, points[0].X + S(2)), points[0].Y);
+                    }
+                    else
+                    {
+                        graphics.DrawLines(line, points.ToArray());
+                    }
+                }
+            }
+
+            int tickX = (int)right + S(3);
+            Font tickFont = UiScale.FontFor(this, axisFont);
+            TextRenderer.DrawText(graphics, FormatAxis(maximum), tickFont,
+                new Rectangle(tickX, bounds.Top, Math.Max(S(12), bounds.Right - tickX), S(13)),
+                UiTheme.Ink(Color.FromArgb(112, 124, 138)),
+                TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
+
+            graphics.Restore(state);
+        }
+
+        private static float TightMaximum(float value)
+        {
+            // Keep the axis close to the real peak so the curve uses the full
+            // chart height instead of hugging the baseline under a much larger
+            // "nice" ceiling.
+            float target = Math.Max(40f, value * 1.05f);
+            float step;
+            if (target < 100f)
+            {
+                step = 5f;
+            }
+            else if (target < 1000f)
+            {
+                step = 10f;
+            }
+            else if (target < 10000f)
+            {
+                step = 100f;
+            }
+            else
+            {
+                step = 1000f;
+            }
+            return (float)(Math.Ceiling(target / step) * step);
+        }
+
+        private static string FormatAxis(float value)
+        {
+            if (value >= 1000000f)
+            {
+                return (value / 1000000f).ToString("0.#") + "M";
+            }
+            if (value >= 1000f)
+            {
+                return (value / 1000f).ToString("0.#") + "k";
+            }
+            return Math.Round(value).ToString("0");
+        }
+        private static void AddSample(List<float> samples, float value)
+        {
+            samples.Add(value);
+            if (samples.Count > Capacity)
+            {
+                samples.RemoveRange(0, samples.Count - Capacity);
+            }
+        }
+
+        private static void ReplaceLast(List<float> samples, float value)
+        {
+            if (samples.Count == 0)
+            {
+                samples.Add(value);
+                return;
+            }
+            samples[samples.Count - 1] = value;
+        }
+
+        private static double Sanitize(double value)
+        {
+            if (double.IsNaN(value) || double.IsInfinity(value) || value < 0)
+            {
+                return 0;
+            }
+            return Math.Min(value, 1000000);
+        }
+
+        private int S(float value)
+        {
+            return (int)Math.Round(value * UiScale.For(this));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                axisFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     internal sealed class MiniToggle : Control
     {
         private bool isChecked;
         private float toggleT;
         private float hoverT;
+        private bool alignContentRight;
 
         public event EventHandler CheckedChanged;
+
+        internal bool AlignContentRight
+        {
+            get { return alignContentRight; }
+            set
+            {
+                if (alignContentRight == value) return;
+                alignContentRight = value;
+                Invalidate();
+            }
+        }
 
         public bool Checked
         {
@@ -8961,6 +9676,7 @@ namespace BasaltLauncher
             Text = text;
             Size = new Size(226, 24);
             TabStop = true;
+            AccessibleRole = AccessibleRole.CheckButton;
             Cursor = Cursors.Hand;
         }
 
@@ -8983,6 +9699,18 @@ namespace BasaltLauncher
                 e.Handled = true;
                 e.SuppressKeyPress = true;
             }
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            Invalidate();
+            base.OnGotFocus(e);
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            Invalidate();
+            base.OnLostFocus(e);
         }
 
         protected override void OnMouseEnter(EventArgs e)
@@ -9012,42 +9740,54 @@ namespace BasaltLauncher
 
             int trackW = S(23);
             int trackH = S(13);
-            int x = S(1);
-            int y = (Height - trackH) / 2;
-            Rectangle track = new Rectangle(x, y, trackW, trackH);
-            Color trackColor = UiMotion.Blend(Color.FromArgb(24, 32, 41),
-                Color.FromArgb(240, 166, 58), toggleT);
-            Color idleBorder = UiMotion.Blend(Color.FromArgb(52, 65, 80),
-                Color.FromArgb(76, 92, 110), hoverT);
-            Color borderColor = UiMotion.Blend(idleBorder,
-                Color.FromArgb(246, 181, 84), toggleT);
-            using (GraphicsPath path = CardPanel.RoundRect(track, trackH / 2))
-            using (var fill = new SolidBrush(trackColor))
-            using (var border = new Pen(borderColor, Math.Max(1f, S(1))))
-            {
-                e.Graphics.FillPath(fill, path);
-                e.Graphics.DrawPath(border, path);
-            }
-
-            int thumb = trackH - S(4);
-            int thumbLeft = track.Left + S(2);
-            int thumbRight = track.Right - thumb - S(2);
-            int thumbX = (int)Math.Round(thumbLeft + (thumbRight - thumbLeft) * toggleT);
-            Color idleKnob = UiMotion.Blend(Color.FromArgb(151, 165, 180),
-                Color.FromArgb(191, 203, 216), hoverT);
-            Color knobColor = UiMotion.Blend(idleKnob, Color.FromArgb(27, 20, 9), toggleT);
-            using (var knob = new SolidBrush(knobColor))
-            {
-                e.Graphics.FillEllipse(knob, thumbX, y + S(2), thumb, thumb);
-            }
-
-            Color idleText = UiMotion.Blend(Color.FromArgb(126, 139, 154),
-                Color.FromArgb(151, 164, 179), hoverT);
-            Color textColor = UiMotion.Blend(idleText, Color.FromArgb(216, 190, 151), toggleT);
+            int gap = S(9);
             using (var font = UiScale.CreateFont("Microsoft YaHei UI", 7.5F, FontStyle.Regular, UiScale.For(this)))
             {
+                int textWidth = TextRenderer.MeasureText(e.Graphics, Text, font,
+                    new Size(10000, Height), TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+                int contentWidth = S(1) + trackW + gap + textWidth;
+                int trackLeft = alignContentRight
+                    ? Math.Max(S(1), Width - S(1) - contentWidth)
+                    : S(1);
+                int y = (Height - trackH) / 2;
+                Rectangle track = new Rectangle(trackLeft, y, trackW, trackH);
+                Color offTrack = UiTheme.IsLight ? Color.FromArgb(202, 212, 224) : Color.FromArgb(24, 32, 41);
+                Color trackColor = UiMotion.Blend(offTrack,
+                    Color.FromArgb(240, 166, 58), toggleT);
+                Color idleBorder = UiMotion.Blend(
+                    UiTheme.IsLight ? Color.FromArgb(156, 170, 188) : Color.FromArgb(52, 65, 80),
+                    UiTheme.IsLight ? Color.FromArgb(128, 144, 164) : Color.FromArgb(76, 92, 110), hoverT);
+                Color borderColor = UiMotion.Blend(idleBorder,
+                    Color.FromArgb(246, 181, 84), toggleT);
+                using (GraphicsPath path = CardPanel.RoundRect(track, trackH / 2))
+                using (var fill = new SolidBrush(trackColor))
+                using (var border = new Pen(borderColor, Math.Max(1f, S(1))))
+                {
+                    e.Graphics.FillPath(fill, path);
+                    e.Graphics.DrawPath(border, path);
+                }
+
+                int thumb = trackH - S(4);
+                int thumbLeft = track.Left + S(2);
+                int thumbRight = track.Right - thumb - S(2);
+                int thumbX = (int)Math.Round(thumbLeft + (thumbRight - thumbLeft) * toggleT);
+                Color idleKnob = UiMotion.Blend(
+                    UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(151, 165, 180),
+                    UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(191, 203, 216), hoverT);
+                Color knobColor = UiMotion.Blend(idleKnob, Color.FromArgb(27, 20, 9), toggleT);
+                using (var knob = new SolidBrush(knobColor))
+                {
+                    e.Graphics.FillEllipse(knob, thumbX, y + S(2), thumb, thumb);
+                }
+
+                Color idleText = UiMotion.Blend(
+                    UiTheme.IsLight ? Color.FromArgb(72, 86, 104) : Color.FromArgb(126, 139, 154),
+                    UiTheme.IsLight ? Color.FromArgb(38, 50, 66) : Color.FromArgb(151, 164, 179), hoverT);
+                Color textColor = UiMotion.Blend(idleText,
+                    UiTheme.IsLight ? Color.FromArgb(166, 90, 8) : Color.FromArgb(216, 190, 151), toggleT);
+                int textLeft = track.Right + gap;
                 TextRenderer.DrawText(e.Graphics, Text, font,
-                    new Rectangle(track.Right + S(9), 0, Width - track.Right - S(9), Height),
+                    new Rectangle(textLeft, 0, Math.Max(1, Width - textLeft), Height),
                     textColor,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                     TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
@@ -9169,32 +9909,31 @@ namespace BasaltLauncher
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
             int radius = S(10);
+            Color tileTop = UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(24, 30, 39);
+            Color tileBot = UiTheme.IsLight ? Color.FromArgb(249, 251, 254) : Color.FromArgb(18, 23, 31);
+            Color tileBorder = UiTheme.IsLight ? Color.FromArgb(212, 220, 230) : Color.FromArgb(44, 55, 69);
             using (GraphicsPath path = CardPanel.RoundRect(rect, radius))
-            using (var fill = new LinearGradientBrush(rect,
-                       Color.FromArgb(27, 35, 45), Color.FromArgb(20, 27, 35), 90f))
-            using (var border = new Pen(Color.FromArgb(39, 51, 64), Math.Max(1f, UiScale.For(this) * 0.7f)))
+            using (var fill = new LinearGradientBrush(rect, tileTop, tileBot, 90f))
+            using (var border = new Pen(tileBorder, Math.Max(1f, UiScale.For(this) * 0.7f)))
             {
                 e.Graphics.FillPath(fill, path);
                 e.Graphics.DrawPath(border, path);
             }
 
-            using (var accent = new SolidBrush(Color.FromArgb(31, 240, 166, 58)))
-            {
-                e.Graphics.FillRectangle(accent, 0, S(10), Math.Max(1, S(2)), Height - S(20));
-            }
-
             int pad = S(11);
             TextRenderer.DrawText(e.Graphics, Text, UiScale.FontFor(this, captionFont),
                 new Rectangle(pad, S(6), Width - pad * 2, S(14)),
-                Color.FromArgb(132, 145, 159),
+                UiTheme.Ink(Color.FromArgb(132, 145, 159)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             Font face = UiScale.FontFor(this, valueFont);
             Rectangle valueRect = new Rectangle(pad, S(21), Width - pad * 2, S(22));
             const TextFormatFlags valueFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                                                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            Color valueInk = UiTheme.Ink(Color.FromArgb(235, 240, 246));
             Size needed = TextRenderer.MeasureText(value, face, new Size(10000, Math.Max(1, valueRect.Height)),
                 TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             if (needed.Width > valueRect.Width)
@@ -9203,14 +9942,12 @@ namespace BasaltLauncher
                 float fit = Math.Max(0.75f, valueRect.Width / (float)needed.Width);
                 using (var compact = new Font(face.FontFamily, face.Size * fit, face.Style, face.Unit))
                 {
-                    TextRenderer.DrawText(e.Graphics, value, compact, valueRect,
-                        Color.FromArgb(235, 240, 246), valueFlags);
+                    TextRenderer.DrawText(e.Graphics, value, compact, valueRect, valueInk, valueFlags);
                 }
             }
             else
             {
-                TextRenderer.DrawText(e.Graphics, value, face, valueRect,
-                    Color.FromArgb(235, 240, 246), valueFlags);
+                TextRenderer.DrawText(e.Graphics, value, face, valueRect, valueInk, valueFlags);
             }
 
             if (ShowSparkline)
@@ -9220,19 +9957,40 @@ namespace BasaltLauncher
             else if (ShowRatio)
             {
                 int barX = pad;
-                int barY = Height - S(7);
+                int barY = Height - S(8);
                 int barW = Width - pad * 2;
-                int barH = Math.Max(1, S(2));
-                using (var track = new SolidBrush(Color.FromArgb(31, 40, 50)))
+                int barH = Math.Max(2, S(3));
+                Rectangle trackRect = new Rectangle(barX, barY, barW, barH);
+                using (var track = new SolidBrush(UiTheme.IsLight
+                    ? Color.FromArgb(222, 229, 238)
+                    : Color.FromArgb(31, 40, 50)))
                 {
-                    e.Graphics.FillRectangle(track, barX, barY, barW, barH);
+                    if (barH >= 4 && barW >= barH)
+                    {
+                        using (GraphicsPath tp = CardPanel.RoundRect(trackRect, barH / 2))
+                            e.Graphics.FillPath(track, tp);
+                    }
+                    else
+                    {
+                        e.Graphics.FillRectangle(track, trackRect);
+                    }
                 }
                 if (shownRatio > 0.005)
                 {
-                    using (var fill = new SolidBrush(Color.FromArgb(210, 240, 166, 58)))
+                    int fillW = Math.Max(1, (int)Math.Round(barW * shownRatio));
+                    Rectangle fillRect = new Rectangle(barX, barY, fillW, barH);
+                    using (var fill = new LinearGradientBrush(fillRect,
+                        Color.FromArgb(232, 160, 52), Color.FromArgb(248, 192, 98), LinearGradientMode.Horizontal))
                     {
-                        e.Graphics.FillRectangle(fill, barX, barY,
-                            Math.Max(1, (int)Math.Round(barW * shownRatio)), barH);
+                        if (barH >= 4 && fillW >= barH)
+                        {
+                            using (GraphicsPath fp = CardPanel.RoundRect(fillRect, barH / 2))
+                                e.Graphics.FillPath(fill, fp);
+                        }
+                        else
+                        {
+                            e.Graphics.FillRectangle(fill, fillRect);
+                        }
                     }
                 }
             }
@@ -9249,10 +10007,6 @@ namespace BasaltLauncher
                 return;
             }
 
-            using (var grid = new Pen(Color.FromArgb(26, 255, 255, 255), 1f))
-            {
-                g.DrawLine(grid, left, top + (bottom - top) / 2f, right, top + (bottom - top) / 2f);
-            }
             if (history.Count < 2)
             {
                 return;
@@ -9287,13 +10041,18 @@ namespace BasaltLauncher
                         g.FillPath(fill, area);
                     }
                 }
-                using (var pen = new Pen(Color.FromArgb(226, 246, 183, 89),
+                Color sparkPen = UiTheme.IsLight
+                    ? Color.FromArgb(230, 214, 130, 22)
+                    : Color.FromArgb(226, 246, 183, 89);
+                using (var pen = new Pen(sparkPen,
                            Math.Max(1f, UiScale.For(this) * 0.85f)))
                 {
                     g.DrawPath(pen, line);
                 }
                 float dotRadius = Math.Max(1.5f, UiScale.For(this) * 1.2f);
-                using (var dot = new SolidBrush(Color.FromArgb(246, 183, 89)))
+                using (var dot = new SolidBrush(UiTheme.IsLight
+                    ? Color.FromArgb(214, 130, 22)
+                    : Color.FromArgb(246, 183, 89)))
                 {
                     PointF last = points[points.Length - 1];
                     g.FillEllipse(dot, last.X - dotRadius, last.Y - dotRadius,
@@ -9333,8 +10092,11 @@ namespace BasaltLauncher
                      ControlStyles.AllPaintingInWmPaint |
                      ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.SupportsTransparentBackColor |
+                     ControlStyles.Selectable |
                      ControlStyles.ResizeRedraw, true);
             BackColor = Color.Transparent;
+            TabStop = true;
+            AccessibleRole = AccessibleRole.PushButton;
             captionFont = new Font("Microsoft YaHei UI", 7.1F, FontStyle.Regular, GraphicsUnit.Point);
             valueFont = new Font("Microsoft YaHei UI", 11.2F, FontStyle.Bold, GraphicsUnit.Point);
             Cursor = Cursors.Hand;
@@ -9414,6 +10176,29 @@ namespace BasaltLauncher
             base.OnMouseCaptureChanged(e);
         }
 
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            Invalidate();
+            base.OnGotFocus(e);
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            Invalidate();
+            base.OnLostFocus(e);
+        }
+
         protected override void OnEnabledChanged(EventArgs e)
         {
             if (!Enabled)
@@ -9437,26 +10222,31 @@ namespace BasaltLauncher
             Color borderColor;
             if (!Enabled)
             {
-                borderColor = Color.FromArgb(48, 57, 68);
+                borderColor = UiTheme.IsLight ? Color.FromArgb(200, 210, 222) : Color.FromArgb(48, 57, 68);
             }
             else
             {
-                borderColor = UiMotion.Blend(Color.FromArgb(82, 63, 38),
-                    Color.FromArgb(126, 91, 45), hoverT);
+                Color idleB = UiTheme.IsLight ? Color.FromArgb(224, 179, 112) : Color.FromArgb(82, 63, 38);
+                Color hoverB = UiTheme.IsLight ? Color.FromArgb(214, 146, 52) : Color.FromArgb(126, 91, 45);
+                borderColor = UiMotion.Blend(idleB, hoverB, hoverT);
                 if (pressT > 0f)
                 {
                     borderColor = UiMotion.Blend(borderColor,
-                        Color.FromArgb(121, 86, 42), pressT);
+                        UiTheme.IsLight ? Color.FromArgb(196, 128, 36) : Color.FromArgb(121, 86, 42), pressT);
                 }
             }
-            Color fillTop = UiMotion.Blend(Color.FromArgb(27, 35, 45),
-                Color.FromArgb(32, 41, 52), hoverT);
-            Color fillBottom = UiMotion.Blend(Color.FromArgb(15, 21, 28),
-                Color.FromArgb(13, 19, 26), hoverT);
+            Color fillTop = UiMotion.Blend(
+                UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(27, 35, 45),
+                UiTheme.IsLight ? Color.FromArgb(254, 248, 238) : Color.FromArgb(32, 41, 52), hoverT);
+            Color fillBottom = UiMotion.Blend(
+                UiTheme.IsLight ? Color.FromArgb(248, 250, 253) : Color.FromArgb(15, 21, 28),
+                UiTheme.IsLight ? Color.FromArgb(252, 242, 224) : Color.FromArgb(13, 19, 26), hoverT);
             if (pressT > 0f)
             {
-                fillTop = UiMotion.Blend(fillTop, Color.FromArgb(19, 26, 34), pressT);
-                fillBottom = UiMotion.Blend(fillBottom, Color.FromArgb(12, 17, 23), pressT);
+                fillTop = UiMotion.Blend(fillTop,
+                    UiTheme.IsLight ? Color.FromArgb(244, 236, 220) : Color.FromArgb(19, 26, 34), pressT);
+                fillBottom = UiMotion.Blend(fillBottom,
+                    UiTheme.IsLight ? Color.FromArgb(238, 228, 208) : Color.FromArgb(12, 17, 23), pressT);
             }
             using (GraphicsPath path = CardPanel.RoundRect(rect, radius))
             using (var fill = new LinearGradientBrush(rect, fillTop, fillBottom, 90f))
@@ -9477,19 +10267,21 @@ namespace BasaltLauncher
             TextRenderer.DrawText(e.Graphics, Yarn ? UiLanguage.T("上下文 · YaRN", "CTX · YaRN")
                 : UiLanguage.T("上下文", "CONTEXT"), UiScale.FontFor(this, captionFont),
                 new Rectangle(pad, S(6), Width - pad * 2, S(14)),
-                Color.FromArgb(139, 151, 164),
+                UiTheme.Ink(Color.FromArgb(139, 151, 164)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(e.Graphics, Text, UiScale.FontFor(this, valueFont),
                 new Rectangle(pad, S(21), Width - S(48), S(20)),
-                Enabled ? Color.FromArgb(242, 176, 78) : Color.FromArgb(105, 113, 124),
+                Enabled ? (UiTheme.IsLight ? Color.FromArgb(192, 102, 8) : Color.FromArgb(242, 176, 78))
+                        : (UiTheme.IsLight ? Color.FromArgb(148, 160, 174) : Color.FromArgb(105, 113, 124)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
             int cx = Width - S(22);
             int cy = Height / 2 + S(3);
             Color arrowColor = !Enabled
-                ? Color.FromArgb(88, 98, 111)
-                : UiMotion.Blend(Color.FromArgb(174, 137, 84),
-                    Color.FromArgb(246, 184, 92), hoverT);
+                ? (UiTheme.IsLight ? Color.FromArgb(148, 160, 174) : Color.FromArgb(88, 98, 111))
+                : UiMotion.Blend(
+                    UiTheme.IsLight ? Color.FromArgb(182, 118, 36) : Color.FromArgb(174, 137, 84),
+                    UiTheme.IsLight ? Color.FromArgb(214, 130, 22) : Color.FromArgb(246, 184, 92), hoverT);
             using (var arrow = new Pen(arrowColor, Math.Max(1f, S(1.4f))))
             {
                 e.Graphics.DrawLine(arrow, cx - S(4), cy - S(3), cx, cy + S(1));
@@ -9555,7 +10347,7 @@ namespace BasaltLauncher
 
         public static string ReadLocalVersion(string root)
         {
-            string exe = Path.Combine(root, "bin", "basalt.exe");
+            string exe = RuntimeLayout.Engine(root);
             return File.Exists(exe) ? ReadVersionFromExe(exe, root, RuntimeEnvironment.Python(root)) : null;
         }
 
@@ -10619,87 +11411,7 @@ namespace BasaltLauncher
                     return false;
                 }
 
-                var info = new FileInfo(path);
-                if (!info.Exists || info.Length < 1024 * 1024)
-                {
-                    return false;
-                }
-
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                {
-                    long length = stream.Length;
-                    if (length < 2L * 1024 * 1024)
-                    {
-                        return false;
-                    }
-
-                    byte[] header = new byte[64 * 1024];
-                    int read = 0;
-                    while (read < header.Length)
-                    {
-                        int count = stream.Read(header, read, header.Length - read);
-                        if (count <= 0)
-                        {
-                            break;
-                        }
-                        read += count;
-                    }
-                    if (read < header.Length)
-                    {
-                        return false;
-                    }
-                    if (Encoding.ASCII.GetString(header, 0, 8) != "BASALTMF")
-                    {
-                        return false;
-                    }
-                    int version = BitConverter.ToInt32(header, 8);
-                    int sections = BitConverter.ToInt32(header, 12);
-                    if (version != 2 || sections < 3 || sections > 511)
-                    {
-                        return false;
-                    }
-
-                    var names = new HashSet<string>(StringComparer.Ordinal);
-                    bool hasMeta = false;
-                    bool hasGguf = false;
-                    bool hasTokenizer = false;
-                    for (int i = 0; i < sections; i++)
-                    {
-                        int baseOffset = 64 + i * 128;
-                        if (baseOffset + 112 > header.Length)
-                        {
-                            return false;
-                        }
-
-                        string name = Encoding.ASCII.GetString(header, baseOffset, 64).TrimEnd('\0');
-                        if (string.IsNullOrWhiteSpace(name) || !names.Add(name))
-                        {
-                            return false;
-                        }
-
-                        ulong offset = BitConverter.ToUInt64(header, baseOffset + 64);
-                        ulong size = BitConverter.ToUInt64(header, baseOffset + 72);
-                        if (offset < 64 * 1024 || size == 0 || offset > (ulong)length ||
-                            size > (ulong)length - offset)
-                        {
-                            return false;
-                        }
-
-                        if (string.Equals(name, "meta", StringComparison.Ordinal))
-                        {
-                            hasMeta = size > 1024;
-                        }
-                        else if (string.Equals(name, "gguf", StringComparison.Ordinal))
-                        {
-                            hasGguf = size > 1024 * 1024;
-                        }
-                        else if (name.StartsWith("tokenizer/", StringComparison.Ordinal))
-                        {
-                            hasTokenizer = true;
-                        }
-                    }
-                    return hasMeta && hasGguf && hasTokenizer;
-                }
+                return BasaltModelInspector.HasValidHeader(path);
             }
             catch
             {
@@ -10791,16 +11503,19 @@ namespace BasaltLauncher
             float scale = UiScale.For(this);
             int pad = (int)Math.Round(13 * scale);
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            Color rowFill = selected
+                ? (UiTheme.IsLight ? Color.FromArgb(254, 242, 220) : Color.FromArgb(42, 34, 22))
+                : UiMotion.Blend(
+                    UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(20, 27, 35),
+                    UiTheme.IsLight ? Color.FromArgb(238, 243, 250) : Color.FromArgb(31, 41, 53), hoverT);
+            Color rowBorder = selected
+                ? (UiTheme.IsLight ? Color.FromArgb(224, 179, 112) : Color.FromArgb(116, 84, 40))
+                : UiMotion.Blend(
+                    UiTheme.IsLight ? Color.FromArgb(212, 220, 230) : Color.FromArgb(34, 44, 55),
+                    UiTheme.IsLight ? Color.FromArgb(180, 192, 208) : Color.FromArgb(53, 66, 81), hoverT);
             using (GraphicsPath path = CardPanel.RoundRect(rect, (int)Math.Round(9 * scale)))
-            using (var fill = new SolidBrush(selected
-                       ? Color.FromArgb(42, 34, 22)
-                       : UiMotion.Blend(Color.FromArgb(20, 27, 35),
-                           Color.FromArgb(31, 41, 53), hoverT)))
-            using (var border = new Pen(selected
-                       ? Color.FromArgb(116, 84, 40)
-                       : UiMotion.Blend(Color.FromArgb(34, 44, 55),
-                           Color.FromArgb(53, 66, 81), hoverT),
-                       Math.Max(1f, scale * 0.75f)))
+            using (var fill = new SolidBrush(rowFill))
+            using (var border = new Pen(rowBorder, Math.Max(1f, scale * 0.75f)))
             {
                 e.Graphics.FillPath(fill, path);
                 e.Graphics.DrawPath(border, path);
@@ -10824,12 +11539,12 @@ namespace BasaltLauncher
             if (IsCurrent) title += "   ·   " + UiLanguage.T("当前", "current");
             TextRenderer.DrawText(e.Graphics, title, UiScale.FontFor(this, nameFont),
                 new Rectangle(pad, (int)Math.Round(6 * scale), Width - pad * 2 - (int)Math.Round(52 * scale), (int)Math.Round(21 * scale)),
-                Color.FromArgb(236, 241, 247),
+                UiTheme.Ink(Color.FromArgb(236, 241, 247)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(e.Graphics, SizeText + "   ·   BASALTMF v2", UiScale.FontFor(this, detailFont),
                 new Rectangle(pad, (int)Math.Round(27 * scale), Width - pad * 2 - (int)Math.Round(52 * scale), (int)Math.Round(15 * scale)),
-                Color.FromArgb(121, 135, 150),
+                UiTheme.Ink(Color.FromArgb(121, 135, 150)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
@@ -10838,10 +11553,11 @@ namespace BasaltLauncher
             int radius = (int)Math.Round(9 * scale);
             using (var circle = new SolidBrush(selected
                        ? Color.FromArgb(240, 166, 58)
-                       : Color.FromArgb(39, 50, 62)))
+                       : (UiTheme.IsLight ? Color.FromArgb(228, 234, 242) : Color.FromArgb(39, 50, 62))))
             using (var ring = new Pen(selected
                        ? Color.FromArgb(240, 166, 58)
-                       : Color.FromArgb(74, 88, 103), Math.Max(1f, scale * 0.9f)))
+                       : (UiTheme.IsLight ? Color.FromArgb(172, 184, 200) : Color.FromArgb(74, 88, 103)),
+                       Math.Max(1f, scale * 0.9f)))
             {
                 e.Graphics.FillEllipse(circle, cx - radius, cy - radius, radius * 2, radius * 2);
                 e.Graphics.DrawEllipse(ring, cx - radius, cy - radius, radius * 2, radius * 2);
@@ -11064,15 +11780,8 @@ namespace BasaltLauncher
             loadButton.Icon = FlatIcon.Play;
             loadButton.Click += delegate { AcceptSelection(); };
             Controls.Add(loadButton);
-
-            KeyDown += delegate(object sender, KeyEventArgs e)
-            {
-                if (e.KeyCode == Keys.Escape)
-                {
-                    DialogResult = DialogResult.Cancel;
-                    Close();
-                }
-            };
+            AcceptButton = loadButton;
+            CancelButton = cancel;
 
             Shown += delegate
             {
@@ -11337,7 +12046,6 @@ namespace BasaltLauncher
             set
             {
                 radius = Math.Max(4, value);
-                ApplyRegion();
                 Invalidate();
             }
         }
@@ -11350,44 +12058,50 @@ namespace BasaltLauncher
                      ControlStyles.ResizeRedraw, true);
         }
 
-        protected override void OnResize(EventArgs e)
+        protected override void OnPaintBackground(PaintEventArgs e)
         {
-            base.OnResize(e);
-            ApplyRegion();
-        }
-
-        private void ApplyRegion()
-        {
-            if (Width <= 0 || Height <= 0)
+            Control parent = Parent;
+            if (parent == null)
             {
+                e.Graphics.Clear(UiTheme.WindowBack);
                 return;
             }
-            using (GraphicsPath path = RoundRect(new Rectangle(0, 0, Width, Height), radius))
+            GraphicsState state = e.Graphics.Save();
+            try
             {
-                Region old = Region;
-                Region = new Region(path);
-                if (old != null)
+                e.Graphics.TranslateTransform(-Left, -Top);
+                Rectangle clip = new Rectangle(Left, Top, Width, Height);
+                using (var pe = new PaintEventArgs(e.Graphics, clip))
                 {
-                    old.Dispose();
+                    InvokePaintBackground(parent, pe);
+                    InvokePaint(parent, pe);
                 }
+            }
+            finally
+            {
+                e.Graphics.Restore(state);
             }
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
             using (GraphicsPath path = RoundRect(rect, Radius))
             using (Brush brush = FillColor.IsEmpty
                        ? (Brush)new LinearGradientBrush(rect,
-                           Color.FromArgb(24, 31, 40), Color.FromArgb(17, 23, 30), 90f)
-                       : new SolidBrush(FillColor))
-            using (var pen = new Pen(BorderColor, 1))
+                           UiTheme.CardTopBack, UiTheme.CardBottomBack, 90f)
+                       : new SolidBrush(UiTheme.Surface(FillColor)))
+            using (var pen = new Pen(UiTheme.Border(BorderColor), 1))
             {
                 e.Graphics.FillPath(brush, path);
-                using (var highlight = new Pen(Color.FromArgb(24, 231, 238, 245), 1f))
+                if (!UiTheme.IsLight)
                 {
-                    e.Graphics.DrawLine(highlight, Radius + 8, 1, Width - Radius - 8, 1);
+                    using (var highlight = new Pen(Color.FromArgb(18, 255, 255, 255), 1f))
+                    {
+                        e.Graphics.DrawLine(highlight, Radius + 8, 1, Width - Radius - 8, 1);
+                    }
                 }
                 e.Graphics.DrawPath(pen, path);
             }
@@ -11406,7 +12120,7 @@ namespace BasaltLauncher
         }
     }
 
-    internal sealed class FlatButton : Control
+    internal sealed class FlatButton : Control, IButtonControl
     {
         public Color NormalBack = Color.FromArgb(39, 47, 58);
         public Color HoverBack = Color.FromArgb(54, 64, 77);
@@ -11415,11 +12129,21 @@ namespace BasaltLauncher
         public Color SelectedBack = Color.Transparent;
         public Color SelectedFore = Color.Empty;
         public FlatIcon Icon = FlatIcon.None;
-        public bool ShowFocusCue = false;
         private bool pressed;
         private bool selected;
         private float hoverT;
         private float pressT;
+        private float selectT;
+
+        // Forms use these controls as their AcceptButton/CancelButton. Keeping
+        // the standard IButtonControl contract means Enter and Esc behave the
+        // same here as they do for a stock WinForms button.
+        public DialogResult DialogResult { get; set; }
+
+        public void NotifyDefault(bool value)
+        {
+            Invalidate();
+        }
 
         internal bool Selected
         {
@@ -11428,8 +12152,54 @@ namespace BasaltLauncher
             {
                 if (selected == value) return;
                 selected = value;
+                // Selection is a colour change, never a size or position
+                // change: the pill fades between its two palettes instead of
+                // snapping, so switching filters/pages stays calm.
+                UiMotion.Animate(this, "select", selectT, value ? 1f : 0f, 160,
+                    delegate(float valueNow)
+                    {
+                        selectT = valueNow;
+                        Invalidate();
+                    });
                 Invalidate();
             }
+        }
+
+        /// <summary>
+        /// Cross-fades the whole palette between two states. Used by tab and
+        /// choice rows whose selected look is expressed through explicit
+        /// colours instead of the Selected flag.
+        /// </summary>
+        internal void AnimatePalette(Color normal, Color hover, Color pressed,
+            Color fore, Color border, int duration)
+        {
+            if (!IsHandleCreated || !Visible || !UiMotion.Enabled || duration <= 0)
+            {
+                UiMotion.Stop(this, "palette");
+                NormalBack = normal;
+                HoverBack = hover;
+                PressedBack = pressed;
+                ForeColor = fore;
+                BorderColor = border;
+                Invalidate();
+                return;
+            }
+
+            Color fromNormal = NormalBack;
+            Color fromHover = HoverBack;
+            Color fromPressed = PressedBack;
+            Color fromFore = ForeColor;
+            Color fromBorder = BorderColor;
+            UiMotion.Stop(this, "palette");
+            UiMotion.Animate(this, "palette", 0f, 1f, duration, delegate(float amount)
+            {
+                NormalBack = UiMotion.Blend(fromNormal, normal, amount);
+                HoverBack = UiMotion.Blend(fromHover, hover, amount);
+                PressedBack = UiMotion.Blend(fromPressed, pressed, amount);
+                ForeColor = UiMotion.Blend(fromFore, fore, amount);
+                BorderColor = UiMotion.Blend(fromBorder, border, amount);
+                Invalidate();
+            });
         }
 
         public FlatButton()
@@ -11440,34 +12210,10 @@ namespace BasaltLauncher
                      ControlStyles.ResizeRedraw |
                      ControlStyles.SupportsTransparentBackColor |
                      ControlStyles.Selectable, true);
-            TabStop = false;
+            TabStop = true;
+            AccessibleRole = AccessibleRole.PushButton;
             BackColor = Color.Transparent;
             Cursor = Cursors.Hand;
-        }
-
-        protected override void OnResize(EventArgs e)
-        {
-            base.OnResize(e);
-            UpdateRegion();
-        }
-
-        private void UpdateRegion()
-        {
-            if (Width <= 0 || Height <= 0)
-            {
-                return;
-            }
-            int radius = Math.Min(S(12), Math.Max(S(7), Height / 3));
-            using (GraphicsPath path = CardPanel.RoundRect(
-                       new Rectangle(0, 0, Width, Height), radius))
-            {
-                Region old = Region;
-                Region = new Region(path);
-                if (old != null)
-                {
-                    old.Dispose();
-                }
-            }
         }
 
         protected override void OnMouseEnter(EventArgs e)
@@ -11524,7 +12270,7 @@ namespace BasaltLauncher
             base.OnLostFocus(e);
         }
 
-        internal void PerformClick()
+        public void PerformClick()
         {
             if (Enabled) OnClick(EventArgs.Empty);
         }
@@ -11581,52 +12327,96 @@ namespace BasaltLauncher
         protected override void OnTextChanged(EventArgs e)
         {
             base.OnTextChanged(e);
+            if (string.IsNullOrEmpty(AccessibleName)) AccessibleName = Text;
             Invalidate();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs pevent)
+        {
+            Control parent = Parent;
+            if (parent == null)
+            {
+                pevent.Graphics.Clear(UiTheme.WindowBack);
+                return;
+            }
+            GraphicsState state = pevent.Graphics.Save();
+            try
+            {
+                pevent.Graphics.TranslateTransform(-Left, -Top);
+                Rectangle clip = new Rectangle(Left, Top, Width, Height);
+                using (var pe = new PaintEventArgs(pevent.Graphics, clip))
+                {
+                    InvokePaintBackground(parent, pe);
+                    InvokePaint(parent, pe);
+                }
+            }
+            finally
+            {
+                pevent.Graphics.Restore(state);
+            }
         }
 
         protected override void OnPaint(PaintEventArgs pevent)
         {
             Graphics g = pevent.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             float scale = UiScale.For(this);
             Color back;
             Color fore;
-            if (selected && SelectedBack.A > 0)
+            Color baseBack = UiTheme.Surface(NormalBack);
+            Color baseFore = UiTheme.Ink(ForeColor);
+            Color effHover = UiTheme.Surface(HoverBack);
+            Color effPressed = UiTheme.Surface(PressedBack);
+            if (SelectedBack.A > 0)
             {
-                back = SelectedBack;
-                fore = SelectedFore.IsEmpty ? ForeColor : SelectedFore;
+                baseBack = UiMotion.Blend(baseBack, UiTheme.Surface(SelectedBack), selectT);
+                if (!SelectedFore.IsEmpty)
+                {
+                    baseFore = UiMotion.Blend(baseFore, UiTheme.Ink(SelectedFore), selectT);
+                }
             }
-            else if (Enabled)
+            if (Enabled)
             {
-                back = UiMotion.Blend(NormalBack, HoverBack, hoverT);
+                // Hover fades out as the selected colour fades in; otherwise a
+                // selected pill would dip through the neutral hover grey.
+                back = UiMotion.Blend(baseBack, effHover, hoverT * (1f - selectT));
                 if (pressT > 0f)
                 {
-                    back = UiMotion.Blend(back, PressedBack, pressT);
+                    back = UiMotion.Blend(back, effPressed, pressT);
                 }
-                fore = ForeColor;
+                fore = baseFore;
             }
             else
             {
-                back = Color.FromArgb(29, 36, 44);
-                fore = Color.FromArgb(91, 102, 115);
+                back = UiTheme.IsLight ? Color.FromArgb(228, 234, 241) : Color.FromArgb(29, 36, 44);
+                fore = UiTheme.IsLight ? Color.FromArgb(108, 122, 138) : Color.FromArgb(91, 102, 115);
             }
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
 
             int radius = Math.Min(S(12), Math.Max(S(7), Height / 3));
+            bool primaryAccent = Enabled && NormalBack == Color.FromArgb(240, 166, 58);
             using (GraphicsPath path = CardPanel.RoundRect(rect, radius))
-            using (var brush = new SolidBrush(back))
+            using (Brush brush = primaryAccent
+                ? (Brush)new LinearGradientBrush(rect,
+                    UiMotion.Blend(back, Color.White, 0.06f),
+                    UiMotion.Blend(back, Color.Black, 0.06f), 90f)
+                : new SolidBrush(back))
             {
                 g.FillPath(brush, path);
-                using (var shine = new Pen(Color.FromArgb(Enabled ? 24 : 10, 255, 255, 255), 1f))
+                if (!UiTheme.IsLight)
                 {
-                    g.DrawLine(shine, radius + S(6), 1, Width - radius - S(6), 1);
+                    using (var shine = new Pen(Color.FromArgb(Enabled ? 22 : 8, 255, 255, 255), 1f))
+                    {
+                        g.DrawLine(shine, radius + S(6), 1, Width - radius - S(6), 1);
+                    }
                 }
-                if (BorderColor.A > 0)
+                if (BorderColor.A > 0 || (!Enabled && UiTheme.IsLight))
                 {
                     Color effectiveBorder = Enabled
-                        ? BorderColor
-                        : Color.FromArgb(44, 53, 64);
+                        ? UiTheme.Border(BorderColor)
+                        : (UiTheme.IsLight ? Color.FromArgb(196, 206, 219) : Color.FromArgb(44, 53, 64));
                     using (var pen = new Pen(effectiveBorder, Math.Max(1f, scale * 0.8f)))
                     {
                         g.DrawPath(pen, path);
@@ -11634,8 +12424,9 @@ namespace BasaltLauncher
                 }
             }
 
-            int iconSize = Icon == FlatIcon.None ? 0 : S(14);
-            int gap = Icon == FlatIcon.None ? 0 : S(8);
+            bool iconOnly = Icon != FlatIcon.None && string.IsNullOrEmpty(Text);
+            int iconSize = Icon == FlatIcon.None ? 0 : S(iconOnly ? 16 : 14);
+            int gap = Icon == FlatIcon.None || iconOnly ? 0 : S(8);
             if (Icon == FlatIcon.None)
             {
                 Rectangle plainTextRect = new Rectangle(
@@ -11643,6 +12434,13 @@ namespace BasaltLauncher
                 TextRenderer.DrawText(g, Text, Font, plainTextRect, fore,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
                     TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                return;
+            }
+            if (iconOnly)
+            {
+                RectangleF iconBox = new RectangleF((Width - iconSize) / 2f,
+                    (Height - iconSize) / 2f, iconSize, iconSize);
+                DrawIcon(g, Icon, iconBox, fore, scale);
                 return;
             }
             Size textSize = TextRenderer.MeasureText(Text, Font,
@@ -11748,6 +12546,25 @@ namespace BasaltLauncher
                     case FlatIcon.Close:
                         g.DrawLine(pen, x + w * 0.22f, y + h * 0.22f, x + w * 0.78f, y + h * 0.78f);
                         g.DrawLine(pen, x + w * 0.78f, y + h * 0.22f, x + w * 0.22f, y + h * 0.78f);
+                        break;
+                    case FlatIcon.Gear:
+                        {
+                            float cx = x + w / 2f;
+                            float cy = y + h / 2f;
+                            float ring = w * 0.31f;
+                            float hole = w * 0.12f;
+                            for (int i = 0; i < 8; i++)
+                            {
+                                double angle = i * Math.PI / 4.0;
+                                float dx = (float)Math.Cos(angle);
+                                float dy = (float)Math.Sin(angle);
+                                g.DrawLine(pen,
+                                    cx + dx * w * 0.27f, cy + dy * h * 0.27f,
+                                    cx + dx * w * 0.45f, cy + dy * h * 0.45f);
+                            }
+                            g.DrawEllipse(pen, cx - ring, cy - ring, ring * 2f, ring * 2f);
+                            g.DrawEllipse(pen, cx - hole, cy - hole, hole * 2f, hole * 2f);
+                        }
                         break;
                 }
             }

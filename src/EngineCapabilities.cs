@@ -89,7 +89,7 @@ namespace BasaltLauncher
         {
             string exe = string.IsNullOrWhiteSpace(root)
                 ? null
-                : Path.Combine(root, "bin", "basalt.exe");
+                : RuntimeLayout.Engine(root);
             string key;
             try
             {

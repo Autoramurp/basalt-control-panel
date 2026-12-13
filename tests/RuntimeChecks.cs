@@ -83,6 +83,212 @@ internal static class RuntimeChecks
         }
     }
 
+    private static void AuditChecks(string root)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "serve"));
+        File.WriteAllText(Path.Combine(root, "basalt.exe"), "fixture");
+        Assert(!RuntimeLayout.IsRoot(root) && !RuntimeEnvironment.Inspect(root,root,false).HasServe,
+            "Empty serve folder is not a server");
+        string zip = Path.Combine(root, "手动 解压.zip");
+        using (var archive = System.IO.Compression.ZipFile.Open(zip, System.IO.Compression.ZipArchiveMode.Create))
+        {
+            foreach (string name in new[] { "bin/basalt.exe", "serve/server.py", "requirements.txt" })
+                using (var writer = new StreamWriter(archive.CreateEntry("nested/release/" + name).Open()))
+                    writer.Write("fixture");
+        }
+        var package = LocalBasaltPackage.Find(zip);
+        string destination = Path.Combine(root, "指定目录");
+        string first = package.Extract(destination);
+        string second = package.Extract(destination);
+        Assert(first != second && RuntimeLayout.IsRoot(first) && RuntimeLayout.IsRoot(second),
+            "Nested ZIP installs into independently selected folders without replacing earlier installs");
+        var model = CreateModel(Path.Combine(root, "models", "chosen.basalt"), "qwen4exp", 131072, false, true, true);
+        SetupWizardForm.EnsureConfigs(root, model, "chosen");
+        string preset = "basalt_config_128k.json";
+        string file = Path.Combine(root, preset);
+        var doc = LauncherConfig.Read(file);
+        LauncherConfig.Section(doc, "engine")["vram-reserve-mib"] = 1024;
+        LauncherConfig.Write(file, LauncherConfig.Serialize(doc));
+        var launch = LauncherConfig.DocumentForLaunch(root, preset, model, "chosen", 8081);
+        Assert(Convert.ToInt32(LauncherConfig.Section(launch, "engine")["vram-reserve-mib"]) == 1024,
+            "Never rewrite an explicit VRAM reserve");
+        using (var stream = File.OpenWrite(model))
+        {
+            stream.Position = 64 + 128 + 64;
+            stream.Write(BitConverter.GetBytes(65536L), 0, 8);
+        }
+        Assert(!BasaltModelInspector.Inspect(model).Valid && !BasaltModelValidator.IsUsable(model) &&
+            SetupWizardForm.ScanModels(root).Count == 0, "Overlapping sections rejected at every stage");
+        var view = GpuDeviceView.Create(new List<GpuReading> {
+            new GpuReading { Index=0, MemoryTotalMib=32768 }, new GpuReading { Index=1, MemoryTotalMib=16384 }
+        }, "1,0");
+        Assert(LauncherConfig.PrimaryMemory(view, new[] { 0 }) == 16384, "Use the selected CUDA ordinal");
+        Assert(ControlForm.PlanFailureReason("mapping", "unrelated", "Blackwell CUDA", 0) == "mapping" &&
+            ControlForm.PlanFailureReason("", "invalid KV", "GPU memory CUDA", 1) == "invalid KV",
+            "Use the plan error instead of guessing from device names");
+        Assert(!ControlForm.IsReadyForLaunch("unloaded", false, false) &&
+            ControlForm.IsReadyForLaunch("unloaded", false, true) &&
+            !ControlForm.IsReadyForLaunch("failed", true, false) &&
+            ControlForm.IsReadyForLaunch("loaded", false, false), "Eager and lazy readiness");
+        string log = Path.Combine(root, "launcher_run.log");
+        File.WriteAllText(log, "kv=fp8\n[server] error: gemma4: the KV pool's 737 MiB do not hold one conversation of the whole context (1062 MiB); lower --max-context");
+        var shortage = StartupFailure.FromLog(root, "gemma", "128K", false, 1);
+        Assert(shortage.Cause.Contains("737") && shortage.Cause.Contains("1062") &&
+            !string.Join(" ",shortage.Advice).Contains("fp8"), "Accurate KV pool and no duplicate advice");
+        File.WriteAllText(log, "CUDA_VISIBLE_DEVICES=0\nengine version 0.7.3\nresident-budget=0\n[server] error: disk full");
+        string actual = StartupFailure.FromLog(root,"","",false,1).Cause;
+        File.WriteAllText(log, "[server] error: disk full");
+        Assert(StartupFailure.FromLog(root,"","",false,1).Cause == actual,
+            "Normal status fields do not hide the disk error");
+        File.WriteAllText(log, "ModuleNotFoundError: No module named 'model_file'");
+        Assert(StartupFailure.FromLog(root, "", "", false, 1).Cause.Contains("model_file"),
+            "Missing model reader should not be reported as an external Python package");
+        var pack = ModelCatalog.All[0].Snapshot();
+        string other = pack.FullPath(root) + ".other.part";
+        File.WriteAllText(other, "keep");
+        Assert(!pack.HasPartial(root), "Different revision does not imply a resumable download");
+        string part = pack.DownloadPath(root) + ".part";
+        File.WriteAllText(part, "part");
+        File.WriteAllText(part + ".meta", "sha256=stale");
+        Assert(!pack.HasPartial(root) && File.Exists(part), "Stale resume metadata is not usable or deleted by scanning");
+        File.WriteAllText(part + ".meta", "sha256=" + pack.Digest + "\nlength=" + pack.Length);
+        Assert(pack.HasPartial(root) && ModelDownload.DiscardPartial(pack, root) &&
+            File.Exists(other) && !File.Exists(part) && !File.Exists(part + ".meta"),
+            "Cancelling removes only the selected revision");
+    }
+
+    private static void ExportChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        var trace = new ServiceDiagnostics();
+        Assert(trace.Id != new ServiceDiagnostics().Id, "Independent launch attempts");
+        trace.State("loaded", "reading", 131072, 2048, 1, 5, new List<GpuReading> {
+            new GpuReading { Name = "sample-card", MemoryUsedMib = 900, MemoryTotalMib = 1200 }
+        });
+        string snapshot = trace.Snapshot();
+        Assert(snapshot.Contains("最低提交余量") && snapshot.Contains("sample-card") &&
+            snapshot.Contains("2048/131072"), "Failure retains memory, GPU and last known state");
+        string raw = "Authorization: Bearer hidden-value\n" +
+            "{\"api_key\":\"hidden-value\"}\n--api-key hidden-value\nCookie: a=b; s=hidden-value\n" +
+            @"C:\Users\Private Name\AppData\Local\Basalt\engine.log";
+        string path = Path.Combine(root, "launcher_run.log");
+        File.WriteAllText(path, "basalt load: fatal earliest-marker\n" +
+            new string('a', 30000) + "\n" + string.Concat(System.Linq.Enumerable.Repeat("progress\n", 120)) +
+            "last-marker\n");
+        var failure = StartupFailure.FromLog(root, "test", "128K", false, 1);
+        Assert(failure.Detail.Contains("earliest-marker") && failure.Detail.Contains("last-marker"),
+            "An earlier load error and the tail both survive");
+        string enginePath = Path.Combine(root, "engine.log");
+        File.WriteAllText(enginePath, "12-13 10:00:00 old-marker\n12-13 11:10:02 engine-marker\n");
+        File.WriteAllText(path, "[server] engine log: " + enginePath + "\n" +
+            string.Concat(System.Linq.Enumerable.Repeat("normal progress\n", 18000)), Encoding.Default);
+        var extended = StartupFailure.FromLog(root, "", "", false, 1, 0, new DateTime(2026,12,13,11,10,1));
+        Assert(extended.Detail.Contains("engine-marker") && !extended.Detail.Contains("old-marker"),
+            "Long launcher logs retain current engine evidence only");
+        var entry = new DiagnosticsEntry { Area = DiagnosticsArea.Service, Level = "ERROR",
+            OperationId = trace.Id, Message = "=1+1", Detail = snapshot + "\n" + failure.Detail + "\n" + raw,
+            Stack = DiagnosticsLog.DescribeExceptionTree(new Exception("outer", new IOException("inner-marker"))) };
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        using (var form = new LogTableForm("", ""))
+        {
+            var type = typeof(LogTableForm);
+            var row = type.GetNestedType("LogRow", System.Reflection.BindingFlags.NonPublic)
+                .GetMethod("From", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                .Invoke(null, new object[] { entry });
+            var grid = (DataGridView)type.GetField("grid", flags).GetValue(form);
+            grid.Rows[grid.Rows.Add()].Tag = row;
+            foreach (string method in new[] { "WriteText", "WriteCsv" })
+            {
+                string output = Path.Combine(root, method);
+                type.GetMethod(method, flags).Invoke(form, new object[] { output });
+                string text = File.ReadAllText(output);
+                Assert(text.Contains("earliest-marker") && text.Contains("last-marker") &&
+                    text.Contains(trace.Id) && text.Contains("inner-marker") && text.Contains("HRESULT") &&
+                    !text.Contains("hidden-value") && !text.Contains("Private Name") &&
+                    text.Contains("<user>") && (method != "WriteCsv" || text.Contains("'=1+1")),
+                    "Export keeps evidence and removes secrets: " + method);
+                if (method == "WriteText")
+                    Console.WriteLine(ServiceDiagnostics.CrashEvidence(new List<DateTime> { entry.TimeUtc.ToLocalTime() })[entry.TimeUtc.ToLocalTime()]);
+            }
+        }
+    }
+
+    private static void StartupDiagnosisChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string path = Path.Combine(root, "launcher_run.log");
+        string old = "12-13 11:00:09 basalt: CUDA error: illegal memory access\n";
+        string current = "12-13 11:03:44 basalt generate: GPU cache; adaptive swaps exchange them with the GPU cache\n";
+        var start = new DateTime(2026, 12, 13, 11, 3, 42);
+        Assert(StartupFailure.CurrentEngineLog(old + current, start).Trim() == current.Trim(), "Ignore prior engine attempts");
+        File.WriteAllText(path, current + "basalt verify: captured (upload no error, sync no error)\n[server] error: the SSD is kept awake while rows are read: one page\n");
+        var silent = StartupFailure.FromLog(root, "Qwen4", "128K", false, 1);
+        Assert(silent.Cause.Contains("1") && !silent.Cause.Contains("CUDA") && !silent.Cause.Contains("SSD") && !silent.Cause.Contains("no error"), "Issue 2 progress is not a CUDA error");
+        File.AppendAllText(path, "CUDA error: illegal memory access");
+        Assert(StartupFailure.FromLog(root, "", "", false, 1).Cause.Contains("CUDA"), "Keep explicit CUDA error");
+        File.WriteAllText(path, "[server] error: could not check this model's flags (exit code 4294967295)\n[server] error: no model passed its checks");
+        Assert(StartupFailure.FromLog(root, "", "", false, 2).Cause.Contains("4294967295"), "Preserve model check exit code");
+        Assert(StartupFailure.FromException("", "", new Exception("GPU 预检失败，请降低显存占用")).Cause.Contains("GPU"), "VRAM usage is not port conflict");
+        Assert(StartupFailure.FromException("", "", new Exception("端口 8081 已占用")).Cause ==
+            StartupFailure.FromException("", "", new Exception("address already in use")).Cause, "Keep port conflicts");
+        var missingModelFile = InstallFailureClassifier.Classify(
+            new FileNotFoundException("Missing model", "model.basalt"), SetupStage.Check);
+        Assert(missingModelFile.Kind != InstallFailureKind.CorruptEnvironment,
+            "Non-runtime FileNotFoundException must not claim Python environment corruption");
+        var cudaDll = StartupFailure.FromLog(root, "", "", false, unchecked((int)0xC000007B));
+        Assert(cudaDll.Cause.Contains("0xC000007B") && string.Join(" ", cudaDll.Advice).Contains("在线修复"),
+            "0xC000007B gives architecture mismatch repair advice");
+        var accessDenied = StartupFailure.FromException("", "", new UnauthorizedAccessException("denied"));
+        Assert(string.Join(" ", accessDenied.Advice).Contains("权限"),
+            "UnauthorizedAccessException provides permission advice");
+        var planKv = StartupFailure.FromException("gemma", "256K", new InvalidOperationException(
+            "GPU 预检失败：gemma4: the KV pool's 737 MiB do not hold one conversation of the whole context (1062 MiB)。\n\n引擎输出：{}"));
+        Assert(planKv.Cause.Contains("737") && !string.Join(" ", planKv.Advice).Contains("多卡配置"),
+            "Preflight KV shortage gives KV advice rather than multi-GPU mapping advice");
+        var planArg = StartupFailure.FromException("qwen", "128K", new InvalidOperationException(
+            "GPU 预检失败：unknown argument --pool-workers。\n\n引擎输出：usage"));
+        Assert(planArg.Cause.Contains("参数") && !string.Join(" ", planArg.Advice).Contains("多卡配置"),
+            "Preflight unknown argument gives flag/engine advice rather than multi-GPU mapping advice");
+        var planMap = StartupFailure.FromException("qwen", "128K", new InvalidOperationException(
+            "GPU 预检失败：设备序号 0 对应 GPU 1，与所选 GPU 0 不一致。\n\n引擎输出：{}"));
+        Assert(string.Join(" ", planMap.Advice).Contains("多卡配置"),
+            "Preflight card mismatch keeps multi-GPU mapping advice");
+    }
+
+    private static void LayoutChecks(string parent)
+    {
+        string root = Path.Combine(parent, "整合包", "release", "AI-Qwen4-35B-A3B-Basalt");
+        Directory.CreateDirectory(Path.Combine(parent, "其他目录"));
+        Directory.CreateDirectory(Path.Combine(root, "serve"));
+        File.WriteAllText(Path.Combine(root, "serve", "server.py"), "# test");
+        string models = Directory.CreateDirectory(Path.Combine(root, "models")).FullName;
+        string python = Path.Combine(root, "venv", "Scripts", "python.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(python));
+        File.WriteAllText(python, "");
+        File.WriteAllText(Path.Combine(root, "venv", "pyvenv.cfg"), "");
+        var partial = BasaltLauncher.RuntimeEnvironment.Inspect(root, root, false);
+        Assert(partial.HasServe && partial.HasPython && !partial.HasEngine && !RuntimeLayout.IsRoot(root),
+            "Detect individual components even without the engine");
+        string flat = Path.Combine(root, "basalt.exe");
+        File.WriteAllText(flat, "");
+        bool ambiguous;
+        Assert(RuntimeLayout.Find(parent, out ambiguous) == root && !ambiguous &&
+            RuntimeLayout.Find(models, out ambiguous) == root &&
+            RuntimeLayout.Find(flat, out ambiguous) == root &&
+            BasaltLauncher.RuntimeEnvironment.Python(root) == python &&
+            RuntimeLayout.Engine(root) == flat, "Nested manual install without requirements");
+        string standard = Path.Combine(root, "bin", "basalt.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(standard));
+        File.WriteAllText(standard, "");
+        Assert(RuntimeLayout.Engine(root) == standard, "Prefer standard engine");
+        string other = Path.Combine(parent, "Basalt");
+        Directory.CreateDirectory(Path.Combine(other, "serve"));
+        File.WriteAllText(Path.Combine(other, "serve", "server.py"), "# test");
+        File.WriteAllText(Path.Combine(other, "basalt.exe"), "");
+        Assert(RuntimeLayout.Find(parent, out ambiguous) == null && ambiguous,
+            "Do not guess between multiple installs");
+    }
+
     private static void Configs(string root)
     {
         Directory.CreateDirectory(root);
@@ -920,29 +1126,6 @@ internal static class RuntimeChecks
         }
     }
 
-    // Rollback intentionally triggers a modal alert. Only dismiss that alert
-    // during the simulated failure, and verify that it was actually shown.
-    private static void ExpectStartupFailureDialog(Action exercise)
-    {
-        int seen = 0;
-        using (var timer = new System.Windows.Forms.Timer { Interval = 100 })
-        {
-            timer.Tick += delegate
-            {
-                foreach (Form window in Application.OpenForms)
-                {
-                    if (!(window is StartupFailureDialog) || !window.Visible) continue;
-                    seen++;
-                    window.Close();
-                    break;
-                }
-            };
-            timer.Start();
-            exercise();
-        }
-        Assert(seen == 1, "Failed startup displays exactly one alert");
-    }
-
     private static void SettingsSafetyChecks(string root)
     {
         Directory.CreateDirectory(root);
@@ -990,6 +1173,155 @@ internal static class RuntimeChecks
             (string)((IDictionary)entries[1])["url"] == "http://localhost:8082/v1" &&
             (string)((IDictionary)entries[1])["note"] == "localhost:8081", "Respect unrelated WorkBuddy entries");
 
+        // Agent configuration detection for WorkBuddy (when _basaltConsoleManaged is stripped) and DSH
+        var isWbConfigured = typeof(AgentPresets).GetMethod("IsWorkBuddyConfigured", flags, null,
+            new[] { typeof(string), typeof(bool).MakeByRefType() }, null);
+        string wbRealLike = Path.Combine(root, "models-real.json");
+        File.WriteAllText(wbRealLike,
+            "[{\"id\":\"other\",\"url\":\"https://example.com\"}," +
+            "{\"id\":\"Qwen4-35B-A3B\",\"url\":\"http://127.0.0.1:" + ServerEndpoint.Port + "/v1\"," +
+            "\"supportsImages\":true,\"supportsReasoning\":true," +
+            "\"reasoning\":{\"defaultEffort\":\"max\",\"supportedEfforts\":[\"low\",\"high\",\"max\"]}}]");
+        object[] wbArgs1 = { wbRealLike, false };
+        Assert((bool)isWbConfigured.Invoke(null, wbArgs1) && (bool)wbArgs1[1],
+            "WorkBuddy detection recognizes configured Basalt entry even without _basaltConsoleManaged");
+
+        string wbOldPort = Path.Combine(root, "models-old.json");
+        File.WriteAllText(wbOldPort,
+            "[{\"id\":\"Qwen4-35B-A3B\",\"url\":\"http://127.0.0.1:8082/v1\"," +
+            "\"supportsImages\":true,\"supportsReasoning\":true," +
+            "\"reasoning\":{\"defaultEffort\":\"max\",\"supportedEfforts\":[\"low\",\"high\",\"max\"]}}]");
+        object[] wbArgs2 = { wbOldPort, false };
+        Assert(!(bool)isWbConfigured.Invoke(null, wbArgs2) && (bool)wbArgs2[1],
+            "WorkBuddy detection reports pending update when Basalt entry uses a stale port");
+
+        var inspectDsh = typeof(AgentPresets).GetMethod("InspectDshState", flags);
+        string dshOk = Path.Combine(root, "dsh-ok.yml");
+        File.WriteAllText(dshOk,
+            "- id: llm-pi-ai\r\n  config:\r\n    providers:\r\n      basalt-qwen:\r\n" +
+            "        apiKeyEnv: BASALT_API_KEY\r\n        baseURL: http://127.0.0.1:" + ServerEndpoint.Port + "/v1\r\n" +
+            "        models:\r\n        - id: Qwen4-35B-A3B\r\n          input: [ text, image ]\r\n" +
+            "          reasoningEfforts:\r\n            max: max\r\n" +
+            "- id: agent-default-model\r\n  config:\r\n    provider: basalt-qwen\r\n    model: Qwen4-35B-A3B\r\n");
+        object[] dshArgs1 = { dshOk, false, false, false };
+        inspectDsh.Invoke(null, dshArgs1);
+        Assert((bool)dshArgs1[1] && (bool)dshArgs1[2] && (bool)dshArgs1[3],
+            "DSH detection recognizes CRLF config with basalt-qwen as default model");
+
+        string dshNonDefault = Path.Combine(root, "dsh-nondefault.yml");
+        File.WriteAllText(dshNonDefault,
+            "- id: llm-pi-ai\n  config:\n    providers:\n      basalt-qwen:\n" +
+            "        apiKeyEnv: BASALT_API_KEY\n        baseURL: http://127.0.0.1:" + ServerEndpoint.Port + "/v1\n" +
+            "        models:\n        - id: Qwen4-35B-A3B\n          input: [text, image]\n" +
+            "          reasoningEfforts:\n            max: max\n" +
+            "- id: agent-default-model\n  config:\n    provider: deepseek\n    model: deepseek-reasoner\n");
+        object[] dshArgs2 = { dshNonDefault, false, false, false };
+        inspectDsh.Invoke(null, dshArgs2);
+        Assert((bool)dshArgs2[1] && (bool)dshArgs2[2] && !(bool)dshArgs2[3],
+            "DSH detection marks ready even if default model points to another provider");
+
+        // SettingsForm clicking Save persists settings without closing the dialog
+        string realPrefs = LauncherStorage.PrefsWritePath;
+        bool hadRealPrefs = File.Exists(realPrefs);
+        byte[] realPrefsBackup = hadRealPrefs ? File.ReadAllBytes(realPrefs) : null;
+        bool origLang = UiLanguage.English;
+        int origZoom = UiZoom.Percent;
+        UiThemeMode origTheme = UiTheme.Mode;
+        bool origOverlay = PerformanceOverlayPreference.Enabled;
+        int origOpacity = PerformanceOverlayPreference.Opacity;
+        PerformanceOverlayMode origMode = PerformanceOverlayPreference.Mode;
+        bool origTray = TrayHost.CloseToTray;
+        bool origTrayKnown = TrayHost.ClosePreferenceKnown;
+        try
+        {
+            Assert(UiTheme.Save(UiThemeMode.Light), "UiTheme persists Light mode");
+            UiTheme.Load();
+            Assert(UiTheme.Mode == UiThemeMode.Light && UiTheme.IsLight,
+                "UiTheme loads Light mode cleanly");
+            Assert(UiTheme.Save(UiThemeMode.Dark), "UiTheme persists Dark mode");
+            UiTheme.Load();
+            Assert(UiTheme.Mode == UiThemeMode.Dark && !UiTheme.IsLight,
+                "UiTheme loads Dark mode cleanly");
+            Assert(UiTheme.Save(UiThemeMode.System), "UiTheme persists System mode");
+            UiTheme.Load();
+            Assert(UiTheme.Mode == UiThemeMode.System && UiTheme.IsLight == UiTheme.ReadSystemLight(),
+                "UiTheme follows Windows system setting when set to System");
+            UiTheme.Save(UiThemeMode.Dark);
+            UiTheme.Load();
+
+            using (var tri = new CapsuleChoice("System", "Light", "Dark"))
+            {
+                tri.SetSelected(2, true);
+                Assert(tri.SelectedIndex == 2, "CapsuleChoice supports 3-option selection");
+                tri.SetSelected(1, true);
+                Assert(tri.SelectedIndex == 1, "CapsuleChoice switches to middle option");
+            }
+
+            UiZoom.Save(90);
+            using (var autoStop = new AutoStopForm(0))
+            using (var settings = new SettingsForm(false, false, 90, false))
+            {
+                autoStop.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                autoStop.Location = new System.Drawing.Point(-3200, -3200);
+                autoStop.ShowInTaskbar = false;
+                settings.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                settings.Location = new System.Drawing.Point(-3200, -3200);
+                settings.ShowInTaskbar = false;
+                autoStop.Show();
+                settings.Show();
+
+                List<string> settingsLayout = LayoutProblems(settings);
+                Assert(settingsLayout.Count == 0,
+                    "SettingsForm renders all cards cleanly without overlap or clipping: " +
+                    string.Join("; ", settingsLayout.ToArray()));
+
+                float beforeAuto = autoStop.EffectiveScale;
+                float beforeSettings = settings.EffectiveScale;
+                var instFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                float uiZoomFactor = (float)typeof(ScaledForm).GetProperty("UiZoomFactor",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                    .GetValue(settings, null);
+                Assert(Math.Abs(uiZoomFactor - UiZoom.Factor) < 0.0001f,
+                    "SettingsForm uses the active UiZoom factor");
+
+                bool savedFired = false;
+                settings.SettingsSaved += delegate { savedFired = true; };
+                typeof(SettingsForm).GetMethod("SetZoomChoice", instFlags).Invoke(settings, new object[] { 100 });
+                typeof(SettingsForm).GetMethod("SetThemeChoice", instFlags).Invoke(settings, new object[] { UiThemeMode.Light });
+                typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null);
+                Assert(savedFired && settings.HasSaved && !settings.IsDisposed &&
+                    settings.DialogResult == System.Windows.Forms.DialogResult.None,
+                    "SettingsForm stays open on Save and notifies listener");
+                Assert(autoStop.EffectiveScale > beforeAuto && settings.EffectiveScale > beforeSettings,
+                    "Saving zoom rescales every open ScaledForm immediately together");
+                Assert(UiTheme.Mode == UiThemeMode.Light && UiTheme.IsLight &&
+                    autoStop.BackColor.GetBrightness() > 0.7f && settings.BackColor.GetBrightness() > 0.7f,
+                    "Saving Light theme switches all open ScaledForms to Light mode");
+
+                typeof(SettingsForm).GetMethod("SetThemeChoice", instFlags).Invoke(settings, new object[] { UiThemeMode.Dark });
+                typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null);
+                Assert(UiTheme.Mode == UiThemeMode.Dark && !UiTheme.IsLight &&
+                    autoStop.BackColor.GetBrightness() < 0.25f && settings.BackColor.GetBrightness() < 0.25f,
+                    "Saving Dark theme restores all open ScaledForms cleanly to Dark mode");
+
+                var statusLbl = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("statusLabel", instFlags).GetValue(settings);
+                Assert(!string.IsNullOrWhiteSpace(statusLbl.Text),
+                    "SettingsForm displays saved status confirmation");
+            }
+        }
+        finally
+        {
+            if (hadRealPrefs) File.WriteAllBytes(realPrefs, realPrefsBackup);
+            else if (File.Exists(realPrefs)) File.Delete(realPrefs);
+            UiLanguage.English = origLang;
+            UiZoom.Save(origZoom);
+            UiTheme.Save(origTheme);
+            UiTheme.Load();
+            UiTheme.ApplyToAllOpenForms();
+            PerformanceOverlayPreference.Save(origOverlay, origOpacity, origMode);
+            if (origTrayKnown) TrayHost.SetClosePreference(origTray);
+        }
+
         flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
         var type = typeof(ControlForm);
         using (var form = new ControlForm())
@@ -1012,20 +1344,28 @@ internal static class RuntimeChecks
                 "Saving unrelated preferences preserves an unreadable credential");
             set("running", true);
             int stops = 0, starts = 0, notices = 0;
-            ExpectStartupFailureDialog(() =>
-                form.ChangeSettingsAsync("context", () => set("selectedContext", 2),
-                    () => set("selectedContext", 0),
-                    delegate { stops++; return System.Threading.Tasks.Task.FromResult(true); },
-                    delegate(bool restoring)
-                    {
-                        starts++;
-                        Assert((int)get("selectedContext") == (restoring ? 0 : 2), "Start uses expected context");
-                        Assert(LauncherStorage.ReadValue(prefs,"selected_context") == "0", "Pending context is not committed");
-                        set("running", restoring);
-                        return System.Threading.Tasks.Task.FromResult(restoring);
-                    }, delegate { notices++; }).GetAwaiter().GetResult());
+            string lastNotice = "";
+            set("lastStartupFailure", new StartupFailure { Cause = "Simulated startup failure" });
+            form.ChangeSettingsAsync("context", () => set("selectedContext", 2),
+                () => set("selectedContext", 0),
+                delegate { stops++; return System.Threading.Tasks.Task.FromResult(true); },
+                delegate(bool restoring)
+                {
+                    starts++;
+                    Assert((int)get("selectedContext") == (restoring ? 0 : 2), "Start uses expected context");
+                    Assert(LauncherStorage.ReadValue(prefs,"selected_context") == "0", "Pending context is not committed");
+                    set("running", restoring);
+                    return System.Threading.Tasks.Task.FromResult(restoring);
+                }, message => { notices++; lastNotice = message ?? ""; }).GetAwaiter().GetResult();
             Assert(stops == 1 && starts == 2 && notices == 1 && (bool)get("running") &&
                 (int)get("selectedContext") == 0 && !(bool)get("busy"), "Failed startup restores the original service once");
+            Assert(lastNotice.Contains("Simulated startup failure") && !lastNotice.Contains("（Simulated startup failure）"),
+                "Rollback notice does not duplicate the same cause");
+            var stageActionFor = typeof(FailureDialog).GetMethod("StageActionFor",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Assert((string)stageActionFor.Invoke(null, new object[] { "打开模型目录失败", DiagnosticsArea.Model }) == "打开模型目录" &&
+                (string)stageActionFor.Invoke(null, new object[] { "模型下载失败", DiagnosticsArea.Model }) == "下载模型",
+                "FailureDialog derives accurate stage action from title");
             type.GetMethod("SetError", flags).Invoke(form, new object[] { "test" });
             Assert(((Control)get("startButton")).Text == UiLanguage.T("停止服务", "Stop service"),
                 "A restored service retains its Stop action");
@@ -1049,6 +1389,7 @@ internal static class RuntimeChecks
             Assert(((Control)get("footerLabel")).Text == "saved", "Polling preserves new notices");
             set("running", true);
             stops = starts = notices = 0;
+            set("lastStartupFailure", new StartupFailure { Cause = "Simulated startup failure" });
             form.ChangeSettingsAsync("context", () => set("selectedContext", 3),
                 () => set("selectedContext", 0),
                 delegate { stops++; return System.Threading.Tasks.Task.FromResult(true); },
@@ -1169,6 +1510,7 @@ internal static class RuntimeChecks
     {
         Directory.CreateDirectory(Path.Combine(root, "bin"));
         Directory.CreateDirectory(Path.Combine(root, "serve"));
+        File.WriteAllText(Path.Combine(root, "serve", "server.py"), "# test");
         Directory.CreateDirectory(Path.Combine(root, ".venv", "Scripts"));
         string python = Path.Combine(root, ".venv", "Scripts", "python.exe");
         foreach (string name in new[] { "bin\\basalt.exe", "requirements.txt", ".venv\\pyvenv.cfg" })
@@ -1216,7 +1558,12 @@ internal static class RuntimeChecks
             cache();
             File.Delete(Path.Combine(root, "requirements.txt"));
             refresh(false);
-            Assert(!save.Enabled && !library.Enabled && !label.Text.Contains("3.12"), "Invalid root overrides cache");
+            Assert(!save.Enabled && library.Enabled && !label.Text.Contains("3.12"),
+                "Missing requirements invalidates cached verification but keeps local deployment");
+            cache();
+            File.Delete(Path.Combine(root, "bin", "basalt.exe"));
+            refresh(false);
+            Assert(!save.Enabled && !library.Enabled && !label.Text.Contains("3.12"), "Missing engine overrides cache");
         }
     }
 
@@ -1677,6 +2024,7 @@ internal static class RuntimeChecks
         string wizardRoot = Path.Combine(root, "wizard");
         Directory.CreateDirectory(Path.Combine(wizardRoot, "bin"));
         Directory.CreateDirectory(Path.Combine(wizardRoot, "serve"));
+        File.WriteAllText(Path.Combine(wizardRoot, "serve", "server.py"), "# test");
         Directory.CreateDirectory(Path.Combine(wizardRoot, ".venv", "Scripts"));
         foreach (string name in new[] { "bin\\basalt.exe", "requirements.txt", ".venv\\pyvenv.cfg" })
             File.WriteAllText(Path.Combine(wizardRoot, name), "");
@@ -1753,11 +2101,10 @@ internal static class RuntimeChecks
         var defaults = EngineTuning.CreateDefaults(root);
         Assert(defaults.Kv == "int8" && defaults.KvResidentAuto && defaults.KvResidentTokens == -1,
             "Reset defaults keep adaptive KV resident");
-        // 3.1.13 dropped the untouched 1 GiB reserve to 512 MiB on cards of
-        // 20 GiB and below, so the same reset yields 512 there. Both are the
-        // recommended tuning for their card; anything else is a regression.
-        Assert((defaults.VramReserveMib == 1024 || defaults.VramReserveMib == 512) &&
-            defaults.RamReserveMib == 2048 &&
+        int largest = 0;
+        foreach (var card in GpuInfo.Read()) largest = Math.Max(largest, (int)Math.Round(card.MemoryTotalMib));
+        int expectedReserve = largest > 0 && largest <= 20480 ? 512 : 1024;
+        Assert(defaults.VramReserveMib == expectedReserve && defaults.RamReserveMib == 2048 &&
             defaults.Prefill == "auto" && defaults.Spec == -1 && defaults.SuffixDraft == 0 &&
             defaults.MaxRunning == 1 && defaults.PrefillCpuSharePercent == 60,
             "Reset defaults match the recommended tuning");
@@ -2115,18 +2462,18 @@ internal static class RuntimeChecks
                 "Saved tier, home chip and running context agree");
             int attempts = 0;
             set("running", true);
-            ExpectStartupFailureDialog(() =>
-                form.ChangeSettingsAsync("context",
-                    () => { set("selectedContext", 2); set("yarnSelection", ""); },
-                    () => { set("selectedContext", 4); set("yarnSelection", key); },
-                    () => System.Threading.Tasks.Task.FromResult(true),
-                    restoring => {
-                        attempts++;
-                        Assert((long)type.GetMethod("SelectedTokens", flags).Invoke(form, new object[] { info })
-                            == (restoring ? 524288L : 262144L), "Rollback uses the approved YaRN window");
-                        set("running", restoring);
-                        return System.Threading.Tasks.Task.FromResult(restoring);
-                    }, message => { }).GetAwaiter().GetResult());
+            set("lastStartupFailure", new StartupFailure { Cause = "Simulated startup failure" });
+            form.ChangeSettingsAsync("context",
+                () => { set("selectedContext", 2); set("yarnSelection", ""); },
+                () => { set("selectedContext", 4); set("yarnSelection", key); },
+                () => System.Threading.Tasks.Task.FromResult(true),
+                restoring => {
+                    attempts++;
+                    Assert((long)type.GetMethod("SelectedTokens", flags).Invoke(form, new object[] { info })
+                        == (restoring ? 524288L : 262144L), "Rollback uses the approved YaRN window");
+                    set("running", restoring);
+                    return System.Threading.Tasks.Task.FromResult(restoring);
+                }, message => { }).GetAwaiter().GetResult();
             Assert(attempts == 2 && (bool)get("running") &&
                 LauncherStorage.ReadValue(prefs, "yarn_selection") == (string)key,
                 "Failed restart preserves the previous YaRN selection");
@@ -2223,6 +2570,434 @@ internal static class RuntimeChecks
             stream.SetLength(length);
         }
         return path;
+    }
+
+    private static void AutoTuningChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        var flags = System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Instance;
+
+        Func<string, double, int, string, bool, bool, bool, bool, int, long, string, BasaltModelInfo> makeModel =
+            (name, sizeGib, ctx, arch, experts, drafter, mtp, dflash2, kvLayers, lenOverride, expFmt) =>
+            new BasaltModelInfo
+            {
+                Valid = true,
+                Name = name,
+                Path = Path.Combine(root, name + ".basalt"),
+                Architecture = arch,
+                ContextLength = ctx,
+                HasExperts = experts,
+                HasDrafter = drafter,
+                HasMtp = mtp,
+                HasDflash2 = dflash2,
+                DrafterBlockCount = drafter ? 8 : 0,
+                BlockCount = 40,
+                KvAttentionLayers = kvLayers,
+                ExpertFormat = expFmt,
+                Length = lenOverride > 0 ? lenOverride : (long)(sizeGib * 1073741824.0)
+            };
+
+        var models = new[]
+        {
+            makeModel("Gemma-4-12B-it-F8", 13.4, 262144, "gemma4", false, true, false, false, 8, 0, ""),
+            makeModel("Gemma-4-26B-A4B-it-NVFP4-F8", 17.2, 262144, "gemma4", true, true, false, false, 5, 0, ""),
+            makeModel("Gemma-4-31B-it-NVFP4-F8", 24.3, 262144, "gemma4", false, true, false, false, 10, 0, ""),
+            makeModel("Qwen4-35B-A3B-NVFP4", 32.0, 1048576, "qwen4exp", true, true, true, true, 10, 0, "nvfp4"),
+            makeModel("Qwen4-35B-A3B-MXFP8", 57.6, 1048576, "qwen4exp", true, true, true, true, 10, 0, "mxfp8"),
+            makeModel("Qwen4-35B-A3B-Uncensored-NVFP4", 41.8, 1048576, "qwen4exp", true, true, true, true, 10, 0, "nvfp4"),
+            makeModel("Qwen4-35B-A3B-STQ-2.500bpw-8GB", 24.7, 1048576, "qwen4exp", true, true, true, true, 10, 0, "stq"),
+            makeModel("Qwen3.8-FN-NVFP4-DQ6_K", 122.6, 262144, "qwen4exp", true, true, true, false, 12, 0, "nvfp4"),
+            makeModel("Qwen3.6-35B-A3B-NVFP4", 21.1, 262144, "qwen35moe", true, true, true, false, 10, 0, "nvfp4"),
+            makeModel("Qwen3.8-27B-QUASAR-NVFP4", 19.7, 262144, "qwen35", false, true, true, true, 16, 0, ""),
+            makeModel("DeepSeek-V4.1-Flash-1017-UD-IQ1_M", 242.1, 1048576, "deepseek41", true, true, false, false, 40, 0, ""),
+            makeModel("ERNIE-5.5-Flash-Preview-MXFP4", 155.3, 1048576, "ernie55", true, true, false, false, 6, 0, "")
+        };
+
+        Func<string, int, int, int, GpuReading> gpu = (name, mib, powerLimit, index) => new GpuReading
+        {
+            Index = index,
+            Uuid = "GPU-00000000-0000-0000-0000-" + index.ToString("D12"),
+            Name = name,
+            MemoryTotalMib = mib,
+            PowerLimit = powerLimit,
+            ComputeCapability = 12.0
+        };
+
+        var gpuConfigs = new[]
+        {
+            new[] { gpu("NVIDIA GeForce RTX 5060", 8151, 145, 0) },
+            new[] { gpu("NVIDIA GeForce RTX 5060 Ti", 8151, 180, 0) },
+            new[] { gpu("NVIDIA GeForce RTX 5060 Ti", 16303, 180, 0) },
+            new[] { gpu("NVIDIA GeForce RTX 5070", 12227, 250, 0) },
+            new[] { gpu("NVIDIA GeForce RTX 5070 Ti", 16303, 300, 0) },
+            new[] { gpu("NVIDIA GeForce RTX 5080", 16303, 360, 0) },
+            new[] { gpu("NVIDIA GeForce RTX 5090 D", 24455, 575, 0) },
+            new[] { gpu("NVIDIA GeForce RTX 5090", 32607, 575, 0) },
+            new[] { gpu("NVIDIA GeForce RTX 5080 Laptop GPU", 16303, 150, 0) },
+            new[] { gpu("NVIDIA GeForce RTX 5090 Laptop GPU", 24455, 175, 0) },
+            new[] { gpu("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 98304, 600, 0) },
+            new[]
+            {
+                gpu("NVIDIA GeForce RTX 5070 Ti", 16303, 300, 0),
+                gpu("NVIDIA GeForce RTX 5060 Ti", 16303, 180, 1)
+            }
+        };
+
+        double[] ramTiersMib = { 16384, 32768, 65536, 131072, 262144 };
+        AutoTuningProfile[] profiles =
+        {
+            AutoTuningProfile.Quality,
+            AutoTuningProfile.Balanced,
+            AutoTuningProfile.Speed
+        };
+
+        int totalCases = 0;
+        foreach (BasaltModelInfo info in models)
+        {
+            var baseline = new EngineTuning
+            {
+                ModelInfo = info,
+                ModelAlias = info.Name,
+                Kv = BasaltModelInspector.DefaultKv(info) ?? "int8",
+                MaxRunningLimit = BasaltModelInspector.MaxRunning(info),
+                DefaultSpecValue = BasaltModelInspector.DefaultSpec(info),
+                DefaultSuffixValue = BasaltModelInspector.DefaultSuffix(info),
+                DefaultVramReserveMib = 512,
+                MinKvResidentTokens = BasaltModelInspector.MinKvResident(info),
+                SupportsPrefillCpuShare = BasaltModelInspector.SupportsPrefillCpuShare(info),
+                SupportsDrafterChoice = BasaltModelInspector.SupportsDrafterChoice(info),
+                SupportsDraftExperts = BasaltModelInspector.SupportsDraftExperts(info),
+                DefaultDraftExperts = BasaltModelInspector.DefaultDraftExperts(info),
+                SupportsMtpMaxT = BasaltModelInspector.SupportsMtpMaxT(info),
+                SupportsMtpWindow = BasaltModelInspector.SupportsMtpWindow(info),
+                SupportsExpertCache = BasaltModelInspector.SupportsExpertResidency(info),
+                SupportsPleIo = BasaltModelInspector.SupportsPleIo(info),
+                SupportsPleInflight = BasaltModelInspector.SupportsPleInflight(info),
+                SupportsConversationCache = true
+            };
+
+            using (var form = new EngineTuningForm(root, null, baseline, info.Name))
+            {
+                var statusField = (Label)typeof(EngineTuningForm).GetField("statusLabel", flags).GetValue(form);
+                var getStateMethod = typeof(Control).GetMethod("GetState", flags);
+                bool statusStateVisible = statusField != null && getStateMethod != null &&
+                    (bool)getStateMethod.Invoke(statusField, new object[] { 2 });
+                Assert(statusField != null && statusStateVisible &&
+                    statusField.Width > 200 && statusField.Height >= 24,
+                    "EngineTuningForm statusLabel must be visible and properly sized");
+                var applyPlanMethod = typeof(EngineTuningForm).GetMethod("ApplyPlanToCopy", flags);
+                var applyControlsMethod = typeof(EngineTuningForm).GetMethod("ApplyTuningToControls", flags);
+                var readValuesMethod = typeof(EngineTuningForm).GetMethod("ReadValues", flags);
+
+                foreach (GpuReading[] cards in gpuConfigs)
+                {
+                    foreach (double ramMib in ramTiersMib)
+                    {
+                        foreach (AutoTuningProfile profile in profiles)
+                        {
+                            totalCases++;
+                            AutoTuningPlan plan = AutoTuning.Recommend(baseline, cards, ramMib, profile);
+                            Assert(plan.CanApply, "Matrix plan applicable: " + info.Name + " / " + profile);
+                            Assert(Array.IndexOf(BasaltModelInspector.SupportedKvValues(info), plan.Kv) >= 0,
+                                "Legal KV for " + info.Name + ": " + plan.Kv);
+                            if (!BasaltModelInspector.CanUseKvResident(info, plan.Kv))
+                            {
+                                Assert(plan.KvResidentTokens == 0,
+                                    "I-2 invariant: incompatible KV disables resident tokens on " + info.Name);
+                            }
+                            if (info.Name.Contains("IQ1_M"))
+                            {
+                                Assert(!string.Equals(plan.Kv, "nvfp4", StringComparison.OrdinalIgnoreCase) &&
+                                    !string.Equals(plan.Kv, "q4_0", StringComparison.OrdinalIgnoreCase),
+                                    "I-3 invariant: IQ1_M never uses 4-bit KV");
+                            }
+                            if (info.Architecture == "ernie55")
+                            {
+                                Assert(plan.RamReserveMib >= 24576,
+                                    "ERNIE 5.5 retains >=24 GiB RAM reserve across profiles");
+                            }
+                            if (baseline.SupportsExpertCache && !plan.ResidentExperts)
+                            {
+                                Assert(plan.Spec == 0 && plan.SuffixDraft == 0,
+                                    "I-4 invariant: mmap mode disables speculative decoding");
+                            }
+                            if (cards.Length >= 2 && GpuInfo.SelectionLimit(info) >= 2)
+                            {
+                                Assert(BasaltModelInspector.SupportsKvOnSecondCard(info, plan.Kv),
+                                    "Peer-pair KV compatibility on " + info.Name);
+                            }
+
+                            var copy = (EngineTuning)applyPlanMethod.Invoke(form, new object[] { baseline, plan });
+                            applyControlsMethod.Invoke(form, new object[] { copy, plan.KvResidentTokens });
+                            var roundTrip = (EngineTuning)readValuesMethod.Invoke(form,
+                                new object[] { copy.VramReserveMib, copy.RamReserveMib, copy.MaxRunning, copy.PrefillCpuSharePercent });
+                            Assert(string.Equals(roundTrip.Kv, copy.Kv, StringComparison.OrdinalIgnoreCase),
+                                "Form retains Kv on " + info.Name);
+                            Assert(roundTrip.Spec == copy.Spec && roundTrip.SuffixDraft == copy.SuffixDraft,
+                                "Form retains Spec/Suffix (" + copy.Spec + "/" + copy.SuffixDraft + ") on " + info.Name + " / " + profile);
+                            Assert(roundTrip.KvResidentAuto == copy.KvResidentAuto &&
+                                roundTrip.KvResidentTokens == copy.KvResidentTokens,
+                                "Form retains KvResident on " + info.Name);
+                            Assert(string.Equals(roundTrip.Prefill, copy.Prefill, StringComparison.OrdinalIgnoreCase),
+                                "Form retains Prefill on " + info.Name);
+                        }
+                    }
+                }
+            }
+        }
+        Assert(totalCases == 2160, "Covered all 2160 synthetic matrix cases");
+
+        // Targeted regression assertions
+        BasaltModelInfo qwen4Info = models[3];
+        BasaltModelInfo stq8Info = models[6];
+        BasaltModelInfo qwen38Info = models[9];
+        var q4Base = new EngineTuning
+        {
+            ModelInfo = qwen4Info,
+            ModelAlias = "qwen4",
+            Kv = "int8",
+            MaxRunningLimit = 64,
+            DefaultSpecValue = 8,
+            DefaultSuffixValue = 3,
+            SupportsPrefillCpuShare = true,
+            SupportsDrafterChoice = true,
+            SupportsMtpMaxT = true,
+            SupportsMtpWindow = true,
+            SupportsExpertCache = true,
+            SupportsPleIo = true,
+            SupportsPleInflight = true,
+            SupportsConversationCache = true
+        };
+
+        // 1. 5060 Ti 16G Speed keeps Spec=4 & Suffix=4 (never falls back to 0)
+        AutoTuningPlan p5060TiSpeed = AutoTuning.Recommend(q4Base, gpuConfigs[2], 65536, AutoTuningProfile.Speed);
+        Assert(p5060TiSpeed.Spec == 4 && p5060TiSpeed.SuffixDraft == 4,
+            "5060 Ti 16G Qwen4 Speed keeps Spec=4/Suffix=4 instead of collapsing to 0");
+        AutoTuningPlan p5070TiSpeed = AutoTuning.Recommend(q4Base, gpuConfigs[4], 65536, AutoTuningProfile.Speed);
+        Assert(p5070TiSpeed.Spec == 8 && p5070TiSpeed.KvResidentTokens > p5060TiSpeed.KvResidentTokens,
+            "5070 Ti 16G differentiates from 5060 Ti 16G in Speed mode");
+
+        // 2. 5060 8G (7.96 GiB) + 16G RAM + STQ 8G is green Ok (no 18GB false RAM warning)
+        var stqBase = q4Base.Copy();
+        stqBase.ModelInfo = stq8Info;
+        AutoTuningPlan pStq8 = AutoTuning.Recommend(stqBase, gpuConfigs[0], 16384, AutoTuningProfile.Balanced);
+        Assert(pStq8.Severity == AutoTuningSeverity.Ok,
+            "8GB card (7.96 GiB) + 16GB RAM + Qwen4 STQ 8GB pack is green Ok");
+        Assert(BasaltModelInspector.IsStqOrExl3(stq8Info) && GpuInfo.PeerCardLimit(stq8Info) == 1,
+            "STQ pack enforces single-card peer limit");
+
+        // 3. Standalone RTX 4090 reports Error (not green Ok)
+        var rtx4090 = new[]
+        {
+            new GpuReading { Index = 0, Name = "NVIDIA GeForce RTX 4090", MemoryTotalMib = 24564, PowerLimit = 450, ComputeCapability = 8.9 }
+        };
+        AutoTuningPlan p4090 = AutoTuning.Recommend(q4Base, rtx4090, 65536, AutoTuningProfile.Balanced);
+        Assert(p4090.Severity == AutoTuningSeverity.Error,
+            "Unsupported pre-Blackwell main card reports Error");
+
+        // 4. RTX PRO 6000 96G gets full flagship score (>= 100) and large Speed residency
+        Assert(AutoTuning.GpuPerformanceScore(gpuConfigs[10]) >= 100,
+            "RTX PRO 6000 Blackwell scores >= 100");
+        AutoTuningPlan pPro6000 = AutoTuning.Recommend(q4Base, gpuConfigs[10], 131072, AutoTuningProfile.Speed);
+        Assert(pPro6000.KvResidentTokens >= 131072,
+            "RTX PRO 6000 Speed mode keeps >= 128K resident KV");
+
+        // 5. Preferred card selection overrides automatic dual-GPU summation
+        AutoTuningPlan pPrefSingle = AutoTuning.Recommend(q4Base, gpuConfigs[11], 65536,
+            AutoTuningProfile.Balanced, new[] { 0 }, -1);
+        AutoTuningPlan pPrefDual = AutoTuning.Recommend(q4Base, gpuConfigs[11], 65536,
+            AutoTuningProfile.Balanced, new[] { 0, 1 }, -1);
+        Assert(pPrefDual.KvResidentTokens > pPrefSingle.KvResidentTokens,
+            "Preferred single card vs dual card changes available VRAM budget");
+
+        // 6. Dual-card Qwen3.8-27B in Speed mode never picks nvfp4/k8v5
+        var q38Base = new EngineTuning
+        {
+            ModelInfo = qwen38Info,
+            ModelAlias = "qwen38",
+            Kv = "int8",
+            MaxRunningLimit = 64,
+            DefaultSpecValue = 16,
+            SupportsDrafterChoice = true,
+            SupportsMtpWindow = true
+        };
+        AutoTuningPlan pQ38Dual = AutoTuning.Recommend(q38Base, gpuConfigs[11], 65536,
+            AutoTuningProfile.Speed, new[] { 0, 1 }, -1);
+        Assert(BasaltModelInspector.SupportsKvOnSecondCard(qwen38Info, pQ38Dual.Kv),
+            "Dual-card Qwen3.8 Speed never chooses single-card-only KV");
+
+        // 7. JSON Export & Import round-trip and cross-model adaptation
+        var fullQ4 = q4Base.Copy();
+        fullQ4.Kv = "nvfp4";
+        fullQ4.KvResidentAuto = false;
+        fullQ4.KvResidentTokens = 65536;
+        fullQ4.VramReserveMib = 512;
+        fullQ4.RamReserveMib = 4096;
+        fullQ4.Spec = 4;
+        fullQ4.SuffixDraft = 4;
+        fullQ4.Prefill = "auto:16384";
+        fullQ4.PrefillCpuSharePercent = 25;
+        fullQ4.MaxRunning = 2;
+        fullQ4.Drafter = "dflash2";
+        fullQ4.MtpMaxT = 4;
+        fullQ4.MtpWindow = 65536;
+        fullQ4.ResidentExperts = true;
+        fullQ4.AdaptSwaps = 128;
+        fullQ4.ResidentBudgetGib = 24;
+        fullQ4.PleIo = "ram";
+        fullQ4.PleInflight = 512;
+        fullQ4.PoolWorkers = 8;
+        fullQ4.ConversationCacheMib = 1024;
+        fullQ4.ConversationCacheDiskMib = 4096;
+        fullQ4.ConversationSlots = 4;
+        fullQ4.ConversationMinFreeMib = 3072;
+
+        string json = fullQ4.ExportJson();
+        EngineTuning importedSame;
+        int adaptedSame;
+        string importErr;
+        Assert(EngineTuning.ImportJson(json, q4Base, out importedSame, out adaptedSame, out importErr),
+            "Import valid Qwen4 tuning JSON: " + importErr);
+        Assert(adaptedSame == 0 && fullQ4.SameSettings(importedSame),
+            "JSON export/import preserves all 22+ fields losslessly on same model");
+
+        var gemmaBase = new EngineTuning
+        {
+            ModelInfo = models[0],
+            ModelAlias = "gemma12b",
+            Kv = "fp8",
+            MaxRunningLimit = 64,
+            DefaultSpecValue = 4
+        };
+        EngineTuning importedGemma;
+        int adaptedGemma;
+        Assert(EngineTuning.ImportJson(json, gemmaBase, out importedGemma, out adaptedGemma, out importErr),
+            "Cross-model JSON import succeeds with adaptation");
+        Assert(adaptedGemma > 0 && importedGemma.Prefill == "auto" &&
+            !importedGemma.ResidentExperts && importedGemma.PleIo == "direct",
+            "Cross-model JSON import clamps unsupported Qwen4 fields for Gemma 4 12B");
+
+        EngineTuning badOut;
+        int badAdapted;
+        Assert(!EngineTuning.ImportJson("{\"unrelated\": 123}", q4Base, out badOut, out badAdapted, out importErr) &&
+            !string.IsNullOrWhiteSpace(importErr),
+            "Unrecognized JSON fails cleanly with an error message");
+
+        // 8. ChoosePleIo keeps PLE on DirectIO when experts spill on 48GB desktop RAM,
+        //    and switches to RAM when 64GB+ host RAM or all experts fit in 32GB VRAM.
+        foreach (AutoTuningProfile prof in new[]
+        {
+            AutoTuningProfile.Quality,
+            AutoTuningProfile.Balanced,
+            AutoTuningProfile.Speed
+        })
+        {
+            AutoTuningPlan p48 = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, prof);
+            Assert(p48.ResidentExperts && p48.PleIo == "direct",
+                "5070 Ti 16G + 48GB RAM + Qwen4 NVFP4 keeps experts resident and PLE on direct (" + prof + ")");
+        }
+        AutoTuningPlan p64 = AutoTuning.Recommend(q4Base, gpuConfigs[4], 65536, AutoTuningProfile.Balanced);
+        Assert(p64.PleIo == "ram",
+            "5070 Ti 16G + 64GB RAM + Qwen4 NVFP4 locks PLE table in RAM");
+        AutoTuningPlan p5090_32 = AutoTuning.Recommend(q4Base, gpuConfigs[7], 32768, AutoTuningProfile.Balanced);
+        Assert(p5090_32.PleIo == "ram",
+            "RTX 5090 32G + 32GB RAM keeps all experts in VRAM and locks PLE table in RAM");
+
+        // 9. End-to-end JSON file export -> BOM import -> EngineTuningForm -> Save -> Load verification
+        string jsonRoot = Path.Combine(root, "json-e2e");
+        Directory.CreateDirectory(jsonRoot);
+        string e2eModel = CreateModel(Path.Combine(jsonRoot, "models", "qwen4e2e.basalt"),
+            "qwen4exp", 1048576, true, true, true);
+        SetupWizardForm.EnsureConfigs(jsonRoot, e2eModel, "q4e2e");
+        string realPrefsPath = LauncherStorage.PrefsWritePath;
+        bool hadPrefs = File.Exists(realPrefsPath);
+        byte[] prefsBackup = hadPrefs ? File.ReadAllBytes(realPrefsPath) : null;
+        try
+        {
+            EngineTuning diskBaseline = EngineTuning.Load(jsonRoot, e2eModel, "q4e2e");
+            EngineTuning desired = diskBaseline.Copy();
+            desired.Kv = "nvfp4";
+            desired.KvResidentAuto = false;
+            desired.KvResidentTokens = 32768;
+            desired.VramReserveMib = 512;
+            desired.RamReserveMib = 3712;
+            desired.Spec = 8;
+            desired.SuffixDraft = 4;
+            desired.Prefill = "auto:32768";
+            desired.PrefillCpuSharePercent = 25;
+            desired.MaxRunning = 1;
+            desired.ResidentExperts = true;
+            desired.AdaptSwaps = 64;
+            desired.PleIo = "direct";
+            desired.PleInflight = 1024;
+            desired.ConversationCacheMib = 1024;
+            desired.ConversationCacheDiskMib = 4096;
+
+            string jsonFile = Path.Combine(jsonRoot, "exported.json");
+            File.WriteAllText(jsonFile, desired.ExportJson(), new UTF8Encoding(true));
+            string readBackJson = File.ReadAllText(jsonFile, Encoding.UTF8);
+            EngineTuning e2eImported;
+            int e2eAdapted;
+            string e2eErr;
+            Assert(EngineTuning.ImportJson(readBackJson, diskBaseline, out e2eImported, out e2eAdapted, out e2eErr),
+                "End-to-end JSON import handles UTF-8 BOM files: " + e2eErr);
+
+            using (var e2eForm = new EngineTuningForm(jsonRoot, e2eModel, null, "q4e2e"))
+            {
+                typeof(EngineTuningForm).GetMethod("ApplyTuningToControls", flags)
+                    .Invoke(e2eForm, new object[] { e2eImported, 0 });
+                var readValues = (EngineTuning)typeof(EngineTuningForm).GetMethod("ReadValues", flags)
+                    .Invoke(e2eForm, new object[] { e2eImported.VramReserveMib, e2eImported.RamReserveMib,
+                        e2eImported.MaxRunning, e2eImported.PrefillCpuSharePercent });
+                Assert(readValues.SameSettings(e2eImported),
+                    "EngineTuningForm retains all imported JSON parameters");
+                readValues.Save(jsonRoot, e2eModel, "q4e2e");
+            }
+            EngineTuning reloadedE2e = EngineTuning.Load(jsonRoot, e2eModel, "q4e2e");
+            Assert(reloadedE2e.SameSettings(desired),
+                "Imported JSON tuning survives full form -> Save -> Load persistence");
+        }
+        finally
+        {
+            if (hadPrefs) File.WriteAllBytes(realPrefsPath, prefsBackup);
+            else if (File.Exists(realPrefsPath)) File.Delete(realPrefsPath);
+        }
+
+        // 10. 5070 Ti 16G + 48GB RAM Qwen4 3-tier convergence (Spec 4/6/8, Prefill capped at auto:16384, cpu-share 15/20/20)
+        AutoTuningPlan p5070TiQ = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Quality);
+        AutoTuningPlan p5070TiB = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Balanced);
+        AutoTuningPlan p5070TiS = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Speed);
+        Assert(p5070TiQ.Spec == 4 && p5070TiQ.Prefill == "auto:8192" &&
+            p5070TiQ.PrefillCpuSharePercent == 15 && p5070TiQ.PleIo == "direct",
+            "5070 Ti 16G Quality matches tuned profile");
+        Assert(p5070TiB.Spec == 6 && p5070TiB.Prefill == "auto:16384" &&
+            p5070TiB.PrefillCpuSharePercent == 20 && p5070TiB.PleIo == "direct",
+            "5070 Ti 16G Balanced keeps Spec=6 and Prefill=auto:16384 sweet spot");
+        Assert(p5070TiS.Spec == 8 && p5070TiS.Prefill == "auto:16384" &&
+            p5070TiS.PrefillCpuSharePercent == 20 && p5070TiS.PleIo == "direct",
+            "5070 Ti 16G Speed caps Prefill at auto:16384 and cpu-share at 20%");
+
+        // 11. Virtual memory (pagefile) adaptation & Laptop bandwidth scaling
+        var q4UncBase = q4Base.Copy();
+        q4UncBase.ModelInfo = models[5]; // Qwen4-35B-A3B-Uncensored-NVFP4 (41.8 GiB)
+        AutoTuningPlan vmCushion = AutoTuning.Recommend(q4UncBase, gpuConfigs[4], 16384,
+            AutoTuningProfile.Balanced, null, 8192, 49152, 32768);
+        Assert(!vmCushion.ResidentExperts && vmCushion.PleIo == "direct" &&
+            vmCushion.Severity == AutoTuningSeverity.Notice && vmCushion.Warning.Contains("虚拟内存"),
+            "Low physical RAM + large pagefile keeps mmap/direct without pagefile thrashing and notes virtual memory");
+
+        AutoTuningPlan vmTight = AutoTuning.Recommend(q4UncBase, gpuConfigs[4], 16384,
+            AutoTuningProfile.Balanced, null, 8192, 18432, 6144);
+        Assert(vmTight.Severity == AutoTuningSeverity.Notice && vmTight.Warning.Contains("虚拟内存"),
+            "Tight physical RAM + tight commit limit warns to enlarge Windows virtual memory");
+
+        var staticFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var bwMethod = typeof(AutoTuning).GetMethod("GpuCardBandwidth", staticFlags);
+        int desktop5080Bw = (int)bwMethod.Invoke(null, new object[] { gpuConfigs[5][0] });
+        int laptop5080Bw = (int)bwMethod.Invoke(null, new object[] { gpuConfigs[8][0] });
+        Assert(laptop5080Bw < desktop5080Bw,
+            "RTX 5080 Laptop scales bandwidth below desktop RTX 5080");
     }
 
     private static void NetworkFailures()
@@ -3214,6 +3989,19 @@ internal static class RuntimeChecks
             Assert(dialogProblems.Count == 0,
                 "Failure dialog has no clipped or overlapping controls: " +
                 string.Join("; ", dialogProblems.ToArray()));
+            Assert(!dialog.MinimizeBox && !dialog.ShowInTaskbar,
+                "Failure dialog stays a fixed dialog without a tray/taskbar duplicate");
+        }
+
+        using (var compact = new NoticeDialog(470, 204, "测试报错", "子标题", "",
+            new string('A', 260) + "\n" + string.Concat(System.Linq.Enumerable.Repeat("详细排错建议内容。", 15)), null))
+        {
+            compact.CreateControl();
+            Assert(compact.Body.LineCount > 6 &&
+                Math.Round(compact.ClientSize.Width / compact.EffectiveScale) == 470 &&
+                Math.Round(compact.ClientSize.Height / compact.EffectiveScale) == 204,
+                "Long error text wraps without growing compact NoticeDialog or crashing on null advice");
+            Assert(LayoutProblems(compact).Count == 0, "Compact NoticeDialog layout clean");
         }
 
         using (var log = new LogTableForm("fixture", Path.Combine(root, "launcher_run.log")))
@@ -3223,6 +4011,8 @@ internal static class RuntimeChecks
             Assert(logProblems.Count == 0,
                 "Log table has no clipped or overlapping controls: " +
                 string.Join("; ", logProblems.ToArray()));
+            Assert(!log.MinimizeBox && !log.ShowInTaskbar,
+                "Log table stays a fixed child dialog without a tray/taskbar duplicate");
         }
     }
 
@@ -3413,8 +4203,128 @@ internal static class RuntimeChecks
         Assert(Directory.Exists(pending), "Committed runtime survives staging cleanup");
     }
 
+    private sealed class TrayTestWindow : ScaledForm { }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr handle);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool IsWindowEnabled(IntPtr handle);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr handle, int msg, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr handle, int command);
+
+    private static void TrayChecks(string folder)
+    {
+        Application.EnableVisualStyles();
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+        bool prevSuppress = TrayHost.SuppressNotifications;
+        bool prevCloseToTray = TrayHost.CloseToTray;
+        TrayHost.SuppressNotifications = true;
+        try
+        {
+            using (var main = new TrayTestWindow())
+            using (var tray = new TrayHost(main))
+            using (var wizard = new SetupWizardForm(folder, 0))
+            using (var library = new ModelLibraryForm(folder))
+            using (var cancel = new CancellationTokenSource())
+            using (var timer = new System.Windows.Forms.Timer { Interval = 160 })
+            using (var notice = new StartupFailureDialog(new StartupFailure { Title = "测试失败", Cause = "test" }))
+            {
+                TrayHost.CloseToTray = true;
+                var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                var download = library.GetType().GetField("download", flags);
+                library.GetType().GetField("busy", flags).SetValue(library, true);
+                download.SetValue(library, cancel);
+                int step = 0;
+                System.Threading.Tasks.Task transfer = null;
+                timer.Tick += delegate
+                {
+                    switch (step++)
+                    {
+                        case 0: wizard.ShowDialog(main); break;
+                        case 1: library.ShowDialog(wizard); break;
+                        case 2:
+                            Assert(library.MinimizeBox && wizard.MinimizeBox && notice.MinimizeBox, "Minimize buttons on child windows");
+                            SendMessage(library.Handle, 0x112, (IntPtr)0xf020, IntPtr.Zero);
+                            break;
+                        case 3:
+                            Assert(!TrayHost.Background && library.Modal && wizard.Modal,
+                                "Minimize button goes to taskbar, not tray");
+                            ShowWindow(main.Handle, 9);
+                            SendMessage(library.Handle, 0x112, (IntPtr)0xf060, IntPtr.Zero);
+                            transfer = System.Threading.Tasks.Task.Run(() => DownloadFallback(folder));
+                            break;
+                        case 4:
+                            Assert(TrayHost.Background && library.Modal && wizard.Modal &&
+                                !IsWindowVisible(main.Handle) && !IsWindowVisible(wizard.Handle) &&
+                                !IsWindowVisible(library.Handle) && !cancel.IsCancellationRequested,
+                                "Closing downloading library hides to tray and keeps modal state and download");
+                            if (!transfer.IsCompleted) { step--; return; }
+                            transfer.GetAwaiter().GetResult();
+                            notice.ShowDialog(library);
+                            break;
+                        case 5:
+                            Assert(notice.Modal && !IsWindowVisible(notice.Handle), "New notices stay in background");
+                            SendMessage(main.Handle, TrayHost.RestoreMessage, IntPtr.Zero, IntPtr.Zero);
+                            break;
+                        case 6:
+                            Assert(IsWindowVisible(notice.Handle) && IsWindowVisible(library.Handle) &&
+                                IsWindowVisible(wizard.Handle) && IsWindowVisible(main.Handle) &&
+                                IsWindowEnabled(notice.Handle) && !IsWindowEnabled(library.Handle) && !cancel.IsCancellationRequested,
+                                "Restore through existing-instance signal");
+                            notice.Close();
+                            break;
+                        case 7:
+                            Assert(IsWindowEnabled(library.Handle) && !IsWindowEnabled(wizard.Handle) && library.Modal, "Back to the same library");
+                            download.SetValue(library, null);
+                            library.Close();
+                            break;
+                        case 8: wizard.Close(); break;
+                        case 9:
+                            Assert(IsWindowEnabled(main.Handle) && !TrayHost.Background, "Modal loop ended normally");
+                            SendMessage(main.Handle, 0x112, (IntPtr)0xf020, IntPtr.Zero);
+                            break;
+                        case 10:
+                            Assert(!TrayHost.Background, "Main window minimize goes to taskbar, not tray");
+                            ShowWindow(main.Handle, 9);
+                            SendMessage(main.Handle, 0x112, (IntPtr)0xf060, IntPtr.Zero);
+                            break;
+                        case 11:
+                            Assert(TrayHost.Background && !IsWindowVisible(main.Handle), "Close main window hides to tray");
+                            TrayHost.Update(main, "Basalt · 错误");
+                            var trayIcon = (NotifyIcon)typeof(TrayHost).GetField("icon", flags).GetValue(tray);
+                            Assert(trayIcon.Text == "Basalt · 错误", "Tray tooltip avoids duplicate Basalt prefix");
+                            tray.Restore();
+                            Assert(!TrayHost.Background && IsWindowVisible(main.Handle), "Restore main window");
+                            timer.Stop();
+                            tray.ExitFromTray();
+                            break;
+                    }
+                };
+                timer.Start();
+                Application.Run(main);
+                Assert(step == 12, "All tray stages ran");
+            }
+        }
+        finally
+        {
+            TrayHost.SuppressNotifications = prevSuppress;
+            TrayHost.CloseToTray = prevCloseToTray;
+        }
+    }
+
+    [STAThread]
     static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--tray")
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "basalt-tray-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try { TrayChecks(folder); Console.WriteLine("PASS tray, modal windows and loopback download"); return 0; }
+            catch (Exception e) { Console.WriteLine(e.Message + "\n" + e.StackTrace); return 1; }
+            finally { Directory.Delete(folder, true); }
+        }
         if (args.Length == 1 && args[0] == "--version")
         {
             string exe = typeof(RuntimeChecks).Assembly.Location;
@@ -3474,6 +4384,26 @@ internal static class RuntimeChecks
         Directory.CreateDirectory(root);
         try
         {
+            // Failed downloads, rollback and startup are deliberate fixtures.
+            // Never append them to the user's live diagnostic history.
+            var logs = Directory.CreateDirectory(Path.Combine(root, "test-logs"));
+            typeof(DiagnosticsLog).GetField("directory", System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Static).SetValue(null, logs.FullName);
+            AuditChecks(Path.Combine(root, "audit"));
+            ExportChecks(Path.Combine(root, "export"));
+            StartupDiagnosisChecks(Path.Combine(root, "startup"));
+            LayoutChecks(Path.Combine(root, "自定义 部署"));
+            if (Environment.GetEnvironmentVariable("BASALT_TEST_LAYOUT_ONLY") == "1")
+            {
+                DiagnosticsChecks(Path.Combine(root, "diagnostics"));
+                LogRetention(Path.Combine(root, "retention"));
+                RuntimeFallback(Path.Combine(root, "runtime"));
+                Update(Path.Combine(root, "update"));
+                SetupWizardLayout(Path.Combine(root, "wizard"));
+                WizardCacheChecks(Path.Combine(root, "wizard-cache"));
+                Console.WriteLine("PASS startup diagnostics, layout, runtime, update and wizard");
+                return 0;
+            }
             Configs(Path.Combine(root, "configs"));
             ModelCatalogChecks();
             ContextLimitChecks(Path.Combine(root, "context-limit"));
@@ -3490,6 +4420,7 @@ internal static class RuntimeChecks
             AliasChecks(Path.Combine(root, "alias"));
             ConfigRollbackChecks(Path.Combine(root, "rollback"));
             GpuChecks(Path.Combine(root, "gpu"));
+            AutoTuningChecks(Path.Combine(root, "autotune"));
             NetworkFailures();
             DiagnosticsChecks(Path.Combine(root, "diagnostics"));
             LogRetention(Path.Combine(root, "retention"));
@@ -3499,17 +4430,16 @@ internal static class RuntimeChecks
             LanShareChecks(Path.Combine(root, "lan"));
             RuntimeFallback(Path.Combine(root, "runtime"));
             Update(Path.Combine(root, "update"));
-            Console.WriteLine("PASS model profiles, tuning, repair, rollback and retry");
+            Assert(DiagnosticsLog.FilePath.StartsWith(logs.FullName + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase), "Diagnostics isolated from the real profile");
+            Console.WriteLine("PASS full suite: runtime, downloads, model profiles, tuning, startup, diagnostics and rollback");
             return 0;
         }
         catch (Exception ex)
         {
             Console.WriteLine("FAIL " + ex.GetType().FullName + ": " + ex.Message);
             Console.WriteLine(ex.StackTrace);
-            // Exit instead of rethrowing: an unhandled exception pops the Windows
-            // error dialog, and a headless CI runner then waits on it forever
-            // (the run sits in_progress instead of failing).
-            return 1;
+            throw;
         }
         finally { Directory.Delete(root, true); }
     }

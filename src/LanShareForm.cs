@@ -527,15 +527,8 @@ namespace BasaltLauncher
                 DialogResult = DialogResult.OK;
                 Close();
             };
-            KeyPreview = true;
-            KeyDown += delegate(object sender, KeyEventArgs e)
-            {
-                if (e.KeyCode == Keys.Escape)
-                {
-                    DialogResult = DialogResult.Cancel;
-                    Close();
-                }
-            };
+            AcceptButton = save;
+            CancelButton = cancel;
 
             RefreshState();
             Shown += delegate

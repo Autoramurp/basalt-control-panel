@@ -1,202 +1,136 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
-using System.Text;
 using System.Windows.Forms;
 
 namespace BasaltLauncher
 {
-    /// <summary>
-    /// Centered, modal failure notice. The user must close it before continuing.
-    /// Layout is recomputed after every DPI change so each text block gets the
-    /// height its scaled font really needs instead of leaving empty bands.
-    /// </summary>
-    internal sealed class StartupFailureDialog : ScaledForm
+    internal sealed class StartupFailureDialog : NoticeDialog
     {
-        private const int DesignWidth = 470;
-        private const int TextLeft = 22;
-        private const int TextWidth = 426;
-
-        internal event EventHandler LogRequested;
-
-        private readonly Label titleLabel;
-        private readonly Label subtitleLabel;
-        private readonly Label hardwareLabel;
-        private readonly Label causeLabel;
-        private readonly Label adviceLabel;
-        private readonly Label logNote;
-        private readonly FlatButton logButton;
-        private readonly FlatButton okButton;
-
         internal StartupFailureDialog(StartupFailure failure)
+            : base(470, 204, failure.Title,
+                string.Join(" · ", new[] { failure.Model, failure.Context }).Trim(' ', '·'),
+                HardwareLine(), failure.Cause, failure.Advice)
         {
-            Text = "Basalt 控制台 · " + (failure == null ? "启动失败" : failure.Title);
+        }
+
+        private static string HardwareLine()
+        {
+            var values = new List<string>();
+            try
+            {
+                foreach (GpuReading card in GpuInfo.Read())
+                {
+                    if (card.MemoryTotalMib <= 0) continue;
+                    values.Add("GPU " + card.Index + "  " +
+                        (card.MemoryUsedMib < 0 ? "—" : GpuInfo.FormatGiB(card.MemoryUsedMib)) +
+                        " / " + GpuInfo.FormatGiB(card.MemoryTotalMib));
+                }
+            }
+            catch { }
+            double total, free;
+            if (SystemMemory.TryRead(out total, out free))
+            {
+                values.Add(UiLanguage.T("内存 ", "RAM ") + SystemMemory.FormatGiB(Math.Max(0, total - free)) +
+                    " / " + SystemMemory.FormatGiB(total));
+            }
+            return values.Count == 0 ? "" : UiLanguage.T("当前已用 / 总量　", "Current usage / total  ") + string.Join("　|　", values);
+        }
+
+    }
+
+    // All notice types share a fixed footer. Only the text surface scrolls.
+    internal class NoticeDialog : ScaledForm
+    {
+        internal event EventHandler LogRequested;
+        internal readonly NoticeText Body;
+        internal readonly string NoticeTitle;
+        private readonly FlatButton ok, log, copy;
+        private readonly Panel accent;
+
+        internal NoticeDialog(int width, int height, string title, string subtitle, string hardware,
+            string cause, IList<string> advice)
+        {
+            NoticeTitle = title ?? "";
+            Text = "Basalt · " + UiLanguage.T("错误", "Error");
+            ClientSize = new Size(width, height);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            // A failure notice must be what the user sees first; another app or
-            // the main window stealing focus used to hide it behind them.
-            TopMost = true;
             BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+            Font = new Font("Microsoft YaHei UI", 9F);
             AutoScaleMode = AutoScaleMode.None;
-            DoubleBuffered = true;
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
-
-            var accent = new Panel();
-            accent.Dock = DockStyle.Top;
-            accent.Height = 3;
-            accent.BackColor = Color.FromArgb(224, 132, 132);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            accent = new Panel { BackColor = Color.FromArgb(224, 108, 117) };
             Controls.Add(accent);
-
-            string title = failure == null ? "启动失败" : failure.Title;
-            string who = failure == null ? "" : failure.Model;
-            string ctx = failure == null ? "" : failure.Context;
-            string subtitle = (string.IsNullOrWhiteSpace(who) ? "" : who) +
-                (string.IsNullOrWhiteSpace(ctx) ? "" : (who.Length > 0 ? " · " : "") + ctx);
-            string cause = failure == null ? "" : failure.Cause;
-            var adviceText = new StringBuilder();
-            if (failure != null)
-            {
-                int count = Math.Min(3, failure.Advice.Count);
-                for (int i = 0; i < count; i++)
-                {
-                    if (i > 0) adviceText.Append('\n');
-                    adviceText.Append("· " + failure.Advice[i]);
-                }
-            }
-
-            titleLabel = AddLabel(this, title, 16F, true, Color.FromArgb(246, 248, 251));
-            subtitleLabel = AddLabel(this, subtitle, 8F, false, Color.FromArgb(201, 161, 96));
-            hardwareLabel = AddLabel(this, HardwareLine(), 7.4F, false, Color.FromArgb(126, 139, 153));
-            causeLabel = AddLabel(this, cause, 9.6F, false, Color.FromArgb(242, 226, 226));
-            adviceLabel = AddLabel(this, adviceText.ToString(), 8.4F, false,
-                Color.FromArgb(178, 191, 204));
-            logNote = AddLabel(this, "原因与建议已写入运行日志（配置向导左下角“运行日志”）。",
-                7.2F, false, Color.FromArgb(126, 139, 153));
-
-            logButton = MakeButton(this, "查看日志", false);
-            logButton.Click += delegate
+            Body = new NoticeText(title, subtitle, hardware, cause, advice) { BackColor = BackColor };
+            Controls.Add(Body);
+            copy = MakeButton(this, UiLanguage.T("复制信息", "Copy"), false);
+            copy.Click += delegate { CopyNotice(); };
+            log = MakeButton(this, UiLanguage.T("查看日志", "View log"), false);
+            log.Click += delegate
             {
                 if (LogRequested != null) LogRequested(this, EventArgs.Empty);
+                else LogTableForm.Show(this, null, null);
             };
-
-            okButton = MakeButton(this, "知道了", true);
-            okButton.Click += delegate
-            {
-                DialogResult = DialogResult.OK;
-                Close();
-            };
-
-            LayoutContent(1f);
+            ok = MakeButton(this, UiLanguage.T("知道了", "OK"), true);
+            ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
+            AcceptButton = ok;
+            CancelButton = ok;
+            LayoutContent();
         }
 
-        protected override void OnUiScaleApplied()
+        private void CopyNotice()
         {
-            LayoutContent(EffectiveScale <= 0 ? 1f : EffectiveScale);
-        }
-
-        /// <summary>
-        /// Places every block with the scaled font at the scaled width, so the
-        /// measured height is what the label actually draws.
-        /// </summary>
-        private void LayoutContent(float scale)
-        {
-            int left = Px(TextLeft, scale);
-            int width = Px(TextWidth, scale);
-            int y = Px(9, scale);
-
-            y = Place(titleLabel, left, y, width, Px(26, scale));
-            y = Place(subtitleLabel, left, y, width, Px(15, scale));
-            y = Place(hardwareLabel, left, y, width, Px(13, scale));
-            y += Px(3, scale);
-            y = Place(causeLabel, left, y, width, 0);
-            y += Px(5, scale);
-            y = Place(adviceLabel, left, y, width, 0);
-            y += Px(6, scale);
-            y = Place(logNote, left, y, width, Px(12, scale));
-            y += Px(9, scale);
-
-            int buttonHeight = Px(30, scale);
-            okButton.SetBounds(Px(366, scale), y, Px(82, scale), buttonHeight);
-            logButton.SetBounds(Px(246, scale), y, Px(110, scale), buttonHeight);
-
-            ClientSize = new Size(Px(DesignWidth, scale), y + buttonHeight + Px(12, scale));
-        }
-
-        private static int Place(Label label, int left, int y, int width, int fixedHeight)
-        {
-            int height = fixedHeight > 0
-                ? fixedHeight
-                : MeasuredHeight(label.Text, label.Font, width);
-            label.SetBounds(left, y, width, height);
-            return y + height;
-        }
-
-        private static int MeasuredHeight(string text, Font font, int width)
-        {
-            if (string.IsNullOrEmpty(text)) return 0;
-            Size measured = TextRenderer.MeasureText(text, font, new Size(width, int.MaxValue),
-                TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
-            return Math.Max(1, measured.Height);
-        }
-
-        private static int Px(int value, float scale)
-        {
-            return (int)Math.Round(value * scale);
-        }
-
-        private static string HardwareLine()
-        {
-            string gpuText = "显卡 —";
             try
             {
-                GpuReading best = null;
-                foreach (GpuReading card in GpuInfo.Read())
-                {
-                    if (best == null || card.MemoryTotalMib > best.MemoryTotalMib) best = card;
-                }
-                if (best != null && best.MemoryTotalMib > 0)
-                {
-                    gpuText = "显卡 " + GpuInfo.FormatGiB(best.MemoryTotalMib) +
-                        " · 已用 " + GpuInfo.FormatGiB(Math.Max(0, best.MemoryUsedMib));
-                }
+                string text = DiagnosticsLog.ForSharing(Body.AccessibleName);
+                if (!string.IsNullOrEmpty(text)) Clipboard.SetText(text);
+                copy.Text = UiLanguage.T("已复制", "Copied");
             }
-            catch
+            catch (System.Runtime.InteropServices.ExternalException)
             {
+                copy.Text = UiLanguage.T("请重试", "Retry");
             }
-            string ramText = "内存 —";
-            double total, free;
-            if (SystemMemory.TryRead(out total, out free))
-            {
-                ramText = "内存 " + SystemMemory.FormatGiB(total) +
-                    " · 已用 " + SystemMemory.FormatGiB(Math.Max(0, total - free));
-            }
-            return gpuText + "　|　" + ramText;
         }
 
-        private static Label AddLabel(Control parent, string text, float size, bool bold,
-            Color color)
+        protected override void OnMouseWheel(MouseEventArgs e)
         {
-            var label = new Label();
-            label.AutoSize = false;
-            label.Font = new Font("Microsoft YaHei UI", size,
-                bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
-            label.ForeColor = color;
-            label.BackColor = Color.Transparent;
-            label.Text = text ?? "";
-            label.UseMnemonic = false;
-            label.TextAlign = ContentAlignment.TopLeft;
-            parent.Controls.Add(label);
-            return label;
+            Body.ScrollWheel(e.Delta);
+            base.OnMouseWheel(e);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys key)
+        {
+            if (key == (Keys.Control | Keys.C) || (key == Keys.Enter && copy.Focused)) { CopyNotice(); return true; }
+            if (key == Keys.Enter && log.Focused)
+            {
+                if (LogRequested != null) LogRequested(this, EventArgs.Empty);
+                else LogTableForm.Show(this, null, null);
+                return true;
+            }
+            if (key == Keys.Escape || key == Keys.Enter)
+            {
+                DialogResult = DialogResult.OK; Close();
+                return true;
+            }
+            return Body.Navigate(key) || base.ProcessCmdKey(ref msg, key);
+        }
+
+        protected override void OnUiScaleApplied() { LayoutContent(); }
+
+        private void LayoutContent()
+        {
+            Func<int,int> px = v => (int)Math.Round(v * EffectiveScale);
+            int bottom = ClientSize.Height - px(42);
+            accent.SetBounds(0, 0, ClientSize.Width, px(2));
+            Body.SetBounds(px(20), px(9), ClientSize.Width - px(28), bottom - px(16));
+            copy.SetBounds(px(20), bottom, px(94), px(30));
+            ok.SetBounds(ClientSize.Width - px(102), bottom, px(82), px(30));
+            log.SetBounds(ok.Left - px(120), bottom, px(110), px(30));
+            Body.Reflow(EffectiveScale);
         }
 
         private static FlatButton MakeButton(Control parent, string text, bool accent)

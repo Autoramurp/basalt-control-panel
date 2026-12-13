@@ -18,6 +18,7 @@ namespace BasaltLauncher
         internal bool RootExists;
         internal bool HasEngine;
         internal bool HasServe;
+        internal bool MissingModelReader;
         internal bool HasRequirements;
         internal bool HasPython;
         internal bool PythonManaged;
@@ -117,8 +118,14 @@ namespace BasaltLauncher
             try
             {
                 string requirements = RequirementsPath(root);
-                if (File.Exists(requirements) && (!File.Exists(Path.Combine(root, Selector)) ||
-                    File.ReadAllText(Path.Combine(root, Selector)).Trim() != ".venv"))
+                string selector = Path.Combine(root, Selector);
+                string selected = File.Exists(selector) ? File.ReadAllText(selector).Trim() : "";
+                if (selected == ".venv" || selected == "venv" || selected == "env")
+                {
+                    string local = LocalPython(root, selected);
+                    if (local != null) return local;
+                }
+                if (File.Exists(requirements))
                 {
                     string managed = ManagedDirectory(root, requirements);
                     string managedPython = ManagedPython(managed);
@@ -133,8 +140,18 @@ namespace BasaltLauncher
                 // An unreadable requirements file or a locked runtime folder
                 // must not crash the UI; fall through to the visible .venv.
             }
-            string venv = Path.Combine(root, ".venv", "Scripts", "python.exe");
-            if (File.Exists(venv) && File.Exists(Path.Combine(root, ".venv", "pyvenv.cfg"))) return venv;
+            return LocalPython(root);
+        }
+
+        private static string LocalPython(string root, string selected = null)
+        {
+            foreach (string name in new[] { ".venv", "venv", "env" })
+            {
+                if (selected != null && name != selected) continue;
+                string dir = Path.Combine(root, name);
+                string python = ManagedPython(dir);
+                if (File.Exists(python) && File.Exists(Path.Combine(dir, "pyvenv.cfg"))) return python;
+            }
             return null;
         }
 
@@ -206,8 +223,8 @@ namespace BasaltLauncher
             try
             {
                 status.RootExists = Directory.Exists(root);
-                status.HasEngine = File.Exists(Path.Combine(root, "bin", "basalt.exe"));
-                status.HasServe = Directory.Exists(Path.Combine(root, "serve"));
+                status.HasEngine = File.Exists(RuntimeLayout.Engine(root));
+                status.HasServe = RuntimeLayout.HasServer(root);
                 status.HasRequirements = File.Exists(RequirementsPath(
                     string.IsNullOrWhiteSpace(package) ? root : package));
                 string python = Python(root);
@@ -235,7 +252,9 @@ namespace BasaltLauncher
                     status.CudaReady = cuda != null && cuda.Ready;
                     if (!modules)
                     {
-                        status.Note = "Python 依赖缺失或版本不匹配，请修复环境。";
+                        status.MissingModelReader = probe.Contains("No module named 'model_file'");
+                        status.Note = (status.MissingModelReader ? "缺少 tools/model_file.py。" :
+                            "Python 依赖缺失或版本不匹配。") + Tail(probe, 1200);
                     }
                     else if (!status.CudaReady)
                     {
@@ -342,7 +361,7 @@ namespace BasaltLauncher
                 string managedPython = ManagedPython(env);
                 bool managedReusable = !forceManaged && (!staged || File.Exists(Path.Combine(env, "ready"))) &&
                     CanReuse(managedPython, probeRoot, root);
-                string userVenv = Path.Combine(root, ".venv", "Scripts", "python.exe");
+                string userVenv = LocalPython(root);
                 bool venvReusable = !forceManaged && !managedReusable && CanReuse(userVenv, probeRoot, root);
                 bool pythonReused = managedReusable || venvReusable;
                 string python = managedReusable ? managedPython : (venvReusable ? userVenv : null);
@@ -1595,11 +1614,12 @@ namespace BasaltLauncher
             };
             CommandResult result = RunCommand(python,
                 "-B -c \"import importlib.metadata as md, pathlib, sys; " +
-                "lines=pathlib.Path('requirements.txt').read_text(encoding='utf-8-sig').splitlines(); " +
+                "req=pathlib.Path('requirements.txt'); lines=req.read_text(encoding='utf-8-sig').splitlines() if req.is_file() else []; " +
                 "pins=[s.split('#')[0].strip().split('==',1) for s in lines if '==' in s.split('#')[0]]; " +
                 "bad=[n+'=='+v+' (found '+md.version(n.strip())+')' for n,v in pins if md.version(n.strip())!=v.strip()]; " +
                 "bad and sys.exit('Version mismatch: '+', '.join(bad)); " +
-                "import jinja2, numpy, PIL, pypdf, psutil, regex, yaml, serve.server\"",
+                "import jinja2, numpy, PIL, pypdf, psutil, regex, yaml, serve.server; " +
+                "pathlib.Path('serve/engine/modelfile.py').is_file() and __import__('serve.engine.modelfile')\"",
                 workingDirectory, variables, 5 * 60 * 1000, null);
             if (result.TimedOut)
             {

@@ -113,27 +113,25 @@ namespace BasaltLauncher
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
             e.Graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
             int radius = S(10);
             using (GraphicsPath path = CardPanel.RoundRect(rect, radius))
             using (var fill = new LinearGradientBrush(rect,
-                       Color.FromArgb(27, 35, 45), Color.FromArgb(20, 27, 35), 90f))
-            using (var border = new Pen(Color.FromArgb(39, 51, 64), Math.Max(1f, UiScale.For(this) * 0.7f)))
+                       UiTheme.Surface(Color.FromArgb(24, 30, 39)),
+                       UiTheme.Surface(Color.FromArgb(18, 23, 31)), 90f))
+            using (var border = new Pen(UiTheme.Border(Color.FromArgb(44, 55, 69)), Math.Max(1f, UiScale.For(this) * 0.7f)))
             {
                 e.Graphics.FillPath(fill, path);
                 e.Graphics.DrawPath(border, path);
-            }
-            using (var accent = new SolidBrush(Color.FromArgb(31, 240, 166, 58)))
-            {
-                e.Graphics.FillRectangle(accent, 0, S(10), Math.Max(1, S(2)), Height - S(20));
             }
 
             int pad = S(12);
             TextRenderer.DrawText(e.Graphics, UiLanguage.T("GPU 监控", "GPU MONITOR"),
                 UiScale.FontFor(this, captionFont),
                 new Rectangle(pad, S(6), S(92), S(16)),
-                Color.FromArgb(132, 145, 159),
+                UiTheme.Ink(Color.FromArgb(132, 145, 159)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
             if (readings.Count == 0)
@@ -141,7 +139,7 @@ namespace BasaltLauncher
                 TextRenderer.DrawText(e.Graphics, UiLanguage.T("未检测到 NVIDIA 显卡", "No NVIDIA GPU detected"),
                     UiScale.FontFor(this, detailFont),
                     new Rectangle(pad, S(26), Width - pad * 2, Math.Max(1, Height - S(34))),
-                    Color.FromArgb(120, 133, 147),
+                    UiTheme.Ink(Color.FromArgb(120, 133, 147)),
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 return;
             }
@@ -163,7 +161,7 @@ namespace BasaltLauncher
                 GpuReading gpu = readings[i];
                 bool selected = gpu.Index == selectedGpuIndex;
                 Rectangle tab = tabs[i];
-                Color color = GpuColor(i);
+                Color color = UiTheme.Ink(GpuColor(i));
                 if (selected)
                 {
                     using (GraphicsPath path = CardPanel.RoundRect(tab, S(4)))
@@ -176,7 +174,7 @@ namespace BasaltLauncher
                 }
                 TextRenderer.DrawText(g, "GPU " + GpuInfo.DisplayNumber(gpu).ToString(CultureInfo.InvariantCulture),
                     UiScale.FontFor(this, tabFont), tab,
-                    selected ? color : Color.FromArgb(112, 127, 142),
+                    selected ? color : UiTheme.Ink(Color.FromArgb(112, 127, 142)),
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
                     TextFormatFlags.NoPrefix);
             }
@@ -213,27 +211,27 @@ namespace BasaltLauncher
             TextRenderer.DrawText(g, UiLanguage.T("利用率", "UTILIZATION"),
                 UiScale.FontFor(this, labelFont),
                 new Rectangle(chart.Left, chart.Top, chart.Width / 2, labelHeight),
-                Color.FromArgb(104, 119, 134),
+                UiTheme.Ink(Color.FromArgb(104, 119, 134)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, GpuInfo.ShortName(gpu.Name),
                 UiScale.FontFor(this, detailFont),
                 new Rectangle(chart.Left + chart.Width / 2, chart.Top, chart.Width / 2, labelHeight),
-                Color.FromArgb(103, 117, 132),
+                UiTheme.Ink(Color.FromArgb(103, 117, 132)),
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             chart = new Rectangle(chart.Left, chart.Top + labelHeight, chart.Width,
                 Math.Max(1, chart.Height - labelHeight));
             List<double> history;
             histories.TryGetValue(gpu.Index, out history);
-            DrawSparkline(g, history, chart, GpuColor(ReadingsPosition(gpu.Index)));
+            DrawSparkline(g, history, chart, UiTheme.Ink(GpuColor(ReadingsPosition(gpu.Index))));
         }
 
         private void DrawMetricTile(Graphics g, Rectangle area, string label, string value)
         {
             int radius = S(7);
             using (GraphicsPath path = CardPanel.RoundRect(area, radius))
-            using (var fill = new SolidBrush(Color.FromArgb(25, 33, 42)))
-            using (var border = new Pen(Color.FromArgb(40, 51, 63),
+            using (var fill = new SolidBrush(UiTheme.Surface(Color.FromArgb(25, 33, 42))))
+            using (var border = new Pen(UiTheme.Border(Color.FromArgb(40, 51, 63)),
                        Math.Max(1f, UiScale.For(this) * 0.6f)))
             {
                 g.FillPath(fill, path);
@@ -243,12 +241,12 @@ namespace BasaltLauncher
             int textWidth = Math.Max(1, area.Width - S(14));
             TextRenderer.DrawText(g, label, UiScale.FontFor(this, labelFont),
                 new Rectangle(textLeft, area.Top + S(2), textWidth, S(12)),
-                Color.FromArgb(111, 126, 141),
+                UiTheme.Ink(Color.FromArgb(111, 126, 141)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, value, UiScale.FontFor(this, valueFont),
                 new Rectangle(textLeft, area.Top + S(13), textWidth,
                     Math.Max(1, area.Height - S(13))),
-                Color.FromArgb(221, 230, 239),
+                UiTheme.Ink(Color.FromArgb(221, 230, 239)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
@@ -373,7 +371,9 @@ namespace BasaltLauncher
             {
                 return;
             }
-            using (var grid = new Pen(Color.FromArgb(26, 255, 255, 255), 1f))
+            using (var grid = new Pen(UiTheme.IsLight
+                ? Color.FromArgb(28, 30, 48, 68)
+                : Color.FromArgb(26, 255, 255, 255), 1f))
             {
                 g.DrawLine(grid, rect.Left, rect.Top + rect.Height / 2f, rect.Right, rect.Top + rect.Height / 2f);
             }

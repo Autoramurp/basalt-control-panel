@@ -274,9 +274,10 @@ namespace BasaltLauncher
             {
                 return 0;
             }
-            if (BasaltModelInspector.HasMxfp8Experts(info))
+            if (BasaltModelInspector.HasMxfp8Experts(info) ||
+                BasaltModelInspector.IsStqOrExl3(info))
             {
-                // 0.7.2 refuses a peer card or a layer split for MXFP8 experts.
+                // 0.7.2+ refuses a peer card or a layer split for MXFP8 and STQ/EXL3 experts.
                 return 1;
             }
             switch ((info.Architecture ?? "").Trim().ToLowerInvariant())
@@ -290,6 +291,70 @@ namespace BasaltLauncher
                 case "glm5next": return 2;
                 default: return 0;
             }
+        }
+
+        /// <summary>
+        /// Reads user-saved GPU selection (UUIDs preferred, falling back to
+        /// indices) from control_prefs.ini and resolves it against live GPUs.
+        /// </summary>
+        internal static List<int> ReadPreferredCardIndices(IList<GpuReading> gpus)
+        {
+            var resolved = new List<int>();
+            if (gpus == null || gpus.Count == 0)
+            {
+                return resolved;
+            }
+            string rawUuids = LauncherStorage.ReadValue(
+                LauncherStorage.PrefsReadPath, "gpu_cards_uuid");
+            if (!string.IsNullOrWhiteSpace(rawUuids))
+            {
+                foreach (string part in rawUuids.Split(new[] { ',', ' ', ';' },
+                             StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string uuid = part.Trim();
+                    if (uuid.Length < 8) continue;
+                    foreach (GpuReading gpu in gpus)
+                    {
+                        if (gpu != null && !string.IsNullOrWhiteSpace(gpu.Uuid) &&
+                            string.Equals(gpu.Uuid, uuid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!resolved.Contains(gpu.Index))
+                            {
+                                resolved.Add(gpu.Index);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (resolved.Count > 0)
+                {
+                    return resolved;
+                }
+            }
+            string rawIndices = LauncherStorage.ReadValue(
+                LauncherStorage.PrefsReadPath, "gpu_cards");
+            if (!string.IsNullOrWhiteSpace(rawIndices))
+            {
+                foreach (string part in rawIndices.Split(new[] { ',', ' ', ';' },
+                             StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int index;
+                    if (!int.TryParse(part.Trim(), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out index) || index < 0)
+                    {
+                        continue;
+                    }
+                    foreach (GpuReading gpu in gpus)
+                    {
+                        if (gpu != null && gpu.Index == index && !resolved.Contains(index))
+                        {
+                            resolved.Add(index);
+                            break;
+                        }
+                    }
+                }
+            }
+            return resolved;
         }
 
         /// <summary>How many cards the console's two-slot UI accepts.</summary>

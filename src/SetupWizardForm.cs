@@ -73,7 +73,8 @@ namespace BasaltLauncher
         private readonly FlatButton browseButton;
         private readonly FlatButton rescanButton;
         private readonly FlatButton openRootButton;
-        private readonly FlatButton langButton;
+        private readonly FlatButton settingsButton;
+        private readonly ToolTip settingsTip;
         private readonly FlatButton tuningButton;
         private readonly FlatButton downloadButton;
         private readonly System.Windows.Forms.Timer resultTimer;
@@ -151,9 +152,11 @@ namespace BasaltLauncher
             AddLabel(this, "BASALT CONTROL PANEL", 430, 22, 180, 18,
                 7.0F, Color.FromArgb(94, 107, 121), true).TextAlign = ContentAlignment.MiddleRight;
 
-            langButton = MakeLanguageButton("中文", 650, 17, 64);
-            langButton.Click += delegate { SetLanguage(!UiLanguage.English); };
-            Controls.Add(langButton);
+            settingsButton = MakeGearButton(696, 18);
+            settingsButton.Click += delegate { OpenSettings(); };
+            settingsTip = new ToolTip();
+            settingsTip.SetToolTip(settingsButton, UiLanguage.T("设置", "Settings"));
+            Controls.Add(settingsButton);
 
             var envCard = new CardPanel();
             envCard.Location = new Point(28, 62);
@@ -170,7 +173,7 @@ namespace BasaltLauncher
                 7.4F, Color.FromArgb(201, 161, 96), false);
             envHelpLink.Cursor = Cursors.Hand;
             envHelpLink.Click += delegate { ShowManualSetupHelp(); };
-            AddLabel(envCard, "先选一个固定目录，放入官方 ZIP 或解压后的目录；也可以直接在线配置。", 56, 40, 620, 18,
+            AddLabel(envCard, "可选择已有部署、解压目录或官方 ZIP，也可以选择任意空目录在线配置。", 56, 40, 620, 18,
                 7.7F, Color.FromArgb(126, 139, 153), false);
 
             rootBox = new SetupInput();
@@ -195,7 +198,7 @@ namespace BasaltLauncher
 
             var checkButtonLocal = MakeButton("重新检查", 220, 128, 96, 30, false);
             checkButton = checkButtonLocal;
-            checkButton.Click += delegate { RefreshEnvironment(true); };
+            checkButton.Click += delegate { RefreshEnvironment(true); RefreshModelChoices(); };
             envCard.Controls.Add(checkButton);
 
             openRootButton = MakeButton("打开目录", 326, 128, 92, 30, false);
@@ -341,14 +344,23 @@ namespace BasaltLauncher
             finishButton.Click += delegate
             {
                 try { FinishSetup(); }
-                catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                catch (Exception ex) { FailureDialog.ShowError(this, "保存配置失败", "", ex, DiagnosticsArea.Config, null); }
             };
             Controls.Add(finishButton);
+            AcceptButton = finishButton;
+            CancelButton = cancel;
 
-            rootBox.TextChanged += delegate { RefreshEnvironment(); RefreshModelChoices(); };
+            rootBox.TextChanged += delegate { if (!resolvingRootFolder) { RefreshEnvironment(); RefreshModelChoices(); } };
+            rootBox.Leave += delegate { RefreshEnvironment(true); RefreshModelChoices(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
-                if (installing) { e.Cancel = true; return; }
+                if (installing)
+                {
+                    e.Cancel = true;
+                    if (TrayHost.IsUserClose(e.CloseReason) && TrayHost.CloseToTray)
+                        TrayHost.HideToTray(this);
+                    return;
+                }
                 if (DialogResult == DialogResult.OK || !TuningChanged) return;
                 if (!confirmDiscard(UiLanguage.T(
                     "确定放弃性能调优的修改并退出吗？\n\n确定：退出向导，不保存修改，也不重启服务。\n取消：返回向导，点击“保存配置”后应用修改。",
@@ -363,7 +375,6 @@ namespace BasaltLauncher
             RefreshModelChoices();
             SyncButtonBackgrounds(this);
             UiLanguage.Apply(this);
-            UpdateLanguageButton();
             Shown += delegate
             {
                 RefreshEnvironment();
@@ -557,6 +568,23 @@ namespace BasaltLauncher
         private static string runtimeStatusCacheRoot;
         private static RuntimeEnvironmentStatus runtimeStatusCache;
         private static DateTime runtimeStatusCacheUtc;
+        private static string runtimeStatusFiles;
+
+        private static string RuntimeFiles(string root)
+        {
+            try
+            {
+                string key = "";
+                foreach (string file in new[] { RuntimeLayout.Engine(root), RuntimeEnvironment.Python(root),
+                    Path.Combine(root, "requirements.txt"), Path.Combine(root, "serve", "server.py"), Path.Combine(root, "serve", "server", "__main__.py"),
+                    Path.Combine(root, "tools", "model_file.py"), Path.Combine(root, "serve", "engine", "modelfile.py") })
+                {
+                    if (File.Exists(file)) key += "|" + file + ":" + File.GetLastWriteTimeUtc(file).Ticks;
+                }
+                return key;
+            }
+            catch { return null; }
+        }
 
         private static bool TryGetRuntimeStatusCache(string root,
             out RuntimeEnvironmentStatus status, out int ageSeconds)
@@ -581,7 +609,7 @@ namespace BasaltLauncher
                 same = string.Equals(root.Trim(), runtimeStatusCacheRoot.Trim(),
                     StringComparison.OrdinalIgnoreCase);
             }
-            if (!same) return false;
+            if (!same || runtimeStatusFiles == null || runtimeStatusFiles != RuntimeFiles(root)) return false;
             status = runtimeStatusCache;
             ageSeconds = Math.Max(0, (int)(DateTime.UtcNow - runtimeStatusCacheUtc).TotalSeconds);
             return true;
@@ -591,6 +619,7 @@ namespace BasaltLauncher
         {
             if (string.IsNullOrWhiteSpace(root) || status == null) return;
             runtimeStatusCacheRoot = root.Trim();
+            runtimeStatusFiles = RuntimeFiles(root);
             runtimeStatusCache = status;
             runtimeStatusCacheUtc = DateTime.UtcNow;
         }
@@ -608,11 +637,14 @@ namespace BasaltLauncher
             if (IsDisposed || Disposing || installing || installPaused || generation != environmentGeneration) return;
             var status = await Task.Run(() => RuntimeEnvironment.Inspect(root, root, true));
             if (IsDisposed || Disposing || installing || installPaused || generation != environmentGeneration) return;
-            if (!IsBasaltRoot(root) || !File.Exists(RuntimeEnvironment.Python(root)))
+            if (!RuntimeLayout.IsRoot(root) || !File.Exists(RuntimeEnvironment.Python(root)))
             {
                 RefreshEnvironment();
                 return;
             }
+            if (!status.EngineReady)
+                DiagnosticsLog.Error(DiagnosticsArea.Environment, "检查运行环境", "验证失败",
+                    status.MissingModelReader ? "缺少模型读取模块" : "环境检查未通过", status.Note);
             StoreRuntimeStatusCache(root, status);
             ApplyEnvironmentStatus(status, true);
         }
@@ -626,7 +658,14 @@ namespace BasaltLauncher
             finishButton.Enabled = ok && fresh;
             if (!ok)
             {
-                envNoteLabel.Text = !status.PythonCompatible
+                if (status.MissingModelReader)
+                {
+                    SetStatus(serveStatus, false, "serve", true);
+                    installButton.Text = UiLanguage.T("在线补齐运行包", "Repair online");
+                }
+                envNoteLabel.Text = status.MissingModelReader
+                    ? UiLanguage.T("请补齐 tools/model_file.py", "Restore tools/model_file.py")
+                    : !status.PythonCompatible
                     ? UiLanguage.T("请修复 Python 环境（需 3.12+ x64）", "Repair Python (3.12+ x64 required)")
                     : !status.CudaReady
                         ? UiLanguage.T("请修复依赖或 CUDA 运行库", "Repair dependencies or CUDA")
@@ -645,10 +684,12 @@ namespace BasaltLauncher
             }
 
             string root = rootBox.Text.Trim();
-            bool valid = IsBasaltRoot(root);
-            if (!valid)
+            bool valid = RuntimeLayout.IsRoot(root);
+            bool ambiguous = false;
+            bool editing = rootBox.ContainsFocus && !forceCheck;
+            if (!valid && !editing)
             {
-                string nested = FindNestedBasaltRoot(root);
+                string nested = RuntimeLayout.Find(root, out ambiguous);
                 if (!string.IsNullOrWhiteSpace(nested))
                 {
                     resolvingRootFolder = true;
@@ -664,13 +705,15 @@ namespace BasaltLauncher
                     valid = true;
                 }
             }
-            bool hasServe = valid && Directory.Exists(Path.Combine(root, "serve"));
+            var basic = RuntimeEnvironment.Inspect(root, root, false);
+            if (!installing && !installPaused) installButton.Enabled = !ambiguous;
+            bool hasServe = basic.HasServe;
             int generation = ++environmentGeneration;
-            bool hasVenv = valid && File.Exists(RuntimeEnvironment.Python(root));
-            localPackage = valid ? null : LocalBasaltPackage.Find(root);
+            bool hasVenv = basic.HasPython;
+            localPackage = valid || editing || ambiguous ? null : LocalBasaltPackage.Find(root);
             int configs = 0;
             int invalid = 0;
-            if (valid)
+            if (basic.RootExists)
             {
                 foreach (string name in ContextConfigs)
                 {
@@ -682,10 +725,10 @@ namespace BasaltLauncher
                 }
             }
 
-            SetStatus(exeStatus, valid, "bin\\basalt.exe", true);
+            SetStatus(exeStatus, basic.HasEngine, "basalt.exe", true);
             SetStatus(serveStatus, hasServe, "serve", true);
             SetStatus(venvStatus, hasVenv, UiLanguage.T("Python 环境", "Python runtime"), true);
-            if (!valid && localPackage != null)
+            if (!valid && localPackage != null && !basic.HasEngine && !hasServe && !hasVenv)
             {
                 exeStatus.Text = "○ 待解压 ZIP";
                 exeStatus.ForeColor = Color.FromArgb(240, 188, 116);
@@ -723,7 +766,9 @@ namespace BasaltLauncher
                     : Color.FromArgb(224, 132, 132);
             }
 
-            installButton.Text = valid && hasServe && File.Exists(Path.Combine(root, "requirements.txt"))
+            installButton.Text = valid && !basic.HasRequirements
+                ? UiLanguage.T("在线补齐运行包", "Repair online")
+                : valid
                 ? (hasServe && !hasVenv
                     ? UiLanguage.T("安装 Python 环境", "Install Python runtime")
                     : UiLanguage.T("修复 / 更新环境", "Repair / update runtime"))
@@ -784,24 +829,22 @@ namespace BasaltLauncher
                     }
                     else
                     {
-                        envNoteLabel.Text = UiLanguage.T("目录无效，可立即在线配置。",
-                            "Invalid folder; install online.");
+                        envNoteLabel.Text = ambiguous
+                            ? UiLanguage.T("请直接选择具体的部署目录", "Select a specific installation")
+                            : basic.HasEngine ? UiLanguage.T("缺少 serve/server.py 服务入口", "Missing serve/server.py")
+                            : UiLanguage.T("未找到 basalt.exe，请检查目录", "No basalt.exe found");
                         envNoteLabel.ForeColor = Color.FromArgb(224, 158, 126);
                     }
                 }
                 else
                 {
-                    if (envNoteLabel.Text.IndexOf("目录无效", StringComparison.Ordinal) >= 0 ||
-                        envNoteLabel.Text.IndexOf("检测到官方 ZIP", StringComparison.Ordinal) >= 0 ||
-                        envNoteLabel.Text.IndexOf("已检测到 ZIP", StringComparison.Ordinal) >= 0 ||
-                        envNoteLabel.Text.IndexOf("Official ZIP found", StringComparison.Ordinal) >= 0 ||
-                        envNoteLabel.Text.IndexOf("正在解压", StringComparison.Ordinal) >= 0 ||
-                        envNoteLabel.Text.IndexOf("Extracting the local", StringComparison.Ordinal) >= 0)
+                    envNoteLabel.Text = "";
+                    if (!basic.HasRequirements && !hasVenv)
                     {
-                        envNoteLabel.Text = "";
+                        envNoteLabel.Text = UiLanguage.T("缺少 Python 和 requirements.txt", "Missing Python and requirements.txt");
+                        envNoteLabel.ForeColor = Color.FromArgb(240, 188, 116);
                     }
-
-                    if (configs < ContextConfigs.Length || invalid > 0)
+                    else if (configs < ContextConfigs.Length || invalid > 0)
                     {
                         envNoteLabel.Text = invalid > 0
                             ? UiLanguage.T("保存时修复无效配置并补齐缺失项",
@@ -858,12 +901,12 @@ namespace BasaltLauncher
                 ? UiLanguage.T("未找到可用模型", "No usable model found")
                 : selectedModel.ToString();
 
-            string folder = FindModelsFolder(root, IsBasaltRoot(root));
-            if (!IsBasaltRoot(root))
+            string folder = FindModelsFolder(root, RuntimeLayout.IsRoot(root));
+            if (!RuntimeLayout.IsRoot(root))
             {
                 modelStatus.Text = UiLanguage.T(
-                    "选择运行目录后，这里会自动读取 models 文件夹。",
-                    "Choose the runtime folder to scan the models folder automatically.");
+                    "模型与运行环境分开检测，请先确认运行目录。",
+                    "Models are scanned separately. Check the runtime folder.");
                 modelStatus.ForeColor = Color.FromArgb(126, 139, 153);
                 return;
             }
@@ -978,7 +1021,7 @@ namespace BasaltLauncher
 
             using (var dialog = new FolderBrowserDialog())
             {
-                dialog.Description = "选择 Basalt 根目录（包含 bin\\basalt.exe）或放入官方 ZIP 的安装目录";
+                dialog.Description = "选择已有部署、解压目录或安装目录";
                 dialog.ShowNewFolderButton = true;
                 dialog.SelectedPath = rootBox.Text.Trim();
                 if (dialog.ShowDialog(this) == DialogResult.OK)
@@ -993,7 +1036,7 @@ namespace BasaltLauncher
         private void OpenModelsFolder()
         {
             string root = rootBox.Text.Trim();
-            if (!IsBasaltRoot(root))
+            if (!RuntimeLayout.IsRoot(root))
             {
                 MessageBox.Show(this, "请先选择有效的 Basalt 目录。", "配置 Basalt",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1007,7 +1050,7 @@ namespace BasaltLauncher
         {
             if (installing || installPaused || !finishButton.Enabled) return;
             string root = rootBox.Text.Trim();
-            if (!IsBasaltRoot(root) || !File.Exists(RuntimeEnvironment.Python(root)))
+            if (!RuntimeLayout.IsRoot(root) || !File.Exists(RuntimeEnvironment.Python(root)))
             {
                 RefreshEnvironment();
                 MessageBox.Show(this,
@@ -1118,19 +1161,19 @@ namespace BasaltLauncher
                         StageTuning(target, path, alias, dialog.InitialValues, dialog.EditedValues);
                 }
             }
-            catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            catch (Exception ex) { FailureDialog.ShowError(this, "性能调优失败", "", ex, DiagnosticsArea.Config, null); }
         }
 
         private void ShowModelLibrary()
         {
             string root = rootBox.Text.Trim();
             string reason = null;
-            if (!IsBasaltRoot(root))
+            if (!RuntimeLayout.IsRoot(root))
             {
                 reason = UiLanguage.T("请先选择有效的 Basalt 运行目录。",
                     "Choose a valid Basalt runtime folder first.");
             }
-            else if (!Directory.Exists(Path.Combine(root, "serve")))
+            else if (!RuntimeLayout.HasServer(root))
             {
                 reason = UiLanguage.T("运行环境缺少 serve 目录，请先完成在线配置。",
                     "The runtime is missing the serve folder; finish the online setup first.");
@@ -1150,11 +1193,10 @@ namespace BasaltLauncher
             }
 
             string folder = FindModelsFolder(root, true);
-            using (var library = new ModelLibraryForm(folder))
+            ModelLibraryForm.ShowLibrary(folder, delegate
             {
-                library.ShowDialog(this);
-            }
-            RefreshModelChoices();
+                if (!IsDisposed) RefreshModelChoices();
+            });
         }
 
         // Keep one current copy per model, alias and context. Active presets
@@ -1490,11 +1532,18 @@ namespace BasaltLauncher
             try
             {
                 destination = package.Destination(selected);
+                using (var folder = new FolderBrowserDialog())
+                {
+                    folder.Description = UiLanguage.T("选择解压位置，将新建独立子目录", "Choose where to create the installation folder");
+                    folder.SelectedPath = destination;
+                    if (folder.ShowDialog(this) != DialogResult.OK) return false;
+                    destination = folder.SelectedPath;
+                }
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "无法确定解压目录：" + ex.Message, "配置 Basalt",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                FailureDialog.ShowError(this, UiLanguage.T("无法确定解压目录", "Cannot determine extraction folder"),
+                    selected, ex, DiagnosticsArea.Environment, DiagnosticsLog.LauncherLogPath(selected));
                 return false;
             }
 
@@ -1532,7 +1581,7 @@ namespace BasaltLauncher
                 if (rootBox != null) rootBox.Text = root;
                 RefreshEnvironment();
                 RefreshModelChoices();
-                return IsBasaltRoot(root);
+                return RuntimeLayout.IsRoot(root);
             }
             catch (Exception ex)
             {
@@ -1556,7 +1605,7 @@ namespace BasaltLauncher
         private async Task InstallEnvironmentAsync(bool resume)
         {
             string target = rootBox == null ? null : rootBox.Text.Trim();
-            if (!resume && !IsBasaltRoot(target))
+            if (!resume && !RuntimeLayout.IsRoot(target))
             {
                 LocalBasaltPackage package = localPackage ?? LocalBasaltPackage.Find(target);
                 if (package != null && !await ExtractLocalPackageAsync(package))
@@ -1566,10 +1615,14 @@ namespace BasaltLauncher
                 target = rootBox == null ? null : rootBox.Text.Trim();
             }
 
-            bool canUsePython = IsBasaltRoot(target) &&
+            bool canUsePython = RuntimeLayout.IsRoot(target) &&
                 Directory.Exists(Path.Combine(target, "serve")) &&
                 File.Exists(Path.Combine(target, "requirements.txt"));
-            if (!canUsePython)
+            RuntimeEnvironmentStatus checkedStatus;
+            int age;
+            bool missingReader = !resume && TryGetRuntimeStatusCache(target, out checkedStatus, out age) &&
+                checkedStatus.MissingModelReader;
+            if (!canUsePython || missingReader)
             {
                 await InstallOnlineAsync(resume);
                 return;
@@ -1584,7 +1637,7 @@ namespace BasaltLauncher
                 DialogResult answer = MessageBox.Show(this,
                     "将检查并配置这个 Basalt 目录的 Python 与 CUDA 环境：\n" + target +
                     "\n\n会检查 Python、服务依赖和 CUDA。环境不兼容时将另建独立环境（可能下载数百 MB），" +
-                    "会验证引擎启动。如发现 bin 内有冲突的 CUDA 13 DLL，将移至 .basalt-runtime\\dll-backups 备份。修复失败会尝试还原。\n\n保留你的 .venv、模型和模型配置。\n\n继续吗？",
+                    "会验证引擎启动。如发现引擎目录内有冲突的 CUDA 13 DLL，将移至 .basalt-runtime\\dll-backups 备份。修复失败会尝试还原。\n\n保留你的 .venv、模型和模型配置。\n\n继续吗？",
                     "配置 Basalt · Python 环境",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (answer != DialogResult.Yes) return;
@@ -1687,7 +1740,7 @@ namespace BasaltLauncher
                 return;
             }
 
-            bool isUpdate = IsBasaltRoot(target);
+            bool isUpdate = RuntimeLayout.IsRoot(target);
             string action = isUpdate ? "更新 / 修复" : "安装";
             if (!resume)
             {
@@ -1853,6 +1906,7 @@ namespace BasaltLauncher
             int? percent, bool paused, bool pausable)
         {
             if (progressLabel == null) return;
+            TrayHost.Update(this, header);
             installButton.Visible = false;
             if (checkButton != null) checkButton.Visible = false;
             if (openRootButton != null) openRootButton.Visible = false;
@@ -1898,6 +1952,7 @@ namespace BasaltLauncher
 
         private void RestoreEnvironmentActions()
         {
+            if (!installing && !installPaused) TrayHost.Update(this, Text);
             if (progressLabel != null) progressLabel.Visible = false;
             if (progressDetailLabel != null) progressDetailLabel.Visible = false;
             if (progressBar != null)
@@ -1961,6 +2016,7 @@ namespace BasaltLauncher
         {
             installCompleted = true;
             ShowInlineProgress("配置完成 · 100%", detail, null, 100, false, false);
+            TrayHost.Notify(UiLanguage.T("Basalt 环境配置已完成。", "Basalt setup completed."));
             progressBar.ShowProgress(100);
             inlinePauseButton.Visible = false;
             inlineCancelButton.Visible = false;
@@ -2141,9 +2197,11 @@ namespace BasaltLauncher
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return null;
                 }
-                if (Directory.Exists(target) && !IsBasaltRoot(target))
+                if (Directory.Exists(target) && !RuntimeLayout.IsRoot(target))
                 {
-                    string nested = FindNestedBasaltRoot(target);
+                    bool ambiguous;
+                    string nested = RuntimeLayout.Find(target, out ambiguous);
+                    if (ambiguous) return null;
                     if (!string.IsNullOrWhiteSpace(nested))
                     {
                         target = nested;
@@ -2183,8 +2241,8 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "无法使用这个目录：" + ex.Message, "配置 Basalt",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                FailureDialog.ShowError(this, UiLanguage.T("无法使用目标目录", "Cannot use target folder"),
+                    target, ex, DiagnosticsArea.Environment, DiagnosticsLog.LauncherLogPath(target));
                 return null;
             }
         }
@@ -2205,7 +2263,7 @@ namespace BasaltLauncher
             if (finishButton != null) finishButton.Enabled = false;
             if (rootBox != null) rootBox.ReadOnly = value;
             if (tuningButton != null) tuningButton.Enabled = !value;
-            if (langButton != null) langButton.Enabled = !value;
+            if (settingsButton != null) settingsButton.Enabled = !value;
             if (progressBar != null)
             {
                 if (value) progressBar.ShowProgress(null);
@@ -2242,100 +2300,6 @@ namespace BasaltLauncher
             }
         }
 
-        private static bool IsBasaltRoot(string path)
-        {
-            try
-            {
-                return !string.IsNullOrWhiteSpace(path) &&
-                    File.Exists(Path.Combine(Path.GetFullPath(path), "bin", "basalt.exe")) &&
-                    Directory.Exists(Path.Combine(path, "serve")) &&
-                    File.Exists(Path.Combine(path, "requirements.txt"));
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private static string FindNestedBasaltRoot(string parent)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(parent)) return null;
-                string full = Path.GetFullPath(parent);
-                if (!Directory.Exists(full)) return null;
-                string volumeRoot = Path.GetPathRoot(full);
-                if (!string.IsNullOrWhiteSpace(volumeRoot) &&
-                    string.Equals(full.TrimEnd('\\'), volumeRoot.TrimEnd('\\'),
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    return null;
-                }
-
-                var candidates = new List<string>();
-                CollectNestedBasaltRoots(full, 0, candidates);
-                if (candidates.Count == 0) return null;
-
-                foreach (string child in candidates)
-                {
-                    if (string.Equals(Path.GetFileName(child), "Basalt",
-                            StringComparison.OrdinalIgnoreCase))
-                    {
-                        return child;
-                    }
-                }
-                return candidates.Count == 1 ? candidates[0] : null;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private static void CollectNestedBasaltRoots(string dir, int depth, List<string> candidates)
-        {
-            if (depth > 4 || candidates.Count > 8) return;
-
-            string[] children;
-            try
-            {
-                children = Directory.GetDirectories(dir);
-            }
-            catch
-            {
-                return;
-            }
-
-            bool singleChild = children.Length == 1;
-            foreach (string child in children)
-            {
-                if (IsBasaltRoot(child))
-                {
-                    if (!candidates.Contains(child)) candidates.Add(child);
-                    continue;
-                }
-                if (depth >= 4) continue;
-
-                string name = Path.GetFileName(child);
-                bool namedBasalt = name.IndexOf("basalt",
-                    StringComparison.OrdinalIgnoreCase) >= 0;
-                if (!singleChild && !namedBasalt) continue;
-
-                try
-                {
-                    if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) != 0)
-                    {
-                        continue;
-                    }
-                }
-                catch
-                {
-                    continue;
-                }
-                CollectNestedBasaltRoots(child, depth + 1, candidates);
-            }
-        }
-
         private static bool PortOpen()
         {
             try
@@ -2365,17 +2329,16 @@ namespace BasaltLauncher
                 : Path.Combine(root, "models");
             MessageBox.Show(this,
                 "手动配置建议按这个顺序：\n\n" +
-                "1. 先新建或选一个固定目录作为 Basalt 根目录，例如 D:\\Basalt。\n" +
-                "   不要直接用下载文件夹或临时目录，后面也不要再移动、改名，\n" +
-                "   否则配置里保存的路径会失效。\n\n" +
+                "1. 已有部署可直接选择运行目录或其子目录。新安装可任选空目录。\n" +
+                "   如果发现多个版本，请直接选择要使用的版本目录。\n\n" +
                 "2. 下载 Basalt Windows x64 压缩包，直接放进刚才确定的目录即可。\n" +
                 "   向导会自动检测并解压官方 ZIP；也可以手动解压。\n" +
                 "   压缩包可能自带一层 basalt-v... 目录，向导会自动向下识别；\n" +
-                "   只要最终能找到 bin\\basalt.exe 即可，不要手动再套一层。\n\n" +
+                "   运行目录应包含 serve 和 bin\\basalt.exe（或根目录下的 basalt.exe）。\n\n" +
                 "3. 配置 Python 环境：\n" +
                 "   回到本窗口点“安装 Python 环境”或“修复 / 更新环境”；\n" +
                 "   也可以自行准备 Python 3.12 或更高版本（x64）和 requirements.txt 里的依赖，\n" +
-                "   放在该目录的 .venv 下。\n\n" +
+                "   放在该目录的 .venv、venv 或 env 下。\n\n" +
                 "4. 把 .basalt 模型文件放进该目录的 models 文件夹。\n" +
                 "   不需要手动修改 JSON 配置。\n\n" +
                 "5. 回到本窗口，在“运行环境”里选择这个目录；\n" +
@@ -2404,8 +2367,9 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "Basalt 控制台",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                string root = rootBox == null ? "" : rootBox.Text.Trim();
+                FailureDialog.ShowError(this, UiLanguage.T("打开运行日志失败", "Failed to open log"),
+                    root, ex, DiagnosticsArea.Ui, DiagnosticsLog.LauncherLogPath(root));
             }
         }
 
@@ -2423,8 +2387,8 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "配置 Basalt",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                FailureDialog.ShowError(this, UiLanguage.T("打开目录失败", "Failed to open folder"),
+                    path, ex, DiagnosticsArea.Ui, null);
             }
         }
 
@@ -2540,7 +2504,9 @@ namespace BasaltLauncher
                 return;
             }
             using (var backdrop = new LinearGradientBrush(rect,
-                       Color.FromArgb(11, 15, 21), Color.FromArgb(16, 22, 30), 90f))
+                       UiTheme.WindowBack,
+                       UiTheme.IsLight ? Color.FromArgb(236, 241, 248) : Color.FromArgb(16, 22, 30),
+                       90f))
             {
                 e.Graphics.FillRectangle(backdrop, rect);
             }
@@ -2549,33 +2515,67 @@ namespace BasaltLauncher
                 glowPath.AddEllipse(-210, -260, 760, 560);
                 using (var glow = new PathGradientBrush(glowPath))
                 {
-                    glow.CenterColor = Color.FromArgb(26, 240, 166, 58);
+                    glow.CenterColor = UiTheme.IsLight
+                        ? Color.FromArgb(20, 232, 162, 54)
+                        : Color.FromArgb(26, 240, 166, 58);
                     glow.SurroundColors = new[] { Color.Transparent };
                     e.Graphics.FillPath(glow, glowPath);
                 }
             }
         }
 
-        private FlatButton MakeLanguageButton(string text, int x, int y, int width)
+        private FlatButton MakeGearButton(int x, int y)
         {
             var button = new FlatButton();
             button.Location = new Point(x, y);
-            button.Size = new Size(width, 24);
+            button.Size = new Size(32, 28);
             button.Font = new Font("Microsoft YaHei UI", 8.1F,
                 FontStyle.Bold, GraphicsUnit.Point);
             button.NormalBack = Color.FromArgb(15, 21, 29);
             button.HoverBack = Color.FromArgb(29, 38, 48);
             button.PressedBack = Color.FromArgb(12, 17, 23);
             button.BorderColor = Color.FromArgb(44, 55, 68);
-            button.ForeColor = Color.FromArgb(150, 162, 175);
-            button.Text = text;
+            button.ForeColor = Color.FromArgb(201, 161, 96);
+            button.Icon = FlatIcon.Gear;
+            button.Text = "";
             button.Cursor = Cursors.Hand;
+            button.AccessibleName = UiLanguage.T("设置", "Settings");
             return button;
         }
 
-        private void SetLanguage(bool english)
+        protected override void OnShown(EventArgs e)
         {
-            if (UiLanguage.English == english)
+            base.OnShown(e);
+            // Showing this modal wizard disables the other top-level windows.
+            // The model library is a background tool and stays usable.
+            ModelLibraryForm library = ModelLibraryForm.Current;
+            if (library != null)
+            {
+                library.EnsureEnabled();
+            }
+        }
+
+        private void OpenSettings()
+        {
+            using (var settings = new SettingsForm(UiLanguage.English,
+                TrayHost.CloseToTray, UiZoom.Percent, PerformanceOverlayPreference.Enabled))
+            {
+                settings.SettingsSaved += delegate(SettingsForm saved)
+                {
+                    SetLanguage(saved.SelectedEnglish, true);
+                };
+                settings.ShowDialog(this);
+                if (!settings.HasSaved)
+                {
+                    return;
+                }
+                SetLanguage(settings.SelectedEnglish, true);
+            }
+        }
+
+        private void SetLanguage(bool english, bool force = false)
+        {
+            if (!force && UiLanguage.English == english)
             {
                 return;
             }
@@ -2583,23 +2583,37 @@ namespace BasaltLauncher
             UiLanguage.Apply(this);
             RefreshEnvironment();
             RefreshModelChoices();
-            UpdateLanguageButton();
+            if (settingsButton != null)
+            {
+                settingsButton.AccessibleName = UiLanguage.T("设置", "Settings");
+            }
+            if (settingsTip != null)
+            {
+                settingsTip.SetToolTip(settingsButton, UiLanguage.T("设置", "Settings"));
+            }
             UiLanguage.Save(LauncherStorage.PrefsWritePath);
         }
 
-        private void UpdateLanguageButton()
+        protected override void Dispose(bool disposing)
         {
-            if (langButton == null)
+            if (disposing)
             {
-                return;
+                if (resultTimer != null)
+                {
+                    resultTimer.Stop();
+                    resultTimer.Dispose();
+                }
+                if (setupOperation != null)
+                {
+                    setupOperation.Dispose();
+                    setupOperation = null;
+                }
+                if (settingsTip != null)
+                {
+                    settingsTip.Dispose();
+                }
             }
-            langButton.Text = UiLanguage.English ? "EN" : "中文";
-            langButton.NormalBack = Color.FromArgb(240, 166, 58);
-            langButton.HoverBack = Color.FromArgb(247, 181, 80);
-            langButton.PressedBack = Color.FromArgb(224, 150, 43);
-            langButton.BorderColor = Color.FromArgb(246, 181, 84);
-            langButton.ForeColor = Color.FromArgb(27, 20, 9);
-            langButton.Invalidate();
+            base.Dispose(disposing);
         }
     }
 
@@ -2619,8 +2633,52 @@ namespace BasaltLauncher
                      ControlStyles.Selectable, true);
             BackColor = Color.Transparent;
             TabStop = true;
+            AccessibleRole = AccessibleRole.ComboBox;
             Cursor = Cursors.Hand;
             Size = new Size(240, 30);
+        }
+
+        // Keyboard activation must take the same path as a click so every
+        // caller keeps its existing option-popup wiring.
+        internal void RequestOpen()
+        {
+            if (Enabled) OnClick(EventArgs.Empty);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            if (keyData == Keys.Up || keyData == Keys.Down ||
+                keyData == Keys.Left || keyData == Keys.Right)
+            {
+                return true;
+            }
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!Enabled) return;
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter ||
+                e.KeyCode == Keys.Down || e.KeyCode == Keys.F4 ||
+                (e.Alt && e.KeyCode == Keys.Down))
+            {
+                RequestOpen();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            Invalidate();
+            base.OnGotFocus(e);
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            Invalidate();
+            base.OnLostFocus(e);
         }
 
         protected override void OnTextChanged(EventArgs e)
@@ -2659,6 +2717,7 @@ namespace BasaltLauncher
         {
             if (mevent.Button == MouseButtons.Left)
             {
+                if (CanFocus) Focus();
                 pressed = true;
                 UiMotion.Animate(this, "select-press", pressT, 1f, 80, delegate(float value)
                 {
@@ -2708,22 +2767,24 @@ namespace BasaltLauncher
             Color border;
             if (!Enabled)
             {
-                back = Color.FromArgb(20, 26, 33);
-                border = Color.FromArgb(37, 46, 57);
+                back = UiTheme.Surface(Color.FromArgb(20, 26, 33));
+                border = UiTheme.Border(Color.FromArgb(37, 46, 57));
             }
             else
             {
-                back = UiMotion.Blend(Color.FromArgb(13, 19, 26),
-                    Color.FromArgb(22, 30, 39), hoverT);
+                back = UiMotion.Blend(
+                    UiTheme.Surface(Color.FromArgb(13, 19, 26)),
+                    UiTheme.Surface(Color.FromArgb(22, 30, 39)), hoverT);
                 if (pressT > 0f)
                 {
-                    back = UiMotion.Blend(back, Color.FromArgb(23, 31, 40), pressT);
+                    back = UiMotion.Blend(back, UiTheme.Surface(Color.FromArgb(23, 31, 40)), pressT);
                 }
-                border = UiMotion.Blend(Color.FromArgb(48, 61, 75),
-                    Color.FromArgb(74, 92, 111), hoverT);
+                border = UiMotion.Blend(
+                    UiTheme.Border(Color.FromArgb(48, 61, 75)),
+                    UiTheme.Border(Color.FromArgb(74, 92, 111)), hoverT);
                 if (pressT > 0f)
                 {
-                    border = UiMotion.Blend(border, Color.FromArgb(58, 73, 90), pressT);
+                    border = UiMotion.Blend(border, UiTheme.Border(Color.FromArgb(58, 73, 90)), pressT);
                 }
             }
 
@@ -2742,7 +2803,7 @@ namespace BasaltLauncher
                 Math.Max(10, Width - arrowWidth - (int)Math.Round(16 * scale)),
                 Height - (int)Math.Round(4 * scale));
             TextRenderer.DrawText(e.Graphics, Text, Font, textRect,
-                Enabled ? Color.FromArgb(231, 237, 243) : Color.FromArgb(96, 108, 122),
+                Enabled ? UiTheme.Ink(Color.FromArgb(231, 237, 243)) : UiTheme.Ink(Color.FromArgb(96, 108, 122)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix |
                 TextFormatFlags.SingleLine);
@@ -2750,7 +2811,8 @@ namespace BasaltLauncher
             int cx = Width - (int)Math.Round(14 * scale);
             int cy = Height / 2;
             int half = Math.Max(3, (int)Math.Round(4 * scale));
-            using (var pen = new Pen(Enabled ? Color.FromArgb(174, 186, 199) : Color.FromArgb(88, 100, 114),
+            using (var pen = new Pen(
+                       Enabled ? UiTheme.Ink(Color.FromArgb(174, 186, 199)) : UiTheme.Ink(Color.FromArgb(88, 100, 114)),
                        Math.Max(1.4f, scale * 1.1f)))
             {
                 e.Graphics.DrawLine(pen, cx - half, cy - half / 2, cx, cy + half / 2 + 1);
@@ -2859,7 +2921,9 @@ namespace BasaltLauncher
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
             int radius = Math.Max(3, Height / 2);
             using (GraphicsPath path = CardPanel.RoundRect(rect, radius))
-            using (var track = new SolidBrush(Color.FromArgb(36, 46, 58)))
+            using (var track = new SolidBrush(UiTheme.IsLight
+                ? Color.FromArgb(224, 230, 238)
+                : Color.FromArgb(36, 46, 58)))
             {
                 e.Graphics.FillPath(track, path);
                 e.Graphics.SetClip(path);
@@ -3057,19 +3121,20 @@ namespace BasaltLauncher
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
             int radius = Math.Max(7, (int)Math.Round(9 * scale));
             Color back = !Enabled
-                ? Color.FromArgb(20, 26, 33)
-                : InputBack;
+                ? UiTheme.Surface(Color.FromArgb(20, 26, 33))
+                : UiTheme.Surface(InputBack);
             Color border;
             if (!Enabled)
             {
-                border = Color.FromArgb(37, 46, 57);
+                border = UiTheme.Border(Color.FromArgb(37, 46, 57));
             }
             else
             {
-                border = UiMotion.Blend(Color.FromArgb(48, 61, 75),
-                    Color.FromArgb(74, 92, 111), hoverT);
+                border = UiMotion.Blend(
+                    UiTheme.Border(Color.FromArgb(48, 61, 75)),
+                    UiTheme.Border(Color.FromArgb(74, 92, 111)), hoverT);
                 border = UiMotion.Blend(border,
-                    Color.FromArgb(201, 161, 96), focusT);
+                    UiTheme.IsLight ? Color.FromArgb(209, 134, 24) : Color.FromArgb(201, 161, 96), focusT);
             }
 
             using (GraphicsPath path = CardPanel.RoundRect(rect, radius))

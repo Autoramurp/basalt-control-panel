@@ -49,6 +49,7 @@ namespace BasaltLauncher
             IProgress<ModelDownloadProgress> progress, bool replaceExisting)
         {
             if (model == null) throw new ArgumentNullException("model");
+            cancel.ThrowIfCancellationRequested();
             Directory.CreateDirectory(folder);
             string target = model.FullPath(folder);
 
@@ -66,9 +67,11 @@ namespace BasaltLauncher
                     throw new IOException("同名文件与目标模型不一致，请先将它移出 models 目录。");
             }
 
-            string downloadBase = target + "." + model.Revision + ".download";
+            string downloadBase = model.DownloadPath(folder);
             string partial = downloadBase + ".part";
             long offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+            if (offset > 0 && offset < model.Length)
+                offset = FileDownloader.PreparePartial(partial, partial + ".meta", model.Digest, model.Length, false);
             bool verifiedDownload = false;
             string completed = File.Exists(downloadBase) ? downloadBase : partial;
             if (File.Exists(completed) && completed == downloadBase) offset = model.Length;
@@ -168,6 +171,9 @@ namespace BasaltLauncher
                     File.Replace(completed, target, target + ".previous-" + Guid.NewGuid().ToString("N"));
                 }
                 else File.Move(completed, target);
+                try { File.Delete(partial + ".meta"); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
                 model.UpdateAvailable = false;
                 DiagnosticsLog.EndOperation(operationId, true,
                     "模型下载完成：" + model.FileName);
@@ -220,28 +226,18 @@ namespace BasaltLauncher
             return false;
         }
 
-        internal static void DiscardPartial(ModelCatalogEntry model, string folder)
+        internal static bool DiscardPartial(ModelCatalogEntry model, string folder)
         {
-            if (model == null || string.IsNullOrWhiteSpace(folder)) return;
+            if (model == null || string.IsNullOrWhiteSpace(folder)) return false;
             try
             {
-                if (!Directory.Exists(folder)) return;
-                string pattern = Path.GetFileName(model.FullPath(folder)) + ".*.part";
-                foreach (string file in Directory.GetFiles(folder, pattern))
-                {
-                    try
-                    {
-                        File.Delete(file);
-                    }
-                    catch
-                    {
-                    }
-                }
+                string path = model.DownloadPath(folder);
+                foreach (string suffix in new[] { ".part", ".part.meta", "" })
+                    File.Delete(path + suffix);
+                return true;
             }
-            catch
-            {
-            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
         }
-
     }
 }

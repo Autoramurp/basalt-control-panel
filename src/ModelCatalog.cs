@@ -124,13 +124,23 @@ namespace BasaltLauncher
             }
         }
 
+        internal string DownloadPath(string folder)
+        {
+            return FullPath(folder) + "." + Revision + ".download";
+        }
+
         internal bool HasPartial(string modelsFolder)
         {
             try
             {
                 if (!Directory.Exists(modelsFolder)) return false;
-                string pattern = Path.GetFileName(FullPath(modelsFolder)) + ".*.part";
-                return Directory.GetFiles(modelsFolder, pattern).Length > 0;
+                string path = DownloadPath(modelsFolder);
+                if (File.Exists(path)) return new FileInfo(path).Length == Length;
+                string partial = path + ".part";
+                if (!File.Exists(partial)) return false;
+                long length = new FileInfo(partial).Length;
+                return length == Length || (length > 0 && length < Length &&
+                    FileDownloader.PreparePartial(partial, partial + ".meta", Digest, Length, false) == length);
             }
             catch
             {

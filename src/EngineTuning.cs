@@ -9,6 +9,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 namespace BasaltLauncher
@@ -78,6 +79,631 @@ namespace BasaltLauncher
                 ConversationMinFreeMib == other.ConversationMinFreeMib &&
                 ConversationCacheMib == other.ConversationCacheMib &&
                 ConversationCacheDiskMib == other.ConversationCacheDiskMib;
+        }
+
+        internal bool SameAutoTunedSettings(EngineTuning other)
+        {
+            return other != null &&
+                string.Equals(Kv ?? "", other.Kv ?? "", StringComparison.OrdinalIgnoreCase) &&
+                VramReserveMib == other.VramReserveMib &&
+                RamReserveMib == other.RamReserveMib &&
+                Spec == other.Spec &&
+                SuffixDraft == other.SuffixDraft &&
+                string.Equals(Prefill ?? "auto", other.Prefill ?? "auto", StringComparison.OrdinalIgnoreCase) &&
+                MaxRunning == other.MaxRunning &&
+                PrefillCpuSharePercent == other.PrefillCpuSharePercent &&
+                KvResidentAuto == other.KvResidentAuto &&
+                KvResidentTokens == other.KvResidentTokens &&
+                ResidentExperts == other.ResidentExperts &&
+                AdaptSwaps == other.AdaptSwaps &&
+                ResidentBudgetGib == other.ResidentBudgetGib &&
+                string.Equals(PleIo ?? "direct", other.PleIo ?? "direct", StringComparison.OrdinalIgnoreCase) &&
+                PleInflight == other.PleInflight;
+        }
+
+        internal string ExportJson()
+        {
+            var modelSection = new Dictionary<string, object>();
+            modelSection["name"] = ModelInfo != null ? (ModelInfo.Name ?? "") : "";
+            modelSection["alias"] = ModelAlias ?? "";
+            modelSection["architecture"] = ModelInfo != null ? (ModelInfo.Architecture ?? "") : "";
+
+            var tuningSection = new Dictionary<string, object>();
+            tuningSection["kv"] = Kv ?? "int8";
+            tuningSection["kv_resident_auto"] = KvResidentAuto;
+            tuningSection["kv_resident_tokens"] = KvResidentAuto ? -1 : Math.Max(0, KvResidentTokens);
+            tuningSection["vram_reserve_mib"] = VramReserveMib;
+            tuningSection["ram_reserve_mib"] = RamReserveMib;
+            tuningSection["spec"] = Spec;
+            tuningSection["suffix_draft"] = SuffixDraft;
+            tuningSection["prefill"] = string.IsNullOrWhiteSpace(Prefill) ? "auto" : Prefill;
+            tuningSection["prefill_cpu_share_percent"] = PrefillCpuSharePercent;
+            tuningSection["max_running"] = MaxRunning;
+            tuningSection["drafter"] = Drafter ?? "";
+            tuningSection["draft_experts"] = DraftExperts;
+            tuningSection["mtp_max_t"] = MtpMaxT;
+            tuningSection["mtp_window"] = MtpWindow;
+            tuningSection["resident_experts"] = ResidentExperts;
+            tuningSection["adapt_swaps"] = AdaptSwaps;
+            tuningSection["resident_budget_gib"] = ResidentBudgetGib;
+            tuningSection["ple_io"] = string.IsNullOrWhiteSpace(PleIo) ? "direct" : PleIo;
+            tuningSection["ple_inflight"] = PleInflight;
+            tuningSection["pool_workers"] = PoolWorkers;
+            tuningSection["conversation_cache_mib"] = ConversationCacheMib;
+            tuningSection["conversation_cache_disk_mib"] = ConversationCacheDiskMib;
+            tuningSection["conversation_cache_slots"] = ConversationSlots;
+            tuningSection["conversation_cache_min_free_mib"] = ConversationMinFreeMib;
+
+            var doc = new Dictionary<string, object>();
+            doc["schema"] = "basalt-tuning-v1";
+            doc["exported_at"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+            doc["model"] = modelSection;
+            doc["tuning"] = tuningSection;
+            return FormatJson(LauncherConfig.Serialize(doc));
+        }
+
+        internal static bool ImportJson(string json, EngineTuning baseline,
+            out EngineTuning imported, out int adaptedCount, out string error)
+        {
+            imported = null;
+            adaptedCount = 0;
+            error = null;
+            if (baseline == null)
+            {
+                error = UiLanguage.T("没有可用的基线配置。", "No baseline configuration available.");
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                error = UiLanguage.T("JSON 内容为空。", "JSON content is empty.");
+                return false;
+            }
+            json = json.TrimStart('\uFEFF');
+
+            Dictionary<string, object> root;
+            try
+            {
+                var serializer = new JavaScriptSerializer();
+                root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+            }
+            catch (Exception ex)
+            {
+                error = UiLanguage.T("JSON 解析失败：", "Failed to parse JSON: ") + ex.Message;
+                return false;
+            }
+            if (root == null)
+            {
+                error = UiLanguage.T("JSON 根节点必须是对象。", "JSON root must be an object.");
+                return false;
+            }
+
+            Dictionary<string, object> sourceMap = null;
+            object nested;
+            if (root.TryGetValue("tuning", out nested) && nested is Dictionary<string, object>)
+            {
+                sourceMap = (Dictionary<string, object>)nested;
+            }
+            else if (root.TryGetValue("engine", out nested) && nested is Dictionary<string, object>)
+            {
+                sourceMap = (Dictionary<string, object>)nested;
+            }
+            else
+            {
+                sourceMap = root;
+            }
+
+            var normalized = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in sourceMap)
+            {
+                if (string.IsNullOrWhiteSpace(pair.Key)) continue;
+                string key = pair.Key.Trim().Replace('-', '_').ToLowerInvariant();
+                normalized[key] = pair.Value;
+            }
+
+            string[] recognizedKeys =
+            {
+                "kv", "kv_resident_auto", "kv_resident_tokens", "kv_resident",
+                "vram_reserve_mib", "ram_reserve_mib", "spec", "suffix_draft",
+                "prefill", "prefill_cpu_share_percent", "prefill_cpu_share",
+                "max_running", "drafter", "draft_experts", "mtp_max_t", "mtp_window",
+                "resident_experts", "mmap_experts", "adapt_swaps", "resident_budget_gib",
+                "ple_io", "ple_inflight", "pool_workers", "conversation_cache_mib",
+                "conversation_cache_disk_mib", "conversation_cache_slots",
+                "conversation_cache_min_free_mib"
+            };
+            int recognized = 0;
+            foreach (string key in recognizedKeys)
+            {
+                if (normalized.ContainsKey(key)) recognized++;
+            }
+            if (recognized == 0)
+            {
+                error = UiLanguage.T("JSON 中未包含可识别的性能调优参数。",
+                    "No recognizable performance tuning fields were found in the JSON.");
+                return false;
+            }
+
+            EngineTuning next = baseline.Copy();
+            BasaltModelInfo info = baseline.ModelInfo;
+            bool known = info != null && info.Valid;
+
+            object raw;
+            if (normalized.TryGetValue("kv", out raw))
+            {
+                string kv = Convert.ToString(raw, CultureInfo.InvariantCulture) ?? "";
+                kv = kv.Trim().ToLowerInvariant();
+                string[] supported = BasaltModelInspector.SupportedKvValues(info);
+                if (kv.Length > 0 && Array.FindIndex(supported, x =>
+                        string.Equals(x, kv, StringComparison.OrdinalIgnoreCase)) >= 0)
+                {
+                    next.Kv = kv;
+                }
+                else
+                {
+                    adaptedCount++;
+                }
+            }
+
+            bool hasResidentAutoKey = normalized.TryGetValue("kv_resident_auto", out raw);
+            if (hasResidentAutoKey)
+            {
+                next.KvResidentAuto = ReadBool(raw, next.KvResidentAuto);
+                if (next.KvResidentAuto) next.KvResidentTokens = -1;
+            }
+            object rawResTokens;
+            if (normalized.TryGetValue("kv_resident_tokens", out rawResTokens) ||
+                normalized.TryGetValue("kv_resident", out rawResTokens))
+            {
+                int tokens;
+                if (TryParseInt(rawResTokens, out tokens))
+                {
+                    if (tokens < 0)
+                    {
+                        next.KvResidentAuto = true;
+                        next.KvResidentTokens = -1;
+                    }
+                    else if (!hasResidentAutoKey || !next.KvResidentAuto)
+                    {
+                        next.KvResidentAuto = false;
+                        next.KvResidentTokens = tokens;
+                    }
+                }
+            }
+            if (!BasaltModelInspector.CanUseKvResident(info, next.Kv))
+            {
+                if (next.KvResidentAuto || next.KvResidentTokens > 0) adaptedCount++;
+                next.KvResidentAuto = false;
+                next.KvResidentTokens = 0;
+            }
+            else if (!next.KvResidentAuto && next.KvResidentTokens > 0)
+            {
+                int minRes = BasaltModelInspector.MinKvResident(info);
+                if (minRes > 0 && next.KvResidentTokens < minRes)
+                {
+                    next.KvResidentTokens = minRes;
+                    adaptedCount++;
+                }
+            }
+
+            if (normalized.TryGetValue("vram_reserve_mib", out raw))
+            {
+                int vram;
+                if (TryParseInt(raw, out vram))
+                {
+                    int clamped = Math.Max(0, Math.Min(4096, vram));
+                    if (clamped != vram) adaptedCount++;
+                    next.VramReserveMib = clamped;
+                }
+            }
+
+            if (normalized.TryGetValue("ram_reserve_mib", out raw))
+            {
+                int ram;
+                if (TryParseInt(raw, out ram))
+                {
+                    int clamped = Math.Max(0, Math.Min(32768, ram));
+                    if (clamped != ram) adaptedCount++;
+                    next.RamReserveMib = clamped;
+                }
+            }
+
+            if (normalized.TryGetValue("spec", out raw))
+            {
+                int spec;
+                if (TryParseInt(raw, out spec))
+                {
+                    if (!known || !info.HasDrafter)
+                    {
+                        if (spec != 0) adaptedCount++;
+                        next.Spec = 0;
+                        next.SuffixDraft = 0;
+                    }
+                    else if (spec < 0)
+                    {
+                        next.Spec = -1;
+                        next.SuffixDraft = 0;
+                    }
+                    else
+                    {
+                        int maxSpec = BasaltModelInspector.MaxSpec(info);
+                        int clamped = maxSpec > 0 ? Math.Max(0, Math.Min(maxSpec, spec)) : 0;
+                        if (clamped != spec) adaptedCount++;
+                        next.Spec = clamped;
+                    }
+                }
+            }
+
+            if (normalized.TryGetValue("suffix_draft", out raw))
+            {
+                int suffix;
+                if (TryParseInt(raw, out suffix))
+                {
+                    if (next.Spec <= 0 || !BasaltModelInspector.SupportsSuffixDraft(info))
+                    {
+                        if (suffix > 0) adaptedCount++;
+                        next.SuffixDraft = 0;
+                    }
+                    else
+                    {
+                        int clamped = Math.Max(0, Math.Min(16, suffix));
+                        if (clamped != suffix) adaptedCount++;
+                        next.SuffixDraft = clamped;
+                    }
+                }
+            }
+
+            if (normalized.TryGetValue("prefill", out raw))
+            {
+                string prefill = NormalizePrefillValue(Convert.ToString(raw, CultureInfo.InvariantCulture));
+                if (BasaltModelInspector.SupportsPrefill(info))
+                {
+                    next.Prefill = prefill;
+                }
+                else
+                {
+                    if (!string.Equals(prefill, "auto", StringComparison.OrdinalIgnoreCase)) adaptedCount++;
+                    next.Prefill = "auto";
+                }
+            }
+
+            object rawShare;
+            bool hasSharePercent = normalized.TryGetValue("prefill_cpu_share_percent", out rawShare);
+            bool hasShareRatio = !hasSharePercent && normalized.TryGetValue("prefill_cpu_share", out rawShare);
+            if (hasSharePercent || hasShareRatio)
+            {
+                double share;
+                if (rawShare != null && double.TryParse(Convert.ToString(rawShare, CultureInfo.InvariantCulture),
+                        NumberStyles.Float, CultureInfo.InvariantCulture, out share))
+                {
+                    int percent = hasShareRatio && share > 0 && share <= 1.0001
+                        ? (int)Math.Round(share * 100.0)
+                        : (int)Math.Round(share);
+                    if (!baseline.SupportsPrefillCpuShare)
+                    {
+                        if (percent > 0) adaptedCount++;
+                        next.PrefillCpuSharePercent = 0;
+                    }
+                    else
+                    {
+                        int clamped = Math.Max(0, Math.Min(100, percent));
+                        if (clamped != percent) adaptedCount++;
+                        next.PrefillCpuSharePercent = clamped;
+                    }
+                }
+            }
+
+            if (normalized.TryGetValue("max_running", out raw))
+            {
+                int maxRunning;
+                if (TryParseInt(raw, out maxRunning))
+                {
+                    int limit = Math.Max(1, baseline.MaxRunningLimit);
+                    int clamped = Math.Max(1, Math.Min(limit, maxRunning));
+                    if (clamped != maxRunning) adaptedCount++;
+                    next.MaxRunning = clamped;
+                }
+            }
+
+            if (normalized.TryGetValue("drafter", out raw))
+            {
+                string drafter = (Convert.ToString(raw, CultureInfo.InvariantCulture) ?? "").Trim().ToLowerInvariant();
+                if (drafter.Length == 0)
+                {
+                    next.Drafter = "";
+                }
+                else if (baseline.SupportsDrafterChoice && IsDrafterChoice(drafter) &&
+                         BasaltModelInspector.HasDrafter(info, drafter))
+                {
+                    next.Drafter = drafter;
+                }
+                else
+                {
+                    adaptedCount++;
+                    next.Drafter = "";
+                }
+            }
+
+            if (normalized.TryGetValue("draft_experts", out raw))
+            {
+                int draftExperts;
+                if (TryParseInt(raw, out draftExperts))
+                {
+                    if (!baseline.SupportsDraftExperts)
+                    {
+                        if (draftExperts != 0) adaptedCount++;
+                        next.DraftExperts = 0;
+                    }
+                    else if (IsDraftExpertsChoice(draftExperts))
+                    {
+                        next.DraftExperts = draftExperts;
+                    }
+                    else
+                    {
+                        adaptedCount++;
+                    }
+                }
+            }
+
+            if (normalized.TryGetValue("mtp_max_t", out raw))
+            {
+                int mtpMaxT;
+                if (TryParseInt(raw, out mtpMaxT))
+                {
+                    if (!baseline.SupportsMtpMaxT)
+                    {
+                        if (mtpMaxT != 0) adaptedCount++;
+                        next.MtpMaxT = 0;
+                    }
+                    else
+                    {
+                        int clamped = Math.Max(0, Math.Min(16, mtpMaxT));
+                        if (clamped != mtpMaxT) adaptedCount++;
+                        next.MtpMaxT = clamped;
+                    }
+                }
+            }
+
+            if (normalized.TryGetValue("mtp_window", out raw))
+            {
+                int mtpWindow;
+                if (TryParseInt(raw, out mtpWindow))
+                {
+                    if (!baseline.SupportsMtpWindow)
+                    {
+                        adaptedCount++;
+                    }
+                    else
+                    {
+                        int clamped = Math.Max(0, Math.Min(1048576, mtpWindow));
+                        if (clamped != mtpWindow) adaptedCount++;
+                        next.MtpWindow = clamped;
+                    }
+                }
+            }
+
+            bool hasResidentExperts = normalized.TryGetValue("resident_experts", out raw);
+            object rawMmap = null;
+            bool hasMmapExperts = !hasResidentExperts && normalized.TryGetValue("mmap_experts", out rawMmap);
+            if (hasResidentExperts || hasMmapExperts)
+            {
+                bool residentVal = hasResidentExperts
+                    ? ReadBool(raw, next.ResidentExperts)
+                    : !ReadBool(rawMmap, false);
+                if (!baseline.SupportsExpertCache)
+                {
+                    if (residentVal) adaptedCount++;
+                    next.ResidentExperts = false;
+                }
+                else
+                {
+                    next.ResidentExperts = residentVal;
+                }
+            }
+
+            if (normalized.TryGetValue("adapt_swaps", out raw))
+            {
+                int adaptSwaps;
+                if (TryParseInt(raw, out adaptSwaps))
+                {
+                    if (!baseline.SupportsExpertCache)
+                    {
+                        if (adaptSwaps != 0) adaptedCount++;
+                        next.AdaptSwaps = 0;
+                    }
+                    else
+                    {
+                        int clamped = Math.Max(0, Math.Min(4096, adaptSwaps));
+                        if (clamped != adaptSwaps) adaptedCount++;
+                        next.AdaptSwaps = clamped;
+                    }
+                }
+            }
+
+            if (normalized.TryGetValue("resident_budget_gib", out raw))
+            {
+                int budgetGib;
+                if (TryParseInt(raw, out budgetGib))
+                {
+                    if (!baseline.SupportsExpertCache)
+                    {
+                        if (budgetGib != 0) adaptedCount++;
+                        next.ResidentBudgetGib = 0;
+                    }
+                    else
+                    {
+                        int clamped = Math.Max(0, Math.Min(1024, budgetGib));
+                        if (clamped != budgetGib) adaptedCount++;
+                        next.ResidentBudgetGib = clamped;
+                    }
+                }
+            }
+
+            if (normalized.TryGetValue("ple_io", out raw))
+            {
+                string pleIo = (Convert.ToString(raw, CultureInfo.InvariantCulture) ?? "").Trim().ToLowerInvariant();
+                if (!baseline.SupportsPleIo)
+                {
+                    if (pleIo == "ram") adaptedCount++;
+                    next.PleIo = "direct";
+                }
+                else if (pleIo == "ram" || pleIo == "direct")
+                {
+                    next.PleIo = pleIo;
+                }
+                else if (pleIo.Length > 0)
+                {
+                    adaptedCount++;
+                }
+            }
+
+            if (normalized.TryGetValue("ple_inflight", out raw))
+            {
+                int inflight;
+                if (TryParseInt(raw, out inflight))
+                {
+                    if (!baseline.SupportsPleInflight)
+                    {
+                        if (inflight != 0) adaptedCount++;
+                        next.PleInflight = 0;
+                    }
+                    else
+                    {
+                        int clamped = Math.Max(1, Math.Min(4096, inflight));
+                        if (clamped != inflight) adaptedCount++;
+                        next.PleInflight = clamped;
+                    }
+                }
+            }
+
+            if (normalized.TryGetValue("pool_workers", out raw))
+            {
+                int workers;
+                if (TryParseInt(raw, out workers))
+                {
+                    next.PoolWorkers = workers <= 0 ? -1 : workers;
+                }
+            }
+
+            if (normalized.TryGetValue("conversation_cache_mib", out raw))
+            {
+                int mib;
+                if (TryParseInt(raw, out mib))
+                {
+                    int clamped = Math.Max(0, Math.Min(1048576, mib));
+                    if (clamped != mib) adaptedCount++;
+                    next.ConversationCacheMib = clamped;
+                }
+            }
+
+            if (normalized.TryGetValue("conversation_cache_disk_mib", out raw))
+            {
+                int mib;
+                if (TryParseInt(raw, out mib))
+                {
+                    int clamped = Math.Max(0, Math.Min(1048576, mib));
+                    if (clamped != mib) adaptedCount++;
+                    next.ConversationCacheDiskMib = clamped;
+                }
+            }
+
+            if (normalized.TryGetValue("conversation_cache_slots", out raw))
+            {
+                int slots;
+                if (TryParseInt(raw, out slots))
+                {
+                    next.ConversationSlots = slots < 0 ? -1 : slots;
+                }
+            }
+
+            if (normalized.TryGetValue("conversation_cache_min_free_mib", out raw))
+            {
+                int minFree;
+                if (TryParseInt(raw, out minFree))
+                {
+                    next.ConversationMinFreeMib = minFree < 0 ? -1 : minFree;
+                }
+            }
+
+            imported = next;
+            return true;
+        }
+
+        private static bool TryParseInt(object raw, out int value)
+        {
+            value = 0;
+            if (raw == null) return false;
+            return int.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture),
+                NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+        }
+
+        private static string FormatJson(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "{}";
+            var sb = new StringBuilder(raw.Length * 2);
+            int indent = 0;
+            bool inString = false;
+            bool escaped = false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char ch = raw[i];
+                if (inString)
+                {
+                    sb.Append(ch);
+                    if (escaped)
+                    {
+                        escaped = false;
+                    }
+                    else if (ch == '\\')
+                    {
+                        escaped = true;
+                    }
+                    else if (ch == '"')
+                    {
+                        inString = false;
+                    }
+                    continue;
+                }
+                if (char.IsWhiteSpace(ch)) continue;
+                switch (ch)
+                {
+                    case '"':
+                        inString = true;
+                        sb.Append(ch);
+                        break;
+                    case '{':
+                    case '[':
+                        sb.Append(ch);
+                        if (i + 1 < raw.Length && raw[i + 1] != '}' && raw[i + 1] != ']')
+                        {
+                            indent++;
+                            sb.Append(Environment.NewLine);
+                            sb.Append(' ', indent * 2);
+                        }
+                        break;
+                    case '}':
+                    case ']':
+                        if (sb.Length > 0 && sb[sb.Length - 1] != '{' && sb[sb.Length - 1] != '[')
+                        {
+                            indent = Math.Max(0, indent - 1);
+                            sb.Append(Environment.NewLine);
+                            sb.Append(' ', indent * 2);
+                        }
+                        sb.Append(ch);
+                        break;
+                    case ',':
+                        sb.Append(ch);
+                        sb.Append(Environment.NewLine);
+                        sb.Append(' ', indent * 2);
+                        break;
+                    case ':':
+                        sb.Append(": ");
+                        break;
+                    default:
+                        sb.Append(ch);
+                        break;
+                }
+            }
+            return sb.ToString();
         }
 
         public bool SupportsAdvancedSpec
@@ -1637,22 +2263,32 @@ namespace BasaltLauncher
         private readonly int maxRunningLimit;
         private readonly string[] kvLabels;
         private readonly string[] kvValues;
-        private readonly string[] prefillValues;
-        private readonly string[] residentLabels;
-        private readonly int[] residentValues;
-        private readonly string[] specLabels;
-        private readonly int[] specValues;
-        private readonly int[] suffixValues;
+        private string[] prefillValues;
+        private string[] residentLabels;
+        private int[] residentValues;
+        private string[] specLabels;
+        private int[] specValues;
+        private int[] suffixValues;
         private readonly SetupSelect kvSelect;
         private readonly SetupSelect residentSelect;
         private readonly Label residentDetailLabel;
         private readonly SetupInput vramInput;
         private readonly SetupInput ramInput;
+        private readonly SetupSelect expertCacheSelect;
         private readonly SetupSelect specSelect;
+        private readonly FlatButton autoButton;
         private readonly FlatButton advancedButton;
+        private readonly CardPanel autoMenu;
+        private readonly FlatButton[] autoProfileButtons;
+        private AutoTuningProfile autoProfile = AutoTuningProfile.Balanced;
+        private bool suppressProfileTracking;
         private readonly SetupSelect prefillSelect;
         private readonly Label prefillDetailLabel;
         private readonly SetupInput prefillCpuShareInput;
+        private readonly SetupSelect adaptSwapsSelect;
+        private int[] adaptSwapValues;
+        private string[] adaptSwapLabels;
+        private int adaptSwapIndex;
         private int poolWorkers;
         private int conversationSlots;
         private int conversationMinFreeMib;
@@ -1660,6 +2296,7 @@ namespace BasaltLauncher
         private readonly Label statusLabel;
         private int kvIndex;
         private int residentIndex;
+        private int autoResidentTokens;
         private int specIndex;
         private int prefillIndex;
         private string drafter = "";
@@ -1683,7 +2320,7 @@ namespace BasaltLauncher
             this.modelAlias = modelAlias;
 
             Text = UiLanguage.T("性能调优", "Performance tuning");
-            ClientSize = new Size(680, 470);
+            ClientSize = new Size(680, 412);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -1711,28 +2348,24 @@ namespace BasaltLauncher
 
             AddLabel(this, UiLanguage.T("性能调优", "Performance tuning"),
                 18, 8, 400, 30, 15.5F, Color.FromArgb(246, 248, 251), true);
-            AddLabel(this,
-                UiLanguage.T("这里保存的修改会暂存，请在配置向导中点击“保存配置”。",
-                    "Changes stay in the wizard until you click Save configuration."),
-                22, 38, 640, 18, 7.4F, Color.FromArgb(126, 139, 153), false);
 
             var memoryCard = new CardPanel();
-            memoryCard.Location = new Point(18, 64);
-            memoryCard.Size = new Size(314, 292);
+            memoryCard.Location = new Point(18, 44);
+            memoryCard.Size = new Size(314, 282);
             memoryCard.BackColor = Color.FromArgb(19, 25, 33);
             memoryCard.BorderColor = Color.FromArgb(40, 51, 63);
             memoryCard.Radius = 14;
             Controls.Add(memoryCard);
 
             var speedCard = new CardPanel();
-            speedCard.Location = new Point(344, 64);
-            speedCard.Size = new Size(314, 292);
+            speedCard.Location = new Point(344, 44);
+            speedCard.Size = new Size(314, 282);
             speedCard.BackColor = Color.FromArgb(19, 25, 33);
             speedCard.BorderColor = Color.FromArgb(40, 51, 63);
             speedCard.Radius = 14;
             Controls.Add(speedCard);
 
-            AddLabel(memoryCard, UiLanguage.T("显存与上下文", "Memory & context"),
+            AddLabel(memoryCard, UiLanguage.T("显存与精度", "Memory & precision"),
                 14, 6, 286, 20, 9.4F, Color.FromArgb(240, 166, 58), true);
             AddLabel(speedCard, UiLanguage.T("速度与并发", "Speed & concurrency"),
                 14, 6, 286, 20, 9.4F, Color.FromArgb(240, 166, 58), true);
@@ -1780,6 +2413,23 @@ namespace BasaltLauncher
             conversationSlots = tuning.ConversationSlots;
             conversationMinFreeMib = tuning.ConversationMinFreeMib;
 
+            var adaptValuesList = new List<int> { 0, 32, 64, 96, 128, 192 };
+            if (!adaptValuesList.Contains(adaptSwaps))
+            {
+                adaptValuesList.Add(adaptSwaps);
+            }
+            adaptValuesList.Sort();
+            adaptSwapValues = adaptValuesList.ToArray();
+            adaptSwapLabels = new string[adaptSwapValues.Length];
+            for (int i = 0; i < adaptSwapValues.Length; i++)
+            {
+                adaptSwapLabels[i] = adaptSwapValues[i] == 0
+                    ? UiLanguage.T("关闭", "Off")
+                    : adaptSwapValues[i].ToString(CultureInfo.InvariantCulture);
+            }
+            adaptSwapIndex = Math.Max(0,
+                Array.IndexOf(adaptSwapValues, adaptSwaps));
+
             AddLabel(memoryCard, UiLanguage.T("KV 精度", "KV precision"),
                 14, 40, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
             kvSelect = new SetupSelect();
@@ -1789,14 +2439,15 @@ namespace BasaltLauncher
             kvSelect.Text = KvLabel(kvIndex);
             kvSelect.Enabled = kvValues.Length > 1;
             kvSelect.Cursor = kvSelect.Enabled ? Cursors.Hand : Cursors.Default;
-            kvSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+            kvSelect.Click += delegate
             {
-                if (args.Button == MouseButtons.Left && kvSelect.Enabled)
+                if (kvSelect.Enabled)
                 {
                     ShowChoiceMenu(kvSelect, kvLabels,
                         delegate(int i)
                         {
                             kvIndex = i;
+                            autoResidentTokens = 0;
                             kvSelect.Text = KvLabel(i);
                             UpdateKvResidentUi();
                         });
@@ -1807,15 +2458,15 @@ namespace BasaltLauncher
                 154, 63, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
 
             AddLabel(memoryCard, UiLanguage.T("KV 驻留", "KV resident"),
-                14, 102, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
+                14, 100, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
             residentSelect = new SetupSelect();
-            residentSelect.Location = new Point(14, 124);
+            residentSelect.Location = new Point(14, 122);
             residentSelect.Size = new Size(132, 30);
             residentSelect.Font = new Font("Microsoft YaHei UI", 8.6F, FontStyle.Regular, GraphicsUnit.Point);
             residentSelect.Text = ResidentDisplayLabel(residentIndex);
-            residentSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+            residentSelect.Click += delegate
             {
-                if (args.Button != MouseButtons.Left || !residentSelect.Enabled)
+                if (!residentSelect.Enabled)
                 {
                     return;
                 }
@@ -1823,35 +2474,79 @@ namespace BasaltLauncher
                     delegate(int i)
                     {
                         residentIndex = i;
+                        autoResidentTokens = 0;
                         residentSelect.Text = ResidentDisplayLabel(i);
                         UpdateResidentDetail();
                     });
             };
             memoryCard.Controls.Add(residentSelect);
-            residentDetailLabel = AddLabel(memoryCard, "", 154, 125, 146, 30, 6.8F,
+            residentDetailLabel = AddLabel(memoryCard, "", 154, 123, 146, 30, 6.8F,
                 Color.FromArgb(106, 119, 133), false);
 
             AddLabel(memoryCard, UiLanguage.T("显存预留 (MiB)", "VRAM reserve (MiB)"),
-                14, 164, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
+                14, 160, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
             vramInput = new SetupInput();
-            vramInput.Location = new Point(14, 186);
+            vramInput.Location = new Point(14, 182);
             vramInput.Size = new Size(132, 30);
             vramInput.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point);
             vramInput.Text = tuning.VramReserveMib.ToString(CultureInfo.InvariantCulture);
             memoryCard.Controls.Add(vramInput);
             AddLabel(memoryCard, UiLanguage.T("越低越偏向专家缓存", "Lower favors expert cache"),
-                154, 187, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 183, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
 
             AddLabel(memoryCard, UiLanguage.T("内存预留 (MiB)", "RAM reserve (MiB)"),
-                14, 226, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
+                14, 220, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
             ramInput = new SetupInput();
-            ramInput.Location = new Point(14, 248);
+            ramInput.Location = new Point(14, 242);
             ramInput.Size = new Size(132, 30);
             ramInput.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point);
             ramInput.Text = tuning.RamReserveMib.ToString(CultureInfo.InvariantCulture);
             memoryCard.Controls.Add(ramInput);
             AddLabel(memoryCard, UiLanguage.T("给系统和浏览器留出", "RAM left for apps"),
-                154, 249, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 243, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+
+            string cacheTitle = UiLanguage.T("专家缓存", "Expert cache");
+            var cacheTitleLabel = AddLabel(memoryCard, cacheTitle, 14, 256, 214, 16, 9.2F,
+                Color.FromArgb(226, 233, 241), true);
+            cacheTitleLabel.Visible = false;
+            expertCacheSelect = new SetupSelect();
+            expertCacheSelect.Location = new Point(14, 278);
+            expertCacheSelect.Size = new Size(132, 30);
+            expertCacheSelect.Font = new Font("Microsoft YaHei UI", 8.6F,
+                FontStyle.Regular, GraphicsUnit.Point);
+            expertCacheSelect.AccessibleName = cacheTitle;
+            expertCacheSelect.Text = residentExperts
+                ? UiLanguage.T("常驻内存", "Resident RAM")
+                : UiLanguage.T("文件映射", "File mapping");
+            expertCacheSelect.Enabled = supportsExpertCache;
+            expertCacheSelect.Cursor = supportsExpertCache ? Cursors.Hand : Cursors.Default;
+            expertCacheSelect.Click += delegate
+            {
+                if (!expertCacheSelect.Enabled)
+                {
+                    return;
+                }
+                ShowChoiceMenu(expertCacheSelect,
+                    new[]
+                    {
+                        UiLanguage.T("常驻内存", "Resident RAM"),
+                        UiLanguage.T("文件映射", "File mapping")
+                    },
+                    delegate(int index)
+                    {
+                        residentExperts = index == 0;
+                        expertCacheSelect.Text = residentExperts
+                            ? UiLanguage.T("常驻内存", "Resident RAM")
+                            : UiLanguage.T("文件映射", "File mapping");
+                    });
+            };
+            memoryCard.Controls.Add(expertCacheSelect);
+            expertCacheSelect.Visible = false;
+            var cacheDetailLabel = AddLabel(memoryCard, supportsExpertCache
+                    ? UiLanguage.T("常驻更快 / 映射更省内存", "Resident faster / mapping saves RAM")
+                    : UiLanguage.T("当前模型不支持", "Unsupported by this model"),
+                154, 279, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+            cacheDetailLabel.Visible = false;
 
             AddLabel(speedCard, UiLanguage.T("投机解码", "Speculative decoding"),
                 14, 40, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -1862,9 +2557,9 @@ namespace BasaltLauncher
             specSelect.Text = SpecLabel(specIndex);
             specSelect.Enabled = supportsSpec;
             specSelect.Cursor = supportsSpec ? Cursors.Hand : Cursors.Default;
-            specSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+            specSelect.Click += delegate
             {
-                if (args.Button == MouseButtons.Left && specSelect.Enabled)
+                if (specSelect.Enabled)
                 {
                     ShowChoiceMenu(specSelect, specLabels,
                         delegate(int i)
@@ -1877,9 +2572,63 @@ namespace BasaltLauncher
             speedCard.Controls.Add(specSelect);
             AddLabel(speedCard, UiLanguage.T("解码吞吐 / 验证开销", "Decode / verification"),
                 154, 63, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+            autoButton = MakeButton("", 462, 10, 106, 26, true);
+            autoButton.Font = new Font("Microsoft YaHei UI", 8.2F,
+                FontStyle.Bold, GraphicsUnit.Point);
+            autoButton.AccessibleName = UiLanguage.T("自动调优方案", "Auto tune profile");
+            autoButton.Click += delegate { ToggleAutoMenu(); };
+            Controls.Add(autoButton);
+
+            autoMenu = new CardPanel();
+            autoMenu.Location = new Point(422, 38);
+            autoMenu.Size = new Size(240, 164);
+            autoMenu.FillColor = Color.FromArgb(17, 23, 31);
+            autoMenu.BorderColor = Color.FromArgb(112, 240, 166, 58);
+            autoMenu.Radius = 12;
+            autoMenu.Visible = false;
+            autoMenu.TabStop = false;
+            Controls.Add(autoMenu);
+
+            autoProfileButtons = new FlatButton[4];
+            AutoTuningProfile[] profiles =
+            {
+                AutoTuningProfile.Quality,
+                AutoTuningProfile.Balanced,
+                AutoTuningProfile.Speed,
+                AutoTuningProfile.Custom
+            };
+            string[] profileText =
+            {
+                UiLanguage.T("质量 · 质量优先", "Quality · quality first"),
+                UiLanguage.T("平衡 · 推荐", "Balanced · recommended"),
+                UiLanguage.T("速度 · 吞吐优先", "Speed · throughput first"),
+                UiLanguage.T("自定义 · 当前参数", "Custom · current values")
+            };
+            for (int i = 0; i < profiles.Length; i++)
+            {
+                AutoTuningProfile captured = profiles[i];
+                var row = new FlatButton();
+                row.Text = profileText[i];
+                row.Location = new Point(8, 8 + i * 39);
+                row.Size = new Size(224, 34);
+                row.Font = new Font("Microsoft YaHei UI", 8.0F,
+                    FontStyle.Regular, GraphicsUnit.Point);
+                row.NormalBack = Color.FromArgb(28, 35, 44);
+                row.HoverBack = Color.FromArgb(48, 57, 68);
+                row.PressedBack = Color.FromArgb(23, 29, 37);
+                row.ForeColor = Color.FromArgb(226, 233, 241);
+                row.SelectedBack = Color.FromArgb(240, 166, 58);
+                row.SelectedFore = Color.FromArgb(18, 22, 28);
+                row.BorderColor = Color.FromArgb(40, 50, 61);
+                row.AccessibleName = profileText[i];
+                row.Click += delegate { ChooseAutoProfile(captured); };
+                autoMenu.Controls.Add(row);
+                autoProfileButtons[i] = row;
+            }
+            SetAutoProfile(AutoTuningProfile.Balanced);
+
             advancedButton = MakeButton(UiLanguage.T("高级 ›", "Advanced ›"),
-                588, 10, 72, 26, false);
-            advancedButton.ShowFocusCue = false;
+                576, 10, 84, 26, false);
             advancedButton.Font = new Font("Microsoft YaHei UI", 8.4F,
                 FontStyle.Regular, GraphicsUnit.Point);
             advancedButton.ForeColor = Color.FromArgb(244, 178, 79);
@@ -1897,17 +2646,17 @@ namespace BasaltLauncher
             Controls.Add(advancedButton);
 
             AddLabel(speedCard, UiLanguage.T("Prefill 分块", "Prefill chunk"),
-                14, 102, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
+                14, 100, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
             prefillSelect = new SetupSelect();
-            prefillSelect.Location = new Point(14, 124);
+            prefillSelect.Location = new Point(14, 122);
             prefillSelect.Size = new Size(132, 30);
             prefillSelect.Font = new Font("Microsoft YaHei UI", 8.6F, FontStyle.Regular, GraphicsUnit.Point);
             prefillSelect.Text = PrefillLabel(prefillIndex);
             prefillSelect.Enabled = supportsPrefill;
             prefillSelect.Cursor = supportsPrefill ? Cursors.Hand : Cursors.Default;
-            prefillSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+            prefillSelect.Click += delegate
             {
-                if (args.Button == MouseButtons.Left && prefillSelect.Enabled)
+                if (prefillSelect.Enabled)
                 {
                     ShowChoiceMenu(prefillSelect, PrefillLabelsForMenu(),
                         delegate(int i)
@@ -1919,16 +2668,16 @@ namespace BasaltLauncher
                 }
             };
             speedCard.Controls.Add(prefillSelect);
-            prefillDetailLabel = AddLabel(speedCard, "", 154, 125, 146, 30, 6.8F,
+            prefillDetailLabel = AddLabel(speedCard, "", 154, 123, 146, 30, 6.8F,
                 Color.FromArgb(106, 119, 133), false);
             UpdatePrefillDetail();
 
             string shareTitle = UiLanguage.T("预填充 CPU 分担 (%)", "Prefill CPU share (%)");
-            AddLabel(speedCard, shareTitle, 14, 164, 214, 16,
+            AddLabel(speedCard, shareTitle, 14, 160, 214, 16,
                 9.2F, Color.FromArgb(226, 233, 241), true);
             prefillCpuShareInput = new SetupInput
             {
-                Location = new Point(14, 186),
+                Location = new Point(14, 182),
                 Size = new Size(132, 30),
                 Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point),
                 AccessibleName = shareTitle,
@@ -1940,12 +2689,12 @@ namespace BasaltLauncher
             AddLabel(speedCard, supportsPrefillCpuShare
                     ? UiLanguage.T("0–100；0 = 全 GPU", "0–100; 0 = all GPU")
                     : UiLanguage.T("当前模型不支持", "Unsupported by this model"),
-                154, 187, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 183, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
 
             AddLabel(speedCard, UiLanguage.T("最大并发", "Max running"),
-                14, 226, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
+                14, 220, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
             maxRunningInput = new SetupInput();
-            maxRunningInput.Location = new Point(14, 248);
+            maxRunningInput.Location = new Point(14, 242);
             maxRunningInput.Size = new Size(132, 30);
             maxRunningInput.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point);
             maxRunningInput.Text = tuning.MaxRunning.ToString(CultureInfo.InvariantCulture);
@@ -1954,21 +2703,64 @@ namespace BasaltLauncher
             AddLabel(speedCard, maxRunningLimit <= 1
                     ? UiLanguage.T("该模型仅支持单序列", "This model runs one slot")
                     : UiLanguage.T("1–" + maxRunningLimit + "；同时请求", "1–" + maxRunningLimit + "; simultaneous"),
-                154, 249, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 243, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+
+            string swapTitle = UiLanguage.T("换入批量", "Swap batch");
+            var swapTitleLabel = AddLabel(speedCard, swapTitle, 14, 256, 214, 16, 9.2F,
+                Color.FromArgb(226, 233, 241), true);
+            swapTitleLabel.Visible = false;
+            adaptSwapsSelect = new SetupSelect();
+            adaptSwapsSelect.Location = new Point(14, 278);
+            adaptSwapsSelect.Size = new Size(132, 30);
+            adaptSwapsSelect.Font = new Font("Microsoft YaHei UI", 8.6F,
+                FontStyle.Regular, GraphicsUnit.Point);
+            adaptSwapsSelect.AccessibleName = swapTitle;
+            adaptSwapsSelect.Text = adaptSwapLabels[adaptSwapIndex];
+            adaptSwapsSelect.Enabled = supportsExpertCache;
+            adaptSwapsSelect.Cursor = supportsExpertCache ? Cursors.Hand : Cursors.Default;
+            adaptSwapsSelect.Click += delegate
+            {
+                if (!adaptSwapsSelect.Enabled)
+                {
+                    return;
+                }
+                ShowChoiceMenu(adaptSwapsSelect, adaptSwapLabels,
+                    delegate(int index)
+                    {
+                        adaptSwapIndex = Math.Max(0,
+                            Math.Min(adaptSwapValues.Length - 1, index));
+                        adaptSwaps = adaptSwapValues[adaptSwapIndex];
+                        adaptSwapsSelect.Text = adaptSwapLabels[adaptSwapIndex];
+                    });
+            };
+            speedCard.Controls.Add(adaptSwapsSelect);
+            adaptSwapsSelect.Visible = false;
+            var swapDetailLabel = AddLabel(speedCard, supportsExpertCache
+                    ? UiLanguage.T("0 = 关闭；默认 96", "0 = off; default 96")
+                    : UiLanguage.T("当前模型不支持", "Unsupported by this model"),
+                154, 279, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+            swapDetailLabel.Visible = false;
 
             UpdateKvResidentUi();
-            statusLabel = AddLabel(this, "", 18, 364, 644, 18,
-                7.4F, Color.FromArgb(219, 132, 132), false);
-            AddLabel(this,
-                UiLanguage.T("只改当前模型在各上下文预设中的条目；显示按所选上限估算，写入按各预设 max-context 封顶。",
-                    "Only the current model's row is updated; estimates use the chosen ceiling, each preset caps it at max-context."),
-                18, 384, 644, 18, 6.8F, Color.FromArgb(106, 119, 133), false);
+            statusLabel = AddLabel(this, "", 18, 330, 644, 34,
+                7.4F, Color.FromArgb(126, 139, 153), false);
+            statusLabel.Visible = true;
+            statusLabel.AutoEllipsis = true;
+            statusLabel.TextAlign = ContentAlignment.MiddleLeft;
 
-            var reset = MakeButton(UiLanguage.T("恢复默认", "Reset"), 18, 416, 112, 32, false);
+            var reset = MakeButton(UiLanguage.T("恢复默认", "Reset"), 18, 370, 88, 30, false);
             reset.Click += delegate { ResetDefaults(); };
             Controls.Add(reset);
 
-            var cancel = MakeButton(UiLanguage.T("取消", "Cancel"), 492, 416, 80, 32, false);
+            var importJson = MakeButton(UiLanguage.T("导入 JSON", "Import JSON"), 114, 370, 86, 30, false);
+            importJson.Click += delegate { ImportTuningJson(); };
+            Controls.Add(importJson);
+
+            var exportJson = MakeButton(UiLanguage.T("导出 JSON", "Export JSON"), 208, 370, 86, 30, false);
+            exportJson.Click += delegate { ExportTuningJson(); };
+            Controls.Add(exportJson);
+
+            var cancel = MakeButton(UiLanguage.T("取消", "Cancel"), 492, 370, 80, 30, false);
             cancel.Click += delegate
             {
                 DialogResult = DialogResult.Cancel;
@@ -1976,53 +2768,390 @@ namespace BasaltLauncher
             };
             Controls.Add(cancel);
 
-            var save = MakeButton(UiLanguage.T("保存", "Save"), 584, 416, 80, 32, true);
+            var save = MakeButton(UiLanguage.T("应用并返回", "Apply & back"), 582, 370, 80, 30, true);
             InitialValues = ReadValues(tuning.VramReserveMib, tuning.RamReserveMib,
                 tuning.MaxRunning, tuning.PrefillCpuSharePercent);
             save.Click += delegate { SaveAndClose(); };
             Controls.Add(save);
+            AcceptButton = save;
+            CancelButton = cancel;
 
+            SetAutoProfile(DetectInitialAutoProfile(tuning));
             SyncButtonBackgrounds(this);
             UiLanguage.Apply(this);
+            WireProfileTracking();
+            WireAutoMenuDismiss(this);
+        }
+
+        private AutoTuningProfile DetectInitialAutoProfile(EngineTuning tuning)
+        {
+            if (tuning == null) return AutoTuningProfile.Custom;
+            AutoTuningProfile[] candidates =
+            {
+                AutoTuningProfile.Balanced,
+                AutoTuningProfile.Quality,
+                AutoTuningProfile.Speed
+            };
+            foreach (AutoTuningProfile candidate in candidates)
+            {
+                AutoTuningPlan plan = AutoTuning.Recommend(tuning, candidate);
+                if (!plan.CanApply) continue;
+                EngineTuning probe = ApplyPlanToCopy(tuning, plan);
+                if (tuning.SameAutoTunedSettings(probe))
+                {
+                    return candidate;
+                }
+            }
+            return AutoTuningProfile.Custom;
+        }
+
+        private EngineTuning ApplyPlanToCopy(EngineTuning baseline, AutoTuningPlan plan)
+        {
+            EngineTuning copy = baseline.Copy();
+            copy.Kv = plan.Kv;
+            copy.KvResidentAuto = plan.KvResidentAuto;
+            copy.KvResidentTokens = plan.KvResidentTokens;
+            copy.VramReserveMib = plan.VramReserveMib;
+            copy.RamReserveMib = plan.RamReserveMib;
+            copy.Spec = plan.Spec;
+            copy.SuffixDraft = plan.SuffixDraft;
+            copy.Prefill = supportsPrefill ? plan.Prefill : "auto";
+            copy.PrefillCpuSharePercent = supportsPrefillCpuShare ? plan.PrefillCpuSharePercent : 0;
+            copy.MaxRunning = Math.Min(maxRunningLimit, plan.MaxRunning);
+            copy.ResidentExperts = supportsExpertCache && plan.ResidentExperts;
+            copy.AdaptSwaps = supportsExpertCache ? plan.AdaptSwaps : 0;
+            copy.ResidentBudgetGib = supportsExpertCache ? plan.ResidentBudgetGib : 0;
+            copy.PleIo = supportsPleIo ? plan.PleIo : "direct";
+            copy.PleInflight = supportsPleInflight ? plan.PleInflight : 0;
+            return copy;
+        }
+
+        private void WireAutoMenuDismiss(Control rootControl)
+        {
+            foreach (Control child in rootControl.Controls)
+            {
+                if (child == autoMenu || child == autoButton) continue;
+                child.MouseDown += delegate { HideAutoMenu(); };
+                if (child.HasChildren) WireAutoMenuDismiss(child);
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            HideAutoMenu();
+            base.OnMouseDown(e);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.Escape && autoMenu != null && autoMenu.Visible)
+            {
+                HideAutoMenu();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void ToggleAutoMenu()
+        {
+            if (autoMenu == null)
+            {
+                return;
+            }
+            autoMenu.Visible = !autoMenu.Visible;
+            if (autoMenu.Visible)
+            {
+                autoMenu.BringToFront();
+            }
+            UpdateAutoButtonText();
+        }
+
+        private void HideAutoMenu()
+        {
+            if (autoMenu != null)
+            {
+                autoMenu.Visible = false;
+            }
+            UpdateAutoButtonText();
+        }
+
+        private void ChooseAutoProfile(AutoTuningProfile profile)
+        {
+            if (profile == AutoTuningProfile.Custom)
+            {
+                SetAutoProfile(AutoTuningProfile.Custom);
+                HideAutoMenu();
+                ShowStatus(UiLanguage.T(
+                    "当前为自定义参数；选择质量、平衡或速度可重新自动适配。",
+                    "Custom values are kept. Pick Quality, Balanced or Speed to auto-fit again."), false);
+                return;
+            }
+            AutoTune(profile);
+        }
+
+        private void SetAutoProfile(AutoTuningProfile profile)
+        {
+            autoProfile = profile;
+            if (autoProfileButtons != null)
+            {
+                for (int i = 0; i < autoProfileButtons.Length; i++)
+                {
+                    FlatButton row = autoProfileButtons[i];
+                    if (row == null) continue;
+                    AutoTuningProfile rowProfile = i == 0 ? AutoTuningProfile.Quality
+                        : i == 1 ? AutoTuningProfile.Balanced
+                        : i == 2 ? AutoTuningProfile.Speed
+                        : AutoTuningProfile.Custom;
+                    row.Selected = rowProfile == profile;
+                }
+            }
+            UpdateAutoButtonText();
+        }
+
+        private void UpdateAutoButtonText()
+        {
+            if (autoButton == null)
+            {
+                return;
+            }
+            bool open = autoMenu != null && autoMenu.Visible;
+            autoButton.Text = AutoTuning.ProfileLabel(autoProfile) + (open ? " ▴" : " ▾");
+        }
+
+        private void MarkCustom()
+        {
+            if (suppressProfileTracking ||
+                autoProfile == AutoTuningProfile.Custom)
+            {
+                return;
+            }
+            SetAutoProfile(AutoTuningProfile.Custom);
+            HideAutoMenu();
+        }
+
+        private void WireProfileTracking()
+        {
+            EventHandler edited = delegate { MarkCustom(); };
+            kvSelect.TextChanged += edited;
+            residentSelect.TextChanged += edited;
+            specSelect.TextChanged += edited;
+            prefillSelect.TextChanged += edited;
+            vramInput.TextChanged += edited;
+            ramInput.TextChanged += edited;
+            expertCacheSelect.TextChanged += edited;
+            prefillCpuShareInput.TextChanged += edited;
+            adaptSwapsSelect.TextChanged += edited;
+            maxRunningInput.TextChanged += edited;
+        }
+
+        private void AutoTune(AutoTuningProfile profile)
+        {
+            AutoTuningPlan plan = AutoTuning.Recommend(source, profile);
+            if (!plan.CanApply)
+            {
+                ShowAutoStatus(plan);
+                HideAutoMenu();
+                return;
+            }
+
+            EngineTuning planned = ApplyPlanToCopy(source, plan);
+            ApplyTuningToControls(planned, plan.KvResidentTokens);
+            SetAutoProfile(profile);
+            HideAutoMenu();
+            ShowAutoStatus(plan);
+        }
+
+        private void ApplyTuningToControls(EngineTuning target, int autoResTokens = 0)
+        {
+            suppressProfileTracking = true;
+            try
+            {
+                kvIndex = IndexOf(kvValues, target.Kv);
+                EnsureResidentOption(target.KvResidentAuto ? -1 : target.KvResidentTokens);
+                residentIndex = IndexOfResidentForPlan(
+                    target.KvResidentTokens, target.KvResidentAuto);
+                autoResidentTokens = autoResTokens;
+
+                EnsureSpecOption(target.Spec, target.SuffixDraft);
+                specIndex = IndexOfSpec(target.Spec, target.SuffixDraft);
+
+                EnsurePrefillOption(target.Prefill);
+                prefillIndex = IndexOfPrefill(target.Prefill);
+
+                drafter = target.Drafter ?? "";
+                draftExperts = target.DraftExperts;
+                mtpMaxT = target.MtpMaxT;
+                mtpWindow = target.MtpWindow;
+                residentExperts = supportsExpertCache && target.ResidentExperts;
+                adaptSwaps = supportsExpertCache ? target.AdaptSwaps : 0;
+                residentBudgetGib = supportsExpertCache ? target.ResidentBudgetGib : 0;
+                pleIo = supportsPleIo ? (target.PleIo ?? "direct") : "direct";
+                pleInflight = supportsPleInflight ? target.PleInflight : 0;
+                conversationCacheMib = target.ConversationCacheMib;
+                conversationCacheDiskMib = target.ConversationCacheDiskMib;
+                poolWorkers = target.PoolWorkers;
+                conversationSlots = target.ConversationSlots;
+                conversationMinFreeMib = target.ConversationMinFreeMib;
+
+                if (expertCacheSelect != null && supportsExpertCache)
+                {
+                    expertCacheSelect.Text = residentExperts
+                        ? UiLanguage.T("常驻内存", "Resident RAM")
+                        : UiLanguage.T("文件映射", "File mapping");
+                }
+                if (adaptSwapsSelect != null && supportsExpertCache)
+                {
+                    EnsureAdaptSwapOption(adaptSwaps);
+                    adaptSwapIndex = Math.Max(0,
+                        Array.IndexOf(adaptSwapValues, adaptSwaps));
+                    adaptSwapsSelect.Text = adaptSwapLabels[adaptSwapIndex];
+                }
+
+                kvSelect.Text = KvLabel(kvIndex);
+                residentSelect.Text = ResidentDisplayLabel(residentIndex);
+                specSelect.Text = SpecLabel(specIndex);
+                prefillSelect.Text = PrefillLabel(prefillIndex);
+                vramInput.Text = target.VramReserveMib.ToString(CultureInfo.InvariantCulture);
+                ramInput.Text = target.RamReserveMib.ToString(CultureInfo.InvariantCulture);
+                maxRunningInput.Text = Math.Max(1, Math.Min(maxRunningLimit, target.MaxRunning))
+                    .ToString(CultureInfo.InvariantCulture);
+                if (supportsPrefillCpuShare)
+                {
+                    prefillCpuShareInput.Text = target.PrefillCpuSharePercent
+                        .ToString(CultureInfo.InvariantCulture);
+                }
+
+                UpdateKvResidentUi();
+                UpdatePrefillDetail();
+            }
+            finally
+            {
+                suppressProfileTracking = false;
+            }
+        }
+
+        private void EnsureSpecOption(int spec, int suffix)
+        {
+            for (int i = 0; i < specValues.Length; i++)
+            {
+                if (specValues[i] == spec && suffixValues[i] == suffix) return;
+            }
+            var sList = new List<int>(specValues);
+            var sufList = new List<int>(suffixValues);
+            var lList = new List<string>(specLabels);
+            string prefix = spec < 0 ? UiLanguage.T("跟随引擎", "Follow engine")
+                : spec == 0 ? UiLanguage.T("关闭", "Off")
+                : UiLanguage.T("自定义 ", "Custom ") + spec + " / " + (suffix > 0 ? suffix.ToString(CultureInfo.InvariantCulture) : "—");
+            sList.Add(spec);
+            sufList.Add(suffix);
+            lList.Add(prefix);
+            specValues = sList.ToArray();
+            suffixValues = sufList.ToArray();
+            specLabels = lList.ToArray();
+        }
+
+        private void EnsurePrefillOption(string value)
+        {
+            string normalized = NormalizePrefill(value);
+            for (int i = 0; i < prefillValues.Length; i++)
+            {
+                if (string.Equals(prefillValues[i], normalized, StringComparison.OrdinalIgnoreCase)) return;
+            }
+            var list = new List<string>(prefillValues);
+            list.Add(normalized);
+            prefillValues = list.ToArray();
+        }
+
+        private void EnsureResidentOption(int tokens)
+        {
+            if (tokens <= 0) return;
+            if (Array.IndexOf(residentValues, tokens) >= 0) return;
+            var list = new List<int>(residentValues);
+            list.Add(tokens);
+            list.Sort(delegate(int left, int right)
+            {
+                if (left < 0) return right < 0 ? right.CompareTo(left) : -1;
+                if (right < 0) return 1;
+                if (left == 0) return right == 0 ? 0 : -1;
+                if (right == 0) return 1;
+                return left.CompareTo(right);
+            });
+            residentValues = list.ToArray();
+            residentLabels = BuildResidentLabels(residentValues);
+        }
+
+        private void EnsureAdaptSwapOption(int swaps)
+        {
+            if (Array.IndexOf(adaptSwapValues, swaps) >= 0) return;
+            var list = new List<int>(adaptSwapValues);
+            list.Add(swaps);
+            list.Sort();
+            adaptSwapValues = list.ToArray();
+            adaptSwapLabels = new string[adaptSwapValues.Length];
+            for (int i = 0; i < adaptSwapValues.Length; i++)
+            {
+                adaptSwapLabels[i] = adaptSwapValues[i] == 0
+                    ? UiLanguage.T("关闭", "Off")
+                    : adaptSwapValues[i].ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        private int IndexOfResidentForPlan(int tokens, bool auto)
+        {
+            if (auto) return 0;
+            if (tokens <= 0) return Math.Min(1, Math.Max(0, residentValues.Length - 1));
+            int exact = IndexOfResident(tokens, false);
+            if (exact != 0) return exact;
+
+            // The page normally contains every fixed choice; if a model adds a
+            // minimum that is not in the list, stay at the closest safe lower
+            // ceiling instead of silently switching to "auto".
+            int best = 1;
+            int bestValue = 0;
+            for (int i = 2; i < residentValues.Length; i++)
+            {
+                if (residentValues[i] > 0 && residentValues[i] <= tokens &&
+                    residentValues[i] > bestValue)
+                {
+                    best = i;
+                    bestValue = residentValues[i];
+                }
+            }
+            return best;
+        }
+
+        private void ShowAutoStatus(AutoTuningPlan plan)
+        {
+            if (plan == null)
+            {
+                ShowStatus(UiLanguage.T("自动调优失败。", "Auto tuning failed."), true);
+                return;
+            }
+            statusLabel.Text = string.IsNullOrEmpty(plan.Warning)
+                ? plan.Summary
+                : plan.Summary + Environment.NewLine + plan.Warning;
+            if (plan.Severity == AutoTuningSeverity.Error)
+            {
+                statusLabel.ForeColor = Color.FromArgb(219, 132, 132);
+            }
+            else if (plan.Severity == AutoTuningSeverity.Notice)
+            {
+                statusLabel.ForeColor = Color.FromArgb(235, 184, 96);
+            }
+            else
+            {
+                statusLabel.ForeColor = Color.FromArgb(126, 204, 150);
+            }
         }
 
         private void ResetDefaults()
         {
             EngineTuning defaults = EngineTuning.CreateDefaults(root, modelPath, modelAlias);
-            kvIndex = IndexOf(kvValues, defaults.Kv);
-            residentIndex = IndexOfResident(defaults.KvResidentTokens, defaults.KvResidentAuto);
-            specIndex = IndexOfSpec(defaults.Spec, defaults.SuffixDraft);
-            prefillIndex = IndexOfPrefill(defaults.Prefill);
-            drafter = defaults.Drafter ?? "";
-            draftExperts = defaults.DraftExperts;
-            mtpMaxT = defaults.MtpMaxT;
-            mtpWindow = defaults.MtpWindow;
-            residentExperts = defaults.ResidentExperts;
-            adaptSwaps = defaults.AdaptSwaps;
-            residentBudgetGib = defaults.ResidentBudgetGib;
-            pleIo = defaults.PleIo ?? "direct";
-            pleInflight = defaults.PleInflight;
-            conversationCacheMib = defaults.ConversationCacheMib;
-            conversationCacheDiskMib = defaults.ConversationCacheDiskMib;
-            prefillCpuShareInput.Text = supportsPrefillCpuShare
-                ? defaults.PrefillCpuSharePercent.ToString(CultureInfo.InvariantCulture) : "";
-            poolWorkers = defaults.PoolWorkers;
-            conversationSlots = defaults.ConversationSlots;
-            conversationMinFreeMib = defaults.ConversationMinFreeMib;
-
-            kvSelect.Text = KvLabel(kvIndex);
-            residentSelect.Text = ResidentDisplayLabel(residentIndex);
-            specSelect.Text = SpecLabel(specIndex);
-            prefillSelect.Text = PrefillLabel(prefillIndex);
-            vramInput.Text = defaults.VramReserveMib.ToString(CultureInfo.InvariantCulture);
-            ramInput.Text = defaults.RamReserveMib.ToString(CultureInfo.InvariantCulture);
-            maxRunningInput.Text = Math.Min(maxRunningLimit, defaults.MaxRunning)
-                .ToString(CultureInfo.InvariantCulture);
-
-            UpdateKvResidentUi();
-            UpdatePrefillDetail();
-            ShowStatus(UiLanguage.T("已恢复默认值，点击“保存”暂存修改。",
-                "Defaults restored. Save to keep changes in the wizard."), false);
+            ApplyTuningToControls(defaults, 0);
+            SetAutoProfile(DetectInitialAutoProfile(defaults));
+            HideAutoMenu();
+            ShowStatus(UiLanguage.T("已恢复默认值，点击“应用并返回”暂存修改。",
+                "Defaults restored. Click Apply & back to stage changes."), false);
         }
 
         private void ShowStatus(string text, bool error)
@@ -2033,37 +3162,137 @@ namespace BasaltLauncher
                 : Color.FromArgb(126, 139, 153);
         }
 
-        private void SaveAndClose()
+        private bool TryReadNumericInputs(out int vram, out int ram,
+            out int maxRunning, out int prefillCpuShare)
         {
-            int vram;
+            vram = 0;
+            ram = 0;
+            maxRunning = 1;
+            prefillCpuShare = 0;
             if (!int.TryParse(vramInput.Text.Trim(), out vram) || vram < 0 || vram > 4096)
             {
                 ShowStatus(UiLanguage.T("显存预留请输入 0–4096 MiB。",
                     "VRAM reserve must be 0–4096 MiB."), true);
-                return;
+                return false;
             }
-            int ram;
             if (!int.TryParse(ramInput.Text.Trim(), out ram) || ram < 0 || ram > 32768)
             {
                 ShowStatus(UiLanguage.T("内存预留请输入 0–32768 MiB。",
                     "RAM reserve must be 0–32768 MiB."), true);
-                return;
+                return false;
             }
-            int maxRunning;
             if (!int.TryParse(maxRunningInput.Text.Trim(), out maxRunning) ||
                 maxRunning < 1 || maxRunning > maxRunningLimit)
             {
                 ShowStatus(UiLanguage.T("最大并发请输入 1–" + maxRunningLimit + "。",
                     "Max running must be 1–" + maxRunningLimit + "."), true);
-                return;
+                return false;
             }
-            int prefillCpuShare = 0;
             if (supportsPrefillCpuShare &&
                 (!int.TryParse(prefillCpuShareInput.Text.Trim(), out prefillCpuShare) ||
                     prefillCpuShare < 0 || prefillCpuShare > 100))
             {
                 ShowStatus(UiLanguage.T("预填充 CPU 分担请输入 0–100。", "Prefill CPU share must be 0–100."), true);
                 prefillCpuShareInput.Focus();
+                return false;
+            }
+            return true;
+        }
+
+        private void ExportTuningJson()
+        {
+            int vram, ram, maxRunning, prefillCpuShare;
+            if (!TryReadNumericInputs(out vram, out ram, out maxRunning, out prefillCpuShare))
+            {
+                return;
+            }
+            EngineTuning current = ReadValues(vram, ram, maxRunning, prefillCpuShare);
+            string baseName = string.IsNullOrWhiteSpace(modelAlias)
+                ? (modelInfo != null && !string.IsNullOrWhiteSpace(modelInfo.Name) ? modelInfo.Name : "tuning")
+                : modelAlias;
+            foreach (char invalid in Path.GetInvalidFileNameChars())
+            {
+                baseName = baseName.Replace(invalid, '-');
+            }
+            using (var dialog = new SaveFileDialog())
+            {
+                dialog.Title = UiLanguage.T("导出性能参数 (JSON)", "Export performance tuning (JSON)");
+                dialog.Filter = UiLanguage.T("JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
+                    "JSON files (*.json)|*.json|All files (*.*)|*.*");
+                dialog.DefaultExt = "json";
+                dialog.AddExtension = true;
+                dialog.FileName = "basalt-tuning-" + baseName + ".json";
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    File.WriteAllText(dialog.FileName, current.ExportJson(), new UTF8Encoding(false));
+                    statusLabel.Text = UiLanguage.T(
+                        "已导出全部性能参数至：" + Path.GetFileName(dialog.FileName),
+                        "Exported tuning parameters to: " + Path.GetFileName(dialog.FileName));
+                    statusLabel.ForeColor = Color.FromArgb(126, 204, 150);
+                }
+                catch (Exception ex)
+                {
+                    ShowStatus(UiLanguage.T("导出失败：", "Export failed: ") + ex.Message, true);
+                }
+            }
+        }
+
+        private void ImportTuningJson()
+        {
+            using (var dialog = new OpenFileDialog())
+            {
+                dialog.Title = UiLanguage.T("导入性能参数 (JSON)", "Import performance tuning (JSON)");
+                dialog.Filter = UiLanguage.T("JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
+                    "JSON files (*.json)|*.json|All files (*.*)|*.*");
+                dialog.CheckFileExists = true;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    string json = File.ReadAllText(dialog.FileName, Encoding.UTF8);
+                    int vram, ram, maxRunning, prefillCpuShare;
+                    EngineTuning baseline = TryReadNumericInputs(out vram, out ram, out maxRunning, out prefillCpuShare)
+                        ? ReadValues(vram, ram, maxRunning, prefillCpuShare)
+                        : source.Copy();
+                    EngineTuning imported;
+                    int adaptedCount;
+                    string error;
+                    if (!EngineTuning.ImportJson(json, baseline, out imported, out adaptedCount, out error))
+                    {
+                        ShowStatus(error, true);
+                        return;
+                    }
+                    ApplyTuningToControls(imported, 0);
+                    SetAutoProfile(DetectInitialAutoProfile(imported));
+                    HideAutoMenu();
+                    if (adaptedCount > 0)
+                    {
+                        statusLabel.Text = string.Format(
+                            UiLanguage.T("已导入参数（{0} 项按当前模型边界自动适配），点击“应用并返回”生效。",
+                                "Imported ({0} items adapted to this model); click Apply & back."),
+                            adaptedCount.ToString(CultureInfo.InvariantCulture));
+                        statusLabel.ForeColor = Color.FromArgb(235, 184, 96);
+                    }
+                    else
+                    {
+                        statusLabel.Text = UiLanguage.T(
+                            "已导入全部性能参数，点击“应用并返回”暂存修改。",
+                            "Imported all tuning parameters; click Apply & back to stage.");
+                        statusLabel.ForeColor = Color.FromArgb(126, 204, 150);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ShowStatus(UiLanguage.T("导入失败：", "Import failed: ") + ex.Message, true);
+                }
+            }
+        }
+
+        private void SaveAndClose()
+        {
+            int vram, ram, maxRunning, prefillCpuShare;
+            if (!TryReadNumericInputs(out vram, out ram, out maxRunning, out prefillCpuShare))
+            {
                 return;
             }
             EditedValues = ReadValues(vram, ram, maxRunning, prefillCpuShare);
@@ -2327,12 +3556,29 @@ namespace BasaltLauncher
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
+                    int nextAdaptSwaps = supportsExpertCache ? dialog.AdaptSwapsValue : 0;
+                    bool changed =
+                        !string.Equals(drafter ?? "", dialog.DrafterValue ?? "", StringComparison.OrdinalIgnoreCase) ||
+                        draftExperts != dialog.DraftExpertsValue ||
+                        mtpMaxT != dialog.MtpMaxTValue ||
+                        mtpWindow != dialog.MtpWindowValue ||
+                        residentExperts != dialog.ResidentExpertsValue ||
+                        adaptSwaps != nextAdaptSwaps ||
+                        residentBudgetGib != dialog.ResidentBudgetGibValue ||
+                        !string.Equals(pleIo ?? "direct", dialog.PleIoValue ?? "direct", StringComparison.OrdinalIgnoreCase) ||
+                        pleInflight != dialog.PleInflightValue ||
+                        conversationCacheMib != dialog.ConversationCacheMibValue ||
+                        conversationCacheDiskMib != dialog.ConversationCacheDiskMibValue ||
+                        poolWorkers != dialog.PoolWorkersValue ||
+                        conversationSlots != dialog.ConversationSlotsValue ||
+                        conversationMinFreeMib != dialog.ConversationMinFreeMibValue;
+
                     drafter = dialog.DrafterValue;
                     draftExperts = dialog.DraftExpertsValue;
                     mtpMaxT = dialog.MtpMaxTValue;
                     mtpWindow = dialog.MtpWindowValue;
                     residentExperts = dialog.ResidentExpertsValue;
-                    adaptSwaps = dialog.AdaptSwapsValue;
+                    adaptSwaps = nextAdaptSwaps;
                     residentBudgetGib = dialog.ResidentBudgetGibValue;
                     pleIo = dialog.PleIoValue;
                     pleInflight = dialog.PleInflightValue;
@@ -2341,6 +3587,26 @@ namespace BasaltLauncher
                     poolWorkers = dialog.PoolWorkersValue;
                     conversationSlots = dialog.ConversationSlotsValue;
                     conversationMinFreeMib = dialog.ConversationMinFreeMibValue;
+
+                    suppressProfileTracking = true;
+                    try
+                    {
+                        expertCacheSelect.Text = residentExperts
+                            ? UiLanguage.T("常驻内存", "Resident RAM")
+                            : UiLanguage.T("文件映射", "File mapping");
+                        EnsureAdaptSwapOption(adaptSwaps);
+                        adaptSwapIndex = Math.Max(0,
+                            Array.IndexOf(adaptSwapValues, adaptSwaps));
+                        adaptSwapsSelect.Text = adaptSwapLabels[adaptSwapIndex];
+                    }
+                    finally
+                    {
+                        suppressProfileTracking = false;
+                    }
+                    if (changed)
+                    {
+                        MarkCustom();
+                    }
                 }
             }
         }
@@ -2489,8 +3755,23 @@ namespace BasaltLauncher
                     UiLanguage.T(" · 按档位推荐上限", " · tier suggestion");
                 return;
             }
-            bool aboveRecommended = GpuMemory.RecommendKvResidentTokens(precision, modelInfo) > 0 &&
-                tokens > GpuMemory.RecommendKvResidentTokens(precision, modelInfo);
+            bool autoSelected = autoResidentTokens > 0 && tokens == autoResidentTokens;
+            int recommendedFloor = GpuMemory.RecommendKvResidentTokens(precision, modelInfo);
+            int safeCeiling = recommendedFloor;
+            try
+            {
+                AutoTuningPlan qualityPlan = AutoTuning.Recommend(source, AutoTuningProfile.Quality);
+                if (qualityPlan != null && qualityPlan.CanApply &&
+                    string.Equals(qualityPlan.Kv, precision, StringComparison.OrdinalIgnoreCase) &&
+                    qualityPlan.KvResidentTokens > safeCeiling)
+                {
+                    safeCeiling = qualityPlan.KvResidentTokens;
+                }
+            }
+            catch
+            {
+            }
+            bool aboveRecommended = !autoSelected && safeCeiling > 0 && tokens > safeCeiling;
             string text = amount + (mib > 0
                 ? UiLanguage.T(" 主模型 KV", " KV")
                 : "");
@@ -2725,7 +4006,7 @@ namespace BasaltLauncher
                 // differ from the engine's own default (e.g. Gemma 4 vs 7).
                 // Name it "fixed window" so it is not mistaken for "auto".
                 AddSpecOption(specs, suffixes, labels, defaultSpec, defaultSuffix,
-                    UiLanguage.T("固定窗口 ", "Fixed window "));
+                    UiLanguage.T("固定窗口 ", "Fixed "));
             }
             else
             {
@@ -2734,6 +4015,43 @@ namespace BasaltLauncher
                     StringComparison.OrdinalIgnoreCase) ? 5 : 6;
                 AddSpecOption(specs, suffixes, labels, optIn, 0,
                     UiLanguage.T("开启 ", "On "));
+            }
+
+            if (defaultSpec > 0)
+            {
+                int speedSuffix = BasaltModelInspector.SupportsSuffixDraft(info)
+                    ? Math.Max(defaultSuffix, 4)
+                    : defaultSuffix;
+                if (speedSuffix > defaultSuffix)
+                {
+                    AddSpecOption(specs, suffixes, labels, defaultSpec, speedSuffix,
+                        UiLanguage.T("速度 ", "Speed "));
+                }
+                if (defaultSpec > 8)
+                {
+                    AddSpecOption(specs, suffixes, labels, 8, defaultSuffix,
+                        UiLanguage.T("主流 ", "Mainstream "));
+                    if (speedSuffix > defaultSuffix)
+                    {
+                        AddSpecOption(specs, suffixes, labels, 8, speedSuffix,
+                            UiLanguage.T("速度 ", "Speed "));
+                    }
+                }
+                if (defaultSpec > 4)
+                {
+                    AddSpecOption(specs, suffixes, labels, 4, defaultSuffix,
+                        UiLanguage.T("平衡 ", "Balanced "));
+                    if (speedSuffix > defaultSuffix)
+                    {
+                        AddSpecOption(specs, suffixes, labels, 4, speedSuffix,
+                            UiLanguage.T("速度 ", "Speed "));
+                    }
+                }
+                if (defaultSpec > 2)
+                {
+                    AddSpecOption(specs, suffixes, labels, 2, defaultSuffix,
+                        UiLanguage.T("质量 ", "Quality "));
+                }
             }
 
             int ceiling = BasaltModelInspector.MaxSpec(info);
@@ -2794,7 +4112,11 @@ namespace BasaltLauncher
                 ? kvIndex
                 : (anchor == residentSelect
                     ? residentIndex
-                    : (anchor == specSelect ? specIndex : prefillIndex));
+                    : (anchor == specSelect
+                        ? specIndex
+                        : (anchor == expertCacheSelect
+                            ? (residentExperts ? 0 : 1)
+                            : (anchor == adaptSwapsSelect ? adaptSwapIndex : prefillIndex))));
             string[] details;
             if (anchor == kvSelect)
             {
@@ -2825,6 +4147,25 @@ namespace BasaltLauncher
                 for (int i = 0; i < details.Length; i++)
                 {
                     details[i] = SpecDetail(specValues[i], suffixValues[i]);
+                }
+            }
+            else if (anchor == expertCacheSelect)
+            {
+                details = new[]
+                {
+                    UiLanguage.T("常驻内存，换入更快", "Resident RAM, faster swaps"),
+                    UiLanguage.T("文件映射，更省内存", "File mapping, less RAM")
+                };
+            }
+            else if (anchor == adaptSwapsSelect)
+            {
+                details = new string[labels.Length];
+                for (int i = 0; i < details.Length; i++)
+                {
+                    details[i] = adaptSwapValues[i] == 0
+                        ? UiLanguage.T("关闭批量换入", "Disable batched swap-in")
+                        : UiLanguage.T("专家换入批量，越大越平稳",
+                            "Expert swap batch; larger is smoother");
                 }
             }
             else
@@ -2941,8 +4282,8 @@ namespace BasaltLauncher
         protected override void OnPaintBackground(PaintEventArgs e)
         {
             using (var brush = new System.Drawing.Drawing2D.LinearGradientBrush(
-                ClientRectangle, Color.FromArgb(11, 15, 21),
-                Color.FromArgb(16, 22, 30), 90f))
+                ClientRectangle, UiTheme.WindowBack,
+                UiTheme.IsLight ? Color.FromArgb(236, 241, 248) : Color.FromArgb(16, 22, 30), 90f))
             {
                 e.Graphics.FillRectangle(brush, ClientRectangle);
             }
@@ -3104,11 +4445,43 @@ namespace BasaltLauncher
                     }
                     break;
                 case "qwen35moe":
-                    // Qwen3.6-35B-A3B: 10.3 KiB int8, 9.1 KiB k8v5.
+                    // Qwen3.6-35B-A3B: 10 attention layers; 20 KiB fp16,
+                    // 10.3 KiB int8, 9.1 KiB k8v5, ~5.2 KiB nvfp4.
                     switch (format)
                     {
+                        case "fp16": return 20480;
                         case "int8": return 10547;
                         case "k8v5": return 9318;
+                        case "nvfp4": return 5280;
+                    }
+                    break;
+                case "gemma4":
+                    // Gemma 4 sliding layers use a fixed ring; full-attention
+                    // layers scale with context (5 layers on 26B A4B, 8 on 12B,
+                    // 10 on 31B).
+                    if (info.HasExperts)
+                    {
+                        switch (format)
+                        {
+                            case "fp16": return 22528;
+                            case "fp8": return 11264;
+                        }
+                    }
+                    else if (info.Length > 20L * 1024L * 1024L * 1024L)
+                    {
+                        switch (format)
+                        {
+                            case "fp16": return 79872;
+                            case "fp8": return 40960;
+                        }
+                    }
+                    else
+                    {
+                        switch (format)
+                        {
+                            case "fp16": return 32768;
+                            case "fp8": return 16384;
+                        }
                     }
                     break;
                 case "deepseek41":
@@ -3225,6 +4598,7 @@ namespace BasaltLauncher
         private readonly Font itemFont;
         private readonly Font detailFont;
         private int hover = -1;
+        private int keyboardIndex;
         private bool readyToClose;
 
         public OptionPopup(Control anchor, string[] labels, string[] details,
@@ -3233,6 +4607,7 @@ namespace BasaltLauncher
             this.labels = labels ?? new string[0];
             this.details = details ?? new string[0];
             this.selected = selected;
+            keyboardIndex = Math.Max(0, Math.Min(labels == null ? 0 : labels.Length - 1, selected));
             this.chosen = chosen;
             this.anchorControl = anchor;
             scale = UiScale.For(anchor);
@@ -3355,6 +4730,23 @@ namespace BasaltLauncher
                 Close();
                 return true;
             }
+            if (labels.Length > 0 && keyData == Keys.Up)
+            {
+                keyboardIndex = (keyboardIndex - 1 + labels.Length) % labels.Length;
+                Invalidate();
+                return true;
+            }
+            if (labels.Length > 0 && keyData == Keys.Down)
+            {
+                keyboardIndex = (keyboardIndex + 1) % labels.Length;
+                Invalidate();
+                return true;
+            }
+            if (labels.Length > 0 && (keyData == Keys.Enter || keyData == Keys.Space))
+            {
+                Choose(keyboardIndex);
+                return true;
+            }
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
@@ -3391,6 +4783,7 @@ namespace BasaltLauncher
         {
             base.OnMouseMove(e);
             int next = RowAt(e.Location);
+            if (next >= 0) keyboardIndex = next;
             if (next != hover)
             {
                 hover = next;
@@ -3420,6 +4813,15 @@ namespace BasaltLauncher
             {
                 return;
             }
+            Choose(index);
+        }
+
+        private void Choose(int index)
+        {
+            if (index < 0 || index >= labels.Length)
+            {
+                return;
+            }
             Close();
             if (chosen != null)
             {
@@ -3431,20 +4833,23 @@ namespace BasaltLauncher
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            e.Graphics.Clear(BackColor);
+            e.Graphics.Clear(UiTheme.Surface(BackColor));
 
             Rectangle bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+            bool light = UiTheme.IsLight;
             using (GraphicsPath path = CardPanel.RoundRect(bounds, S(13)))
             using (var fill = new System.Drawing.Drawing2D.LinearGradientBrush(
-                       bounds, Color.FromArgb(29, 36, 46),
-                       Color.FromArgb(13, 18, 24), 90f))
-            using (var border = new Pen(Color.FromArgb(62, 76, 91), Math.Max(1f, scale * 0.8f)))
+                       bounds,
+                       light ? Color.FromArgb(255, 255, 255) : Color.FromArgb(29, 36, 46),
+                       light ? Color.FromArgb(247, 249, 252) : Color.FromArgb(13, 18, 24), 90f))
+            using (var border = new Pen(UiTheme.Border(Color.FromArgb(62, 76, 91)), Math.Max(1f, scale * 0.8f)))
             {
                 e.Graphics.FillPath(fill, path);
                 e.Graphics.DrawPath(border, path);
             }
 
-            using (var topLight = new Pen(Color.FromArgb(44, 55, 68), Math.Max(1f, scale * 0.7f)))
+            using (var topLight = new Pen(light ? Color.FromArgb(255, 255, 255) : Color.FromArgb(44, 55, 68),
+                Math.Max(1f, scale * 0.7f)))
             {
                 e.Graphics.DrawLine(topLight, S(16), S(1), Width - S(16), S(1));
             }
@@ -3455,21 +4860,27 @@ namespace BasaltLauncher
             {
                 Rectangle row = new Rectangle(S(5), top + rowHeight * i,
                     Width - S(10), rowHeight - S(2));
-                bool active = i == hover;
+                bool active = i == hover || i == keyboardIndex;
                 bool isSelected = i == selected;
 
                 if (active || isSelected)
                 {
+                    Color rowStart = light
+                        ? (active ? Color.FromArgb(254, 244, 224) : Color.FromArgb(247, 242, 232))
+                        : (active ? Color.FromArgb(51, 42, 27) : Color.FromArgb(33, 38, 35));
+                    Color rowEnd = light
+                        ? (active ? Color.FromArgb(252, 238, 212) : Color.FromArgb(242, 245, 249))
+                        : (active ? Color.FromArgb(34, 30, 23) : Color.FromArgb(22, 28, 32));
                     using (GraphicsPath rowPath = CardPanel.RoundRect(row, S(8)))
                     using (var rowFill = new System.Drawing.Drawing2D.LinearGradientBrush(
-                               row, active ? Color.FromArgb(51, 42, 27) : Color.FromArgb(33, 38, 35),
-                               active ? Color.FromArgb(34, 30, 23) : Color.FromArgb(22, 28, 32), 0f))
+                               row, rowStart, rowEnd, 0f))
                     {
                         e.Graphics.FillPath(rowFill, rowPath);
                     }
-                    using (var accent = new SolidBrush(isSelected
-                               ? Color.FromArgb(240, 166, 58)
-                               : Color.FromArgb(132, 103, 60)))
+                    Color accentColor = isSelected
+                        ? (light ? Color.FromArgb(217, 138, 22) : Color.FromArgb(240, 166, 58))
+                        : (light ? Color.FromArgb(204, 152, 72) : Color.FromArgb(132, 103, 60));
+                    using (var accent = new SolidBrush(accentColor))
                     {
                         e.Graphics.FillRectangle(accent, row.X + S(1), row.Y + S(9),
                             S(2), row.Height - S(18));
@@ -3479,20 +4890,22 @@ namespace BasaltLauncher
                 int textX = row.X + S(16);
                 int textWidth = row.Width - S(54);
                 string detail = i < details.Length ? details[i] : null;
+                Color primaryColor = active || isSelected
+                    ? (light ? Color.FromArgb(118, 66, 8) : Color.FromArgb(255, 244, 225))
+                    : UiTheme.Ink(Color.FromArgb(229, 235, 242));
+                Color detailColor = active || isSelected
+                    ? (light ? Color.FromArgb(148, 98, 42) : Color.FromArgb(191, 172, 141))
+                    : UiTheme.Ink(Color.FromArgb(126, 141, 156));
                 if (!string.IsNullOrEmpty(detail))
                 {
                     TextRenderer.DrawText(e.Graphics, labels[i], itemFont,
                         new Rectangle(textX, row.Y + S(5), textWidth, S(20)),
-                        active || isSelected
-                            ? Color.FromArgb(255, 244, 225)
-                            : Color.FromArgb(229, 235, 242),
+                        primaryColor,
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                         TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                     TextRenderer.DrawText(e.Graphics, detail, detailFont,
                         new Rectangle(textX, row.Y + S(23), textWidth, S(15)),
-                        active || isSelected
-                            ? Color.FromArgb(191, 172, 141)
-                            : Color.FromArgb(126, 141, 156),
+                        detailColor,
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                         TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 }
@@ -3500,9 +4913,7 @@ namespace BasaltLauncher
                 {
                     TextRenderer.DrawText(e.Graphics, labels[i], itemFont,
                         new Rectangle(textX, row.Y, textWidth, row.Height),
-                        active || isSelected
-                            ? Color.FromArgb(255, 244, 225)
-                            : Color.FromArgb(229, 235, 242),
+                        primaryColor,
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                         TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 }
@@ -3511,7 +4922,9 @@ namespace BasaltLauncher
                 {
                     int cx = row.Right - S(17);
                     int cy = row.Top + row.Height / 2;
-                    using (var check = new Pen(Color.FromArgb(240, 166, 58), Math.Max(1.6f, scale * 1.4f)))
+                    using (var check = new Pen(
+                               light ? Color.FromArgb(217, 138, 22) : Color.FromArgb(240, 166, 58),
+                               Math.Max(1.6f, scale * 1.4f)))
                     {
                         check.StartCap = System.Drawing.Drawing2D.LineCap.Round;
                         check.EndCap = System.Drawing.Drawing2D.LineCap.Round;
@@ -3522,7 +4935,7 @@ namespace BasaltLauncher
 
                 if (i < labels.Length - 1)
                 {
-                    using (var sep = new Pen(Color.FromArgb(36, 45, 56), Math.Max(1f, scale * 0.7f)))
+                    using (var sep = new Pen(UiTheme.Border(Color.FromArgb(36, 45, 56)), Math.Max(1f, scale * 0.7f)))
                     {
                         e.Graphics.DrawLine(sep, row.X + S(14), row.Bottom + S(1),
                             row.Right - S(14), row.Bottom + S(1));

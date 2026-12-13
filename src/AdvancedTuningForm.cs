@@ -64,13 +64,14 @@ namespace BasaltLauncher
         private int conversationRamIndex;
         private int conversationDiskIndex;
         private OptionPopup activePopup;
-        private SetupSelect adaptSelect;
-        private SetupSelect residentBudgetSelect;
         private SetupSelect pleInflightSelect;
         private SetupSelect drafterSelect;
         private SetupSelect draftExpertsSelect;
         private SetupSelect mtpMaxTSelect;
         private SetupSelect mtpWindowSelect;
+        private SetupSelect residentModeSelect;
+        private SetupSelect residentBudgetSelect;
+        private SetupSelect adaptSwapsSelect;
         private readonly int currentSpec;
         private readonly Dictionary<SetupSelect, Label> rowDetails =
             new Dictionary<SetupSelect, Label>();
@@ -241,7 +242,7 @@ namespace BasaltLauncher
             }
             if (supportsExpertCache)
             {
-                AddPage(UiLanguage.T("专家缓存", "Experts"), BuildExpertPage);
+                AddPage(UiLanguage.T("专家缓存", "Expert cache"), BuildExpertPage);
             }
             if (EngineTuning.SupportsPoolWorkers(info, root))
             {
@@ -318,6 +319,8 @@ namespace BasaltLauncher
                 Close();
             };
             Controls.Add(save);
+            AcceptButton = save;
+            CancelButton = cancel;
         }
 
         private void AddPage(string title, Action<Panel> build)
@@ -372,27 +375,29 @@ namespace BasaltLauncher
             {
                 return;
             }
-            for (int i = 0; i < pages.Count; i++)
+            UiPaint.Suspend(this);
+            try
             {
-                pages[i].Visible = i == index;
+                for (int i = 0; i < pages.Count; i++)
+                {
+                    pages[i].Visible = i == index;
+                }
+                for (int i = 0; i < tabs.Count; i++)
+                {
+                    bool selected = i == index;
+                    FlatButton tab = tabs[i];
+                    tab.AnimatePalette(
+                        selected ? Color.FromArgb(240, 166, 58) : Color.FromArgb(24, 31, 39),
+                        selected ? Color.FromArgb(247, 183, 89) : Color.FromArgb(42, 53, 65),
+                        selected ? Color.FromArgb(219, 148, 46) : Color.FromArgb(23, 30, 38),
+                        selected ? Color.FromArgb(27, 20, 9) : Color.FromArgb(190, 200, 211),
+                        selected ? Color.Transparent : Color.FromArgb(44, 55, 68),
+                        160);
+                }
             }
-            for (int i = 0; i < tabs.Count; i++)
+            finally
             {
-                bool selected = i == index;
-                FlatButton tab = tabs[i];
-                tab.NormalBack = selected
-                    ? Color.FromArgb(240, 166, 58)
-                    : Color.FromArgb(24, 31, 39);
-                tab.HoverBack = selected
-                    ? Color.FromArgb(247, 183, 89)
-                    : Color.FromArgb(42, 53, 65);
-                tab.PressedBack = selected
-                    ? Color.FromArgb(219, 148, 46)
-                    : Color.FromArgb(23, 30, 38);
-                tab.ForeColor = selected
-                    ? Color.FromArgb(27, 20, 9)
-                    : Color.FromArgb(190, 200, 211);
-                tab.Invalidate();
+                UiPaint.Resume(this);
             }
         }
 
@@ -513,12 +518,11 @@ namespace BasaltLauncher
 
         private void BuildExpertPage(Panel page)
         {
-            int total = 3;
             residentModeIndex = ResidentExpertsValue ? 0 : 1;
-            AddRow(page, 0, total,
-                UiLanguage.T("专家缓存", "Expert cache"),
-                UiLanguage.T("常驻内存换入更快；文件映射更省内存",
-                    "Resident RAM swaps faster; mapping saves memory"),
+            residentModeSelect = AddRow(page, 0, 3,
+                UiLanguage.T("缓存方式", "Cache mode"),
+                UiLanguage.T("常驻内存更快；文件映射更省内存",
+                    "Resident is faster; file mapping saves RAM"),
                 new[]
                 {
                     UiLanguage.T("常驻内存", "Resident RAM"),
@@ -528,17 +532,19 @@ namespace BasaltLauncher
                     residentModeIndex = index;
                     UpdateExpertRows();
                 });
-            adaptSelect = AddRow(page, 1, total,
+            adaptSwapsSelect = AddRow(page, 1, 3,
                 UiLanguage.T("换入批量", "Swap batch"),
-                UiLanguage.T("0 = 关闭；默认 96", "0 = off; default 96"),
-                AdaptSwapLabels(adaptValues), adaptIndex, delegate(int index)
+                UiLanguage.T("0 = 关闭；默认 96",
+                    "0 = off; default 96"),
+                AdaptSwapLabels(adaptValues), adaptIndex,
+                delegate(int index)
                 {
                     adaptIndex = index;
                 });
-            residentBudgetSelect = AddRow(page, 2, total,
-                UiLanguage.T("常驻上限", "Resident cap"),
-                UiLanguage.T("0=自动；过高会启动失败",
-                    "0=auto; too high is refused"),
+            residentBudgetSelect = AddRow(page, 2, 3,
+                UiLanguage.T("常驻上限 (GiB)", "Resident cap (GiB)"),
+                UiLanguage.T("0 = 自动；过高会启动失败",
+                    "0 = auto; too high is refused"),
                 ResidentBudgetLabels(residentBudgetValues), residentBudgetIndex,
                 delegate(int index)
                 {
@@ -549,15 +555,15 @@ namespace BasaltLauncher
 
         private void UpdateExpertRows()
         {
+            if (residentBudgetSelect == null)
+            {
+                return;
+            }
             bool resident = residentModeIndex == 0;
-            if (adaptSelect != null)
-            {
-                adaptSelect.Enabled = resident;
-            }
-            if (residentBudgetSelect != null)
-            {
-                residentBudgetSelect.Enabled = resident;
-            }
+            residentBudgetSelect.Enabled = resident;
+            SetRowDetail(residentBudgetSelect, resident ? null : UiLanguage.T(
+                "仅“常驻内存”专家缓存可用；文件映射不需要上限",
+                "Only for resident expert cache; file mapping has no cap"));
         }
 
         private void BuildPlePage(Panel page)
@@ -683,9 +689,9 @@ namespace BasaltLauncher
             select.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular,
                 GraphicsUnit.Point);
             select.Text = labels[Math.Max(0, Math.Min(labels.Length - 1, selected))];
-            select.MouseUp += delegate(object sender, MouseEventArgs args)
+            select.Click += delegate
             {
-                if (args.Button != MouseButtons.Left || !select.Enabled)
+                if (!select.Enabled)
                 {
                     return;
                 }

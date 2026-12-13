@@ -48,7 +48,7 @@ namespace BasaltLauncher
             @"(?m)^([ \t]*)providers:\s*\{\}\s*$", RegexOptions.Compiled);
 
         private static readonly Regex DshBasaltProvider = new Regex(
-            @"(?m)^(?<indent>[ \t]*)basalt-qwen:\s*$", RegexOptions.Compiled);
+            @"(?m)^(?<indent>[ \t]*)basalt(?:-qwen)?:\s*$", RegexOptions.Compiled);
 
         private static readonly Regex DshProvidersLine = new Regex(
             @"(?m)^(?<indent>[ \t]*)providers:\s*$", RegexOptions.Compiled);
@@ -89,11 +89,15 @@ namespace BasaltLauncher
                     string config = FindDshConfig();
                     info.Installed = Directory.Exists(DshHome) ||
                                      FindShortcut("DeepSeek Harness") != null;
-                    info.HasBasalt = IsDshBasaltPresent(config);
-                    info.Ready = IsDshConfigured(config);
+                    bool hasBasalt;
+                    bool providerReady;
+                    bool isDefault;
+                    InspectDshState(config, out hasBasalt, out providerReady, out isDefault);
+                    info.HasBasalt = hasBasalt;
+                    info.Ready = providerReady;
                     info.State = info.Ready ? "已配置" : (info.HasBasalt ? "待更新" : "未配置");
                     info.Detail = info.Ready
-                        ? "已指向本机 Basalt"
+                        ? (isDefault ? "已指向本机 Basalt" : "已接入本机 Basalt（非默认模型）")
                         : (info.HasBasalt ? "Basalt 配置端口待更新" : "尚未写入 Basalt 配置");
                     break;
                 }
@@ -361,17 +365,34 @@ namespace BasaltLauncher
             }
 
             Dictionary<string, object> target = null;
+            Dictionary<string, object> basaltSameId = null;
             foreach (object item in models)
             {
                 var entry = item as Dictionary<string, object>;
                 if (entry == null) continue;
-                if (ManagedModel(entry)) target = entry;
-                else if (entry.ContainsKey("id") &&
+                if (ManagedModel(entry))
+                {
+                    target = entry;
+                    continue;
+                }
+                if (entry.ContainsKey("id") &&
                     string.Equals(Convert.ToString(entry["id"]), model, StringComparison.OrdinalIgnoreCase))
                 {
-                    return new AgentPresetOutcome { Applied = false,
-                        Message = "WorkBuddy 中已有同名模型，无法确认归属。已保留原配置，请手动配置。" };
+                    string entryUrl = entry.ContainsKey("url") ? Convert.ToString(entry["url"]) : "";
+                    if (IsBasaltUrl(entryUrl))
+                    {
+                        if (basaltSameId == null) basaltSameId = entry;
+                    }
+                    else
+                    {
+                        return new AgentPresetOutcome { Applied = false,
+                            Message = "WorkBuddy 中已有同名模型，无法确认归属。已保留原配置，请手动配置。" };
+                    }
                 }
+            }
+            if (target == null)
+            {
+                target = basaltSameId;
             }
             if (target == null)
             {
@@ -783,64 +804,65 @@ namespace BasaltLauncher
             return LocalBasaltPort(url) == ServerEndpoint.Port;
         }
 
-        private static bool IsDshBasaltPresent(string config)
+        private static void InspectDshState(string config, out bool hasBasalt,
+            out bool providerReady, out bool isDefault)
         {
+            hasBasalt = false;
+            providerReady = false;
+            isDefault = false;
             if (string.IsNullOrWhiteSpace(config) || !File.Exists(config))
             {
-                return false;
+                return;
             }
             try
             {
-                string text = File.ReadAllText(config);
-                if (DshBasaltProvider.IsMatch(text))
-                {
-                    return true;
-                }
+                string text = (File.ReadAllText(config) ?? "").Replace("\r\n", "\n");
                 string block = GetDshDefaultBlock(text);
-                return !string.IsNullOrEmpty(block) &&
-                    Regex.IsMatch(block,
-                        @"(?m)^\s*provider:\s*basalt(?:-qwen)?\s*$");
+                bool defaultIsBasalt = !string.IsNullOrEmpty(block) &&
+                    Regex.IsMatch(block, @"(?m)^\s*provider:\s*basalt(?:-qwen)?\s*$");
+                bool hasModel = !string.IsNullOrEmpty(block) &&
+                    Regex.IsMatch(block, @"(?m)^\s*model:\s*\S.+$");
+                isDefault = defaultIsBasalt && hasModel;
+
+                string provider = GetDshProviderBlock(text);
+                hasBasalt = !string.IsNullOrEmpty(provider) || defaultIsBasalt;
+                if (string.IsNullOrEmpty(provider))
+                {
+                    return;
+                }
+                bool hasImages = Regex.IsMatch(provider,
+                    @"(?m)^\s*input:\s*\[[^\]]*\bimage\b[^\]]*\]\s*$|^\s*-\s*image\s*$");
+                bool hasReasoning = Regex.IsMatch(provider,
+                    @"(?m)^\s*reasoningEfforts:\s*$");
+                bool hasCurrentUrl = Regex.IsMatch(provider,
+                    @"(?im)^\s*baseURL:\s*[""']?https?://(?:127\.0\.0\.1|localhost):" +
+                    ServerEndpoint.Port + @"(?:[/""']|$)");
+                providerReady = hasImages && hasReasoning && hasCurrentUrl;
             }
             catch
             {
-                return false;
+                hasBasalt = false;
+                providerReady = false;
+                isDefault = false;
             }
+        }
+
+        private static bool IsDshBasaltPresent(string config)
+        {
+            bool hasBasalt;
+            bool providerReady;
+            bool isDefault;
+            InspectDshState(config, out hasBasalt, out providerReady, out isDefault);
+            return hasBasalt;
         }
 
         private static bool IsDshConfigured(string config)
         {
-            if (string.IsNullOrWhiteSpace(config) || !File.Exists(config))
-            {
-                return false;
-            }
-            try
-            {
-                string text = File.ReadAllText(config);
-                string block = GetDshDefaultBlock(text);
-                if (string.IsNullOrEmpty(block))
-                {
-                    return false;
-                }
-                bool hasBasaltProvider = Regex.IsMatch(block,
-                    @"(?m)^\s*provider:\s*basalt(?:-qwen)?\s*$");
-                bool hasModel = Regex.IsMatch(block,
-                    @"(?m)^\s*model:\s*\S.+$");
-                string provider = GetDshProviderBlock(text);
-                bool hasImages = !string.IsNullOrEmpty(provider) &&
-                    Regex.IsMatch(provider,
-                        @"(?m)^\s*input:\s*\[[^\]]*\bimage\b[^\]]*\]\s*$|^\s*-\s*image\s*$");
-                bool hasReasoning = !string.IsNullOrEmpty(provider) &&
-                    Regex.IsMatch(provider, @"(?m)^\s*reasoningEfforts:\s*$");
-                bool hasCurrentUrl = !string.IsNullOrEmpty(provider) &&
-                    Regex.IsMatch(provider,
-                        @"(?im)^\s*baseURL:\s*[""']?https?://(?:127\.0\.0\.1|localhost):" +
-                        ServerEndpoint.Port + @"(?:[/""']|$)");
-                return hasBasaltProvider && hasModel && hasImages && hasReasoning && hasCurrentUrl;
-            }
-            catch
-            {
-                return false;
-            }
+            bool hasBasalt;
+            bool providerReady;
+            bool isDefault;
+            InspectDshState(config, out hasBasalt, out providerReady, out isDefault);
+            return providerReady;
         }
 
         private static string GetDshProviderBlock(string text)
@@ -1125,7 +1147,7 @@ namespace BasaltLauncher
                     string url = entry.ContainsKey("url")
                         ? Convert.ToString(entry["url"])
                         : "";
-                    if (!ManagedModel(entry) || !IsBasaltUrl(url))
+                    if (!IsBasaltUrl(url))
                     {
                         continue;
                     }
@@ -1152,7 +1174,7 @@ namespace BasaltLauncher
                     }
                     catch
                     {
-                        return false;
+                        continue;
                     }
                     var settings = entry.ContainsKey("reasoning")
                         ? entry["reasoning"] as Dictionary<string, object>
@@ -1160,7 +1182,10 @@ namespace BasaltLauncher
                     bool levels = settings != null &&
                         settings.ContainsKey("defaultEffort") &&
                         settings.ContainsKey("supportedEfforts");
-                    return images && reasoning && levels;
+                    if (images && reasoning && levels)
+                    {
+                        return true;
+                    }
                 }
                 return false;
             }
@@ -1193,6 +1218,20 @@ namespace BasaltLauncher
                 };
             }
 
+            bool anyManaged = false;
+            foreach (object item in parsed)
+            {
+                var entry = item as Dictionary<string, object>;
+                string url = entry != null && entry.ContainsKey("url")
+                    ? Convert.ToString(entry["url"])
+                    : "";
+                if (ManagedModel(entry) && IsBasaltUrl(url))
+                {
+                    anyManaged = true;
+                    break;
+                }
+            }
+
             var kept = new ArrayList();
             bool removed = false;
             foreach (object item in parsed)
@@ -1201,7 +1240,10 @@ namespace BasaltLauncher
                 string url = entry != null && entry.ContainsKey("url")
                     ? Convert.ToString(entry["url"])
                     : "";
-                if (ManagedModel(entry) && IsBasaltUrl(url))
+                bool isTarget = anyManaged
+                    ? (ManagedModel(entry) && IsBasaltUrl(url))
+                    : IsBasaltUrl(url);
+                if (isTarget)
                 {
                     removed = true;
                     continue;

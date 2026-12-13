@@ -7,6 +7,37 @@ using System.Windows.Forms;
 
 namespace BasaltLauncher
 {
+    internal static class UiPaint
+    {
+        private const int WmSetRedraw = 0x000B;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        /// <summary>
+        /// Freezes a window while several controls are swapped in one go.
+        /// Without it the intermediate layout states reach the screen as a
+        /// short flash or leftover fragments.
+        /// </summary>
+        internal static void Suspend(Control control)
+        {
+            if (control != null && control.IsHandleCreated)
+            {
+                SendMessage(control.Handle, WmSetRedraw, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+
+        internal static void Resume(Control control)
+        {
+            if (control == null || !control.IsHandleCreated)
+            {
+                return;
+            }
+            SendMessage(control.Handle, WmSetRedraw, (IntPtr)1, IntPtr.Zero);
+            control.Invalidate(true);
+        }
+    }
+
     internal static class UiMotion
     {
         private const double MaxFrameMilliseconds = 26;
@@ -149,11 +180,25 @@ namespace BasaltLauncher
 
         internal static void DisableWindowTransitions(IntPtr handle)
         {
+            SetWindowTransitions(handle, true);
+        }
+
+        internal static void EnableWindowTransitions(IntPtr handle)
+        {
+            // Minimize/restore is the one place where the native DWM
+            // transition is worth keeping: it is the animation that visibly
+            // collapses the window into its taskbar button. The rest of the
+            // launcher keeps transitions disabled to avoid a fade-in on open.
+            SetWindowTransitions(handle, false);
+        }
+
+        private static void SetWindowTransitions(IntPtr handle, bool disabled)
+        {
             const int DwmTransitionsForcedDisabled = 3;
-            int disabled = 1;
+            int value = disabled ? 1 : 0;
             try
             {
-                DwmSetWindowAttribute(handle, DwmTransitionsForcedDisabled, ref disabled, sizeof(int));
+                DwmSetWindowAttribute(handle, DwmTransitionsForcedDisabled, ref value, sizeof(int));
             }
             catch (DllNotFoundException) { }
             catch (EntryPointNotFoundException) { }

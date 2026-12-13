@@ -22,6 +22,7 @@ namespace BasaltLauncher
         private int dragStart;
         private int dragStartValue;
 
+        internal bool LineMode;
         internal event EventHandler ValueChanged;
 
         internal DarkScrollBar()
@@ -75,9 +76,14 @@ namespace BasaltLauncher
             }
         }
 
+        private int ScalePx(int value)
+        {
+            return Math.Max(1, (int)Math.Round(value * Math.Max(1f, UiScale.For(this))));
+        }
+
         private int TrackLength
         {
-            get { return Math.Max(0, (horizontal ? Width : Height) - 4); }
+            get { return Math.Max(0, (horizontal ? Width : Height) - ScalePx(2) * 2); }
         }
 
         private int ThumbLength
@@ -87,7 +93,7 @@ namespace BasaltLauncher
                 int track = TrackLength;
                 if (track <= 0) return 0;
                 float ratio = Math.Min(1f, viewport / (float)Math.Max(1, viewport + maximum));
-                return Math.Min(track, Math.Max(Math.Min(24, track), (int)Math.Round(track * ratio)));
+                return Math.Min(track, Math.Max(Math.Min(ScalePx(24), track), (int)Math.Round(track * ratio)));
             }
         }
 
@@ -97,13 +103,14 @@ namespace BasaltLauncher
             {
                 int track = TrackLength;
                 int thumb = ThumbLength;
+                int pad = ScalePx(2);
                 int span = Math.Max(0, track - thumb);
                 int offset = maximum <= 0 ? 0 : (int)Math.Round(span * value / (float)maximum);
                 if (horizontal)
                 {
-                    return new Rectangle(2 + offset, 2, thumb, Math.Max(1, Height - 4));
+                    return new Rectangle(pad + offset, pad, thumb, Math.Max(1, Height - pad * 2));
                 }
-                return new Rectangle(2, 2 + offset, Math.Max(1, Width - 4), thumb);
+                return new Rectangle(pad, pad + offset, Math.Max(1, Width - pad * 2), thumb);
             }
         }
 
@@ -117,11 +124,16 @@ namespace BasaltLauncher
             }
 
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            int pad = ScalePx(2);
+            int radius = ScalePx(3);
             Rectangle trackRect = horizontal
-                ? new Rectangle(2, 2, TrackLength, Math.Max(1, Height - 4))
-                : new Rectangle(2, 2, Math.Max(1, Width - 4), TrackLength);
-            using (var trackPath = RoundedRect(trackRect, 3))
-            using (var trackBrush = new SolidBrush(Color.FromArgb(23, 30, 38)))
+                ? new Rectangle(pad, pad, TrackLength, Math.Max(1, Height - pad * 2))
+                : new Rectangle(pad, pad, Math.Max(1, Width - pad * 2), TrackLength);
+            using (var trackPath = RoundedRect(trackRect, radius))
+            using (var trackBrush = new SolidBrush(UiTheme.IsLight
+                ? Color.FromArgb(232, 237, 244)
+                : Color.FromArgb(23, 30, 38)))
             {
                 e.Graphics.FillPath(trackBrush, trackPath);
             }
@@ -133,11 +145,11 @@ namespace BasaltLauncher
             }
 
             Color thumbColor = dragging
-                ? Color.FromArgb(226, 158, 52)
+                ? (UiTheme.IsLight ? Color.FromArgb(217, 138, 22) : Color.FromArgb(226, 158, 52))
                 : hover
-                    ? Color.FromArgb(110, 91, 58)
-                    : Color.FromArgb(58, 72, 86);
-            using (var thumbPath = RoundedRect(thumbRect, 3))
+                    ? (UiTheme.IsLight ? Color.FromArgb(164, 142, 108) : Color.FromArgb(110, 91, 58))
+                    : (UiTheme.IsLight ? Color.FromArgb(182, 192, 205) : Color.FromArgb(58, 72, 86));
+            using (var thumbPath = RoundedRect(thumbRect, radius))
             using (var thumbBrush = new SolidBrush(thumbColor))
             {
                 e.Graphics.FillPath(thumbBrush, thumbPath);
@@ -165,7 +177,7 @@ namespace BasaltLauncher
                 return;
             }
 
-            int page = Math.Max(24, viewport);
+            int page = LineMode ? Math.Max(1, viewport - 1) : Math.Max(24, viewport);
             int start = horizontal ? thumb.Left : thumb.Top;
             Value = position < start ? value - page : value + page;
         }
@@ -229,7 +241,9 @@ namespace BasaltLauncher
             }
 
             int lines = SystemInformation.MouseWheelScrollLines;
-            int distance = lines > 0 ? Math.Max(24, lines * 24) : Math.Max(24, viewport);
+            int distance = LineMode
+                ? (lines > 0 ? Math.Max(1, lines) : Math.Max(1, viewport - 1))
+                : (lines > 0 ? Math.Max(24, lines * 24) : Math.Max(24, viewport));
             Value = value - Math.Sign(e.Delta) * distance;
 
             var handled = e as HandledMouseEventArgs;
