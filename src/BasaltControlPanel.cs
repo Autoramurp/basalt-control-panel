@@ -385,7 +385,7 @@ namespace BasaltLauncher
 #if BASALT_GPU_SIMULATION
             Text = "Basalt 控制台 · GPU 模拟测试";
 #endif
-            ClientSize = new Size(800, 474);
+            ClientSize = new Size(800, 500);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
@@ -510,7 +510,7 @@ namespace BasaltLauncher
 
             mainCard = new CardPanel();
             mainCard.Location = new Point(28, 88);
-            mainCard.Size = new Size(744, 296);
+            mainCard.Size = new Size(744, 320);
             mainCard.BackColor = Color.FromArgb(19, 25, 33);
             mainCard.BorderColor = Color.FromArgb(40, 51, 63);
             mainCard.Radius = 16;
@@ -529,13 +529,13 @@ namespace BasaltLauncher
 
             speedTrend = new SpeedTrendPanel();
             speedTrend.Location = new Point(48, 52);
-            speedTrend.Size = new Size(688, 45);
+            speedTrend.Size = new Size(688, 52);
             mainCard.Controls.Add(speedTrend);
 
             detailLabel = new Label();
             detailLabel.AutoSize = false;
             detailLabel.AutoEllipsis = true;
-            detailLabel.Location = new Point(48, 99);
+            detailLabel.Location = new Point(48, 106);
             detailLabel.Size = new Size(299, 16);
             detailLabel.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
@@ -546,7 +546,7 @@ namespace BasaltLauncher
             int prefillLeft = 48 + (int)Math.Round(688 * 280f / 590f) + 16;
             prefillNoteLabel = new Label();
             prefillNoteLabel.AutoSize = false;
-            prefillNoteLabel.Location = new Point(prefillLeft, 99);
+            prefillNoteLabel.Location = new Point(prefillLeft, 106);
             prefillNoteLabel.Size = new Size(48 + 688 - prefillLeft, 16);
             prefillNoteLabel.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
             prefillNoteLabel.ForeColor = Color.FromArgb(128, 140, 153);
@@ -557,13 +557,13 @@ namespace BasaltLauncher
             prefillNoteLabel.BringToFront();
 
             startupProgress = new StartupProgressBar();
-            startupProgress.Location = new Point(48, 115);
+            startupProgress.Location = new Point(48, 122);
             startupProgress.Size = new Size(674, 3);
             startupProgress.Visible = false;
             mainCard.Controls.Add(startupProgress);
 
             mainCardDivider = new Panel();
-            mainCardDivider.Location = new Point(24, 117);
+            mainCardDivider.Location = new Point(24, 124);
             mainCardDivider.Size = new Size(696, 1);
             mainCardDivider.BackColor = Color.FromArgb(34, 44, 55);
             mainCard.Controls.Add(mainCardDivider);
@@ -942,7 +942,7 @@ namespace BasaltLauncher
             }
 
             int clientWidth = ClientSize.Width;
-            int extraHeight = Math.Max(0, ClientSize.Height - Px(474));
+            int extraHeight = Math.Max(0, ClientSize.Height - Px(500));
             int left = Px(28);
             int contentWidth = clientWidth - left - Px(28);
 
@@ -961,29 +961,29 @@ namespace BasaltLauncher
             // enriches the speed trend plot while window resize height goes to
             // the metric rows.
             int cardWidth = contentWidth;
-            int cardHeight = Px(296) + extraHeight;
+            int cardHeight = Px(320) + extraHeight;
             mainCard.SetBounds(left, Px(88), cardWidth, cardHeight);
             int innerLeft = Px(24);
             int innerWidth = cardWidth - Px(48);
-            mainCardDivider.SetBounds(innerLeft, Px(117), innerWidth, Px(1));
+            mainCardDivider.SetBounds(innerLeft, Px(124), innerWidth, Px(1));
 
             statusDot.SetBounds(Px(21), Px(18), Px(20), Px(20));
             int readoutWidth = Math.Max(Px(200), cardWidth - Px(56));
             phaseReadout.SetBounds(Px(48), Px(5), readoutWidth, Px(46));
-            speedTrend.SetBounds(Px(48), Px(52), readoutWidth, Px(45));
+            speedTrend.SetBounds(Px(48), Px(52), readoutWidth, Px(52));
             int prefillLeft = Px(48) +
                 (int)Math.Round(readoutWidth * 280f / 590f) + Px(16);
-            detailLabel.SetBounds(Px(48), Px(99),
+            detailLabel.SetBounds(Px(48), Px(106),
                 Math.Max(Px(80), prefillLeft - Px(48) - Px(8)), Px(16));
-            startupProgress.SetBounds(Px(48), Px(115), readoutWidth, Px(3));
-            prefillNoteLabel.SetBounds(prefillLeft, Px(99),
+            startupProgress.SetBounds(Px(48), Px(122), readoutWidth, Px(3));
+            prefillNoteLabel.SetBounds(prefillLeft, Px(106),
                 Math.Max(Px(40), Px(48) + readoutWidth - prefillLeft), Px(16));
 
             int metricGap = Px(12);
             int metricWidth = Math.Max(Px(80), (innerWidth - metricGap * 3) / 4);
-            int metricHeight = Px(68) + extraHeight / 2;
-            int rowOne = Px(120);
-            int rowTwo = rowOne + metricHeight + Px(6);
+            int metricHeight = Px(76) + extraHeight / 2;
+            int rowOne = Px(127);
+            int rowTwo = rowOne + metricHeight + Px(7);
             SetMetricBounds(cpuMetric, innerLeft, rowOne, metricWidth, metricHeight);
             SetMetricBounds(ramMetric, innerLeft + metricWidth + metricGap, rowOne, metricWidth, metricHeight);
             if (dualGpuView)
@@ -991,7 +991,7 @@ namespace BasaltLauncher
                 SetMetricBounds(backgroundMetric, innerLeft, rowTwo, metricWidth, metricHeight);
                 SetMetricBounds(expertMetric, innerLeft + metricWidth + metricGap, rowTwo, metricWidth, metricHeight);
                 SetMetricBounds(gpuMonitor, innerLeft + (metricWidth + metricGap) * 2, rowOne,
-                    metricWidth * 2 + metricGap, metricHeight * 2 + Px(6));
+                    metricWidth * 2 + metricGap, metricHeight * 2 + Px(7));
             }
             else
             {
@@ -1031,7 +1031,7 @@ namespace BasaltLauncher
                 webWidth, Px(22));
 
             // Action row and footer stay anchored to the bottom edge.
-            int actionY = Px(394) + extraHeight;
+            int actionY = Px(418) + extraHeight;
             int actionGap = Px(10);
             int actionWidth = Math.Max(Px(100), (contentWidth - actionGap * 3) / 4);
             startButton.SetBounds(left, actionY, actionWidth, Px(36));
@@ -1039,7 +1039,7 @@ namespace BasaltLauncher
             agentButton.SetBounds(left + (actionWidth + actionGap) * 2, actionY, actionWidth, Px(36));
             openButton.SetBounds(left + (actionWidth + actionGap) * 3, actionY, actionWidth, Px(36));
 
-            int footerY = Px(438) + extraHeight;
+            int footerY = Px(462) + extraHeight;
             launcherUpdateButton.SetBounds(left, footerY, Px(160), Px(26));
             updateButton.SetBounds(Px(196), footerY, Px(160), Px(26));
             autoStopButton.SetBounds(Px(364), footerY, Px(112), Px(26));
