@@ -161,24 +161,7 @@ namespace BasaltLauncher
             {
                 return null;
             }
-            string lower = Path.Combine(root, "models");
-            string upper = Path.Combine(root, "Models");
-            try
-            {
-                if (Directory.Exists(upper))
-                {
-                    return upper;
-                }
-                if (!Directory.Exists(lower))
-                {
-                    Directory.CreateDirectory(lower);
-                }
-                return lower;
-            }
-            catch
-            {
-                return lower;
-            }
+            return LauncherStorage.ResolveModelsDirectory(root, LauncherStorage.ReadModelsDirectory(), true);
         }
 
         /// <summary>

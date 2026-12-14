@@ -49,6 +49,106 @@ namespace BasaltLauncher
         internal static string PrefsReadPath { get { return ChooseRead("control_prefs.ini"); } }
         internal static string PrefsWritePath { get { return ChooseWrite("control_prefs.ini"); } }
 
+        internal static string CustomModelsDirectoryOverride { get; set; }
+
+        internal static string ReadModelsDirectory()
+        {
+            if (CustomModelsDirectoryOverride != null)
+            {
+                return CustomModelsDirectoryOverride;
+            }
+            return ReadValue(PathsReadPath, "models_dir");
+        }
+
+        internal static bool WriteModelsDirectory(string modelsDir)
+        {
+            string normalized = NormalizeConfiguredDirectory(modelsDir);
+            return UpdateValues(PathsWritePath, new[]
+            {
+                new System.Collections.Generic.KeyValuePair<string, string>(
+                    "models_dir", normalized)
+            });
+        }
+
+        internal static string NormalizeConfiguredDirectory(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                return "";
+            }
+            string trimmed = dir.Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(trimmed))
+            {
+                return "";
+            }
+            try
+            {
+                string full = Path.GetFullPath(Path.IsPathRooted(trimmed)
+                    ? trimmed
+                    : Path.Combine(LauncherDirectory, trimmed));
+                return full.Length > 3 ? full.TrimEnd('\\') : full;
+            }
+            catch
+            {
+                return trimmed;
+            }
+        }
+
+        internal static string DefaultModelsDirectory(string root)
+        {
+            string safeRoot = string.IsNullOrWhiteSpace(root) ? "" : root;
+            try
+            {
+                string lower = Path.Combine(safeRoot, "models");
+                if (Directory.Exists(lower)) return lower;
+                string upper = Path.Combine(safeRoot, "Models");
+                if (Directory.Exists(upper)) return upper;
+                return lower;
+            }
+            catch
+            {
+                return Path.Combine(safeRoot, "models");
+            }
+        }
+
+        internal static string ResolveModelsDirectory(string root, string overrideDir, bool create)
+        {
+            string custom = NormalizeConfiguredDirectory(overrideDir);
+            if (!string.IsNullOrWhiteSpace(custom))
+            {
+                if (create)
+                {
+                    try
+                    {
+                        if (!Directory.Exists(custom))
+                        {
+                            Directory.CreateDirectory(custom);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                return custom;
+            }
+
+            string fallback = DefaultModelsDirectory(root);
+            if (create && !string.IsNullOrWhiteSpace(fallback))
+            {
+                try
+                {
+                    if (!Directory.Exists(fallback))
+                    {
+                        Directory.CreateDirectory(fallback);
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return fallback;
+        }
+
         private static string ChooseRead(string name)
         {
             string primary = Path.Combine(LauncherDirectory, name);

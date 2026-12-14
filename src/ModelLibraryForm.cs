@@ -53,8 +53,16 @@ namespace BasaltLauncher
             ModelLibraryForm existing = Current;
             if (existing != null)
             {
-                existing.BringForward();
-                return;
+                bool sameFolder = string.Equals(
+                    LauncherStorage.NormalizeConfiguredDirectory(existing.modelsFolder),
+                    LauncherStorage.NormalizeConfiguredDirectory(modelsFolder),
+                    StringComparison.OrdinalIgnoreCase);
+                if (sameFolder || existing.busy)
+                {
+                    existing.BringForward();
+                    return;
+                }
+                existing.Close();
             }
 
             var library = new ModelLibraryForm(modelsFolder);

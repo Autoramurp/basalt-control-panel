@@ -4314,6 +4314,161 @@ internal static class RuntimeChecks
         }
     }
 
+    private static void CustomModelsDirChecks(string root)
+    {
+        string engineRoot = Path.Combine(root, "engine");
+        string defaultModel = CreateModel(Path.Combine(engineRoot, "models", "default.basalt"),
+            "qwen4exp", 262144, true, true, true);
+        string externalDir = Path.Combine(root, "external-models");
+        string externalModel = CreateModel(Path.Combine(externalDir, "external.basalt"),
+            "qwen4exp", 262144, true, true, true);
+
+        string prevOverride = LauncherStorage.CustomModelsDirectoryOverride;
+        try
+        {
+            LauncherStorage.CustomModelsDirectoryOverride = "";
+            Assert(string.Equals(
+                Path.GetFullPath(SetupWizardForm.FindModelsFolder(engineRoot, false)),
+                Path.GetFullPath(Path.Combine(engineRoot, "models")),
+                StringComparison.OrdinalIgnoreCase),
+                "Default models folder stays under runtime root");
+            var defScanned = SetupWizardForm.ScanModels(engineRoot);
+            Assert(defScanned.Count == 1 &&
+                string.Equals(defScanned[0].Path, Path.GetFullPath(defaultModel),
+                    StringComparison.OrdinalIgnoreCase),
+                "Default scan returns models inside runtime root");
+
+            LauncherStorage.CustomModelsDirectoryOverride = externalDir;
+            Assert(string.Equals(
+                Path.GetFullPath(SetupWizardForm.FindModelsFolder(engineRoot, false)),
+                Path.GetFullPath(externalDir),
+                StringComparison.OrdinalIgnoreCase),
+                "Custom models_dir overrides default runtime models folder");
+            var extScanned = SetupWizardForm.ScanModels(engineRoot);
+            Assert(extScanned.Count == 1 &&
+                string.Equals(extScanned[0].Path, Path.GetFullPath(externalModel),
+                    StringComparison.OrdinalIgnoreCase),
+                "Custom models_dir scan reads external .basalt model");
+
+            Assert(SetupWizardForm.EnsureConfigs(engineRoot, externalModel, "external") == 7,
+                "Generate presets for model in custom models_dir");
+            var launch = LauncherConfig.DocumentForLaunch(
+                engineRoot, SetupWizardForm.ContextConfigs[4], externalModel, "external", 8081);
+            var row = (Dictionary<string, object>)((IList)launch["models"])[0];
+            Assert(string.Equals(
+                Path.GetFullPath(Convert.ToString(row["model"])),
+                Path.GetFullPath(externalModel),
+                StringComparison.OrdinalIgnoreCase),
+                "Launch config writes absolute path for external model");
+
+            string pathsFile = Path.Combine(root, "launcher_paths.ini");
+            Assert(LauncherStorage.UpdateValues(pathsFile, new[]
+                {
+                    new KeyValuePair<string, string>("models_dir", externalDir)
+                }),
+                "Write models_dir into launcher_paths.ini");
+            Assert(LauncherStorage.UpdateValues(pathsFile, new[]
+                {
+                    new KeyValuePair<string, string>("basalt_root", engineRoot)
+                }),
+                "Write basalt_root into launcher_paths.ini");
+            Assert(LauncherStorage.ReadValue(pathsFile, "models_dir") == externalDir &&
+                LauncherStorage.ReadValue(pathsFile, "basalt_root") == engineRoot,
+                "Updating basalt_root preserves models_dir in launcher_paths.ini");
+
+            string presetFile = Path.Combine(engineRoot, SetupWizardForm.ContextConfigs[4]);
+            string presetErr;
+            Assert(LauncherConfig.IsUsableConfig(presetFile, out presetErr),
+                "External model preset is usable: " + presetErr);
+            var presetDoc = LauncherConfig.Read(presetFile);
+            var presetRow = (Dictionary<string, object>)((IList)presetDoc["models"])[0];
+            Assert(string.Equals(
+                ModelIdentity.FullPath(engineRoot, Convert.ToString(presetRow["model"])),
+                Path.GetFullPath(externalModel),
+                StringComparison.OrdinalIgnoreCase),
+                "Preset resolves external model absolute path");
+
+            LauncherStorage.CustomModelsDirectoryOverride = "";
+            using (var wizard = new SetupWizardForm(engineRoot, 4))
+            {
+                wizard.CreateControl();
+                var flags = System.Reflection.BindingFlags.NonPublic |
+                    System.Reflection.BindingFlags.Instance;
+                var selectedModelField = typeof(SetupWizardForm).GetField("selectedModel", flags);
+                var customDirField = typeof(SetupWizardForm).GetField("customModelsDir", flags);
+                wizard.SetCustomModelsDir(externalDir);
+                var current = (SetupModelEntry)selectedModelField.GetValue(wizard);
+                Assert(string.Equals((string)customDirField.GetValue(wizard),
+                        Path.GetFullPath(externalDir), StringComparison.OrdinalIgnoreCase) &&
+                    current != null &&
+                    string.Equals(current.Path, Path.GetFullPath(externalModel),
+                        StringComparison.OrdinalIgnoreCase),
+                    "Wizard switches to external models directory and selects external model");
+                wizard.ResetModelsFolder();
+                current = (SetupModelEntry)selectedModelField.GetValue(wizard);
+                Assert(string.IsNullOrEmpty((string)customDirField.GetValue(wizard)) &&
+                    current != null &&
+                    string.Equals(current.Path, Path.GetFullPath(defaultModel),
+                        StringComparison.OrdinalIgnoreCase),
+                    "Wizard reset restores default runtime models folder");
+            }
+        }
+        finally
+        {
+            LauncherStorage.CustomModelsDirectoryOverride = prevOverride;
+        }
+    }
+
+    private static void ImportedZipTargetChecks(string root)
+    {
+        string targetDir = Path.Combine(root, "rdf");
+        Directory.CreateDirectory(targetDir);
+        string zipSourceDir = Path.Combine(root, "downloads");
+        Directory.CreateDirectory(zipSourceDir);
+        string zipPath = Path.Combine(zipSourceDir, "basalt-v0.7.3-windows-x64.zip");
+        using (var archive = System.IO.Compression.ZipFile.Open(zipPath,
+            System.IO.Compression.ZipArchiveMode.Create))
+        {
+            foreach (string name in new[] { "bin/basalt.exe", "serve/server.py", "requirements.txt" })
+            {
+                using (var writer = new StreamWriter(
+                    archive.CreateEntry("basalt-v0.7.3-windows-x64/" + name).Open()))
+                {
+                    writer.Write("fixture");
+                }
+            }
+        }
+
+        using (var wizard = new SetupWizardForm(targetDir, 0))
+        {
+            wizard.CreateControl();
+            string display = wizard.SetImportedPackageForDestination(zipPath, targetDir);
+            Assert(string.Equals(display,
+                Path.Combine(targetDir, "basalt-v0.7.3-windows-x64.zip"),
+                StringComparison.OrdinalIgnoreCase),
+                "Imported ZIP display path preserves selected target folder");
+
+            var flags = System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Instance;
+            var rootBoxField = typeof(SetupWizardForm).GetField("rootBox", flags);
+            var importedField = typeof(SetupWizardForm).GetField("importedPackage", flags);
+            var targetField = typeof(SetupWizardForm).GetField("importedTargetDir", flags);
+            var rootBox = (Control)rootBoxField.GetValue(wizard);
+            rootBox.Text = display;
+
+            var pkg = (LocalBasaltPackage)importedField.GetValue(wizard);
+            string dest = (string)targetField.GetValue(wizard);
+            Assert(pkg != null && string.Equals(dest, Path.GetFullPath(targetDir),
+                StringComparison.OrdinalIgnoreCase),
+                "Wizard retains imported package and selected destination folder");
+
+            string extracted = pkg.Extract(dest);
+            Assert(extracted.StartsWith(Path.GetFullPath(targetDir) + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase) && RuntimeLayout.IsRoot(extracted),
+                "Extracted runtime lives under the selected target folder");
+        }
+    }
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -4389,6 +4544,7 @@ internal static class RuntimeChecks
             var logs = Directory.CreateDirectory(Path.Combine(root, "test-logs"));
             typeof(DiagnosticsLog).GetField("directory", System.Reflection.BindingFlags.NonPublic |
                 System.Reflection.BindingFlags.Static).SetValue(null, logs.FullName);
+            LauncherStorage.CustomModelsDirectoryOverride = "";
             AuditChecks(Path.Combine(root, "audit"));
             ExportChecks(Path.Combine(root, "export"));
             StartupDiagnosisChecks(Path.Combine(root, "startup"));
@@ -4425,6 +4581,8 @@ internal static class RuntimeChecks
             DiagnosticsChecks(Path.Combine(root, "diagnostics"));
             LogRetention(Path.Combine(root, "retention"));
             SetupWizardLayout(Path.Combine(root, "wizard"));
+            CustomModelsDirChecks(Path.Combine(root, "custom-models"));
+            ImportedZipTargetChecks(Path.Combine(root, "imported-zip"));
             WizardCacheChecks(Path.Combine(root, "wizard-cache"));
             SettingsSafetyChecks(Path.Combine(root, "settings"));
             LanShareChecks(Path.Combine(root, "lan"));

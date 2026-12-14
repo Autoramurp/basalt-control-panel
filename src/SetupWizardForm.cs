@@ -53,6 +53,7 @@ namespace BasaltLauncher
         private readonly Label venvStatus;
         private readonly Label configStatus;
         private readonly SetupSelect modelSelect;
+        private readonly SetupInput modelsDirBox;
         private readonly Label modelStatus;
         private readonly Label progressLabel;
         private readonly Label progressDetailLabel;
@@ -68,9 +69,12 @@ namespace BasaltLauncher
         private string pausedTarget;
         private Label envNoteLabel;
         private Label envDownloadLink;
+        private Label importZipLink;
         private readonly FlatButton installButton;
         private readonly FlatButton finishButton;
         private readonly FlatButton browseButton;
+        private readonly FlatButton browseModelsButton;
+        private readonly FlatButton resetModelsDirButton;
         private readonly FlatButton rescanButton;
         private readonly FlatButton openRootButton;
         private readonly FlatButton settingsButton;
@@ -87,6 +91,8 @@ namespace BasaltLauncher
         private bool committingEngine;
         private bool resolvingRootFolder;
         private LocalBasaltPackage localPackage;
+        private LocalBasaltPackage importedPackage;
+        private string importedTargetDir;
         private bool installCompleted;
         private SetupProgressTracker tracker;
         private InstallFailure lastInstallFailure;
@@ -100,9 +106,12 @@ namespace BasaltLauncher
         private EngineTuning pendingTuning;
         private string tuningRoot, tuningModel, tuningAlias;
         public bool TuningChanged { get { return pendingTuning != null; } }
+        private string customModelsDir;
+        private bool updatingModelsDirBox;
         private OptionPopup modelMenu;
 
         public string SelectedRoot { get; private set; }
+        public string SelectedModelsDir { get; private set; }
         public string SelectedModelPath { get; private set; }
         public string SelectedModelAlias { get; private set; }
         public int SelectedContextIndex { get; private set; }
@@ -116,12 +125,14 @@ namespace BasaltLauncher
             launcherDir = LauncherStorage.LauncherDirectory;
             DownloadMirrors.UseAutomatic();
             SelectedRoot = initialRoot;
+            customModelsDir = LauncherStorage.NormalizeConfiguredDirectory(LauncherStorage.ReadModelsDirectory());
+            SelectedModelsDir = customModelsDir;
             preferredModel = initialModel;
             preferredAlias = initialAlias;
             SelectedContextIndex = initialContext;
 
             Text = "配置 Basalt";
-            ClientSize = new Size(760, 470);
+            ClientSize = new Size(760, 512);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -169,11 +180,17 @@ namespace BasaltLauncher
             AddStep(envCard, "1", 22, 14);
             AddLabel(envCard, "运行环境", 56, 12, 240, 28, 11.5F,
                 Color.FromArgb(239, 243, 247), true);
+            importZipLink = AddLabel(envCard, "导入本地 ZIP  ›", 396, 15, 116, 22,
+                7.4F, Color.FromArgb(201, 161, 96), false);
+            importZipLink.TextAlign = ContentAlignment.MiddleRight;
+            importZipLink.Cursor = Cursors.Hand;
+            importZipLink.Click += delegate { ImportLocalZip(); };
             var envHelpLink = AddLabel(envCard, "手动配置说明  ›", 520, 15, 156, 22,
                 7.4F, Color.FromArgb(201, 161, 96), false);
+            envHelpLink.TextAlign = ContentAlignment.MiddleRight;
             envHelpLink.Cursor = Cursors.Hand;
             envHelpLink.Click += delegate { ShowManualSetupHelp(); };
-            AddLabel(envCard, "可选择已有部署、解压目录或官方 ZIP，也可以选择任意空目录在线配置。", 56, 40, 620, 18,
+            AddLabel(envCard, "选择已有 Basalt 目录，或选一个空目录在线配置。", 56, 40, 620, 18,
                 7.7F, Color.FromArgb(126, 139, 153), false);
 
             rootBox = new SetupInput();
@@ -202,7 +219,7 @@ namespace BasaltLauncher
             envCard.Controls.Add(checkButton);
 
             openRootButton = MakeButton("打开目录", 326, 128, 92, 30, false);
-            openRootButton.Click += delegate { OpenFolder(rootBox.Text.Trim()); };
+            openRootButton.Click += delegate { OpenFolder(EffectiveRootDirectory(rootBox.Text.Trim())); };
             envCard.Controls.Add(openRootButton);
 
             progressLabel = AddLabel(envCard, "", 56, 123, 464, 18,
@@ -277,7 +294,7 @@ namespace BasaltLauncher
 
             var modelCard = new CardPanel();
             modelCard.Location = new Point(28, 256);
-            modelCard.Size = new Size(704, 156);
+            modelCard.Size = new Size(704, 198);
             modelCard.BackColor = Color.FromArgb(19, 25, 33);
             modelCard.BorderColor = Color.FromArgb(40, 51, 63);
             modelCard.Radius = 16;
@@ -286,43 +303,70 @@ namespace BasaltLauncher
             AddStep(modelCard, "2", 22, 14);
             AddLabel(modelCard, "模型", 56, 12, 240, 28, 11.5F,
                 Color.FromArgb(239, 243, 247), true);
-            AddLabel(modelCard, "支持 Basalt 模型；可下载 Qwen4-35B-A3B-NVFP4 / MXFP8 等文件，放入 models 文件夹。", 56, 40, 640, 18,
+            AddLabel(modelCard, "默认扫描运行目录下的 models 文件夹，也可以自定义模型存放目录。", 56, 40, 640, 18,
                 7.7F, Color.FromArgb(126, 139, 153), false);
 
+            modelsDirBox = new SetupInput();
+            modelsDirBox.Location = new Point(56, 66);
+            modelsDirBox.Size = new Size(388, 30);
+            modelsDirBox.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Regular, GraphicsUnit.Point);
+            modelsDirBox.Leave += delegate { ApplyModelsDirInput(); };
+            modelsDirBox.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    ApplyModelsDirInput();
+                }
+            };
+            modelCard.Controls.Add(modelsDirBox);
+
+            browseModelsButton = MakeButton("选择目录…", 452, 66, 110, 30, false);
+            browseModelsButton.Click += delegate { BrowseModelsFolder(); };
+            modelCard.Controls.Add(browseModelsButton);
+
+            resetModelsDirButton = MakeButton("恢复默认", 570, 66, 108, 30, false);
+            resetModelsDirButton.Click += delegate { ResetModelsFolder(); };
+            modelCard.Controls.Add(resetModelsDirButton);
+
             modelSelect = new SetupSelect();
-            modelSelect.Location = new Point(56, 66);
+            modelSelect.Location = new Point(56, 106);
             modelSelect.Size = new Size(498, 30);
             modelSelect.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Regular, GraphicsUnit.Point);
             modelSelect.Text = "正在扫描模型…";
             modelSelect.Click += delegate { ShowModelMenu(); };
             modelCard.Controls.Add(modelSelect);
 
-            rescanButton = MakeButton("重新扫描", 566, 65, 112, 30, false);
-            rescanButton.Click += delegate { RefreshModelChoices(); };
+            rescanButton = MakeButton("重新扫描", 566, 105, 112, 30, false);
+            rescanButton.Click += delegate
+            {
+                ApplyModelsDirInput();
+                RefreshModelChoices(true);
+            };
             modelCard.Controls.Add(rescanButton);
 
-            modelStatus = AddLabel(modelCard, "", 56, 96, 640, 28,
+            modelStatus = AddLabel(modelCard, "", 56, 138, 624, 24,
                 7.4F, Color.FromArgb(126, 139, 153), false);
 
-            downloadButton = MakeButton("模型库", 56, 126, 128, 26, false);
+            downloadButton = MakeButton("模型库", 56, 166, 128, 26, false);
             downloadButton.Font = new Font("Microsoft YaHei UI", 7.6F, FontStyle.Regular, GraphicsUnit.Point);
             downloadButton.Click += delegate { ShowModelLibrary(); };
             modelCard.Controls.Add(downloadButton);
 
-            AddLabel(modelCard, "推荐模型下载：", 272, 128, 80, 22,
+            AddLabel(modelCard, "推荐模型下载：", 272, 168, 80, 22,
                 7.5F, Color.FromArgb(126, 139, 153), false);
 
-            var downloadLink = AddLabel(modelCard, "Hugging Face  ›", 360, 128, 86, 22,
+            var downloadLink = AddLabel(modelCard, "Hugging Face  ›", 360, 168, 86, 22,
                 7.5F, Color.FromArgb(201, 161, 96), false);
             downloadLink.Cursor = Cursors.Hand;
             downloadLink.Click += delegate { OpenExternal("https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"); };
 
-            var modelScopeLink = AddLabel(modelCard, "ModelScope  ›", 454, 128, 80, 22,
+            var modelScopeLink = AddLabel(modelCard, "ModelScope  ›", 454, 168, 80, 22,
                 7.5F, Color.FromArgb(201, 161, 96), false);
             modelScopeLink.Cursor = Cursors.Hand;
             modelScopeLink.Click += delegate { OpenExternal("https://www.modelscope.cn/models"); };
 
-            tuningButton = MakeButton("性能调优", 540, 124, 140, 28, false);
+            tuningButton = MakeButton("性能调优", 540, 164, 140, 28, false);
             tuningButton.Font = new Font("Microsoft YaHei UI", 7.6F, FontStyle.Regular, GraphicsUnit.Point);
             tuningButton.Click += delegate { ShowEngineTuning(); };
             modelCard.Controls.Add(tuningButton);
@@ -331,16 +375,16 @@ namespace BasaltLauncher
                 ? initialContext : DefaultContextIndex;
             selectedContext = requestedContext;
 
-            var log = MakeButton("运行日志", 28, 424, 112, 30, false);
+            var log = MakeButton("运行日志", 28, 466, 112, 30, false);
             log.Icon = FlatIcon.Document;
             log.Click += delegate { OpenLog(); };
             Controls.Add(log);
 
-            var cancel = MakeButton("取消", 482, 424, 80, 30, false);
+            var cancel = MakeButton("取消", 482, 466, 80, 30, false);
             cancel.Click += delegate { Close(); };
             Controls.Add(cancel);
 
-            finishButton = MakeButton("保存配置", 574, 423, 158, 32, true);
+            finishButton = MakeButton("保存配置", 574, 465, 158, 32, true);
             finishButton.Click += delegate
             {
                 try { FinishSetup(); }
@@ -400,37 +444,28 @@ namespace BasaltLauncher
 
         internal static string FindModelsFolder(string root, bool create)
         {
-            try
-            {
-                string folder = Path.Combine(root, "models");
-                if (Directory.Exists(folder))
-                {
-                    return folder;
-                }
-                string upper = Path.Combine(root, "Models");
-                if (Directory.Exists(upper))
-                {
-                    return upper;
-                }
-                if (create)
-                {
-                    Directory.CreateDirectory(folder);
-                    return folder;
-                }
-                return folder;
-            }
-            catch
-            {
-                return Path.Combine(root, "models");
-            }
+            return FindModelsFolder(root, null, create);
+        }
+
+        internal static string FindModelsFolder(string root, string customModelsDir, bool create)
+        {
+            string effective = customModelsDir == null
+                ? LauncherStorage.ReadModelsDirectory()
+                : customModelsDir;
+            return LauncherStorage.ResolveModelsDirectory(root, effective, create);
         }
 
         internal static List<SetupModelEntry> ScanModels(string root)
         {
+            return ScanModels(root, null);
+        }
+
+        internal static List<SetupModelEntry> ScanModels(string root, string customModelsDir)
+        {
             var result = new List<SetupModelEntry>();
             try
             {
-                string folder = FindModelsFolder(root, false);
+                string folder = FindModelsFolder(root, customModelsDir, false);
                 if (!Directory.Exists(folder))
                 {
                     return result;
@@ -676,6 +711,73 @@ namespace BasaltLauncher
                 envNoteLabel.Text = "";
         }
 
+        private string ImportedDisplayPath()
+        {
+            if (importedPackage == null || string.IsNullOrWhiteSpace(importedTargetDir))
+            {
+                return null;
+            }
+            return Path.Combine(importedTargetDir, importedPackage.FileName);
+        }
+
+        private bool IsImportedDisplayPath(string text)
+        {
+            string display = ImportedDisplayPath();
+            if (string.IsNullOrWhiteSpace(display) || string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+            return string.Equals(text.Trim(), display, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private string EffectiveRootDirectory(string text)
+        {
+            return IsImportedDisplayPath(text) ? importedTargetDir : (text ?? "");
+        }
+
+        private void ClearImportedPackage()
+        {
+            importedPackage = null;
+            importedTargetDir = null;
+        }
+
+        internal string SetImportedPackageForDestination(string zipPath, string targetDirectory)
+        {
+            LocalBasaltPackage package = LocalBasaltPackage.Find(zipPath);
+            if (package == null)
+            {
+                return null;
+            }
+            string dest = null;
+            if (!string.IsNullOrWhiteSpace(targetDirectory))
+            {
+                try
+                {
+                    string candidate = Path.GetFullPath(targetDirectory.Trim().Trim('"'));
+                    if (File.Exists(candidate) ||
+                        string.Equals(Path.GetExtension(candidate), ".zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        candidate = Path.GetDirectoryName(candidate);
+                    }
+                    if (!string.IsNullOrWhiteSpace(candidate))
+                    {
+                        dest = candidate.Length > 3 ? candidate.TrimEnd('\\') : candidate;
+                    }
+                }
+                catch
+                {
+                    dest = null;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(dest))
+            {
+                dest = package.Destination(zipPath);
+            }
+            importedPackage = package;
+            importedTargetDir = dest;
+            return Path.Combine(dest, package.FileName);
+        }
+
         private void RefreshEnvironment(bool forceCheck = false)
         {
             if (rootBox == null || exeStatus == null || resolvingRootFolder)
@@ -684,10 +786,16 @@ namespace BasaltLauncher
             }
 
             string root = rootBox.Text.Trim();
-            bool valid = RuntimeLayout.IsRoot(root);
+            bool importedMatch = IsImportedDisplayPath(root);
+            if (!importedMatch)
+            {
+                ClearImportedPackage();
+            }
+
+            bool valid = !importedMatch && RuntimeLayout.IsRoot(root);
             bool ambiguous = false;
             bool editing = rootBox.ContainsFocus && !forceCheck;
-            if (!valid && !editing)
+            if (!importedMatch && !valid && !editing)
             {
                 string nested = RuntimeLayout.Find(root, out ambiguous);
                 if (!string.IsNullOrWhiteSpace(nested))
@@ -705,12 +813,16 @@ namespace BasaltLauncher
                     valid = true;
                 }
             }
-            var basic = RuntimeEnvironment.Inspect(root, root, false);
+            var basic = importedMatch
+                ? new RuntimeEnvironmentStatus()
+                : RuntimeEnvironment.Inspect(root, root, false);
             if (!installing && !installPaused) installButton.Enabled = !ambiguous;
             bool hasServe = basic.HasServe;
             int generation = ++environmentGeneration;
             bool hasVenv = basic.HasPython;
-            localPackage = valid || editing || ambiguous ? null : LocalBasaltPackage.Find(root);
+            localPackage = importedMatch
+                ? importedPackage
+                : (valid || editing || ambiguous ? null : LocalBasaltPackage.Find(root));
             int configs = 0;
             int invalid = 0;
             if (basic.RootExists)
@@ -822,9 +934,10 @@ namespace BasaltLauncher
                 {
                     if (localPackage != null)
                     {
-                        envNoteLabel.Text = UiLanguage.T(
-                            "已检测到 ZIP，点左侧按钮解压",
-                            "ZIP found; use the button on the left.");
+                        envNoteLabel.Text = importedMatch && !string.IsNullOrWhiteSpace(importedTargetDir)
+                            ? UiLanguage.T("将解压至 ", "Will extract to ") + importedTargetDir
+                            : UiLanguage.T("已检测到 ZIP，点左侧按钮解压",
+                                "ZIP found; use the button on the left.");
                         envNoteLabel.ForeColor = Color.FromArgb(240, 188, 116);
                     }
                     else
@@ -865,15 +978,37 @@ namespace BasaltLauncher
             }
         }
 
-        private void RefreshModelChoices()
+        private void RefreshModelChoices(bool syncModelsDirBox = false)
         {
             if (modelSelect == null)
             {
                 return;
             }
 
-            string root = rootBox.Text.Trim();
-            models = ScanModels(root);
+            string root = EffectiveRootDirectory(rootBox.Text.Trim());
+            bool createDefault = RuntimeLayout.IsRoot(root) && string.IsNullOrWhiteSpace(customModelsDir);
+            string folder = FindModelsFolder(root, customModelsDir, createDefault);
+            if (modelsDirBox != null && !updatingModelsDirBox &&
+                (syncModelsDirBox || !modelsDirBox.ContainsFocus))
+            {
+                updatingModelsDirBox = true;
+                try
+                {
+                    modelsDirBox.Text = string.IsNullOrWhiteSpace(root) && string.IsNullOrWhiteSpace(customModelsDir)
+                        ? ""
+                        : folder;
+                }
+                finally
+                {
+                    updatingModelsDirBox = false;
+                }
+            }
+            if (resetModelsDirButton != null)
+            {
+                resetModelsDirButton.Enabled = !installing && !string.IsNullOrWhiteSpace(customModelsDir);
+            }
+
+            models = ScanModels(root, customModelsDir);
             selectedModel = null;
             if (!string.IsNullOrWhiteSpace(preferredModel))
             {
@@ -901,8 +1036,7 @@ namespace BasaltLauncher
                 ? UiLanguage.T("未找到可用模型", "No usable model found")
                 : selectedModel.ToString();
 
-            string folder = FindModelsFolder(root, RuntimeLayout.IsRoot(root));
-            if (!RuntimeLayout.IsRoot(root))
+            if (!RuntimeLayout.IsRoot(root) && string.IsNullOrWhiteSpace(customModelsDir))
             {
                 modelStatus.Text = UiLanguage.T(
                     "模型与运行环境分开检测，请先确认运行目录。",
@@ -1006,49 +1140,138 @@ namespace BasaltLauncher
 
         private void BrowseRoot()
         {
-            DialogResult choice = MessageBox.Show(this,
-                "选择已解压目录请点“是”，选择 Basalt ZIP 请点“否”。",
-                "选择 Basalt 安装来源", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
-            if (choice == DialogResult.Cancel) return;
-            if (choice == DialogResult.No)
+            string picked = FolderPicker.PickFolder(this,
+                UiLanguage.T("选择 Basalt 运行目录（已有部署或空目录）",
+                    "Choose Basalt runtime folder (existing or empty)"),
+                EffectiveRootDirectory(rootBox.Text.Trim()));
+            if (string.IsNullOrWhiteSpace(picked))
             {
-                using (var zip = new OpenFileDialog { Filter = "Basalt ZIP (*.zip)|*.zip" })
-                {
-                    if (zip.ShowDialog(this) == DialogResult.OK) rootBox.Text = zip.FileName;
-                }
                 return;
             }
+            ClearImportedPackage();
+            rootBox.Text = picked;
+            RefreshEnvironment(true);
+            RefreshModelChoices();
+        }
 
-            using (var dialog = new FolderBrowserDialog())
+        private void ImportLocalZip()
+        {
+            if (installing)
             {
-                dialog.Description = "选择已有部署、解压目录或安装目录";
-                dialog.ShowNewFolderButton = true;
-                dialog.SelectedPath = rootBox.Text.Trim();
-                if (dialog.ShowDialog(this) == DialogResult.OK)
-                {
-                    rootBox.Text = dialog.SelectedPath;
-                    RefreshEnvironment();
-                    RefreshModelChoices();
-                }
+                return;
             }
+            using (var zip = new OpenFileDialog { Filter = "Basalt ZIP (*.zip)|*.zip" })
+            {
+                if (zip.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+                string currentTarget = EffectiveRootDirectory(rootBox.Text.Trim());
+                string display = SetImportedPackageForDestination(zip.FileName, currentTarget);
+                if (string.IsNullOrWhiteSpace(display))
+                {
+                    MessageBox.Show(this,
+                        UiLanguage.T("所选压缩包不是有效的 Basalt 安装包（缺少 bin\\basalt.exe、serve 或 requirements.txt）。",
+                            "The selected ZIP is not a valid Basalt package (missing bin\\basalt.exe, serve, or requirements.txt)."),
+                        Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                resolvingRootFolder = true;
+                try
+                {
+                    rootBox.Text = display;
+                }
+                finally
+                {
+                    resolvingRootFolder = false;
+                }
+                RefreshEnvironment(true);
+                RefreshModelChoices();
+            }
+        }
+
+        private void BrowseModelsFolder()
+        {
+            if (installing)
+            {
+                return;
+            }
+            string root = EffectiveRootDirectory(rootBox.Text.Trim());
+            string current = FindModelsFolder(root, customModelsDir, false);
+            string picked = FolderPicker.PickFolder(this,
+                UiLanguage.T("选择模型存放目录", "Choose models folder"),
+                Directory.Exists(current) ? current : root);
+            if (string.IsNullOrWhiteSpace(picked))
+            {
+                return;
+            }
+            SetCustomModelsDir(picked);
+        }
+
+        internal void ResetModelsFolder()
+        {
+            if (installing)
+            {
+                return;
+            }
+            customModelsDir = "";
+            RefreshModelChoices(true);
+        }
+
+        private void ApplyModelsDirInput()
+        {
+            if (updatingModelsDirBox || modelsDirBox == null)
+            {
+                return;
+            }
+            SetCustomModelsDir(modelsDirBox.Text);
+        }
+
+        internal void SetCustomModelsDir(string path)
+        {
+            string normalized = LauncherStorage.NormalizeConfiguredDirectory(path);
+            string root = EffectiveRootDirectory(rootBox.Text.Trim());
+            string defaultDir = LauncherStorage.NormalizeConfiguredDirectory(
+                LauncherStorage.DefaultModelsDirectory(root));
+            if (string.IsNullOrWhiteSpace(normalized) ||
+                (!string.IsNullOrWhiteSpace(root) &&
+                 string.Equals(normalized, defaultDir, StringComparison.OrdinalIgnoreCase)))
+            {
+                customModelsDir = "";
+            }
+            else
+            {
+                customModelsDir = normalized;
+            }
+            RefreshModelChoices(true);
         }
 
         private void OpenModelsFolder()
         {
-            string root = rootBox.Text.Trim();
-            if (!RuntimeLayout.IsRoot(root))
+            string root = EffectiveRootDirectory(rootBox.Text.Trim());
+            if (string.IsNullOrWhiteSpace(customModelsDir) && !RuntimeLayout.IsRoot(root))
             {
                 MessageBox.Show(this, "请先选择有效的 Basalt 目录。", "配置 Basalt",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            string folder = FindModelsFolder(root, true);
+            ApplyModelsDirInput();
+            string folder = FindModelsFolder(root, customModelsDir, true);
             OpenFolder(folder);
         }
 
         private void FinishSetup()
         {
             if (installing || installPaused || !finishButton.Enabled) return;
+            ApplyModelsDirInput();
+            if (!string.IsNullOrWhiteSpace(customModelsDir) && File.Exists(customModelsDir))
+            {
+                MessageBox.Show(this,
+                    UiLanguage.T("所选模型目录路径是一个文件，请改为文件夹路径。",
+                        "The selected models path is a file. Choose a folder instead."),
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             string root = rootBox.Text.Trim();
             if (!RuntimeLayout.IsRoot(root) || !File.Exists(RuntimeEnvironment.Python(root)))
             {
@@ -1084,6 +1307,7 @@ namespace BasaltLauncher
             if (!CheckTuningTarget(root, modelPath, alias)) return;
 
             SelectedRoot = Path.GetFullPath(root);
+            SelectedModelsDir = customModelsDir ?? "";
             SelectedModelPath = modelPath;
             SelectedModelAlias = modelPath == null ? null : alias;
             HasModel = modelPath != null;
@@ -1192,7 +1416,8 @@ namespace BasaltLauncher
                 return;
             }
 
-            string folder = FindModelsFolder(root, true);
+            ApplyModelsDirInput();
+            string folder = FindModelsFolder(root, customModelsDir, true);
             ModelLibraryForm.ShowLibrary(folder, delegate
             {
                 if (!IsDisposed) RefreshModelChoices();
@@ -1531,13 +1756,21 @@ namespace BasaltLauncher
             string destination;
             try
             {
-                destination = package.Destination(selected);
-                using (var folder = new FolderBrowserDialog())
+                if (importedPackage != null && ReferenceEquals(package, importedPackage) &&
+                    !string.IsNullOrWhiteSpace(importedTargetDir))
                 {
-                    folder.Description = UiLanguage.T("选择解压位置，将新建独立子目录", "Choose where to create the installation folder");
-                    folder.SelectedPath = destination;
-                    if (folder.ShowDialog(this) != DialogResult.OK) return false;
-                    destination = folder.SelectedPath;
+                    destination = importedTargetDir;
+                }
+                else
+                {
+                    destination = package.Destination(selected);
+                }
+                if (string.IsNullOrWhiteSpace(destination))
+                {
+                    destination = FolderPicker.PickFolder(this,
+                        UiLanguage.T("选择解压位置，将新建独立子目录", "Choose where to create the installation folder"),
+                        launcherDir);
+                    if (string.IsNullOrWhiteSpace(destination)) return false;
                 }
             }
             catch (Exception ex)
@@ -1578,6 +1811,7 @@ namespace BasaltLauncher
                 {
                     return package.Extract(destination);
                 });
+                ClearImportedPackage();
                 if (rootBox != null) rootBox.Text = root;
                 RefreshEnvironment();
                 RefreshModelChoices();
@@ -1605,12 +1839,17 @@ namespace BasaltLauncher
         private async Task InstallEnvironmentAsync(bool resume)
         {
             string target = rootBox == null ? null : rootBox.Text.Trim();
+            bool extractedLocal = false;
             if (!resume && !RuntimeLayout.IsRoot(target))
             {
                 LocalBasaltPackage package = localPackage ?? LocalBasaltPackage.Find(target);
-                if (package != null && !await ExtractLocalPackageAsync(package))
+                if (package != null)
                 {
-                    return;
+                    if (!await ExtractLocalPackageAsync(package))
+                    {
+                        return;
+                    }
+                    extractedLocal = true;
                 }
                 target = rootBox == null ? null : rootBox.Text.Trim();
             }
@@ -1632,7 +1871,7 @@ namespace BasaltLauncher
                 return;
             }
 
-            if (!resume)
+            if (!resume && !extractedLocal)
             {
                 DialogResult answer = MessageBox.Show(this,
                     "将检查并配置这个 Basalt 目录的 Python 与 CUDA 环境：\n" + target +
@@ -2174,18 +2413,16 @@ namespace BasaltLauncher
             string target = rootBox.Text.Trim();
             if (string.IsNullOrWhiteSpace(target))
             {
-                using (var dialog = new FolderBrowserDialog())
+                string picked = FolderPicker.PickFolder(this,
+                    UiLanguage.T("选择 Basalt 安装目录（建议空目录）",
+                        "Choose Basalt installation folder (empty folder recommended)"),
+                    launcherDir);
+                if (string.IsNullOrWhiteSpace(picked))
                 {
-                    dialog.Description = "选择 Basalt 安装目录（建议空目录）";
-                    dialog.ShowNewFolderButton = true;
-                    dialog.SelectedPath = launcherDir;
-                    if (dialog.ShowDialog(this) != DialogResult.OK)
-                    {
-                        return null;
-                    }
-                    target = dialog.SelectedPath;
-                    rootBox.Text = target;
+                    return null;
                 }
+                target = picked;
+                rootBox.Text = target;
             }
 
             try
@@ -2250,6 +2487,13 @@ namespace BasaltLauncher
         private void SetInstalling(bool value)
         {
             if (browseButton != null) browseButton.Enabled = !value;
+            if (importZipLink != null) importZipLink.Enabled = !value;
+            if (browseModelsButton != null) browseModelsButton.Enabled = !value;
+            if (resetModelsDirButton != null)
+            {
+                resetModelsDirButton.Enabled = !value && !string.IsNullOrWhiteSpace(customModelsDir);
+            }
+            if (modelsDirBox != null) modelsDirBox.ReadOnly = value;
             if (installButton != null) installButton.Enabled = !value;
             if (rescanButton != null) rescanButton.Enabled = !value;
             if (openRootButton != null) openRootButton.Enabled = !value;
@@ -2323,28 +2567,32 @@ namespace BasaltLauncher
 
         private void ShowManualSetupHelp()
         {
-            string root = rootBox.Text.Trim();
-            string models = string.IsNullOrWhiteSpace(root)
+            string root = EffectiveRootDirectory(rootBox.Text.Trim());
+            string models = string.IsNullOrWhiteSpace(root) && string.IsNullOrWhiteSpace(customModelsDir)
                 ? "<Basalt 根目录>\\models"
-                : Path.Combine(root, "models");
-            MessageBox.Show(this,
-                "手动配置建议按这个顺序：\n\n" +
-                "1. 已有部署可直接选择运行目录或其子目录。新安装可任选空目录。\n" +
-                "   如果发现多个版本，请直接选择要使用的版本目录。\n\n" +
-                "2. 下载 Basalt Windows x64 压缩包，直接放进刚才确定的目录即可。\n" +
-                "   向导会自动检测并解压官方 ZIP；也可以手动解压。\n" +
-                "   压缩包可能自带一层 basalt-v... 目录，向导会自动向下识别；\n" +
-                "   运行目录应包含 serve 和 bin\\basalt.exe（或根目录下的 basalt.exe）。\n\n" +
-                "3. 配置 Python 环境：\n" +
-                "   回到本窗口点“安装 Python 环境”或“修复 / 更新环境”；\n" +
-                "   也可以自行准备 Python 3.12 或更高版本（x64）和 requirements.txt 里的依赖，\n" +
-                "   放在该目录的 .venv、venv 或 env 下。\n\n" +
-                "4. 把 .basalt 模型文件放进该目录的 models 文件夹。\n" +
-                "   不需要手动修改 JSON 配置。\n\n" +
-                "5. 回到本窗口，在“运行环境”里选择这个目录；\n" +
-                "   模型会自动出现在列表里，保存配置即可。\n\n" +
+                : FindModelsFolder(root, customModelsDir, false);
+            string body = UiLanguage.T(
+                "1. 运行目录\n" +
+                "   选择已解压的 Basalt 目录（含 serve 与 bin\\basalt.exe）；也可先选定目标目录，再点“导入本地 ZIP”直接解压至该目录。\n\n" +
+                "2. Python 环境\n" +
+                "   点击“安装 Python 环境”/“修复 / 更新环境”自动部署，或在运行目录下手动创建 .venv（Python 3.12+ x64）并安装 requirements.txt 依赖。\n\n" +
+                "3. 模型目录\n" +
+                "   将 .basalt 模型放入模型目录（默认 <运行目录>\\models，可在下方自定义外部目录），JSON 配置由控制台自动维护。\n\n" +
+                "4. 保存启动\n" +
+                "   确认运行环境就绪并选定模型后，点击“保存配置”即可在主界面启动服务。\n\n" +
                 "当前模型目录：\n" + models,
-                "手动配置说明", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                "1. Runtime folder\n" +
+                "   Select an extracted Basalt folder (containing serve and bin\\basalt.exe), or select a target folder first and click \"Import ZIP\" to extract there.\n\n" +
+                "2. Python runtime\n" +
+                "   Click \"Install Python runtime\" / \"Repair / update runtime\" to configure automatically, or create .venv (Python 3.12+ x64) with requirements.txt dependencies.\n\n" +
+                "3. Models folder\n" +
+                "   Place .basalt models in the models folder (defaults to <runtime>\\models; custom external folders supported). JSON configs are managed automatically.\n\n" +
+                "4. Save & start\n" +
+                "   Once the runtime and model are ready, click \"Save\" and start the service from the main window.\n\n" +
+                "Current models folder:\n" + models);
+            MessageBox.Show(this, body,
+                UiLanguage.T("手动配置说明", "Manual setup guide"),
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private static void OpenExternal(string url)

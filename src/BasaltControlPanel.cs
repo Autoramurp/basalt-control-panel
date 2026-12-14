@@ -385,7 +385,7 @@ namespace BasaltLauncher
 #if BASALT_GPU_SIMULATION
             Text = "Basalt 控制台 · GPU 模拟测试";
 #endif
-            ClientSize = new Size(790, 484);
+            ClientSize = new Size(800, 522);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
@@ -510,7 +510,7 @@ namespace BasaltLauncher
 
             mainCard = new CardPanel();
             mainCard.Location = new Point(28, 94);
-            mainCard.Size = new Size(734, 290);
+            mainCard.Size = new Size(744, 328);
             mainCard.BackColor = Color.FromArgb(19, 25, 33);
             mainCard.BorderColor = Color.FromArgb(40, 51, 63);
             mainCard.Radius = 16;
@@ -524,18 +524,18 @@ namespace BasaltLauncher
 
             phaseReadout = new PhaseReadout();
             phaseReadout.Location = new Point(48, 7);
-            phaseReadout.Size = new Size(678, 51);
+            phaseReadout.Size = new Size(688, 51);
             mainCard.Controls.Add(phaseReadout);
 
             speedTrend = new SpeedTrendPanel();
             speedTrend.Location = new Point(48, 58);
-            speedTrend.Size = new Size(678, 34);
+            speedTrend.Size = new Size(688, 58);
             mainCard.Controls.Add(speedTrend);
 
             detailLabel = new Label();
             detailLabel.AutoSize = false;
             detailLabel.AutoEllipsis = true;
-            detailLabel.Location = new Point(48, 94);
+            detailLabel.Location = new Point(48, 118);
             detailLabel.Size = new Size(299, 16);
             detailLabel.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
             detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
@@ -543,11 +543,11 @@ namespace BasaltLauncher
             detailLabel.Text = "正在读取 " + ServerEndpoint.Port + " 状态…";
             mainCard.Controls.Add(detailLabel);
 
-            int prefillLeft = 48 + (int)Math.Round(678 * 280f / 590f) + 16;
+            int prefillLeft = 48 + (int)Math.Round(688 * 280f / 590f) + 16;
             prefillNoteLabel = new Label();
             prefillNoteLabel.AutoSize = false;
-            prefillNoteLabel.Location = new Point(prefillLeft, 94);
-            prefillNoteLabel.Size = new Size(48 + 678 - prefillLeft, 16);
+            prefillNoteLabel.Location = new Point(prefillLeft, 118);
+            prefillNoteLabel.Size = new Size(48 + 688 - prefillLeft, 16);
             prefillNoteLabel.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
             prefillNoteLabel.ForeColor = Color.FromArgb(128, 140, 153);
             prefillNoteLabel.BackColor = Color.Transparent;
@@ -557,14 +557,14 @@ namespace BasaltLauncher
             prefillNoteLabel.BringToFront();
 
             startupProgress = new StartupProgressBar();
-            startupProgress.Location = new Point(48, 110);
-            startupProgress.Size = new Size(664, 3);
+            startupProgress.Location = new Point(48, 134);
+            startupProgress.Size = new Size(674, 3);
             startupProgress.Visible = false;
             mainCard.Controls.Add(startupProgress);
 
             mainCardDivider = new Panel();
-            mainCardDivider.Location = new Point(24, 112);
-            mainCardDivider.Size = new Size(656, 1);
+            mainCardDivider.Location = new Point(24, 136);
+            mainCardDivider.Size = new Size(696, 1);
             mainCardDivider.BackColor = Color.FromArgb(34, 44, 55);
             mainCard.Controls.Add(mainCardDivider);
 
@@ -942,7 +942,7 @@ namespace BasaltLauncher
             }
 
             int clientWidth = ClientSize.Width;
-            int extraHeight = Math.Max(0, ClientSize.Height - Px(484));
+            int extraHeight = Math.Max(0, ClientSize.Height - Px(522));
             int left = Px(28);
             int contentWidth = clientWidth - left - Px(28);
 
@@ -957,31 +957,32 @@ namespace BasaltLauncher
             launcherUpdateNotice.SetBounds(Px(104), Px(67), titleWidth, Px(16));
             headerDivider.SetBounds(left, Px(87), contentWidth, Px(1));
 
-            // Main card grows in both directions. The extra height is given
-            // to the two metric rows so the card does not become an empty box.
+            // Main card grows in both directions. The extra baseline height
+            // enriches the speed trend plot while window resize height goes to
+            // the metric rows.
             int cardWidth = contentWidth;
-            int cardHeight = Px(290) + extraHeight;
+            int cardHeight = Px(328) + extraHeight;
             mainCard.SetBounds(left, Px(94), cardWidth, cardHeight);
             int innerLeft = Px(24);
             int innerWidth = cardWidth - Px(48);
-            mainCardDivider.SetBounds(innerLeft, Px(112), innerWidth, Px(1));
+            mainCardDivider.SetBounds(innerLeft, Px(136), innerWidth, Px(1));
 
             statusDot.SetBounds(Px(21), Px(27), Px(20), Px(20));
             int readoutWidth = Math.Max(Px(200), cardWidth - Px(56));
             phaseReadout.SetBounds(Px(48), Px(7), readoutWidth, Px(51));
-            speedTrend.SetBounds(Px(48), Px(58), readoutWidth, Px(34));
+            speedTrend.SetBounds(Px(48), Px(58), readoutWidth, Px(58));
             int prefillLeft = Px(48) +
                 (int)Math.Round(readoutWidth * 280f / 590f) + Px(16);
-            detailLabel.SetBounds(Px(48), Px(94),
+            detailLabel.SetBounds(Px(48), Px(118),
                 Math.Max(Px(80), prefillLeft - Px(48) - Px(8)), Px(16));
-            startupProgress.SetBounds(Px(48), Px(110), readoutWidth, Px(3));
-            prefillNoteLabel.SetBounds(prefillLeft, Px(94),
+            startupProgress.SetBounds(Px(48), Px(134), readoutWidth, Px(3));
+            prefillNoteLabel.SetBounds(prefillLeft, Px(118),
                 Math.Max(Px(40), Px(48) + readoutWidth - prefillLeft), Px(16));
 
             int metricGap = Px(12);
             int metricWidth = Math.Max(Px(80), (innerWidth - metricGap * 3) / 4);
-            int metricHeight = Px(66) + extraHeight / 2;
-            int rowOne = Px(115);
+            int metricHeight = Px(73) + extraHeight / 2;
+            int rowOne = Px(139);
             int rowTwo = rowOne + metricHeight + Px(7);
             SetMetricBounds(cpuMetric, innerLeft, rowOne, metricWidth, metricHeight);
             SetMetricBounds(ramMetric, innerLeft + metricWidth + metricGap, rowOne, metricWidth, metricHeight);
@@ -1030,7 +1031,7 @@ namespace BasaltLauncher
                 webWidth, Px(22));
 
             // Action row and footer stay anchored to the bottom edge.
-            int actionY = Px(396) + extraHeight;
+            int actionY = Px(434) + extraHeight;
             int actionGap = Px(10);
             int actionWidth = Math.Max(Px(100), (contentWidth - actionGap * 3) / 4);
             startButton.SetBounds(left, actionY, actionWidth, Px(38));
@@ -1038,7 +1039,7 @@ namespace BasaltLauncher
             agentButton.SetBounds(left + (actionWidth + actionGap) * 2, actionY, actionWidth, Px(38));
             openButton.SetBounds(left + (actionWidth + actionGap) * 3, actionY, actionWidth, Px(38));
 
-            int footerY = Px(444) + extraHeight;
+            int footerY = Px(482) + extraHeight;
             launcherUpdateButton.SetBounds(left, footerY, Px(160), Px(26));
             updateButton.SetBounds(Px(196), footerY, Px(160), Px(26));
             autoStopButton.SetBounds(Px(364), footerY, Px(112), Px(26));
@@ -1220,7 +1221,17 @@ namespace BasaltLauncher
             bool sameRoot = string.Equals(
                 Path.GetFullPath(root).TrimEnd('\\'), newRoot.TrimEnd('\\'),
                 StringComparison.OrdinalIgnoreCase);
+            string oldModelsFolder = SetupWizardForm.FindModelsFolder(root, false);
             SaveLauncherRoot(pathsPath, newRoot);
+            if (!LauncherStorage.WriteModelsDirectory(wizard.SelectedModelsDir))
+            {
+                throw new IOException("无法保存模型目录，请检查目录写入权限。");
+            }
+            string newModelsFolder = SetupWizardForm.FindModelsFolder(newRoot, false);
+            bool sameModelsDir = string.Equals(
+                LauncherStorage.NormalizeConfiguredDirectory(oldModelsFolder),
+                LauncherStorage.NormalizeConfiguredDirectory(newModelsFolder),
+                StringComparison.OrdinalIgnoreCase);
             root = newRoot;
             if (!sameRoot)
             {
@@ -1240,7 +1251,7 @@ namespace BasaltLauncher
                 selectedModelPath = wizard.SelectedModelPath;
                 selectedModelAlias = wizard.SelectedModelAlias;
             }
-            else if (sameRoot)
+            else if (sameRoot && sameModelsDir)
             {
                 // Saving only the runtime folder must not erase a model
                 // that is still present and selected on this root.
@@ -4463,7 +4474,7 @@ namespace BasaltLauncher
             }
             try
             {
-                string folder = Path.Combine(root, "models");
+                string folder = SetupWizardForm.FindModelsFolder(root, false);
                 if (Directory.Exists(folder))
                 {
                     string[] files = Directory.GetFiles(folder, "*.basalt");
@@ -4936,6 +4947,12 @@ namespace BasaltLauncher
                     finally
                     {
                         modelPicker = null;
+                        if (picker.FolderChanged && !string.IsNullOrWhiteSpace(root))
+                        {
+                            modelNoticeFolder = SetupWizardForm.FindModelsFolder(root, false);
+                            nextModelCheckUtc = DateTime.MinValue;
+                            RefreshUpdateNotice();
+                        }
                     }
                 }
             }
@@ -5168,29 +5185,8 @@ namespace BasaltLauncher
                     Uri.EscapeDataString(latestReleaseTag);
             }
 
-            int count = 0, uncertain = 0;
-            ModelCatalogEntry newest = null;
-            if (modelNoticeFolder != null)
-            {
-                foreach (var entry in ModelCatalog.Entries)
-                {
-                    if (entry.CheckedFolder != modelNoticeFolder) continue;
-                    // Only an installed model can tell the user whether an
-                    // update is waiting. Catalog rows that merely failed to
-                    // load must never inflate this into "N models unverified".
-                    if (entry.CheckFailed && entry.IsInstalled(modelNoticeFolder)) uncertain++;
-                    if (!entry.HasUpdate(modelNoticeFolder)) continue;
-                    count++;
-                    if (newest == null || string.CompareOrdinal(entry.UpdatedAt, newest.UpdatedAt) > 0)
-                        newest = entry;
-                }
-            }
             var parts = new List<string>();
             var urls = new List<string>();
-            // Catalog checks that fail or only reach the mirror say nothing
-            // about the selected model. Do not turn them into a header warning
-            // when no actual update was found.
-            bool compact = count > 0;
             if (consolePart != null)
             {
                 parts.Add(consolePart);
@@ -5201,15 +5197,6 @@ namespace BasaltLauncher
                 parts.Add(basaltPart);
                 urls.Add(basaltUrl);
             }
-            if (count > 0)
-            {
-                string models = UiLanguage.T("模型更新 ", "Models ") + count +
-                    " · " + newest.UpdatedAt + " UTC";
-                if (uncertain > 0)
-                    models += " · " + UiLanguage.T("待核实 ", "unverified ") + uncertain;
-                parts.Add(models);
-                urls.Add(count == 1 && uncertain == 0 ? newest.NotesUrl : "models");
-            }
             launcherUpdateNotice.Links.Clear();
             if (parts.Count == 0)
             {
@@ -5218,7 +5205,7 @@ namespace BasaltLauncher
                 return;
             }
             string separator = " ｜ ";
-            string prefix = compact ? "" : UiLanguage.T("发现新版本：", "Updates: ");
+            string prefix = UiLanguage.T("发现新版本：", "Updates: ");
             if (TextRenderer.MeasureText(prefix + string.Join(separator, parts), launcherUpdateNotice.Font).Width >
                 launcherUpdateNotice.Width - 10)
             {
@@ -5227,12 +5214,6 @@ namespace BasaltLauncher
                 for (int i = 0; i < parts.Count; i++)
                     parts[i] = parts[i].Replace("（更新于 ", " ").Replace("）", "")
                         .Replace(" (updated ", " ").Replace(")", "");
-            }
-            if (compact && TextRenderer.MeasureText(string.Join(separator, parts), launcherUpdateNotice.Font).Width >
-                launcherUpdateNotice.Width - 10)
-            {
-                parts[parts.Count - 1] = UiLanguage.T("模型 ", "Models ") + count +
-                    (uncertain > 0 ? UiLanguage.T(" 待核实 ", " pending ") + uncertain : "");
             }
             launcherUpdateNotice.Text = prefix + string.Join(separator, parts);
             int offset = prefix.Length;
@@ -7358,7 +7339,14 @@ namespace BasaltLauncher
         {
             try
             {
-                LauncherConfig.Write(path, "basalt_root=" + root + Environment.NewLine);
+                if (!LauncherStorage.UpdateValues(path, new[]
+                    {
+                        new System.Collections.Generic.KeyValuePair<string, string>(
+                            "basalt_root", root ?? "")
+                    }))
+                {
+                    throw new IOException("写入失败");
+                }
             }
             catch (Exception ex) { throw new IOException("无法保存运行目录：" + path, ex); }
         }
@@ -10000,8 +9988,8 @@ namespace BasaltLauncher
         {
             int left = pad;
             int right = Math.Max(left + 1, Width - pad);
-            int bottom = Height - S(8);
-            int top = bottom - S(17);
+            int bottom = Height - S(7);
+            int top = Math.Min(bottom - S(12), S(45));
             if (right <= left || bottom <= top)
             {
                 return;
@@ -11597,8 +11585,9 @@ namespace BasaltLauncher
         private readonly string currentModelPath;
         private readonly string currentModelAlias;
         private readonly string root;
-        private readonly string modelsFolder;
+        private string modelsFolder;
         private readonly Label folderLabel;
+        private readonly Label changeFolderLink;
         private readonly Label statusLabel;
         private readonly Label emptyLabel;
         private readonly Panel listPanel;
@@ -11606,6 +11595,7 @@ namespace BasaltLauncher
         private int listScrollOffset;
         private readonly FlatButton loadButton;
         private ModelRow selectedRow;
+        public bool FolderChanged { get; private set; }
 
         public ModelPickerForm(string currentPath, string currentAlias, string root)
         {
@@ -11658,7 +11648,7 @@ namespace BasaltLauncher
             subtitle.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Regular, GraphicsUnit.Point);
             subtitle.ForeColor = Color.FromArgb(136, 148, 162);
             subtitle.BackColor = Color.Transparent;
-            subtitle.Text = "只扫描运行目录下 models 第一层；只显示通过文件头校验的模型";
+            subtitle.Text = "扫描当前模型目录第一层；只显示通过文件头校验的模型";
             Controls.Add(subtitle);
 
             var listCard = new CardPanel();
@@ -11679,19 +11669,29 @@ namespace BasaltLauncher
             listCaption.Text = "通过文件校验";
             listCard.Controls.Add(listCaption);
 
-            // The folder is fixed, so it rides along as a caption line inside the
-            // list card instead of owning a card of its own: that gave the list
-            // 58 px more height and removed a block the user never reads.
             folderLabel = new Label();
             folderLabel.AutoSize = false;
             folderLabel.Location = new Point(14, 24);
-            folderLabel.Size = new Size(440, 16);
+            folderLabel.Size = new Size(374, 16);
             folderLabel.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
             folderLabel.ForeColor = Color.FromArgb(110, 123, 138);
             folderLabel.BackColor = Color.Transparent;
             folderLabel.AutoEllipsis = true;
             folderLabel.Text = "";
             listCard.Controls.Add(folderLabel);
+
+            changeFolderLink = new Label();
+            changeFolderLink.AutoSize = false;
+            changeFolderLink.Location = new Point(394, 24);
+            changeFolderLink.Size = new Size(68, 16);
+            changeFolderLink.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
+            changeFolderLink.ForeColor = Color.FromArgb(201, 161, 96);
+            changeFolderLink.BackColor = Color.Transparent;
+            changeFolderLink.TextAlign = ContentAlignment.MiddleRight;
+            changeFolderLink.Cursor = Cursors.Hand;
+            changeFolderLink.Text = "更换目录";
+            changeFolderLink.Click += delegate { ChangeModelsFolder(); };
+            listCard.Controls.Add(changeFolderLink);
 
             statusLabel = new Label();
             statusLabel.AutoSize = false;
@@ -11792,6 +11792,34 @@ namespace BasaltLauncher
             string startFolder = modelsFolder;
             LoadModels(startFolder);
             SyncButtonBackgrounds(this);
+        }
+
+        private void ChangeModelsFolder()
+        {
+            string picked = FolderPicker.PickFolder(this,
+                UiLanguage.T("选择模型目录", "Choose models folder"),
+                modelsFolder);
+            if (string.IsNullOrWhiteSpace(picked))
+            {
+                return;
+            }
+            string normalized = LauncherStorage.NormalizeConfiguredDirectory(picked);
+            string defaultDir = LauncherStorage.NormalizeConfiguredDirectory(
+                LauncherStorage.DefaultModelsDirectory(root));
+            string toSave = string.Equals(normalized, defaultDir, StringComparison.OrdinalIgnoreCase)
+                ? ""
+                : normalized;
+            if (!LauncherStorage.WriteModelsDirectory(toSave))
+            {
+                MessageBox.Show(this,
+                    UiLanguage.T("无法保存模型目录，请检查写入权限。",
+                        "Unable to save the models folder. Check write permissions."),
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            FolderChanged = true;
+            modelsFolder = SetupWizardForm.FindModelsFolder(root, false);
+            LoadModels(modelsFolder);
         }
 
         private void LoadModels(string folder)
