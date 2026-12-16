@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Management;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
 namespace BasaltLauncher
@@ -82,7 +84,83 @@ namespace BasaltLauncher
             internal bool HasUnsupportedMain;
             internal bool HasUnverified;
             internal bool IsPeerPair;
+            internal CpuProfile Cpu;
             internal string Label;
+        }
+
+        internal struct CpuProfile
+        {
+            internal int PhysicalCores;
+            internal int LogicalCores;
+            internal bool HasAvx2;
+            internal bool HasAvx512;
+            internal bool Detected;
+        }
+
+        private static class CpuInfo
+        {
+            private const uint PfAvx2InstructionsAvailable = 40;
+            private const uint PfAvx512InstructionsAvailable = 41;
+            private static bool read;
+            private static CpuProfile profile;
+
+            internal static CpuProfile Read()
+            {
+                if (read)
+                {
+                    return profile;
+                }
+                read = true;
+                var result = new CpuProfile();
+                result.LogicalCores = Math.Max(1, Environment.ProcessorCount);
+                result.PhysicalCores = result.LogicalCores;
+                try
+                {
+                    // Physical cores, not logical threads: the engine's expert
+                    // pool is sized by physical cores, and a 4c/8t part should
+                    // count as four cores here as well.
+                    using (var searcher = new ManagementObjectSearcher(
+                        "SELECT NumberOfCores FROM Win32_Processor"))
+                    {
+                        int cores = 0;
+                        foreach (ManagementBaseObject item in searcher.Get())
+                        {
+                            using (item)
+                            {
+                                object value = item["NumberOfCores"];
+                                if (value != null)
+                                {
+                                    cores += Convert.ToInt32(value, CultureInfo.InvariantCulture);
+                                }
+                            }
+                        }
+                        if (cores > 0)
+                        {
+                            result.PhysicalCores = Math.Min(cores, result.LogicalCores);
+                        }
+                    }
+                    result.Detected = true;
+                }
+                catch
+                {
+                    // Stripped-down systems may not expose WMI; the logical
+                    // count keeps the caps on the safe side.
+                }
+                try
+                {
+                    result.HasAvx2 = IsProcessorFeaturePresent(PfAvx2InstructionsAvailable);
+                    result.HasAvx512 = IsProcessorFeaturePresent(PfAvx512InstructionsAvailable);
+                }
+                catch
+                {
+                }
+                profile = result;
+                return result;
+            }
+
+            [DllImport("kernel32.dll")]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool IsProcessorFeaturePresent(uint feature);
         }
 
         private struct ModelBudget
@@ -220,6 +298,7 @@ namespace BasaltLauncher
 
             // Stage 1 & 2: Hardware probe (honoring saved GPU preferences)
             HardwareProfile hw = ProbeHardware(info, gpus, preferredCards);
+            hw.Cpu = CpuInfo.Read();
             plan.HasGpu = hw.Cards.Count > 0;
             plan.CanApply = plan.HasGpu && hw.TotalVramGib > 0;
 
@@ -275,7 +354,10 @@ namespace BasaltLauncher
                 baseline.SupportsExpertCache, profile, baseline.Spec);
             plan.SuffixDraft = ChooseSuffixDraft(info, knownModel, plan.Spec,
                 baseline.SuffixDraft, hw.ComputeScore, profile);
-            plan.Drafter = ChooseDrafter(info, baseline, hw, plan.Spec, profile);
+            // Leave the drafter on the engine's automatic choice: on a Qwen4
+            // pack that is DMTP (MTP's first token plus a DFlash 2 block),
+            // which drafts more tokens per window than MTP or DFlash 2 alone.
+            plan.Drafter = "";
             plan.DraftExperts = ChooseDraftExperts(info, baseline, hw, ramGib, profile);
             plan.MtpMaxT = ChooseMtpMaxT(info, baseline, plan.Spec);
             plan.MtpWindow = ChooseMtpWindow(info, baseline, hw, ramGib, plan.Spec, profile);
@@ -296,8 +378,10 @@ namespace BasaltLauncher
                 qwen4 ? hw.PrimaryVramGib : hw.TotalVramGib,
                 hw, ramGib, profile);
             ChooseConversationCache(plan, baseline, hw, budget, ramGib, profile);
-            plan.ResidentBudgetGib = ChooseResidentBudget(baseline.SupportsExpertCache,
-                plan.ResidentExperts, budget, plan);
+            // Leave the resident expert budget automatic (0): a cap below the
+            // engine's own host copy pushes experts to the SSD and costs far
+            // more decode throughput than the extra RAM saves.
+            plan.ResidentBudgetGib = 0;
             if (qwen4 && hw.PrimaryVramGib < 9.7 && plan.Spec > 0)
             {
                 // 8GB cards can still use a very small speculative window when
@@ -314,7 +398,7 @@ namespace BasaltLauncher
                     }
                 }
             }
-            if ((mx || flashPack) && profile == AutoTuningProfile.Balanced) plan.Spec = Math.Min(plan.Spec, 6);
+            if ((mx || flashPack) && profile == AutoTuningProfile.Balanced) plan.Spec = Math.Min(plan.Spec, 8);
             if (mx && (!plan.ResidentExperts || budget.EffRamGib - budget.SpillGib < budget.PleTableGib + 18))
                 plan.PleIo = "direct";
             if (flashPack)
@@ -1282,7 +1366,12 @@ namespace BasaltLauncher
             switch (budget.Architecture)
             {
                 case "qwen4exp":
-                    if (hw.TotalVramGib < 15.5) preferred = "nvfp4";
+                    // Small cards spend their VRAM on expert slots, not on KV
+                    // precision: nvfp4 roughly halves the KV footprint and its
+                    // reads, which puts more experts on the card and raises
+                    // decode throughput on 8/12/16GB. 24GB+ has room to keep
+                    // int8 for the extra KV quality.
+                    if (hw.TotalVramGib < 17.5) preferred = "nvfp4";
                     else if (hw.TotalVramGib < 28) preferred = fastCard ? "int8" : "nvfp4";
                     else preferred = "int8";
                     if (budget.FlashNext && hw.TotalVramGib < 24) preferred = "nvfp4";
@@ -1704,19 +1793,20 @@ namespace BasaltLauncher
             if (hw.ComputeScore < 45 && value > 4) value = 4;
             else if (hw.ComputeScore < 62 && value > 8) value = 8;
 
-            // Drafting is bitwise lossless on Basalt. Quality keeps a clean
-            // conservative window on entry cards (2) or 4 on mainstream+,
-            // Balanced uses 4 on entry/12GB, 6 on 16GB fast cards (5070 Ti/5080),
-            // and 8 on 24GB+, and Speed uses the full legal window (up to 8).
+            // Drafting is bitwise lossless on Basalt, so every profile keeps a
+            // wide verify window on capable cards: more accepted draft tokens
+            // per step is the cheapest decode speedup. Entry cards stay at 4,
+            // and 8GB cards cap it separately below.
             if (profile == AutoTuningProfile.Quality)
             {
-                int qCap = hw.ComputeScore < 45 ? 2 : 4;
+                int qCap = hw.ComputeScore < 45 ? 2
+                    : (hw.ComputeScore >= 65 && hw.TotalVramGib >= 14 ? 6 : 4);
                 if (value > qCap) value = qCap;
             }
             else if (profile == AutoTuningProfile.Balanced)
             {
                 int bCap = hw.TotalVramGib >= 24 ? 8
-                    : (hw.ComputeScore >= 65 && hw.TotalVramGib >= 14 ? 6 : 4);
+                    : (hw.ComputeScore >= 62 && hw.TotalVramGib >= 14 ? 8 : 4);
                 if (value > bCap) value = bCap;
             }
             if (hw.TotalVramGib < 9.7)
@@ -1807,7 +1897,41 @@ namespace BasaltLauncher
             {
                 value = 20;
             }
+            value = CapPrefillShareForCpu(value, hw.Cpu);
             return Math.Max(0, Math.Min(100, value));
+        }
+
+        /// <summary>
+        /// The prompt share the CPU computes must follow the CPU actually
+        /// installed: a 4-core laptop should not be asked to take a large
+        /// streamed-prompt share, and a CPU without AVX2 is slower per token
+        /// than the engine's default assumes. Only caps, never raises, so the
+        /// user's CPU load never grows because of detection.
+        /// </summary>
+        internal static int CapPrefillShareForCpu(int value, CpuProfile cpu)
+        {
+            if (cpu.PhysicalCores <= 0)
+            {
+                return value;
+            }
+            int cap;
+            if (cpu.PhysicalCores <= 2)
+            {
+                cap = 5;
+            }
+            else if (cpu.PhysicalCores <= 4)
+            {
+                cap = 10;
+            }
+            else if (cpu.PhysicalCores <= 6 || !cpu.HasAvx2)
+            {
+                cap = 15;
+            }
+            else
+            {
+                return value;
+            }
+            return Math.Min(value, cap);
         }
 
         private static int ChooseMaxRunning(HardwareProfile hw, ModelBudget budget,
@@ -1885,7 +2009,10 @@ namespace BasaltLauncher
             else if (hw.BandwidthScore >= 70) index++;
             if (hw.ComputeScore > 0 && hw.ComputeScore < 45) index--;
             else if (hw.ComputeScore >= 80) index++;
-            if (profile == AutoTuningProfile.Speed) index++;
+            // Swapping experts in bigger batches hides more of the PCIe/SSD
+            // latency, so every profile steps up (Speed by two). The headroom
+            // fit below still trims it when host RAM cannot hold 4N places.
+            index += profile == AutoTuningProfile.Speed ? 2 : 1;
             index = Math.Max(0, Math.Min(steps.Length - 1, index));
             // The RAM copy keeps four places free for every swapped-in expert
             // (~3 MiB budget per NVFP4 place). Cap the batch by real host
@@ -1943,17 +2070,17 @@ namespace BasaltLauncher
             int value;
             if (profile == AutoTuningProfile.Speed)
             {
-                int[] speed = { 256, 512, 1024, 1536, 1536, 1536, 1536 };
+                int[] speed = { 512, 768, 1024, 1536, 1536, 1536, 1536 };
                 value = speed[tier];
             }
             else if (profile == AutoTuningProfile.Quality)
             {
-                int[] quality = { 64, 128, 256, 384, 512, 768, 1024 };
+                int[] quality = { 128, 256, 512, 768, 1024, 1536, 1536 };
                 value = quality[tier];
             }
             else
             {
-                int[] balanced = { 128, 256, 512, 768, 1024, 1536, 1536 };
+                int[] balanced = { 256, 512, 512, 1024, 1536, 1536, 1536 };
                 value = balanced[tier];
             }
             if (ramGib > 0 && ramGib < 20 && value > 256)
@@ -1961,42 +2088,6 @@ namespace BasaltLauncher
                 value = 256;
             }
             return value;
-        }
-
-        private static string ChooseDrafter(BasaltModelInfo info, EngineTuning baseline,
-            HardwareProfile hw, int spec, AutoTuningProfile profile)
-        {
-            if (info == null || !info.Valid || !info.HasDrafter || spec <= 0 ||
-                !baseline.SupportsDrafterChoice ||
-                !BasaltModelInspector.SupportsDrafterChoice(info))
-            {
-                return "";
-            }
-            double vramGib = ProfileVramGib(info, hw);
-            // Quality keeps the model-native MTP head; Speed prefers the
-            // dedicated block drafter when the pack ships one and the card has
-            // enough compute/VRAM; Balanced leaves the engine's own choice
-            // untouched. Entry cards stay on auto so the engine picks the
-            // lightest drafter that fits.
-            if (profile == AutoTuningProfile.Quality)
-            {
-                return info.HasMtp && BasaltModelInspector.HasDrafter(info, "mtp")
-                    ? "mtp" : "";
-            }
-            if (profile == AutoTuningProfile.Speed)
-            {
-                if (hw.ComputeScore >= 45 && VramTier(vramGib) >= 1 &&
-                    info.HasDflash2 && BasaltModelInspector.HasDrafter(info, "dflash2"))
-                {
-                    return "dflash2";
-                }
-                if (hw.ComputeScore >= 40 && VramTier(vramGib) >= 1 &&
-                    info.HasDmtp && BasaltModelInspector.HasDrafter(info, "dmtp"))
-                {
-                    return "dmtp";
-                }
-            }
-            return "";
         }
 
         private static double ProfileVramGib(BasaltModelInfo info, HardwareProfile hw)
@@ -2021,19 +2112,22 @@ namespace BasaltLauncher
             {
                 int tier = VramTier(ProfileVramGib(info, hw));
                 int value;
+                // Fewer drafter experts is faster per draft; the shipped
+                // ranking keeps the hottest ones, so the leader profile now
+                // tracks the old Speed table and the others stay leaner.
                 if (profile == AutoTuningProfile.Quality)
-                {
-                    int[] values = { 32, 32, 48, 64, 96, 112, 128 };
-                    value = values[tier];
-                }
-                else if (profile == AutoTuningProfile.Balanced)
                 {
                     int[] values = { 16, 32, 32, 48, 64, 80, 96 };
                     value = values[tier];
                 }
-                else
+                else if (profile == AutoTuningProfile.Balanced)
                 {
                     int[] values = { 16, 16, 32, 32, 48, 64, 80 };
+                    value = values[tier];
+                }
+                else
+                {
+                    int[] values = { 16, 16, 16, 16, 32, 32, 48 };
                     value = values[tier];
                 }
                 if (hw.ComputeScore < 45) value -= 16;
@@ -2070,26 +2164,11 @@ namespace BasaltLauncher
                 return 32768;
             }
             int tier = VramTier(ProfileVramGib(info, hw));
-            int value;
-            if (profile == AutoTuningProfile.Quality)
-            {
-                if (tier == 0) value = 16384;
-                else if (tier == 1) value = 32768;
-                else if (tier == 2) value = hw.ComputeScore >= 65 ? 65536 : 32768;
-                else if (tier == 3 || tier == 4) value = 131072;
-                else if (tier == 5) value = 262144;
-                else value = 524288;
-            }
-            else if (profile == AutoTuningProfile.Balanced)
-            {
-                int[] windows = { 8192, 16384, 32768, 32768, 65536, 65536, 131072 };
-                value = windows[tier];
-            }
-            else
-            {
-                int[] windows = { 8192, 16384, 16384, 16384, 32768, 32768, 65536 };
-                value = windows[tier];
-            }
+            // Keep the engine default (32K) whenever the card can hold it:
+            // shrinking the draft window below the live context costs draft
+            // acceptance, and a lower acceptance is slower than the few cells
+            // saved. Only 8GB cards use a smaller ring.
+            int value = tier == 0 ? 8192 : 32768;
             if (hw.ComputeScore < 45 && value > 16384)
             {
                 value = 16384;
@@ -2133,9 +2212,12 @@ namespace BasaltLauncher
             {
                 tier = Math.Min(6, tier + 1);
             }
-            int[] ramQuality = { 256, 512, 1024, 1024, 1536, 2048, 4096 };
-            int[] ramBalanced = { 256, 512, 512, 512, 768, 1024, 2048 };
-            int[] ramSpeed = { 512, 1024, 2048, 2048, 3072, 4096, 6144 };
+            // The RAM session cache is page-locked and competes with the
+            // resident expert copy, so keep it small on every profile; the
+            // disk cache keeps restart speed without touching decode.
+            int[] ramQuality = { 256, 512, 512, 512, 768, 1024, 1024 };
+            int[] ramBalanced = { 256, 256, 512, 512, 512, 768, 1024 };
+            int[] ramSpeed = { 256, 512, 512, 768, 1024, 1024, 1024 };
             int[] diskQuality = { 2048, 4096, 4096, 8192, 8192, 12288, 16384 };
             int[] diskBalanced = { 1024, 2048, 2048, 4096, 4096, 6144, 8192 };
             int[] diskSpeed = { 512, 1024, 1024, 2048, 2048, 3072, 4096 };
@@ -2180,34 +2262,6 @@ namespace BasaltLauncher
             }
             plan.ConversationCacheMib = ramCache;
             plan.ConversationCacheDiskMib = desiredDisk;
-        }
-
-        private static int ChooseResidentBudget(bool supported, bool residentExperts,
-            ModelBudget budget, AutoTuningPlan plan)
-        {
-            if (!supported || !residentExperts) return 0;
-            // Flash-Next sizes its own partial expert tier; keep that automatic.
-            if (budget.FlashNext) return 0;
-            if (budget.SpillGib < 4.0) return 0;
-            double usable = budget.EffRamGib
-                - (string.Equals(plan.PleIo, "ram", StringComparison.OrdinalIgnoreCase)
-                    ? budget.PleTableGib : 0)
-                - plan.ConversationCacheMib / 1024.0
-                - 1.5;
-            if (usable < 4.0) return 0;
-            int[] presets = { 4, 8, 12, 16, 24, 32, 48, 64, 96 };
-            int ceiling = 0;
-            int floor = 0;
-            foreach (int preset in presets)
-            {
-                if (preset <= usable) floor = preset;
-                if (ceiling == 0 && preset >= budget.SpillGib) ceiling = preset;
-            }
-            if (floor == 0) return 0;
-            // Prefer the smallest preset that covers the whole spill, but never
-            // exceed the RAM actually usable after reserves and session cache.
-            if (ceiling > 0 && ceiling <= usable) return ceiling;
-            return floor;
         }
 
         private static int VramTier(double totalVramGib)

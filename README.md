@@ -4,9 +4,9 @@
 
 启动器只负责启动、停止、监控和配置 Basalt，不包含 Basalt 引擎源码、Python 运行环境或模型文件。
 
-> 当前版本 `3.1.16`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
+> 当前版本 `3.1.17`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
 
-## 3.1.16 更新内容
+## 3.1.17 更新内容
 
 - **优化 Basalt 0.8.0 支持**：适配 pyproject.toml / uv.lock 依赖校验与托管环境识别，在线更新支持断点续传与自动重试。
 - **优化性能自动调优**：覆盖 8–96GB 显存与 16–256GB 内存，细化质量/平衡/速度三档调优。
@@ -182,7 +182,7 @@ powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
 输出：
 
 ```text
-dist\BasaltControlPanel-Setup-3.1.16.exe
+dist\BasaltControlPanel-Setup-3.1.17.exe
 dist\SHA256SUMS.txt
 ```
 

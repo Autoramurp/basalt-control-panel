@@ -23,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.16.0")]
-[assembly: AssemblyFileVersion("3.1.16.0")]
+[assembly: AssemblyVersion("3.1.17.0")]
+[assembly: AssemblyFileVersion("3.1.17.0")]
 
 namespace BasaltLauncher
 {
@@ -5773,6 +5773,22 @@ namespace BasaltLauncher
                     footerLabel.Text = UiLanguage.English
                         ? "Update check failed: " + reason + ". Click the Basalt button to retry."
                         : "更新检查失败：" + reason + "，点 Basalt 按钮重试";
+                }
+                else
+                {
+                    // Background checks never touch the foreground: a blocked
+                    // GitHub connection at startup must not replace the version
+                    // button or footer with a retry prompt. Only manual checks
+                    // surface this failure; background ones go to the log.
+                    DiagnosticsLog.Record(new DiagnosticsEntry
+                    {
+                        Level = "WARN",
+                        Area = DiagnosticsArea.Update,
+                        Operation = "后台检查 Basalt 更新",
+                        Stage = "失败",
+                        Message = DescribeUpdateError(ex),
+                        Detail = ex.ToString()
+                    });
                 }
             }
             finally

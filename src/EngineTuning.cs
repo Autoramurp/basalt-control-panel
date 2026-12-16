@@ -941,6 +941,84 @@ namespace BasaltLauncher
             return true;
         }
 
+        internal static void SaveAutoProfileSelection(string root, BasaltModelInfo info,
+            string alias, string profile, EngineTuning tuning)
+        {
+            if (tuning == null || string.IsNullOrWhiteSpace(profile))
+            {
+                return;
+            }
+            string scope = KvResidentScope(root, info, alias);
+            LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath,
+                new[]
+                {
+                    new KeyValuePair<string, string>("auto_profile_" + scope,
+                        profile.Trim().ToLowerInvariant()),
+                    new KeyValuePair<string, string>("auto_profile_sig_" + scope,
+                        AutoProfileSignature(tuning))
+                });
+        }
+
+        internal static string ReadSavedAutoProfile(string root, BasaltModelInfo info,
+            string alias, EngineTuning tuning)
+        {
+            if (info == null || !info.Valid || tuning == null)
+            {
+                return "";
+            }
+            string scope = KvResidentScope(root, info, alias);
+            string value = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath,
+                "auto_profile_" + scope).Trim().ToLowerInvariant();
+            if (value != "quality" && value != "balanced" && value != "speed" &&
+                value != "custom")
+            {
+                return "";
+            }
+            // Only trust the stored label when the settings on disk are the
+            // ones that were saved with it. A hand-edited preset, a discarded
+            // wizard run or a rule change makes the signature differ and the
+            // page falls back to comparing the actual values.
+            string signature = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath,
+                "auto_profile_sig_" + scope).Trim();
+            if (signature.Length == 0 ||
+                !string.Equals(signature, AutoProfileSignature(tuning),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return "";
+            }
+            return value;
+        }
+
+        private static string AutoProfileSignature(EngineTuning tuning)
+        {
+            string raw = string.Join("|", new[]
+            {
+                (tuning.Kv ?? "").ToLowerInvariant(),
+                tuning.VramReserveMib.ToString(CultureInfo.InvariantCulture),
+                tuning.RamReserveMib.ToString(CultureInfo.InvariantCulture),
+                tuning.Spec.ToString(CultureInfo.InvariantCulture),
+                tuning.SuffixDraft.ToString(CultureInfo.InvariantCulture),
+                (tuning.Prefill ?? "auto").ToLowerInvariant(),
+                tuning.MaxRunning.ToString(CultureInfo.InvariantCulture),
+                tuning.PrefillCpuSharePercent.ToString(CultureInfo.InvariantCulture),
+                tuning.KvResidentAuto ? "1" : "0",
+                tuning.KvResidentTokens.ToString(CultureInfo.InvariantCulture),
+                tuning.ResidentExperts ? "1" : "0",
+                tuning.AdaptSwaps.ToString(CultureInfo.InvariantCulture),
+                tuning.ResidentBudgetGib.ToString(CultureInfo.InvariantCulture),
+                (tuning.PleIo ?? "direct").ToLowerInvariant(),
+                tuning.PleInflight.ToString(CultureInfo.InvariantCulture),
+                (tuning.Drafter ?? "").ToLowerInvariant(),
+                tuning.DraftExperts.ToString(CultureInfo.InvariantCulture),
+                tuning.MtpMaxT.ToString(CultureInfo.InvariantCulture),
+                tuning.MtpWindow.ToString(CultureInfo.InvariantCulture),
+                tuning.PoolWorkers.ToString(CultureInfo.InvariantCulture),
+                tuning.ConversationCacheMib.ToString(CultureInfo.InvariantCulture),
+                tuning.ConversationCacheDiskMib.ToString(CultureInfo.InvariantCulture)
+            });
+            return HashScope(raw);
+        }
+
         private static void MigrateLegacyKvResident(string root, BasaltModelInfo info,
             string alias, bool auto, int tokens)
         {
@@ -2786,11 +2864,24 @@ namespace BasaltLauncher
             AcceptButton = save;
             CancelButton = cancel;
 
-            SetAutoProfile(DetectInitialAutoProfile(tuning));
+            SetAutoProfile(LoadInitialAutoProfile(tuning));
             SyncButtonBackgrounds(this);
             UiLanguage.Apply(this);
             WireProfileTracking();
             WireAutoMenuDismiss(this);
+        }
+
+        private AutoTuningProfile LoadInitialAutoProfile(EngineTuning tuning)
+        {
+            // Prefer the profile the user last saved for this model. Re-running
+            // detection here would flip to Custom whenever the service holds
+            // most of the RAM, because several tuned values follow live memory.
+            string saved = EngineTuning.ReadSavedAutoProfile(root, modelInfo, modelAlias, tuning);
+            if (saved == "quality") return AutoTuningProfile.Quality;
+            if (saved == "balanced") return AutoTuningProfile.Balanced;
+            if (saved == "speed") return AutoTuningProfile.Speed;
+            if (saved == "custom") return AutoTuningProfile.Custom;
+            return DetectInitialAutoProfile(tuning);
         }
 
         private AutoTuningProfile DetectInitialAutoProfile(EngineTuning tuning)
@@ -3315,8 +3406,28 @@ namespace BasaltLauncher
                 return;
             }
             EditedValues = ReadValues(vram, ram, maxRunning, prefillCpuShare);
+            try
+            {
+                if (modelInfo != null && modelInfo.Valid)
+                {
+                    EngineTuning.SaveAutoProfileSelection(root, modelInfo, modelAlias,
+                        ProfileKey(autoProfile), EditedValues);
+                }
+            }
+            catch
+            {
+                // The label preference is cosmetic; never block "apply".
+            }
             DialogResult = DialogResult.OK;
             Close();
+        }
+
+        private static string ProfileKey(AutoTuningProfile profile)
+        {
+            if (profile == AutoTuningProfile.Quality) return "quality";
+            if (profile == AutoTuningProfile.Speed) return "speed";
+            if (profile == AutoTuningProfile.Custom) return "custom";
+            return "balanced";
         }
 
         private EngineTuning ReadValues(int vram, int ram, int maxRunning, int prefillCpuShare)
