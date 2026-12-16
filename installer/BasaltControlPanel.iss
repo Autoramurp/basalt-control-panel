@@ -66,7 +66,7 @@ Source: "..\Basalt控制台.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\docs\guide.html"; DestDir: "{app}"; DestName: "guide.html"; Flags: ignoreversion
+Source: "..\assets\guide.html"; DestDir: "{app}"; DestName: "guide.html"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"

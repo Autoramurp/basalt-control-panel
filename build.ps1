@@ -23,7 +23,7 @@ $args = @(
     ('/win32icon:' + $icon)
     ('/win32manifest:' + $manifest)
     ('/resource:' + $windowIcon + ',BasaltLauncher.icon.png')
-    ('/resource:' + (Join-Path $root 'docs\guide.html') + ',BasaltLauncher.guide.html')
+    ('/resource:' + (Join-Path $root 'assets\guide.html') + ',BasaltLauncher.guide.html')
     '/r:System.Web.Extensions.dll'
     '/r:System.Management.dll'
     '/r:System.Security.dll'
