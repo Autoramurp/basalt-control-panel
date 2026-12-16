@@ -23,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.15.0")]
-[assembly: AssemblyFileVersion("3.1.15.0")]
+[assembly: AssemblyVersion("3.1.16.0")]
+[assembly: AssemblyFileVersion("3.1.16.0")]
 
 namespace BasaltLauncher
 {
@@ -754,7 +754,11 @@ namespace BasaltLauncher
             footerTip.SetToolTip(launcherUpdateButton, UiLanguage.T(
                 "检查控制台更新", "Check for console updates"));
             footerTip.SetToolTip(updateButton, UiLanguage.T(
-                "检查引擎更新", "Check for engine updates"));
+                "点击手动检查或更新 Basalt 引擎",
+                "Click to manually check for or install Basalt updates"));
+            footerTip.SetToolTip(launcherUpdateNotice, UiLanguage.T(
+                "点击 Basalt 版本号手动检查并更新引擎",
+                "Click the Basalt version to check for and install engine updates"));
             footerLabel.TextChanged += delegate
             {
                 footerExpiresUtc = DateTime.UtcNow.AddSeconds(8);
@@ -3041,7 +3045,7 @@ namespace BasaltLauncher
                                 Dictionary<string, object> launchDoc = LauncherConfig.DocumentForLaunch(
                                     root, Contexts[selectedContext].Config, selectedModelPath,
                                     selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards,
-                                    YarnSelected(info, selectedContext));
+                                    YarnSelected(info, selectedContext), LaunchPeerReserve(gpus, proposed));
                                 string message;
                                 bool ready = CheckGpuReady(info, proposed, launchCards, launchDoc, out message);
                                 return Tuple.Create(ready, message);
@@ -3631,6 +3635,7 @@ namespace BasaltLauncher
                 // flags are parsed by the plan stage and shape the memory
                 // plan, so the preflight must rehearse them too.
                 case "vram-reserve-mib":
+                case "peer-reserve-mib":
                 case "max-running":
                 case "pool-workers":
                 case "drafter":
@@ -3713,6 +3718,7 @@ namespace BasaltLauncher
                         }
                         launchCards.Add(ordinal);
                     }
+                    int peerReserve = LaunchPeerReserve(all, cards);
                     bool ready = false;
                     if (!mapped)
                     {
@@ -3731,7 +3737,7 @@ namespace BasaltLauncher
                             Dictionary<string, object> launchDoc = LauncherConfig.DocumentForLaunch(
                                 root, Contexts[selectedContext].Config, selectedModelPath,
                                 selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards,
-                                YarnSelected(launchInfo, selectedContext));
+                                YarnSelected(launchInfo, selectedContext), peerReserve);
                             ready = CheckGpuReady(launchInfo, cards, launchCards, launchDoc, out message, serviceTrace);
                         }
                         catch (Exception ex)
@@ -3743,7 +3749,7 @@ namespace BasaltLauncher
                     {
                         message = "GPU 预检失败。";
                     }
-                    return Tuple.Create(launchInfo, cards, launchCards, ready, message);
+                    return Tuple.Create(launchInfo, cards, launchCards, ready, message, peerReserve);
                 });
                 if (!plan.Item4)
                 {
@@ -3776,7 +3782,7 @@ namespace BasaltLauncher
                     }
                     try
                     {
-                        StartServer(plan.Item1, plan.Item3, savePreferencesOnReady);
+                        StartServer(plan.Item1, plan.Item3, savePreferencesOnReady, plan.Item6);
                         break;
                     }
                     catch (InvalidOperationException ex)
@@ -4965,7 +4971,7 @@ namespace BasaltLauncher
         private async Task OnUpdateButtonClickAsync()
         {
             if (updateCheckRunning || updateInProgress || busy || setupOpen ||
-                launcherUpdateCheckRunning || launcherUpdateInProgress)
+                launcherUpdateInProgress)
             {
                 return;
             }
@@ -5139,12 +5145,20 @@ namespace BasaltLauncher
             finally { checkingModels = false; }
         }
 
-        private void OnUpdateNoticeLinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
+        private async void OnUpdateNoticeLinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
         {
             string url = e.Link == null ? null : e.Link.LinkData as string;
             if (url == "models" && modelNoticeFolder != null)
             {
                 ModelLibraryForm.ShowLibrary(modelNoticeFolder, RefreshUpdateNotice);
+                return;
+            }
+            // The Basalt version in the update notice is an in-app shortcut:
+            // clicking it checks/installs the engine update instead of
+            // leaving the card for a browser page.
+            if (BasaltUpdateChecker.IsReleaseTagUrl(url))
+            {
+                await OnUpdateButtonClickAsync();
                 return;
             }
             if (!string.IsNullOrWhiteSpace(url))
@@ -5350,24 +5364,25 @@ namespace BasaltLauncher
                             launcherSpeed.Report(received);
                             DownloadSlowState slow = launcherSpeed.Evaluate(percent >= 0, received >= 0);
                             launcherUpdateButton.Text = percent >= 0
-                                ? UiLanguage.T("下载 " + percent + "%", "Download " + percent + "%")
-                                : UiLanguage.T("下载中…", "Downloading…");
+                                ? UiLanguage.T("控制台 " + percent + "%", "Console " + percent + "%")
+                                : UiLanguage.T("控制台下载中…", "Downloading console…");
                             TrayHost.Update(this, launcherUpdateButton.Text);
+                            string speedText = launcherSpeed.BytesPerSecond > 0
+                                ? " · " + SetupFormat.Speed(launcherSpeed.BytesPerSecond)
+                                : "";
                             if (slow == DownloadSlowState.Slow)
                             {
-                                footerLabel.Text = UiLanguage.T(
-                                    "下载较慢。可换网络或开启加速后重试。",
-                                    "Slow download. Try another network or an accelerator.");
+                                footerLabel.Text = UiLanguage.T("下载较慢", "Slow download") +
+                                    (percent >= 0 ? " " + percent + "%" : "") + speedText;
                                 footerLabel.ForeColor = Color.FromArgb(224, 158, 126);
+                                footerTip.SetToolTip(footerLabel, UiLanguage.T(
+                                    "下载较慢。可换网络或开启加速后重试。",
+                                    "Slow download. Try another network or an accelerator."));
                             }
                             else
                             {
-                                footerLabel.Text = UiLanguage.T(
-                                    "下载控制台 " + release.Tag + "…",
-                                    "Downloading console " + release.Tag + "…") +
-                                    (launcherSpeed.BytesPerSecond > 0
-                                        ? "  " + SetupFormat.Speed(launcherSpeed.BytesPerSecond)
-                                        : "");
+                                footerLabel.Text = UiLanguage.T("下载 ", "Download ") +
+                                    (percent >= 0 ? percent + "%" : "…") + speedText;
                                 footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
                             }
                         }));
@@ -5549,12 +5564,18 @@ namespace BasaltLauncher
             {
                 return "Basalt";
             }
-            string version = localBasaltVersion.Trim();
-            if (!version.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            return "Basalt " + BasaltShortVersionLabel();
+        }
+
+        private string BasaltShortVersionLabel()
+        {
+            if (string.IsNullOrWhiteSpace(localBasaltVersion))
             {
-                version = "v" + version;
+                return "Basalt";
             }
-            return "Basalt " + version;
+            string version = localBasaltVersion.Trim();
+            return version.StartsWith("v", StringComparison.OrdinalIgnoreCase)
+                ? version : "v" + version;
         }
 
         private string BasaltLatestVersionLabel()
@@ -5597,24 +5618,36 @@ namespace BasaltLauncher
 
         private async Task RefreshLocalBasaltVersionAsync()
         {
-            if (!string.IsNullOrWhiteSpace(localBasaltVersion))
+            if (string.IsNullOrWhiteSpace(root))
             {
                 ApplyBasaltVersionLabel();
                 return;
             }
             try
             {
+                // Always verify the engine on disk once at launch. An update
+                // that ran while the service was stopped may not have saved
+                // the cached preference yet, and a manually replaced engine
+                // would otherwise keep showing the old version forever.
                 string version = await Task.Run(
                     () => BasaltUpdateChecker.ReadLocalVersion(root));
-                if (!string.IsNullOrWhiteSpace(version))
+                if (string.IsNullOrWhiteSpace(version))
                 {
-                    localBasaltVersion = version;
                     ApplyBasaltVersionLabel();
+                    return;
+                }
+                bool changed = !string.Equals(version, localBasaltVersion,
+                    StringComparison.OrdinalIgnoreCase);
+                localBasaltVersion = version;
+                ApplyBasaltVersionLabel();
+                if (changed)
+                {
                     SavePreferences();
                 }
             }
             catch
             {
+                ApplyBasaltVersionLabel();
             }
         }
 
@@ -5690,17 +5723,10 @@ namespace BasaltLauncher
                 if (updateAvailable)
                 {
                     updateButton.Text = string.IsNullOrWhiteSpace(local)
-                        ? "Basalt " + release.Tag + UiLanguage.T(" · 在线安装", " · Install")
-                        : BasaltVersionLabel() + " → " + release.Tag;
+                        ? release.Tag + UiLanguage.T(" · 在线安装", " · Install")
+                        : BasaltShortVersionLabel() + " → " + release.Tag;
                     updateButton.ForeColor = Color.FromArgb(246, 183, 89);
                     updateButton.BorderColor = Color.FromArgb(92, 68, 35);
-                    if (manual)
-                    {
-                        footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
-                        footerLabel.Text = UiLanguage.T(
-                            "发现 Basalt 新版本 " + release.Tag,
-                            "Basalt update " + release.Tag + " available");
-                    }
                 }
                 else if (manual)
                 {
@@ -5809,7 +5835,7 @@ namespace BasaltLauncher
                         {
                             engineSpeed.Report(received);
                             DownloadSlowState slow = engineSpeed.Evaluate(percent >= 0, received >= 0);
-                            UpdateDownloadProgress(tag, percent, received, total,
+                            UpdateDownloadProgress(percent, received, total,
                                 slow == DownloadSlowState.Slow);
                         }));
                     }
@@ -5896,7 +5922,7 @@ namespace BasaltLauncher
                 }
 
                 SetUpdateBusy("正在安装更新", "正在替换 " + tag + " 引擎文件…");
-                updateButton.Text = "Basalt 安装 " + tag + "…";
+                updateButton.Text = "Basalt 安装中…";
                 TrayHost.Update(this, updateButton.Text);
                 await Task.Run(() => BasaltUpdater.Install(
                     prepared,
@@ -5924,7 +5950,8 @@ namespace BasaltLauncher
 
                 localBasaltVersion = BasaltUpdateChecker.ReadLocalVersion(root) ?? tag;
                 latestReleaseTag = tag;
-                updateButton.Text = "Basalt " + tag + " · 已更新";
+                SavePreferences();
+                updateButton.Text = "已更新到 " + tag;
                 updateButton.ForeColor = Color.FromArgb(78, 211, 154);
                 updateButton.BorderColor = Color.FromArgb(42, 92, 74);
 
@@ -5956,7 +5983,7 @@ namespace BasaltLauncher
                 }
                 else
                 {
-                    finalFooter = "已在线更新到 " + tag + "；当前服务未启动";
+                    finalFooter = "已在线更新到 " + tag;
                     finalFooterColor = Color.FromArgb(78, 211, 154);
                 }
                 TrayHost.Notify(UiLanguage.T("Basalt 在线更新完成", "Basalt update complete") + " · " + tag);
@@ -6052,40 +6079,47 @@ namespace BasaltLauncher
             agentButton.Enabled = false;
             setupButton.Enabled = false;
             openButton.Enabled = false;
-            updateButton.Enabled = false;
-            launcherUpdateButton.Enabled = false;
+            // The active update button stays enabled so its progress text keeps
+            // full contrast; its click handler already ignores busy states.
+            updateButton.Enabled = updateInProgress;
+            launcherUpdateButton.Enabled = launcherUpdateInProgress;
             SetContextButtonsEnabled(false);
         }
 
-        private void UpdateDownloadProgress(string tag, int percent, long received, long total,
-            bool slow)
+        private void UpdateDownloadProgress(int percent, long received, long total, bool slow)
         {
             if (!updateInProgress)
             {
                 return;
             }
+            string receivedText = (received / 1048576.0).ToString("0.0");
+            string totalText = total <= 0 ? "?" : (total / 1048576.0).ToString("0.0");
+            string sizeText = total > 0
+                ? receivedText + "/" + totalText + " MB"
+                : receivedText + " MB";
             if (percent >= 0)
             {
                 updateButton.Text = "Basalt 下载 " + percent + "%";
                 TrayHost.Update(this, updateButton.Text);
-                detailLabel.Text = "更新包 " +
-                    (received / 1048576.0).ToString("0.0") + " / " +
-                    (total <= 0 ? "?" : (total / 1048576.0).ToString("0.0")) + " MB";
+                detailLabel.Text = "更新包 " + percent + "% · " +
+                    receivedText + " / " + totalText + " MB";
             }
             else
             {
                 updateButton.Text = "Basalt 下载中…";
-                detailLabel.Text = "已下载 " + (received / 1048576.0).ToString("0.0") + " MB";
+                detailLabel.Text = "已下载 " + receivedText + " MB";
             }
+            // Keep the footer compact: percent plus size instead of a long
+            // version sentence, so the bottom row stays readable at 800px.
+            footerLabel.Text = percent >= 0
+                ? (slow ? "下载较慢 " : "下载 ") + percent + "% · " + sizeText
+                : (slow ? "下载较慢 · " : "") + "已下载 " + sizeText;
+            footerLabel.ForeColor = slow
+                ? Color.FromArgb(224, 158, 126)
+                : Color.FromArgb(201, 161, 96);
             if (slow)
             {
-                footerLabel.Text = "下载较慢。可换网络或开启加速后重试。";
-                footerLabel.ForeColor = Color.FromArgb(224, 158, 126);
-            }
-            else
-            {
-                footerLabel.Text = "正在下载 " + tag + " 更新包…";
-                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                footerTip.SetToolTip(footerLabel, "下载较慢。可换网络或开启加速后重试。");
             }
         }
 
@@ -6555,8 +6589,14 @@ namespace BasaltLauncher
             }
         }
 
+        private int LaunchPeerReserve(IList<GpuReading> readings, IList<int> cards)
+        {
+            return cards.Count >= 2 && EngineCapabilities.SupportsFlag(root, "peer-reserve-mib")
+                ? AutoTuning.SelectedPeerReserve(readings, cards) : 0;
+        }
+
         private void StartServer(BasaltModelInfo launchInfo, IList<int> launchCards,
-            bool persistLanKey = true)
+            bool persistLanKey, int peerReserve)
         {
             if (PortOpen(ServerEndpoint.Port))
                 throw new InvalidOperationException(ServerEndpoint.Port + " 已被占用，请先关闭正在监听的服务。");
@@ -6569,7 +6609,7 @@ namespace BasaltLauncher
             // that same inherited environment before it narrows the child.
             string config = LauncherConfig.ForLaunch(root, Contexts[selectedContext].Config,
                 selectedModelPath, selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards,
-                YarnSelected(launchInfo, selectedContext));
+                YarnSelected(launchInfo, selectedContext), peerReserve);
             lazyLaunch = Bool(Get(LauncherConfig.Read(config), "server"), "lazy");
             RotateLog(Path.Combine(root, "launcher_run.log"));
             startupLogStart = DateTime.Now;
@@ -10333,6 +10373,12 @@ namespace BasaltLauncher
         private const string LatestReleaseApi = RepositoryApi + "/releases/latest";
         private static bool tlsReady;
 
+        internal static bool IsReleaseTagUrl(string url)
+        {
+            return !string.IsNullOrWhiteSpace(url) &&
+                url.StartsWith(RepositoryUrl + "/releases/tag/", StringComparison.OrdinalIgnoreCase);
+        }
+
         public static string ReadLocalVersion(string root)
         {
             string exe = RuntimeLayout.Engine(root);
@@ -10836,7 +10882,7 @@ namespace BasaltLauncher
 
         private static readonly string[] PackageFiles =
         {
-            "README.md", "requirements.txt", "LICENSE", "THIRD_PARTY_LICENSES"
+            "README.md", "requirements.txt", "pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES"
         };
 
         public static BasaltPreparedUpdate Prepare(
@@ -10862,7 +10908,7 @@ namespace BasaltLauncher
             try
             {
                 string zipPath = Path.Combine(staging, asset.FileName);
-                EnsureDownloadSpace(asset.Url, target);
+                EnsureDownloadSpace(asset.Url, target, staging);
                 DownloadFile(asset.Url, zipPath, progress, cancel);
 
                 cancel.ThrowIfCancellationRequested();
@@ -11003,6 +11049,11 @@ namespace BasaltLauncher
                         names.Add(RuntimeEnvironment.Selector);
                     }
                     LauncherConfig.Write(Path.Combine(pending, "install.txt"), string.Join(Environment.NewLine, names));
+                    // Archive superseded manifests so they cannot override a later downgrade.
+                    if (names.Contains("pyproject.toml") || names.Contains("requirements.txt"))
+                        foreach (string file in DependencyFiles)
+                            if (!names.Contains(file) && File.Exists(Path.Combine(root, file)))
+                                MoveEntry(Path.Combine(root, file), Path.Combine(previous, file));
                     foreach (string name in names)
                     {
                         if (progress != null) progress("正在安装 " + name);
@@ -11044,9 +11095,31 @@ namespace BasaltLauncher
 
         private static void MoveEntry(string from, string to)
         {
-            if (Directory.Exists(from)) Directory.Move(from, to);
-            else if (File.Exists(from)) File.Move(from, to);
+            // Antivirus scanners and just-stopped processes can hold a handle
+            // for a moment after the service closes. Retry brief sharing
+            // violations instead of rolling the whole update back.
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    if (Directory.Exists(from)) Directory.Move(from, to);
+                    else if (File.Exists(from)) File.Move(from, to);
+                    return;
+                }
+                catch (IOException)
+                {
+                    if (attempt >= 20) throw;
+                    Thread.Sleep(200);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (attempt >= 20) throw;
+                    Thread.Sleep(200);
+                }
+            }
         }
+
+        private static readonly string[] DependencyFiles = { "requirements.txt", "pyproject.toml", "uv.lock" };
 
         private static void RollBack(string root, string pending)
         {
@@ -11056,7 +11129,11 @@ namespace BasaltLauncher
                 var allowed = new HashSet<string>(PackageDirectories);
                 allowed.UnionWith(PackageFiles);
                 allowed.Add(RuntimeEnvironment.Selector);
-                foreach (string name in File.ReadAllLines(journal))
+                string[] installed = File.ReadAllLines(journal);
+                foreach (string file in DependencyFiles)
+                    if (Array.IndexOf(installed, file) < 0 && File.Exists(Path.Combine(pending, "old", file)))
+                        MoveEntry(Path.Combine(pending, "old", file), Path.Combine(root, file));
+                foreach (string name in installed)
                 {
                     if (!allowed.Contains(name)) throw new InvalidDataException("更新记录无效。");
                     string target = Path.Combine(root, name);
@@ -11132,8 +11209,9 @@ namespace BasaltLauncher
             }
         }
 
-        private static void EnsureDownloadSpace(string url, string target)
+        private static void EnsureDownloadSpace(string url, params string[] paths)
         {
+            long length;
             try
             {
                 var request = (HttpWebRequest)WebRequest.Create(url);
@@ -11144,78 +11222,210 @@ namespace BasaltLauncher
                 request.ReadWriteTimeout = 30000;
                 using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    long length = response.ContentLength;
-                    if (length <= 0) return;
-                    string volume = Path.GetPathRoot(Path.GetFullPath(target));
-                    if (string.IsNullOrWhiteSpace(volume)) return;
-                    var drive = new DriveInfo(volume);
-                    if (!drive.IsReady) return;
-                    long required = length * 2 + 256L * 1024L * 1024L;
-                    if (drive.AvailableFreeSpace < required)
-                    {
-                        throw new IOException(
-                            "磁盘空间不足：下载和解压需要约 " +
-                            (required / 1024.0 / 1024.0).ToString("0") + " MB，" +
-                            "当前可用 " +
-                            (drive.AvailableFreeSpace / 1024.0 / 1024.0).ToString("0") + " MB。");
-                    }
+                    length = response.ContentLength;
                 }
-            }
-            catch (IOException)
-            {
-                throw;
             }
             catch
             {
                 // HEAD may be blocked; the install step checks again with the
                 // real extracted package.
+                return;
+            }
+            if (length <= 0) return;
+
+            long required = length * 2 + 256L * 1024L * 1024L;
+            var checkedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string path in paths ?? new string[0])
+            {
+                if (string.IsNullOrWhiteSpace(path)) continue;
+                string volume;
+                try { volume = Path.GetPathRoot(Path.GetFullPath(path)); }
+                catch { continue; }
+                if (string.IsNullOrWhiteSpace(volume) || !checkedRoots.Add(volume)) continue;
+                try
+                {
+                    var drive = new DriveInfo(volume);
+                    if (!drive.IsReady) continue;
+                    if (drive.AvailableFreeSpace < required)
+                    {
+                        throw new IOException(
+                            "磁盘空间不足：" + volume.TrimEnd('\\') + " 下载和解压需要约 " +
+                            (required / 1024.0 / 1024.0).ToString("0") + " MB，" +
+                            "当前可用 " +
+                            (drive.AvailableFreeSpace / 1024.0 / 1024.0).ToString("0") + " MB。");
+                    }
+                }
+                catch (IOException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Unsupported volume (e.g. a network share); skip the precheck.
+                }
             }
         }
 
-        private static void DownloadFile(
-            string url,
-            string destination,
-            Action<int, long, long> progress,
-            CancellationToken cancel)
-        {
-            var request = (HttpWebRequest)WebRequest.Create(url);
-            request.UserAgent = "Basalt-Control-Panel/3.0";
-            request.AllowAutoRedirect = true;
-            request.Timeout = 60000;
-            request.ReadWriteTimeout = 180000;
+        private const int DownloadMaxAttempts = 30;
+        private const int DownloadMaxStalled = 3;
 
-            cancel.ThrowIfCancellationRequested();
-            long existing = 0;
+        private static long FileLength(string path)
+        {
             try
             {
-                if (File.Exists(destination))
-                {
-                    existing = new FileInfo(destination).Length;
-                }
+                return File.Exists(path) ? new FileInfo(path).Length : 0;
             }
             catch
             {
-                existing = 0;
+                return 0;
             }
-            if (existing > 0)
+        }
+
+        private static void DeleteFileQuiet(string path)
+        {
+            try
             {
-                request.AddRange(existing);
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path)) File.Delete(path);
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsRetryableDownloadError(Exception error)
+        {
+            if (error == null) return false;
+            if (error is EndOfStreamException) return true;
+            var web = error as WebException;
+            if (web != null)
+            {
+                var response = web.Response as HttpWebResponse;
+                if (response != null)
+                {
+                    int status = (int)response.StatusCode;
+                    return status == 408 || status == 429 || (status >= 500 && status <= 599);
+                }
+                switch (web.Status)
+                {
+                    case WebExceptionStatus.Timeout:
+                    case WebExceptionStatus.ConnectFailure:
+                    case WebExceptionStatus.SendFailure:
+                    case WebExceptionStatus.ReceiveFailure:
+                    case WebExceptionStatus.ConnectionClosed:
+                    case WebExceptionStatus.KeepAliveFailure:
+                    case WebExceptionStatus.PipelineFailure:
+                        return true;
+                }
+                return false;
+            }
+            var io = error as IOException;
+            if (io != null)
+            {
+                int hr = io.HResult & 0xFFFF;
+                string text = io.Message ?? "";
+                // Disk problems must be reported, not retried as if the link dropped.
+                if (hr == 0x27 || hr == 0x70 || hr == 0x20 || hr == 0x21 ||
+                    text.IndexOf("空间不足", StringComparison.Ordinal) >= 0 ||
+                    text.IndexOf("disk full", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return false;
+                return true;
+            }
+            return false;
+        }
+
+        private static HttpWebResponse OpenUpdateResponse(string url, long offset,
+            CancellationToken cancel, out HttpWebRequest request)
+        {
+            Uri current = new Uri(url);
+            for (int hop = 0; hop <= 10; hop++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                request = (HttpWebRequest)WebRequest.Create(current);
+                request.UserAgent = "Basalt-Control-Panel/" + LauncherUpdateChecker.CurrentVersion;
+                request.AllowAutoRedirect = false;
+                request.Timeout = 60000;
+                request.ReadWriteTimeout = 180000;
+                if (offset > 0) request.AddRange(offset);
+                HttpWebResponse response;
+                using (cancel.Register(request.Abort))
+                    response = (HttpWebResponse)request.GetResponse();
+                int status = (int)response.StatusCode;
+                if (status == 200 || status == 206) return response;
+                using (response)
+                {
+                    string location = response.Headers["Location"];
+                    Uri next;
+                    bool redirect = status == 301 || status == 302 || status == 303 ||
+                        status == 307 || status == 308;
+                    if (!redirect || string.IsNullOrWhiteSpace(location) ||
+                        !Uri.TryCreate(current, location, out next) ||
+                        (next.Scheme != Uri.UriSchemeHttps &&
+                            !(current.Scheme == Uri.UriSchemeHttp && next.Scheme == Uri.UriSchemeHttp)) ||
+                        !string.IsNullOrEmpty(next.UserInfo))
+                    {
+                        throw new InvalidDataException("下载跳转无效（HTTP " + status + "）。");
+                    }
+                    current = next;
+                }
+            }
+            throw new InvalidDataException("下载跳转次数过多。");
+        }
+
+        private static void DownloadAttempt(string url, string destination,
+            Action<int, long, long> progress, CancellationToken cancel)
+        {
+            long existing = FileLength(destination);
+            HttpWebRequest request;
+            HttpWebResponse response;
+            try
+            {
+                response = OpenUpdateResponse(url, existing, cancel, out request);
+            }
+            catch (WebException ex)
+            {
+                var denied = ex.Response as HttpWebResponse;
+                if (denied != null)
+                {
+                    int status = 0;
+                    try { status = (int)denied.StatusCode; } catch { }
+                    if (status == 416 && existing > 0)
+                    {
+                        denied.Close();
+                        DeleteFileQuiet(destination);
+                        throw new IOException("续传位置无效，重新下载更新包。", ex);
+                    }
+                    try { denied.Close(); } catch { }
+                }
+                throw;
             }
 
+            using (response)
             using (cancel.Register(request.Abort))
-            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var input = response.GetResponseStream())
             {
-                bool resuming = existing > 0 &&
-                    response.StatusCode == HttpStatusCode.PartialContent;
-                if (!resuming) existing = 0;
-                using (var input = response.GetResponseStream())
+                bool resuming = existing > 0 && response.StatusCode == HttpStatusCode.PartialContent;
+                long total;
+                if (resuming)
+                {
+                    long start, end, rangeTotal;
+                    if (!FileDownloader.TryParseContentRange(response.Headers["Content-Range"],
+                            out start, out end, out rangeTotal) ||
+                        start != existing || rangeTotal <= existing)
+                    {
+                        DeleteFileQuiet(destination);
+                        throw new IOException("服务器返回了不一致的续传位置。");
+                    }
+                    total = rangeTotal;
+                }
+                else
+                {
+                    existing = 0;
+                    total = response.ContentLength;
+                }
                 using (var output = new FileStream(destination,
                            resuming ? FileMode.Append : FileMode.Create,
                            FileAccess.Write, FileShare.None))
                 {
-                    long total = response.ContentLength >= 0
-                        ? response.ContentLength + existing
-                        : -1;
                     long received = existing;
                     int lastPercent = -1;
                     long lastReport = Environment.TickCount;
@@ -11242,10 +11452,70 @@ namespace BasaltLauncher
                             }
                         }
                     }
+                    if (total > 0 && received != total)
+                    {
+                        if (received > total) DeleteFileQuiet(destination);
+                        throw new EndOfStreamException("下载长度与预期不符（已收到 " + received +
+                            " / " + total + " 字节）。");
+                    }
+                    if (received <= 0)
+                    {
+                        throw new IOException("下载源没有返回更新包数据。");
+                    }
                     if (progress != null && lastPercent != 100)
                     {
                         progress(100, received, total > 0 ? total : received);
                     }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Downloads an engine update package. A dropped connection is resumed
+        /// with an HTTP Range request instead of restarting, and only repeated
+        /// stalls without new bytes end the download with a clean interrupted
+        /// error so the dialog can explain it and offer a retry.
+        /// </summary>
+        internal static void DownloadFile(
+            string url,
+            string destination,
+            Action<int, long, long> progress,
+            CancellationToken cancel)
+        {
+            Exception lastError = null;
+            int attempts = 0;
+            int stalled = 0;
+            while (true)
+            {
+                cancel.ThrowIfCancellationRequested();
+                attempts++;
+                long before = FileLength(destination);
+                try
+                {
+                    DownloadAttempt(url, destination, progress, cancel);
+                    return;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    if (!IsRetryableDownloadError(ex)) throw;
+                    lastError = ex;
+                    long after = FileLength(destination);
+                    stalled = after > before ? 0 : stalled + 1;
+                    if (stalled >= DownloadMaxStalled || attempts >= DownloadMaxAttempts)
+                    {
+                        long held = Math.Max(0, after);
+                        throw new EndOfStreamException(
+                            "更新包下载中断（已下载 " + (held / 1048576.0).ToString("0.0") +
+                            " MB，已重试 " + (attempts - 1) + " 次）：" +
+                            (lastError.Message ?? lastError.GetType().Name), lastError);
+                    }
+                    int waitMs = Math.Min(8000, 1000 * stalled);
+                    if (cancel.WaitHandle.WaitOne(waitMs)) cancel.ThrowIfCancellationRequested();
                 }
             }
         }

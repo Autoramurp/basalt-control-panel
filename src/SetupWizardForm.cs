@@ -12,6 +12,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace BasaltLauncher
 {
@@ -185,10 +186,9 @@ namespace BasaltLauncher
             importZipLink.TextAlign = ContentAlignment.MiddleRight;
             importZipLink.Cursor = Cursors.Hand;
             importZipLink.Click += delegate { ImportLocalZip(); };
-            var envHelpLink = AddLabel(envCard, "手动配置说明  ›", 520, 15, 156, 22,
-                7.4F, Color.FromArgb(201, 161, 96), false);
+            var envHelpLink = AddExternalLink(envCard, "手动配置说明", 520, 15, 156, 22,
+                7.4F, Color.FromArgb(201, 161, 96));
             envHelpLink.TextAlign = ContentAlignment.MiddleRight;
-            envHelpLink.Cursor = Cursors.Hand;
             envHelpLink.Click += delegate { ShowManualSetupHelp(); };
             AddLabel(envCard, "选择已有 Basalt 目录，或选一个空目录在线配置。", 56, 40, 620, 18,
                 7.7F, Color.FromArgb(126, 139, 153), false);
@@ -287,9 +287,9 @@ namespace BasaltLauncher
 
             envNoteLabel = AddLabel(envCard, "修复环境会保留模型和模型配置。", 56, 166, 236, 18,
                 7.1F, Color.FromArgb(96, 109, 123), false);
-            envDownloadLink = AddLabel(envCard, "官方下载：github.com/jesdga95/basalt/releases  ›",
-                300, 166, 360, 18, 7.1F, Color.FromArgb(201, 161, 96), false);
-            envDownloadLink.Cursor = Cursors.Hand;
+            envDownloadLink = AddExternalLink(envCard,
+                "官方下载：github.com/jesdga95/basalt/releases",
+                300, 166, 360, 18, 7.1F, Color.FromArgb(201, 161, 96));
             envDownloadLink.Click += delegate { OpenExternal("https://github.com/jesdga95/basalt/releases"); };
 
             var modelCard = new CardPanel();
@@ -356,14 +356,12 @@ namespace BasaltLauncher
             AddLabel(modelCard, "推荐模型下载：", 272, 168, 80, 22,
                 7.5F, Color.FromArgb(126, 139, 153), false);
 
-            var downloadLink = AddLabel(modelCard, "Hugging Face  ›", 360, 168, 86, 22,
-                7.5F, Color.FromArgb(201, 161, 96), false);
-            downloadLink.Cursor = Cursors.Hand;
+            var downloadLink = AddExternalLink(modelCard, "Hugging Face", 360, 168, 86, 22,
+                7.5F, Color.FromArgb(201, 161, 96));
             downloadLink.Click += delegate { OpenExternal("https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"); };
 
-            var modelScopeLink = AddLabel(modelCard, "ModelScope  ›", 454, 168, 80, 22,
-                7.5F, Color.FromArgb(201, 161, 96), false);
-            modelScopeLink.Cursor = Cursors.Hand;
+            var modelScopeLink = AddExternalLink(modelCard, "ModelScope", 454, 168, 80, 22,
+                7.5F, Color.FromArgb(201, 161, 96));
             modelScopeLink.Click += delegate { OpenExternal("https://www.modelscope.cn/models"); };
 
             tuningButton = MakeButton("性能调优", 540, 164, 140, 28, false);
@@ -611,7 +609,7 @@ namespace BasaltLauncher
             {
                 string key = "";
                 foreach (string file in new[] { RuntimeLayout.Engine(root), RuntimeEnvironment.Python(root),
-                    Path.Combine(root, "requirements.txt"), Path.Combine(root, "serve", "server.py"), Path.Combine(root, "serve", "server", "__main__.py"),
+                    RuntimeEnvironment.RequirementsPath(root), Path.Combine(root, "uv.lock"), Path.Combine(root, "serve", "server.py"), Path.Combine(root, "serve", "server", "__main__.py"),
                     Path.Combine(root, "tools", "model_file.py"), Path.Combine(root, "serve", "engine", "modelfile.py") })
                 {
                     if (File.Exists(file)) key += "|" + file + ":" + File.GetLastWriteTimeUtc(file).Ticks;
@@ -954,7 +952,7 @@ namespace BasaltLauncher
                     envNoteLabel.Text = "";
                     if (!basic.HasRequirements && !hasVenv)
                     {
-                        envNoteLabel.Text = UiLanguage.T("缺少 Python 和 requirements.txt", "Missing Python and requirements.txt");
+                        envNoteLabel.Text = UiLanguage.T("缺少 Python 和依赖清单", "Missing Python and dependency manifest");
                         envNoteLabel.ForeColor = Color.FromArgb(240, 188, 116);
                     }
                     else if (configs < ContextConfigs.Length || invalid > 0)
@@ -1171,8 +1169,8 @@ namespace BasaltLauncher
                 if (string.IsNullOrWhiteSpace(display))
                 {
                     MessageBox.Show(this,
-                        UiLanguage.T("所选压缩包不是有效的 Basalt 安装包（缺少 bin\\basalt.exe、serve 或 requirements.txt）。",
-                            "The selected ZIP is not a valid Basalt package (missing bin\\basalt.exe, serve, or requirements.txt)."),
+                        UiLanguage.T("所选压缩包不是有效的 Basalt 安装包（缺少 bin\\basalt.exe、serve 或 Python 依赖清单）。",
+                            "The selected ZIP is not a valid Basalt package (missing bin\\basalt.exe, serve, or Python dependency manifest)."),
                         Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -1379,7 +1377,9 @@ namespace BasaltLauncher
                 }
                 string path = selectedModel.Path, alias = selectedModel.Alias;
                 if (!CheckTuningTarget(target, path, alias)) return;
-                using (var dialog = new EngineTuningForm(target, path, pendingTuning, alias))
+                var tuning = pendingTuning == null ? EngineTuning.Load(target, path, alias) : pendingTuning.Copy();
+                tuning.TuningContext = ContextTokens[ContextPresets.Correct(tuning.ModelInfo, selectedContext)];
+                using (var dialog = new EngineTuningForm(target, path, tuning, alias))
                 {
                     if (dialog.ShowDialog(this) == DialogResult.OK)
                         StageTuning(target, path, alias, dialog.InitialValues, dialog.EditedValues);
@@ -1856,7 +1856,7 @@ namespace BasaltLauncher
 
             bool canUsePython = RuntimeLayout.IsRoot(target) &&
                 Directory.Exists(Path.Combine(target, "serve")) &&
-                File.Exists(Path.Combine(target, "requirements.txt"));
+                File.Exists(RuntimeEnvironment.RequirementsPath(target));
             RuntimeEnvironmentStatus checkedStatus;
             int age;
             bool missingReader = !resume && TryGetRuntimeStatusCache(target, out checkedStatus, out age) &&
@@ -2565,45 +2565,407 @@ namespace BasaltLauncher
             }
         }
 
+        private const string ManualSetupGuideUrl =
+            "https://github.com/Autoramurp/basalt-control-panel";
+
         private void ShowManualSetupHelp()
         {
-            string root = EffectiveRootDirectory(rootBox.Text.Trim());
-            string models = string.IsNullOrWhiteSpace(root) && string.IsNullOrWhiteSpace(customModelsDir)
-                ? "<Basalt 根目录>\\models"
-                : FindModelsFolder(root, customModelsDir, false);
-            string body = UiLanguage.T(
-                "1. 运行目录\n" +
-                "   选择已解压的 Basalt 目录（含 serve 与 bin\\basalt.exe）；也可先选定目标目录，再点“导入本地 ZIP”直接解压至该目录。\n\n" +
-                "2. Python 环境\n" +
-                "   点击“安装 Python 环境”/“修复 / 更新环境”自动部署，或在运行目录下手动创建 .venv（Python 3.12+ x64）并安装 requirements.txt 依赖。\n\n" +
-                "3. 模型目录\n" +
-                "   将 .basalt 模型放入模型目录（默认 <运行目录>\\models，可在下方自定义外部目录），JSON 配置由控制台自动维护。\n\n" +
-                "4. 保存启动\n" +
-                "   确认运行环境就绪并选定模型后，点击“保存配置”即可在主界面启动服务。\n\n" +
-                "当前模型目录：\n" + models,
-                "1. Runtime folder\n" +
-                "   Select an extracted Basalt folder (containing serve and bin\\basalt.exe), or select a target folder first and click \"Import ZIP\" to extract there.\n\n" +
-                "2. Python runtime\n" +
-                "   Click \"Install Python runtime\" / \"Repair / update runtime\" to configure automatically, or create .venv (Python 3.12+ x64) with requirements.txt dependencies.\n\n" +
-                "3. Models folder\n" +
-                "   Place .basalt models in the models folder (defaults to <runtime>\\models; custom external folders supported). JSON configs are managed automatically.\n\n" +
-                "4. Save & start\n" +
-                "   Once the runtime and model are ready, click \"Save\" and start the service from the main window.\n\n" +
-                "Current models folder:\n" + models);
-            MessageBox.Show(this, body,
+            string guide = FindManualSetupGuide();
+            string detail;
+            if (!string.IsNullOrEmpty(guide) && TryOpenLocalFile(guide, out detail))
+            {
+                DiagnosticsLog.Info(DiagnosticsArea.Ui, "打开使用说明", "完成",
+                    "已交给系统默认程序打开：" + guide);
+                return;
+            }
+            if (TryOpenExternal(ManualSetupGuideUrl, out detail))
+            {
+                return;
+            }
+            DiagnosticsLog.Warn(DiagnosticsArea.Ui, "打开使用说明", "失败",
+                "无法打开默认浏览器", detail ?? "");
+            MessageBox.Show(this,
+                UiLanguage.T(
+                    "无法自动打开浏览器。请手动打开下面的页面：\n" +
+                    (string.IsNullOrEmpty(guide) ? ManualSetupGuideUrl : guide),
+                    "Could not open the default browser. Open this page manually:\n" +
+                    (string.IsNullOrEmpty(guide) ? ManualSetupGuideUrl : guide)),
                 UiLanguage.T("手动配置说明", "Manual setup guide"),
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
-        private static void OpenExternal(string url)
+        private static string FindManualSetupGuide()
         {
             try
             {
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string installedAscii = Path.Combine(baseDir, "guide.html");
+                if (File.Exists(installedAscii))
+                {
+                    return installedAscii;
+                }
+                string installed = Path.Combine(baseDir, "使用说明.html");
+                if (File.Exists(installed))
+                {
+                    return installed;
+                }
+                string localDocs = Path.Combine(baseDir, "docs", "guide.html");
+                if (File.Exists(localDocs))
+                {
+                    return localDocs;
+                }
+                using (Stream stream = typeof(SetupWizardForm).Assembly
+                    .GetManifestResourceStream("BasaltLauncher.guide.html"))
+                {
+                    if (stream == null)
+                    {
+                        return null;
+                    }
+                    string dir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "Basalt", "guide");
+                    Directory.CreateDirectory(dir);
+                    // ASCII name avoids quoting issues in shell handlers.
+                    string target = Path.Combine(dir, "guide.html");
+                    byte[] bytes;
+                    using (var memory = new MemoryStream())
+                    {
+                        stream.CopyTo(memory);
+                        bytes = memory.ToArray();
+                    }
+                    if (!SameFileBytes(target, bytes))
+                    {
+                        try
+                        {
+                            File.WriteAllBytes(target, bytes);
+                        }
+                        catch
+                        {
+                            // The old copy may still be open in the browser;
+                            // write a fresh sibling instead of failing to open.
+                            target = Path.Combine(dir,
+                                "guide-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".html");
+                            File.WriteAllBytes(target, bytes);
+                        }
+                    }
+                    return target;
+                }
             }
             catch
             {
+                return null;
             }
+        }
+
+        private static bool SameFileBytes(string path, byte[] bytes)
+        {
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    return false;
+                }
+                byte[] existing = File.ReadAllBytes(path);
+                if (existing.Length != bytes.Length)
+                {
+                    return false;
+                }
+                for (int i = 0; i < bytes.Length; i++)
+                {
+                    if (existing[i] != bytes[i])
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Open the local HTML exactly the way double-clicking it in Explorer
+        // does: ask the shell for the per-user .html handler. Do not force the
+        // http/https handler for a local file; that bypasses the user's real
+        // browser choice and can open the page blank.
+        private static bool TryOpenLocalFile(string path, out string error)
+        {
+            error = "";
+            try
+            {
+                string full = Path.GetFullPath(path);
+                if (!File.Exists(full))
+                {
+                    error = UiLanguage.T("找不到文件：", "File not found: ") + full;
+                    return false;
+                }
+                Process.Start(new ProcessStartInfo(full)
+                {
+                    UseShellExecute = true
+                });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private void OpenExternal(string url)
+        {
+            string detail;
+            if (TryOpenExternal(url, out detail))
+            {
+                return;
+            }
+            DiagnosticsLog.Warn(DiagnosticsArea.Ui, "打开网页", "失败",
+                "无法打开默认浏览器", url + Environment.NewLine + detail);
+        }
+
+        internal static bool TryOpenExternal(string target, out string error)
+        {
+            error = "";
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                error = "链接为空";
+                return false;
+            }
+            try
+            {
+                bool web = target.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                    target.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+                if (web)
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        error = ex.Message;
+                    }
+                    if (TryLaunchDefaultBrowser(target, out error))
+                    {
+                        return true;
+                    }
+                    return TryLaunchKnownBrowser(target, out error);
+                }
+
+                string full = Path.GetFullPath(target);
+                if (!File.Exists(full))
+                {
+                    error = UiLanguage.T("找不到文件：", "File not found: ") + full;
+                    return false;
+                }
+                // Same as double-clicking the local file in Explorer.
+                if (TryOpenLocalFile(full, out error))
+                {
+                    return true;
+                }
+                string url = new Uri(full).AbsoluteUri;
+                // Fallback when the .html association is missing or broken.
+                if (TryLaunchDefaultBrowser(url, out error))
+                {
+                    return true;
+                }
+                return TryLaunchKnownBrowser(url, out error);
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        internal static bool TryResolveDefaultBrowserCommand(out string executable,
+            out string arguments)
+        {
+            executable = "";
+            arguments = "";
+            string progId = ReadUserChoice("http") ?? ReadUserChoice("https");
+            if (string.IsNullOrEmpty(progId))
+            {
+                return false;
+            }
+            string command = ReadRegistryDefault(Registry.ClassesRoot,
+                progId + @"\shell\open\command");
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                command = ReadRegistryDefault(Registry.CurrentUser,
+                    @"Software\Classes\" + progId + @"\shell\open\command");
+            }
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                command = ReadRegistryDefault(Registry.LocalMachine,
+                    @"Software\Classes\" + progId + @"\shell\open\command");
+            }
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                return false;
+            }
+            command = Environment.ExpandEnvironmentVariables(command.Trim());
+            string exe;
+            string args;
+            if (!SplitCommandLine(command, out exe, out args) || !File.Exists(exe))
+            {
+                return false;
+            }
+            executable = exe;
+            arguments = args;
+            return true;
+        }
+
+        internal static string BuildBrowserArguments(string template, string url)
+        {
+            string quoted = "\"" + url + "\"";
+            if (string.IsNullOrWhiteSpace(template))
+            {
+                return quoted;
+            }
+            if (template.IndexOf("%1", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                template.IndexOf("%l", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return Regex.Replace(template, "%[1l]", quoted,
+                    RegexOptions.IgnoreCase);
+            }
+            return (template.Trim() + " " + quoted).Trim();
+        }
+
+        private static string ReadUserChoice(string scheme)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\" +
+                    scheme + @"\UserChoice"))
+                {
+                    return key == null ? null : key.GetValue("ProgId") as string;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string ReadRegistryDefault(RegistryKey root, string subKey)
+        {
+            try
+            {
+                using (RegistryKey key = root.OpenSubKey(subKey))
+                {
+                    return key == null ? null : key.GetValue("") as string;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool SplitCommandLine(string command, out string executable,
+            out string arguments)
+        {
+            executable = "";
+            arguments = "";
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                return false;
+            }
+            if (command[0] == '"')
+            {
+                int end = command.IndexOf('"', 1);
+                if (end <= 1)
+                {
+                    return false;
+                }
+                executable = command.Substring(1, end - 1);
+                arguments = command.Substring(end + 1).Trim();
+                return true;
+            }
+            int space = command.IndexOf(' ');
+            if (space < 0)
+            {
+                executable = command;
+                return true;
+            }
+            executable = command.Substring(0, space);
+            arguments = command.Substring(space + 1).Trim();
+            return true;
+        }
+
+        private static bool TryLaunchDefaultBrowser(string url, out string error)
+        {
+            error = "";
+            string exe;
+            string template;
+            if (!TryResolveDefaultBrowserCommand(out exe, out template))
+            {
+                error = UiLanguage.T("未找到默认浏览器", "Default browser not found");
+                return false;
+            }
+            try
+            {
+                string args = BuildBrowserArguments(template, url);
+                // UseShellExecute=false would bypass file associations entirely;
+                // running the default browser exe directly with the URL keeps
+                // the API/shortcut semantics identical to Windows itself.
+                Process.Start(new ProcessStartInfo(exe, args)
+                {
+                    UseShellExecute = false
+                });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private static bool TryLaunchKnownBrowser(string url, out string error)
+        {
+            error = "";
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            string local = Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData);
+            var candidates = new List<string>();
+            if (!string.IsNullOrEmpty(pf86)) candidates.Add(Path.Combine(pf86, @"Microsoft\Edge\Application\msedge.exe"));
+            if (!string.IsNullOrEmpty(pf)) candidates.Add(Path.Combine(pf, @"Microsoft\Edge\Application\msedge.exe"));
+            if (!string.IsNullOrEmpty(pf)) candidates.Add(Path.Combine(pf, @"Google\Chrome\Application\chrome.exe"));
+            if (!string.IsNullOrEmpty(pf86)) candidates.Add(Path.Combine(pf86, @"Google\Chrome\Application\chrome.exe"));
+            if (!string.IsNullOrEmpty(local)) candidates.Add(Path.Combine(local, @"Google\Chrome\Application\chrome.exe"));
+            if (!string.IsNullOrEmpty(pf)) candidates.Add(Path.Combine(pf, @"Mozilla Firefox\firefox.exe"));
+            if (!string.IsNullOrEmpty(pf86)) candidates.Add(Path.Combine(pf86, @"Mozilla Firefox\firefox.exe"));
+            var failures = new StringBuilder();
+            foreach (string candidate in candidates)
+            {
+                if (!File.Exists(candidate))
+                {
+                    continue;
+                }
+                try
+                {
+                    Process.Start(new ProcessStartInfo(candidate, "\"" + url + "\"")
+                    {
+                        UseShellExecute = false
+                    });
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    if (failures.Length > 0) failures.Append("; ");
+                    failures.Append(Path.GetFileName(candidate) + ": " + ex.Message);
+                }
+            }
+            error = failures.Length > 0
+                ? failures.ToString()
+                : UiLanguage.T("没有可用的浏览器", "No browser available");
+            return false;
         }
 
         private void OpenLog()
@@ -2685,6 +3047,21 @@ namespace BasaltLauncher
             label.UseMnemonic = false;
             label.AutoEllipsis = true;
             label.TextAlign = ContentAlignment.MiddleLeft;
+            parent.Controls.Add(label);
+            return label;
+        }
+
+        private ExternalLinkLabel AddExternalLink(Control parent, string text, int x, int y,
+            int w, int h, float size, Color color)
+        {
+            var label = new ExternalLinkLabel();
+            label.Location = new Point(x, y);
+            label.Size = new Size(w, h);
+            label.Font = new Font("Microsoft YaHei UI", size, FontStyle.Regular,
+                GraphicsUnit.Point);
+            label.ForeColor = color;
+            label.Text = text;
+            label.UseMnemonic = false;
             parent.Controls.Add(label);
             return label;
         }
@@ -2862,6 +3239,153 @@ namespace BasaltLauncher
                 }
             }
             base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// Text link with an external-page glyph (a box with an arrow leaving the
+    /// top-right corner) so it reads as "open in browser" rather than "next".
+    /// </summary>
+    internal sealed class ExternalLinkLabel : Label
+    {
+        private bool hover;
+
+        public ExternalLinkLabel()
+        {
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.ResizeRedraw |
+                     ControlStyles.SupportsTransparentBackColor, true);
+            AutoSize = false;
+            BackColor = Color.Transparent;
+            UseMnemonic = false;
+            Cursor = Cursors.Hand;
+            TextAlign = ContentAlignment.MiddleLeft;
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hover = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hover = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            Invalidate();
+            base.OnTextChanged(e);
+        }
+
+        protected override void OnFontChanged(EventArgs e)
+        {
+            Invalidate();
+            base.OnFontChanged(e);
+        }
+
+        protected override void OnForeColorChanged(EventArgs e)
+        {
+            Invalidate();
+            base.OnForeColorChanged(e);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            Invalidate();
+            base.OnResize(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaintBackground(e);
+            if (string.IsNullOrEmpty(Text))
+            {
+                return;
+            }
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float icon = Math.Max(10f, (float)Math.Round(Font.Height * 0.84f));
+            const float gap = 4f;
+            Font drawFont = Font;
+            Font underlined = null;
+            if (hover)
+            {
+                underlined = new Font(Font, Font.Style | FontStyle.Underline);
+                drawFont = underlined;
+            }
+            try
+            {
+                Size textSize = TextRenderer.MeasureText(Text, drawFont,
+                    new Size(2048, 64),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+                    TextFormatFlags.NoPrefix);
+                float total = textSize.Width + gap + icon;
+                float x = 0f;
+                if (TextAlign == ContentAlignment.TopRight ||
+                    TextAlign == ContentAlignment.MiddleRight ||
+                    TextAlign == ContentAlignment.BottomRight)
+                {
+                    x = ClientSize.Width - total;
+                }
+                else if (TextAlign == ContentAlignment.TopCenter ||
+                         TextAlign == ContentAlignment.MiddleCenter ||
+                         TextAlign == ContentAlignment.BottomCenter)
+                {
+                    x = (ClientSize.Width - total) / 2f;
+                }
+                if (x < 0f)
+                {
+                    x = 0f;
+                }
+                float textY = (ClientSize.Height - textSize.Height) / 2f;
+                var textRect = new Rectangle((int)Math.Round(x),
+                    (int)Math.Round(textY), textSize.Width + 1, textSize.Height);
+                TextRenderer.DrawText(g, Text, drawFont, textRect, ForeColor,
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+                    TextFormatFlags.NoPrefix);
+                DrawExternalGlyph(g, x + textSize.Width + gap,
+                    (ClientSize.Height - icon) / 2f, icon);
+            }
+            finally
+            {
+                if (underlined != null)
+                {
+                    underlined.Dispose();
+                }
+            }
+        }
+
+        private void DrawExternalGlyph(Graphics g, float x, float y, float size)
+        {
+            using (var pen = new Pen(ForeColor, Math.Max(1.2f, size * 0.12f)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                g.DrawLines(pen, new[]
+                {
+                    new PointF(x + size * 0.10f, y + size * 0.38f),
+                    new PointF(x + size * 0.10f, y + size * 0.90f),
+                    new PointF(x + size * 0.62f, y + size * 0.90f),
+                    new PointF(x + size * 0.62f, y + size * 0.60f)
+                });
+                g.DrawLine(pen,
+                    x + size * 0.40f, y + size * 0.62f,
+                    x + size * 0.90f, y + size * 0.12f);
+                g.DrawLines(pen, new[]
+                {
+                    new PointF(x + size * 0.58f, y + size * 0.12f),
+                    new PointF(x + size * 0.90f, y + size * 0.12f),
+                    new PointF(x + size * 0.90f, y + size * 0.44f)
+                });
+            }
         }
     }
 

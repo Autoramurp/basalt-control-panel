@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 param(
-    [string]$Version = '3.1.15',
-    [string]$FileVersion = '3.1.15.0'
+    [string]$Version = '3.1.16',
+    [string]$FileVersion = '3.1.16.0'
 )
 
 $ErrorActionPreference = 'Stop'

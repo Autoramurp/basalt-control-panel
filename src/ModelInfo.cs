@@ -40,6 +40,10 @@ namespace BasaltLauncher
         public int BlockCount;
         public int KvAttentionLayers;
         public string ExpertFormat = "";
+        internal string DenseFormat = "";
+        internal long ExpertBytes;
+        internal long GgufBytes;
+        internal bool HasHc8;
         public long Length;
     }
 
@@ -122,6 +126,10 @@ namespace BasaltLauncher
 
                     result.Valid = true;
                     if (headerOnly) return result;
+                    result.GgufBytes = ggufSection[1];
+                    long[] experts;
+                    if (sections.TryGetValue("experts", out experts)) result.ExpertBytes = experts[1];
+                    result.HasHc8 = sections.ContainsKey("hc8");
                     foreach (string name in sections.Keys)
                     {
                         if (name.Equals("vision/mmproj", StringComparison.OrdinalIgnoreCase)) result.HasVision = true;
@@ -154,7 +162,7 @@ namespace BasaltLauncher
                     if (sections.TryGetValue("meta", out meta) && meta[1] > 0)
                     {
                         ReadMeta(stream, meta[0], meta[1], result);
-                        result.ExpertFormat = FindExpertFormat(stream, meta[0], meta[1]);
+                        result.ExpertFormat = FindExpertFormat(stream, meta[0], meta[1], result);
                     }
                 }
             }
@@ -364,7 +372,7 @@ namespace BasaltLauncher
             }
         }
 
-        private static string FindExpertFormat(Stream stream, long offset, long size)
+        private static string FindExpertFormat(Stream stream, long offset, long size, BasaltModelInfo result)
         {
             if (stream == null || size <= 0)
             {
@@ -394,6 +402,13 @@ namespace BasaltLauncher
                         break;
                     }
                     string text = carry + Encoding.UTF8.GetString(buffer, 0, read);
+                    if (result.DenseFormat.Length == 0)
+                    {
+                        Match dense = Regex.Match(text,
+                            "\"dense\"\\s*:\\s*\\{\\s*\"projections\"\\s*:\\s*\"(Q6_K|Q8_0)\\b",
+                            RegexOptions.IgnoreCase);
+                        if (dense.Success) result.DenseFormat = dense.Groups[1].Value.ToUpperInvariant();
+                    }
                     Match match = Regex.Match(text,
                         "\"experts\"\\s*:\\s*\\{\\s*\"format\"\\s*:\\s*\"([^\"]+)\"",
                         RegexOptions.IgnoreCase | RegexOptions.Singleline);
@@ -442,9 +457,19 @@ namespace BasaltLauncher
                 text.IndexOf("exl3", StringComparison.Ordinal) >= 0;
         }
 
+        internal static bool FullQwenMxfp8(BasaltModelInfo info)
+        {
+            // The full Q8 pack supports peer. Expert-only MXFP8 splices do not.
+            return HasMxfp8Experts(info) && info.HasHc8 && info.ExpertBytes > 0 &&
+                info.GgufBytes > 20L * 1073741824 &&
+                string.Equals(info.Architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase) &&
+                !IsFlashNext(info);
+        }
+
         internal static bool SupportsPeerMode(BasaltModelInfo info)
         {
-            if (info == null || !info.Valid || HasMxfp8Experts(info) || IsStqOrExl3(info))
+            if (info == null || !info.Valid ||
+                (HasMxfp8Experts(info) && !FullQwenMxfp8(info)) || IsStqOrExl3(info))
             {
                 return false;
             }

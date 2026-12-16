@@ -157,9 +157,9 @@ namespace BasaltLauncher
         }
 
         internal static string ForLaunch(string root, string preset, string model, string alias,
-            int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false)
+            int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0)
         {
-            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards, useYarn);
+            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards, useYarn, peerReserveMib);
             string file = Path.Combine(root, ".basalt-launch.json");
             Write(file, Serialize(doc));
             return file;
@@ -170,7 +170,7 @@ namespace BasaltLauncher
         /// can validate exactly the settings that will be written on start.
         /// </summary>
         internal static Dictionary<string, object> DocumentForLaunch(string root, string preset, string model,
-            string alias, int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false)
+            string alias, int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0)
         {
             if (port < 1 || port > 65535)
             {
@@ -195,6 +195,18 @@ namespace BasaltLauncher
             var engine = Section(doc, "engine");
             var tunedInfo = BasaltModelInspector.Inspect(Path.GetFullPath(model));
             ApplyModelProfile(root, preset, selected, engine, tunedInfo, gpuCards, useYarn);
+            object mode;
+            if (selected.TryGetValue("gpu-mode", out mode) && Equals(mode, "peer"))
+            {
+                if (peerReserveMib > 0 && !selected.ContainsKey("peer-reserve-mib") &&
+                    !engine.ContainsKey("peer-reserve-mib"))
+                    engine["peer-reserve-mib"] = peerReserveMib;
+            }
+            else
+            {
+                selected.Remove("peer-reserve-mib");
+                engine.Remove("peer-reserve-mib");
+            }
             // The console's auto-stop setting owns idle behavior. The engine's
             // idle-unload only drops the model while leaving the server up,
             // which looks like "the model unloaded even though auto-stop is

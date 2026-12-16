@@ -98,6 +98,16 @@ internal static class RuntimeChecks
         }
         var package = LocalBasaltPackage.Find(zip);
         string destination = Path.Combine(root, "指定目录");
+        string modernZip = Path.Combine(root, "basalt-v0.8.0-windows-x64.zip");
+        using (var archive = System.IO.Compression.ZipFile.Open(modernZip, System.IO.Compression.ZipArchiveMode.Create))
+            foreach (string name in new[] { "bin/basalt.exe", "serve/server.py", "pyproject.toml", "uv.lock" })
+                using (var writer = new StreamWriter(archive.CreateEntry("modern/" + name).Open()))
+                    writer.Write("fixture");
+        var modern = LocalBasaltPackage.Find(modernZip);
+        Assert(modern != null, "Accept Basalt 0.8 ZIP without requirements.txt");
+        string extracted = modern.Extract(destination);
+        Assert(RuntimeEnvironment.Inspect(extracted, extracted, false).HasRequirements,
+            "Recognize Python dependencies after extraction");
         string first = package.Extract(destination);
         string second = package.Extract(destination);
         Assert(first != second && RuntimeLayout.IsRoot(first) && RuntimeLayout.IsRoot(second),
@@ -2614,6 +2624,13 @@ internal static class RuntimeChecks
             makeModel("ERNIE-5.5-Flash-Preview-MXFP4", 155.3, 1048576, "ernie55", true, true, false, false, 6, 0, "")
         };
 
+        models[9].HasVision = true;
+        models[9].BlockCount = 64;
+        models[4].ExpertBytes = 33218887680L;
+        models[4].GgufBytes = 25144217600L;
+        models[4].HasHc8 = true;
+        Assert(GpuInfo.SelectionLimit(models[4]) == 2 && BasaltModelInspector.SupportsPeerMode(models[4]),
+            "Full Q8 MXFP8 pack offers peer mode while expert-only splices remain restricted");
         Func<string, int, int, int, GpuReading> gpu = (name, mib, powerLimit, index) => new GpuReading
         {
             Index = index,
@@ -2644,7 +2661,7 @@ internal static class RuntimeChecks
             }
         };
 
-        double[] ramTiersMib = { 16384, 32768, 65536, 131072, 262144 };
+        double[] ramTiersMib = { 16384, 24576, 32768, 48900, 65536, 131072, 262144 };
         AutoTuningProfile[] profiles =
         {
             AutoTuningProfile.Quality,
@@ -2741,12 +2758,22 @@ internal static class RuntimeChecks
                                 "Form retains KvResident on " + info.Name);
                             Assert(string.Equals(roundTrip.Prefill, copy.Prefill, StringComparison.OrdinalIgnoreCase),
                                 "Form retains Prefill on " + info.Name);
+                            Assert(string.Equals(roundTrip.Drafter ?? "", copy.Drafter ?? "",
+                                    StringComparison.OrdinalIgnoreCase) &&
+                                roundTrip.DraftExperts == copy.DraftExperts &&
+                                roundTrip.MtpMaxT == copy.MtpMaxT &&
+                                roundTrip.MtpWindow == copy.MtpWindow &&
+                                roundTrip.PoolWorkers == copy.PoolWorkers &&
+                                roundTrip.ConversationCacheMib == copy.ConversationCacheMib &&
+                                roundTrip.ConversationCacheDiskMib == copy.ConversationCacheDiskMib,
+                                "Form retains automatic advanced settings on " + info.Name +
+                                " / " + profile);
                         }
                     }
                 }
             }
         }
-        Assert(totalCases == 2160, "Covered all 2160 synthetic matrix cases");
+        Assert(totalCases == 3024, "Covered all 3024 synthetic matrix cases");
 
         // Targeted regression assertions
         BasaltModelInfo qwen4Info = models[3];
@@ -2770,7 +2797,93 @@ internal static class RuntimeChecks
             SupportsConversationCache = true
         };
 
+        var ablated = q4Base.Copy();
+        ablated.ModelInfo = makeModel("Qwen4-35B-A3B", 32, 1048576, "qwen4exp", true, true, true, true, 10, 0, "nvfp4");
+        ablated.ModelInfo.ExpertBytes = 18119557120L;
+        ablated.ModelInfo.GgufBytes = 12060602368L;
+        var uncensored = q4Base.Copy();
+        uncensored.ModelInfo = models[5];
+        uncensored.ModelInfo.ExpertBytes = 18119557120L;
+        uncensored.ModelInfo.GgufBytes = 22841176064L;
+        Assert(AutoTuning.Recommend(ablated, gpuConfigs[4], 65536, AutoTuningProfile.Balanced, null, 56320).PleIo == "ram" &&
+            AutoTuning.Recommend(uncensored, gpuConfigs[4], 65536, AutoTuningProfile.Balanced, null, 56320).PleIo == "direct",
+            "Abliterated and Uncensored have identical experts but different PLE memory requirements");
+        foreach (string denseFormat in new[] { "DQ6_K", "DQ8" })
+        {
+            var flash = q4Base.Copy();
+            flash.TuningContext = 262144;
+            flash.ModelInfo = makeModel("Qwen3.8-FN-Uncensored-NVFP4-" + denseFormat, 123, 262144,
+                "qwen4exp", true, true, true, false, 12, 0, "nvfp4");
+            flash.ModelInfo.ExpertBytes = 67948118016L;
+            flash.ModelInfo.GgufBytes = denseFormat == "DQ8" ? 60381535232L : 59696258048L;
+            var fast = AutoTuning.Recommend(flash, gpuConfigs[7], 65536, AutoTuningProfile.Speed, null, 49152);
+            var mid = AutoTuning.Recommend(flash, gpuConfigs[7], 65536, AutoTuningProfile.Balanced, null, 49152);
+            var high = AutoTuning.Recommend(flash, gpuConfigs[7], 65536, AutoTuningProfile.Quality, null, 49152);
+            Assert(fast.ResidentExperts && fast.ResidentBudgetGib == 0 && fast.Spec > mid.Spec && mid.Spec > high.Spec &&
+                fast.Kv == "nvfp4" && mid.Kv == "int8" && high.Kv == "fp16",
+                "Use automatic partial expert residency and distinct speed tiers for " + denseFormat);
+            Assert(mid.VramReserveMib == (denseFormat == "DQ8" ? 1152 : 1280) &&
+                mid.RamReserveMib == 4608 && mid.MaxRunning == 1,
+                "Flash-Next accounts for the larger Q8 dense projections before sizing KV");
+            var smallPair = AutoTuning.Recommend(flash, gpuConfigs[11], 131072, AutoTuningProfile.Balanced, new[] { 0, 1 }, -1);
+            Assert(smallPair.Severity == AutoTuningSeverity.Error && smallPair.Spec == 0,
+                "Flash-Next must fit its base weights on the main card");
+            var low = AutoTuning.Recommend(flash, gpuConfigs[6], 32768, AutoTuningProfile.Quality, null, 8192);
+            Assert(!low.ResidentExperts && low.Spec == 0 && low.PleIo == "direct" && low.MaxRunning == 1,
+                "Flash-Next avoids locking RAM under severe pressure");
+        }
+
         // 1. 5060 Ti 16G Speed keeps Spec=4 & Suffix=4 (never falls back to 0)
+        foreach (var profile in profiles)
+        {
+            int offset = profile == AutoTuningProfile.Speed ? -1 : profile == AutoTuningProfile.Quality ? 1 : 0;
+            int[] memory = { 24400, 32600, 48900, 65536, 131072, 262144 };
+            int[] floors = { 2560, 2560, 3584, 5120, 9728, 19456 };
+            int[] devices = { 0, 3, 4, 6, 7, 10 };
+            int[] graphics = { 640, 768, 896, 1152, 1408, 3072 };
+            for (int i = 0; i < memory.Length; i++)
+            {
+                var recommendation = AutoTuning.Recommend(q4Base, gpuConfigs[devices[i]], memory[i], profile);
+                int expectedRam = floors[i] - 512 * offset;
+                if (memory[i] >= 30 * 1024 && memory[i] < 40 * 1024 &&
+                    (profile == AutoTuningProfile.Balanced || profile == AutoTuningProfile.Speed))
+                {
+                    expectedRam += 100;
+                }
+                Assert(recommendation.RamReserveMib == expectedRam,
+                    "Host reserve for " + memory[i] + " MiB / " + profile);
+                Assert(recommendation.VramReserveMib == graphics[i] + 128 * offset,
+                    "Main GPU reserve for " + devices[i] + " / " + profile);
+            }
+        }
+        foreach (int ram in new[] { 16384, 24576, 32768, 49152, 65536, 131072, 262144, 524288 })
+        {
+            int speedRam = AutoTuning.Recommend(q4Base, gpuConfigs[4], ram, AutoTuningProfile.Speed).RamReserveMib;
+            int balancedRam = AutoTuning.Recommend(q4Base, gpuConfigs[4], ram, AutoTuningProfile.Balanced).RamReserveMib;
+            int qualityRam = AutoTuning.Recommend(q4Base, gpuConfigs[4], ram, AutoTuningProfile.Quality).RamReserveMib;
+            Assert(speedRam > balancedRam && balancedRam > qualityRam && speedRam <= Math.Min(20480, ram / 4),
+                "RAM headroom order and ceiling at " + ram);
+        }
+        foreach (var profile in profiles)
+        {
+            var tight = AutoTuning.Recommend(q4Base, gpuConfigs[4], 32768, profile, null, 8192);
+            int expected = profile == AutoTuningProfile.Speed ? 3172 :
+                profile == AutoTuningProfile.Balanced ? 2660 : 2048;
+            Assert(tight.RamReserveMib == expected, "32 GiB RAM reserve / " + profile);
+            Assert(!tight.ResidentExperts && tight.Spec == 0 && tight.PleIo == "direct" &&
+                tight.MaxRunning == 1 && tight.KvResidentTokens <= 32768 && tight.Prefill == "auto:8192",
+                "Low available memory reduces optional allocations / " + profile);
+            var comfortable = AutoTuning.Recommend(q4Base, gpuConfigs[4], 32768, profile, null, 24576);
+            Assert(comfortable.ResidentExperts && comfortable.RamReserveMib == expected,
+                "32 GiB with space for experts retains normal caching / " + profile);
+        }
+        Assert(AutoTuning.Recommend(q4Base, gpuConfigs[4], 16384, AutoTuningProfile.Quality).RamReserveMib == 1536 &&
+            AutoTuning.Recommend(q4Base, gpuConfigs[4], 16384, AutoTuningProfile.Balanced).RamReserveMib == 2048 &&
+            AutoTuning.Recommend(q4Base, gpuConfigs[4], 16384, AutoTuningProfile.Speed).RamReserveMib == 2560,
+            "16 GiB RAM uses a leaner Quality/Balanced/Speed reserve");
+        Assert(AutoTuning.Recommend(q4Base, gpuConfigs[4], 24576, AutoTuningProfile.Speed).RamReserveMib == 3072 &&
+            AutoTuning.Recommend(q4Base, gpuConfigs[4], 24576, AutoTuningProfile.Balanced).RamReserveMib == 2560,
+            "24 GiB RAM keeps the existing 2/2.5/3 GiB reserve");
         AutoTuningPlan p5060TiSpeed = AutoTuning.Recommend(q4Base, gpuConfigs[2], 65536, AutoTuningProfile.Speed);
         Assert(p5060TiSpeed.Spec == 4 && p5060TiSpeed.SuffixDraft == 4,
             "5060 Ti 16G Qwen4 Speed keeps Spec=4/Suffix=4 instead of collapsing to 0");
@@ -2802,6 +2915,8 @@ internal static class RuntimeChecks
         AutoTuningPlan pPro6000 = AutoTuning.Recommend(q4Base, gpuConfigs[10], 131072, AutoTuningProfile.Speed);
         Assert(pPro6000.KvResidentTokens >= 131072,
             "RTX PRO 6000 Speed mode keeps >= 128K resident KV");
+        AutoTuningPlan pPro6000Q = AutoTuning.Recommend(q4Base, gpuConfigs[10], 131072, AutoTuningProfile.Quality);
+        AutoTuningPlan pPro6000B = AutoTuning.Recommend(q4Base, gpuConfigs[10], 131072, AutoTuningProfile.Balanced);
 
         // 5. Preferred card selection overrides automatic dual-GPU summation
         AutoTuningPlan pPrefSingle = AutoTuning.Recommend(q4Base, gpuConfigs[11], 65536,
@@ -2810,6 +2925,28 @@ internal static class RuntimeChecks
             AutoTuningProfile.Balanced, new[] { 0, 1 }, -1);
         Assert(pPrefDual.KvResidentTokens > pPrefSingle.KvResidentTokens,
             "Preferred single card vs dual card changes available VRAM budget");
+        var mixed = new[] { gpu("RTX 5090", 32607, 575, 5), gpu("RTX 5060", 8151, 145, 2) };
+        foreach (var order in new[] { new[] { 5, 2 }, new[] { 2, 5 } })
+        {
+            var pair = AutoTuning.Recommend(q4Base, mixed, 32768, AutoTuningProfile.Balanced, order, -1);
+            Assert(pair.VramReserveMib == (order[0] == 5 ? 1408 : 640) &&
+                AutoTuning.SelectedPeerReserve(mixed, order) == (order[1] == 5 ? 1024 : 640),
+                "Mixed pair uses physical card roles independently");
+            if (order[0] == 2)
+                Assert(pair.KvResidentTokens <= 32768 && pair.MaxRunning == 1 &&
+                    pair.Spec <= 2 && pair.PleInflight <= 512 && pair.Kv == "nvfp4",
+                    "A large peer cannot supply the small primary's KV workspace (tokens=" +
+                    pair.KvResidentTokens + ", max=" + pair.MaxRunning + ", spec=" + pair.Spec +
+                    ", inflight=" + pair.PleInflight + ", kv=" + pair.Kv + ")");
+        }
+        var limitedQuality = AutoTuning.Recommend(q4Base, gpuConfigs[4], 24576,
+            AutoTuningProfile.Quality, null, 14336);
+        Assert(limitedQuality.Kv != "fp16" && limitedQuality.PleIo == "direct",
+            "512K Qwen4 cannot pin 10 GiB of FP16 KV beside host buffers and RAM reserve");
+        var ampleQuality = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152,
+            AutoTuningProfile.Quality, null, 34816);
+        Assert(ampleQuality.Kv == "fp16" && ampleQuality.ResidentExperts,
+            "48 GiB Qwen4 keeps the high quality path when the measured footprint fits");
 
         // 6. Dual-card Qwen3.8-27B in Speed mode never picks nvfp4/k8v5
         var q38Base = new EngineTuning
@@ -2826,6 +2963,50 @@ internal static class RuntimeChecks
             AutoTuningProfile.Speed, new[] { 0, 1 }, -1);
         Assert(BasaltModelInspector.SupportsKvOnSecondCard(qwen38Info, pQ38Dual.Kv),
             "Dual-card Qwen3.8 Speed never chooses single-card-only KV");
+        Assert(pQ38Dual.Severity == AutoTuningSeverity.Error && pQ38Dual.KvResidentTokens == 0,
+            "Two 16 GiB peer cards cannot pool memory to load the dense 27B");
+        var q38Speed = AutoTuning.Recommend(q38Base, gpuConfigs[7], 32768, AutoTuningProfile.Speed);
+        var q38Balance = AutoTuning.Recommend(q38Base, gpuConfigs[7], 32768, AutoTuningProfile.Balanced);
+        var q38Quality = AutoTuning.Recommend(q38Base, gpuConfigs[7], 32768, AutoTuningProfile.Quality);
+        Assert(q38Speed.Kv == "nvfp4" && q38Speed.KvResidentTokens == 0 &&
+            q38Balance.Kv == "int8" && q38Balance.KvResidentTokens == 0 &&
+            q38Quality.Kv == "fp16" && q38Quality.KvResidentTokens > 0 &&
+            q38Speed.Spec > q38Balance.Spec && q38Balance.Spec > q38Quality.Spec,
+            "32 GiB dense 27B prioritizes on-device KV for speed and balance, streams FP16 for quality");
+        var q38Small = AutoTuning.Recommend(q38Base, gpuConfigs[6], 32768, AutoTuningProfile.Speed);
+        Assert(q38Small.Kv == "nvfp4" && q38Small.KvResidentTokens == 0 && q38Small.Spec == 0 &&
+            q38Small.VramReserveMib < 1152 && q38Small.MaxRunning == 1,
+            "24 GiB 27B fits 5 GiB NVFP4 on device by releasing the 2 GiB draft weights");
+        var q38SmallBalanced = AutoTuning.Recommend(q38Base, gpuConfigs[6], 32768, AutoTuningProfile.Balanced);
+        Assert(q38SmallBalanced.Kv == "int8" && q38SmallBalanced.KvResidentTokens > 0,
+            "24 GiB 27B streams INT8 KV when its 8.25 GiB pool cannot fit");
+        var q38Pair = AutoTuning.Recommend(q38Base, new[] { gpuConfigs[7][0], gpuConfigs[11][1] },
+            49152, AutoTuningProfile.Quality, new[] {0, 1}, -1);
+        Assert(q38Pair.Kv == "int8" && q38Pair.KvResidentTokens == 0,
+            "Peer 27B needs full KV on the main card even with a large secondary");
+        var mxBase = q4Base.Copy();
+        mxBase.ModelInfo = models[4];
+        var mxSpeed = AutoTuning.Recommend(mxBase, gpuConfigs[7], 65536, AutoTuningProfile.Speed, null, 45056);
+        var mxBalanced = AutoTuning.Recommend(mxBase, gpuConfigs[7], 65536, AutoTuningProfile.Balanced, null, 45056);
+        var mxQuality = AutoTuning.Recommend(mxBase, gpuConfigs[7], 65536, AutoTuningProfile.Quality, null, 45056);
+        Assert(mxSpeed.ResidentExperts && mxSpeed.PleIo == "direct" &&
+            mxSpeed.Spec > mxBalanced.Spec && mxBalanced.Spec > mxQuality.Spec &&
+            mxSpeed.Kv == "nvfp4" && mxBalanced.Kv == "int8" && mxQuality.Kv == "fp16",
+            "MXFP8 budgets the Q8 PLE table separately and differentiates three decode paths");
+        var mxTight = AutoTuning.Recommend(mxBase, gpuConfigs[4], 32768, AutoTuningProfile.Quality, null, 10240);
+        Assert(mxTight.PleIo == "direct" && mxTight.MaxRunning == 1 && mxTight.Kv != "fp16",
+            "MXFP8 under memory pressure avoids full FP16 pinned KV");
+        foreach (var mode in profiles)
+        {
+            int expected = mode == AutoTuningProfile.Speed ? 3172 :
+                mode == AutoTuningProfile.Balanced ? 2660 : 2048;
+            Assert(AutoTuning.Recommend(mxBase, gpuConfigs[7], 32768, mode).RamReserveMib == expected &&
+                AutoTuning.Recommend(q38Base, gpuConfigs[7], 32768, mode).RamReserveMib == expected,
+                "Both model families preserve the 32 GiB RAM policy");
+        }
+        Assert(AutoTuning.Recommend(mxBase, gpuConfigs[7], 65536, AutoTuningProfile.Balanced).RamReserveMib == 4608 &&
+            AutoTuning.Recommend(q38Base, gpuConfigs[7], 65536, AutoTuningProfile.Balanced).RamReserveMib == 5632,
+            "64 GiB RAM profiles account for the MXFP8 host expert tier");
 
         // 7. JSON Export & Import round-trip and cross-model adaptation
         var fullQ4 = q4Base.Copy();
@@ -2901,8 +3082,18 @@ internal static class RuntimeChecks
         Assert(p64.PleIo == "ram",
             "5070 Ti 16G + 64GB RAM + Qwen4 NVFP4 locks PLE table in RAM");
         AutoTuningPlan p5090_32 = AutoTuning.Recommend(q4Base, gpuConfigs[7], 32768, AutoTuningProfile.Balanced);
-        Assert(p5090_32.PleIo == "ram",
-            "RTX 5090 32G + 32GB RAM keeps all experts in VRAM and locks PLE table in RAM");
+        Assert(p5090_32.PleIo == "direct" && p5090_32.ResidentExperts,
+            "32 GiB host keeps space for pinned KV before locking another 10.73 GiB of PLE");
+        var shortQwen = q4Base.Copy();
+        shortQwen.TuningContext = 131072;
+        var longQwen = q4Base.Copy();
+        longQwen.TuningContext = 1048576;
+        var shortPlan = AutoTuning.Recommend(shortQwen, gpuConfigs[4], 32768,
+            AutoTuningProfile.Quality, null, 24576);
+        var longPlan = AutoTuning.Recommend(longQwen, gpuConfigs[4], 32768,
+            AutoTuningProfile.Quality, null, 24576);
+        Assert(shortPlan.Kv == "fp16" && longPlan.Kv != "fp16",
+            "Qwen4 budgets the selected context rather than the model maximum");
 
         // 9. End-to-end JSON file export -> BOM import -> EngineTuningForm -> Save -> Load verification
         string jsonRoot = Path.Combine(root, "json-e2e");
@@ -2968,15 +3159,211 @@ internal static class RuntimeChecks
         AutoTuningPlan p5070TiQ = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Quality);
         AutoTuningPlan p5070TiB = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Balanced);
         AutoTuningPlan p5070TiS = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Speed);
-        Assert(p5070TiQ.Spec == 4 && p5070TiQ.Prefill == "auto:8192" &&
+        Assert(p5070TiQ.Spec == 4 && p5070TiQ.Prefill == "auto:16384" &&
             p5070TiQ.PrefillCpuSharePercent == 15 && p5070TiQ.PleIo == "direct",
-            "5070 Ti 16G Quality matches tuned profile");
+            "5070 Ti 16G Quality keeps the quality tier with a 16K prefill chunk");
+        Assert(p5070TiQ.Kv == "fp16" && p5070TiB.Kv == "int8" && p5070TiS.Kv == "nvfp4" &&
+            p5070TiQ.KvResidentTokens == 262144 && p5070TiB.KvResidentTokens == 131072 &&
+            p5070TiS.KvResidentTokens == 65536,
+            "5070 Ti 16G + 48GB uses a 256K / 128K / 64K KV residency ladder with a clear KV precision ladder");
+        AutoTuningPlan p5090Q = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Quality);
+        AutoTuningPlan p5090B = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Balanced);
+        AutoTuningPlan p5090S = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Speed);
+        Assert(p5090Q.KvResidentTokens == 524288 && p5090B.KvResidentTokens == 262144 &&
+            p5090S.KvResidentTokens == 131072,
+            "32GB 5090 + 48GB RAM separates Quality/Balanced/Speed residency as 512K / 256K / 128K");
+        AutoTuningPlan p5090DQ = AutoTuning.Recommend(q4Base, gpuConfigs[6], 49152, AutoTuningProfile.Quality);
+        AutoTuningPlan p5090DB = AutoTuning.Recommend(q4Base, gpuConfigs[6], 49152, AutoTuningProfile.Balanced);
+        AutoTuningPlan p5090DS = AutoTuning.Recommend(q4Base, gpuConfigs[6], 49152, AutoTuningProfile.Speed);
+        Assert(p5090DQ.KvResidentTokens == 524288 && p5090DB.KvResidentTokens == 262144 &&
+            p5090DS.KvResidentTokens == 131072,
+            "24GB 5090 D + 48GB RAM separates Quality/Balanced/Speed residency as 512K / 256K / 128K");
+        Assert(pPro6000Q.KvResidentTokens > pPro6000B.KvResidentTokens &&
+            pPro6000B.KvResidentTokens > pPro6000.KvResidentTokens,
+            "96GB card keeps three distinct KV residency tiers");
+        Assert(p5070TiQ.VramReserveMib == 1024 && p5070TiB.VramReserveMib == 896 &&
+            p5070TiS.VramReserveMib == 768 &&
+            p5070TiQ.RamReserveMib == 3072 && p5070TiB.RamReserveMib == 3584 &&
+            p5070TiS.RamReserveMib == 4096,
+            "5070 Ti 16G + 48GB keeps lean reserves (Speed: 768 MiB VRAM / 4 GiB RAM)");
         Assert(p5070TiB.Spec == 6 && p5070TiB.Prefill == "auto:16384" &&
             p5070TiB.PrefillCpuSharePercent == 20 && p5070TiB.PleIo == "direct",
             "5070 Ti 16G Balanced keeps Spec=6 and Prefill=auto:16384 sweet spot");
         Assert(p5070TiS.Spec == 8 && p5070TiS.Prefill == "auto:16384" &&
             p5070TiS.PrefillCpuSharePercent == 20 && p5070TiS.PleIo == "direct",
             "5070 Ti 16G Speed caps Prefill at auto:16384 and cpu-share at 20%");
+        Assert(EngineTuningForm.ResidentSafeCeiling(q4Base, "int8", 0, gpuConfigs[4], 49152) ==
+                p5070TiB.KvResidentTokens &&
+            EngineTuningForm.ResidentSafeCeiling(q4Base, "fp16", 0, gpuConfigs[4], 49152) ==
+                p5070TiQ.KvResidentTokens &&
+            EngineTuningForm.ResidentSafeCeiling(q4Base, "nvfp4", 0, gpuConfigs[4], 49152) ==
+                p5070TiS.KvResidentTokens,
+            "Saved auto recommendations (including Balanced 128K int8) stay within the resident ceiling");
+        Assert(EngineTuningForm.ResidentSafeCeiling(q4Base, "int8", 32768, gpuConfigs[4], 16384) ==
+                32768,
+            "16GB RAM does not treat 128K int8 as a recommended resident ceiling");
+
+        // 10b. 12GB VRAM Quality can hold 64K when host RAM has room; low RAM keeps 32K.
+        AutoTuningPlan p5070Q = AutoTuning.Recommend(q4Base, gpuConfigs[3], 49152,
+            AutoTuningProfile.Quality);
+        AutoTuningPlan p5070B = AutoTuning.Recommend(q4Base, gpuConfigs[3], 49152,
+            AutoTuningProfile.Balanced);
+        AutoTuningPlan p5070S = AutoTuning.Recommend(q4Base, gpuConfigs[3], 49152,
+            AutoTuningProfile.Speed);
+        Assert(p5070Q.Kv == "int8" && p5070Q.KvResidentTokens == 65536 &&
+            p5070B.KvResidentTokens == 32768 && p5070S.KvResidentTokens == 32768,
+            "12GB Quality holds 64K resident KV when RAM allows; Balanced/Speed stay 32K");
+        AutoTuningPlan p5070Q16 = AutoTuning.Recommend(q4Base, gpuConfigs[3], 16384,
+            AutoTuningProfile.Quality);
+        Assert(p5070Q16.KvResidentTokens == 32768,
+            "12GB Quality falls back to 32K on a 16GB host");
+        AutoTuningPlan p5070QPressure = AutoTuning.Recommend(q4Base, gpuConfigs[3], 49152,
+            AutoTuningProfile.Quality, null, 8192);
+        Assert(p5070QPressure.KvResidentTokens <= 32768,
+            "12GB Quality checks available host memory, not only installed RAM");
+
+        // 10c. Automatic profiles also drive the advanced settings dialog.
+        Assert(p5070TiQ.Drafter == "mtp" && p5070TiB.Drafter == "" &&
+            p5070TiS.Drafter == "dflash2" &&
+            p5070TiQ.MtpMaxT == 4 && p5070TiB.MtpMaxT == 6 && p5070TiS.MtpMaxT == 8 &&
+            p5070TiQ.MtpWindow == 65536 && p5070TiB.MtpWindow == 32768 &&
+            p5070TiS.MtpWindow == 16384,
+            "Quality/Balanced/Speed also drive drafter, MTP cap and MTP window");
+        Assert(p5070TiQ.AdaptSwaps == 64 && p5070TiB.AdaptSwaps == 64 &&
+            p5070TiS.AdaptSwaps == 96 &&
+            p5070TiQ.ConversationCacheMib == 1024 && p5070TiB.ConversationCacheMib == 512 &&
+            p5070TiS.ConversationCacheMib == 2048 &&
+            p5070TiQ.ConversationCacheDiskMib == 4096 &&
+            p5070TiB.ConversationCacheDiskMib == 2048 &&
+            p5070TiS.ConversationCacheDiskMib == 1024 &&
+            p5070TiQ.PoolWorkers == -1,
+            "Quality/Balanced/Speed also drive swap batch, session cache and CPU threads");
+        AutoTuningPlan p5070TiQ16Ram = AutoTuning.Recommend(q4Base, gpuConfigs[4], 16384,
+            AutoTuningProfile.Quality);
+        Assert(p5070TiQ16Ram.ConversationCacheMib == 0 && p5070TiQ16Ram.MtpWindow == 32768,
+            "Low-RAM hosts keep conversation RAM cache off and the MTP window conservative");
+        AutoTuningPlan p5070TiS16Ram = AutoTuning.Recommend(q4Base, gpuConfigs[4], 16384,
+            AutoTuningProfile.Speed);
+        Assert(p5070TiS16Ram.Spec == 0 && p5070TiS16Ram.Drafter == "" &&
+            p5070TiS16Ram.MtpMaxT == 0 && p5070TiS16Ram.MtpWindow == 32768,
+            "Low-RAM mmap hosts close speculative drafting and reset advanced draft settings");
+
+        // 10d. Every VRAM tier (8/12/16/24/32/48/96GB) + RAM combination drives
+        // the advanced dialog, not just the 16GB reference card.
+        AutoTuningPlan p5060Q = AutoTuning.Recommend(q4Base, gpuConfigs[0], 49152,
+            AutoTuningProfile.Quality);
+        AutoTuningPlan p5060B = AutoTuning.Recommend(q4Base, gpuConfigs[0], 49152,
+            AutoTuningProfile.Balanced);
+        AutoTuningPlan p5060S = AutoTuning.Recommend(q4Base, gpuConfigs[0], 49152,
+            AutoTuningProfile.Speed);
+        Assert(p5060Q.Spec == 2 && p5060B.Spec == 2 && p5060S.Spec == 4 &&
+            p5060Q.Drafter == "mtp" && p5060B.Drafter == "" && p5060S.Drafter == "" &&
+            p5060Q.MtpMaxT == 2 && p5060S.MtpMaxT == 4 &&
+            p5060Q.MtpWindow == 16384 && p5060B.MtpWindow == 8192 &&
+            p5060S.MtpWindow == 8192 &&
+            p5060Q.AdaptSwaps == 32 && p5060B.AdaptSwaps == 32 &&
+            p5060S.AdaptSwaps == 48 &&
+            p5060Q.ResidentBudgetGib == 16 &&
+            p5060Q.PleInflight == 64 && p5060B.PleInflight == 128 &&
+            p5060S.PleInflight == 256 &&
+            p5060Q.ConversationCacheMib == 256 &&
+            p5060B.ConversationCacheMib == 256 &&
+            p5060S.ConversationCacheMib == 512,
+            "8GB + 48GB gets a tight but complete Quality/Balanced/Speed advanced ladder");
+        AutoTuningPlan p5060Q16 = AutoTuning.Recommend(q4Base, gpuConfigs[0], 16384,
+            AutoTuningProfile.Quality);
+        Assert(!p5060Q16.ResidentExperts && p5060Q16.Spec == 0 &&
+            p5060Q16.AdaptSwaps == 0 && p5060Q16.ResidentBudgetGib == 0 &&
+            p5060Q16.ConversationCacheMib == 0,
+            "8GB + 16GB RAM switches to file mapping and disables swap/draft budgets");
+        AutoTuningPlan p5060Q24 = AutoTuning.Recommend(q4Base, gpuConfigs[0], 24576,
+            AutoTuningProfile.Quality);
+        Assert(p5060Q24.Spec == 0 && p5060Q24.PleInflight == 64,
+            "8GB + 24GB RAM still keeps the low PLE queue while avoiding speculation");
+
+        AutoTuningPlan p5070Q48 = AutoTuning.Recommend(q4Base, gpuConfigs[3], 49152,
+            AutoTuningProfile.Quality);
+        AutoTuningPlan p5070B48 = AutoTuning.Recommend(q4Base, gpuConfigs[3], 49152,
+            AutoTuningProfile.Balanced);
+        AutoTuningPlan p5070S48 = AutoTuning.Recommend(q4Base, gpuConfigs[3], 49152,
+            AutoTuningProfile.Speed);
+        Assert(p5070Q48.Drafter == "mtp" && p5070S48.Drafter == "dflash2" &&
+            p5070Q48.MtpWindow == 32768 && p5070B48.MtpWindow == 16384 &&
+            p5070S48.MtpWindow == 16384 &&
+            p5070Q48.AdaptSwaps == 64 && p5070B48.AdaptSwaps == 64 &&
+            p5070S48.AdaptSwaps == 96 &&
+            p5070Q48.PleInflight == 128 && p5070B48.PleInflight == 256 &&
+            p5070S48.PleInflight == 512 &&
+            p5070Q48.ConversationCacheMib == 512 &&
+            p5070B48.ConversationCacheMib == 512 &&
+            p5070S48.ConversationCacheMib == 1024 &&
+            p5070Q48.ResidentBudgetGib == 12,
+            "12GB + 48GB drives drafter, MTP window, swap batch, PLE and session cache");
+
+        var gpu48 = new[] { gpu("NVIDIA RTX PRO 5000 Blackwell", 49152, 300, 0) };
+        int[] ladderDevices = { 6, 7, 10 };
+        int[] qualityWindows = { 131072, 131072, 524288 };
+        int[] balancedWindows = { 32768, 65536, 131072 };
+        int[] speedWindows = { 16384, 32768, 65536 };
+        int[] qualityCache = { 1536, 2048, 4096 };
+        int[] speedCache = { 3072, 4096, 6144 };
+        int[] qualityPle = { 512, 768, 1024 };
+        for (int i = 0; i < ladderDevices.Length; i++)
+        {
+            AutoTuningPlan q = AutoTuning.Recommend(q4Base,
+                gpuConfigs[ladderDevices[i]], 49152, AutoTuningProfile.Quality);
+            AutoTuningPlan b = AutoTuning.Recommend(q4Base,
+                gpuConfigs[ladderDevices[i]], 49152, AutoTuningProfile.Balanced);
+            AutoTuningPlan s = AutoTuning.Recommend(q4Base,
+                gpuConfigs[ladderDevices[i]], 49152, AutoTuningProfile.Speed);
+            Assert(q.MtpWindow == qualityWindows[i] &&
+                b.MtpWindow == balancedWindows[i] && s.MtpWindow == speedWindows[i],
+                "VRAM tier " + i + " scales the MTP attention window per profile");
+            Assert(q.ConversationCacheMib == qualityCache[i] &&
+                s.ConversationCacheMib == speedCache[i] &&
+                q.PleInflight == qualityPle[i],
+                "VRAM tier " + i + " scales session RAM cache and PLE parallel reads");
+            Assert(q.MtpMaxT == q.Spec && s.MtpMaxT == s.Spec,
+                "MTP draft cap follows the profile spec on every VRAM tier");
+        }
+        AutoTuningPlan pPro5000Q = AutoTuning.Recommend(q4Base, gpu48, 49152,
+            AutoTuningProfile.Quality);
+        AutoTuningPlan pPro5000B = AutoTuning.Recommend(q4Base, gpu48, 49152,
+            AutoTuningProfile.Balanced);
+        AutoTuningPlan pPro5000S = AutoTuning.Recommend(q4Base, gpu48, 49152,
+            AutoTuningProfile.Speed);
+        Assert(pPro5000Q.MtpWindow == 262144 && pPro5000B.MtpWindow == 65536 &&
+            pPro5000S.MtpWindow == 32768 &&
+            pPro5000Q.ConversationCacheMib == 4096 &&
+            pPro5000S.ConversationCacheMib == 6144 &&
+            pPro5000Q.ConversationCacheDiskMib == 16384 &&
+            pPro5000Q.PleInflight == 1024 &&
+            pPro5000Q.AdaptSwaps > 0 && pPro5000B.AdaptSwaps > 0 &&
+            pPro5000S.AdaptSwaps >= pPro5000B.AdaptSwaps &&
+            pPro5000Q.ResidentBudgetGib == 0,
+            "48GB VRAM keeps a non-zero memory-scaled swap batch even when all experts fit on the card");
+        AutoTuningPlan pPro5000Q96Ram = AutoTuning.Recommend(q4Base, gpu48, 98304,
+            AutoTuningProfile.Quality);
+        AutoTuningPlan pPro5000Q256Ram = AutoTuning.Recommend(q4Base, gpu48, 262144,
+            AutoTuningProfile.Quality);
+        Assert(pPro5000Q96Ram.AdaptSwaps > pPro5000Q.AdaptSwaps &&
+            pPro5000Q256Ram.AdaptSwaps >= pPro5000Q96Ram.AdaptSwaps,
+            "48GB VRAM swap batch scales up with host RAM instead of collapsing to zero");
+        Assert(AutoTuning.Recommend(q4Base, gpuConfigs[6], 49152, AutoTuningProfile.Speed).AdaptSwaps > 0 &&
+            AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Balanced).AdaptSwaps > 0 &&
+            AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Speed).AdaptSwaps > 0,
+            "24GB/32GB VRAM keep a non-zero swap batch on 48GB RAM");
+        AutoTuningPlan pPro6000Q48 = AutoTuning.Recommend(q4Base, gpuConfigs[10], 49152,
+            AutoTuningProfile.Quality);
+        AutoTuningPlan pPro6000B48 = AutoTuning.Recommend(q4Base, gpuConfigs[10], 49152,
+            AutoTuningProfile.Balanced);
+        AutoTuningPlan pPro6000S48 = AutoTuning.Recommend(q4Base, gpuConfigs[10], 49152,
+            AutoTuningProfile.Speed);
+        Assert(pPro6000Q48.MtpWindow == 524288 && pPro6000B48.MtpWindow == 131072 &&
+            pPro6000S48.MtpWindow == 65536 &&
+            pPro6000Q48.PleInflight == 1024 &&
+            pPro6000S48.ConversationCacheMib == 6144,
+            "96GB VRAM uses the largest MTP window and session/PLE tier");
 
         // 11. Virtual memory (pagefile) adaptation & Laptop bandwidth scaling
         var q4UncBase = q4Base.Copy();
@@ -3051,6 +3438,126 @@ internal static class RuntimeChecks
             "Environment setup creates the models folder");
     }
 
+    private static string FindProbePython()
+    {
+        var candidates = new List<string>();
+        string configured = Environment.GetEnvironmentVariable("BASALT_TEST_PYTHON");
+        if (!string.IsNullOrWhiteSpace(configured)) candidates.Add(configured);
+        string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (string entry in path.Split(Path.PathSeparator))
+        {
+            if (string.IsNullOrWhiteSpace(entry)) continue;
+            try
+            {
+                string candidate = Path.Combine(entry.Trim().Trim('"'), "python.exe");
+                if (File.Exists(candidate)) candidates.Add(candidate);
+            }
+            catch
+            {
+            }
+        }
+        foreach (string candidate in candidates)
+        {
+            try
+            {
+                var probe = RuntimeEnvironment.RunCommand(candidate,
+                    "-c \"import sys; print(sys.version_info[0] * 100 + sys.version_info[1])\"",
+                    Path.GetTempPath(), null, 15000, null);
+                int version;
+                if (!probe.TimedOut && probe.ExitCode == 0 &&
+                    int.TryParse(probe.Output.ToString().Trim(), out version) && version >= 311)
+                    return candidate;
+            }
+            catch
+            {
+            }
+        }
+        return null;
+    }
+
+    private static void WriteProbeStub(string root, string relative)
+    {
+        string file = Path.Combine(root, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(file));
+        File.WriteAllText(file, "");
+    }
+
+    private static void RuntimeManifestChecks(string root)
+    {
+        string identityRoot = Path.Combine(root, "identity");
+        Directory.CreateDirectory(identityRoot);
+        string manifest = Path.Combine(identityRoot, "pyproject.toml");
+        string lockPath = Path.Combine(identityRoot, "uv.lock");
+        File.WriteAllText(manifest, "[project]\ndependencies = []\n");
+        string manifestOnly = RuntimeEnvironment.ManagedDirectory(identityRoot, manifest);
+        File.WriteAllText(lockPath, "version = 1\n");
+        string locked = RuntimeEnvironment.ManagedDirectory(identityRoot, manifest);
+        Assert(manifestOnly != locked, "Adding uv.lock changes the managed environment folder");
+        string selected = locked + "-" + Guid.NewGuid().ToString("N");
+        File.WriteAllText(Path.Combine(identityRoot, RuntimeEnvironment.Selector),
+            Path.GetFileName(selected));
+        Assert(RuntimeEnvironment.ManagedDirectory(identityRoot, manifest) == selected,
+            "Selected environment matches pyproject plus uv.lock identity");
+        File.WriteAllText(lockPath, "version = 2\n");
+        string updated = RuntimeEnvironment.ManagedDirectory(identityRoot, manifest);
+        Assert(updated != locked && updated != selected,
+            "Changing uv.lock invalidates the selected environment");
+        File.Delete(lockPath);
+        Assert(RuntimeEnvironment.ManagedDirectory(identityRoot, manifest) == manifestOnly,
+            "Removing uv.lock returns to the manifest-only identity");
+
+        string python = FindProbePython();
+        if (python == null)
+        {
+            Console.WriteLine("SKIP module probe checks: no Python 3.11+ interpreter on PATH");
+            return;
+        }
+        string fixture = Path.Combine(root, "probe");
+        Directory.CreateDirectory(fixture);
+        foreach (string module in new[] { "jinja2", "numpy", "PIL", "pypdf", "psutil", "regex",
+            "yaml", "serve" })
+            WriteProbeStub(fixture, Path.Combine(module, "__init__.py"));
+        WriteProbeStub(fixture, Path.Combine("serve", "server.py"));
+        string dist = Path.Combine(fixture, "demo-1.2.3.dist-info");
+        Directory.CreateDirectory(dist);
+        File.WriteAllText(Path.Combine(dist, "METADATA"),
+            "Metadata-Version: 2.1\nName: demo\nVersion: 1.2.3\n");
+
+        string detail;
+        string probeManifest = Path.Combine(fixture, "pyproject.toml");
+        File.WriteAllText(probeManifest, "[project]\nname = \"basalt\"\ndependencies = [\n" +
+            "  \"demo==1.2.3\",\n" +
+            "  \"demo[standard]==1.2.3\",\n" +
+            "  \"other>=1.0; python_version == '3.12'\",\n" +
+            "  \"demo==9.9.9; sys_platform == 'win32'\",\n" +
+            "]\n");
+        Assert(RuntimeEnvironment.ProbeModules(python, fixture, out detail),
+            "pyproject pins tolerate extras and environment markers: " + detail);
+
+        File.WriteAllText(probeManifest, "[project]\ndependencies = [\"demo==9.9.9\"]\n");
+        Assert(!RuntimeEnvironment.ProbeModules(python, fixture, out detail) &&
+            detail.Contains("Version mismatch: demo==9.9.9 (found 1.2.3)"),
+            "Pinned version mismatch reports the installed version");
+
+        File.WriteAllText(probeManifest, "[project]\ndependencies = [\"ghost==1.0\"]\n");
+        Assert(!RuntimeEnvironment.ProbeModules(python, fixture, out detail) &&
+            detail.Contains("ghost==1.0 (not installed)") && !detail.Contains("Traceback"),
+            "Missing distribution reports a clean hint instead of a traceback: " + detail);
+
+        File.WriteAllText(probeManifest, "[tool.other]\nkey = 1\n");
+        Assert(RuntimeEnvironment.ProbeModules(python, fixture, out detail),
+            "Minimal pyproject without a project table passes: " + detail);
+        File.WriteAllText(probeManifest, "[project]\nname = \"basalt\"\n");
+        Assert(RuntimeEnvironment.ProbeModules(python, fixture, out detail),
+            "pyproject without dependencies passes: " + detail);
+
+        File.Delete(probeManifest);
+        File.WriteAllText(Path.Combine(fixture, "requirements.txt"),
+            "# comment\ndemo[standard]==1.2.3  # inline comment\nloose>=1.0\n");
+        Assert(RuntimeEnvironment.ProbeModules(python, fixture, out detail),
+            "Legacy requirements.txt fallback ignores comments, extras and ranges: " + detail);
+    }
+
     private static void Update(string root)
     {
         string pkg = Path.Combine(root, "package");
@@ -3058,6 +3565,9 @@ internal static class RuntimeChecks
         Directory.CreateDirectory(Path.Combine(pkg, "serve"));
         Directory.CreateDirectory(Path.Combine(pkg, "data"));
         File.WriteAllText(Path.Combine(pkg, "data", "new-data"), "new");
+        File.WriteAllText(Path.Combine(pkg, "pyproject.toml"), "new");
+        File.WriteAllText(Path.Combine(pkg, "uv.lock"), "locked");
+        File.WriteAllText(Path.Combine(root, "requirements.txt"), "old");
         Directory.CreateDirectory(Path.Combine(root, "bin"));
         Directory.CreateDirectory(Path.Combine(root, "data", "profiles"));
         File.WriteAllText(Path.Combine(root, "data", "profiles", "user.json"), "custom");
@@ -3079,10 +3589,15 @@ internal static class RuntimeChecks
         }
         catch (IOException) { failed = true; }
         Assert(File.ReadAllText(selection) == "original", "Failed update retains previous Python");
+        Assert(File.ReadAllText(Path.Combine(root, "requirements.txt")) == "old",
+            "Interrupted upgrade restores the old dependency manifest");
         Assert(failed && File.Exists(Path.Combine(root, "bin", "old")) &&
             !File.Exists(Path.Combine(root, "bin", "new")), "Rollback restores exact directory contents");
         BasaltUpdater.Install(update, root, null);
         Assert(File.ReadAllText(selection) == ".venv", "Update commits Python selection with files");
+        Assert(File.ReadAllText(Path.Combine(root, "pyproject.toml")) == "new" &&
+            File.ReadAllText(Path.Combine(root, "uv.lock")) == "locked" &&
+            !File.Exists(Path.Combine(root, "requirements.txt")), "Replace legacy manifest with 0.8 files");
         Assert(File.Exists(Path.Combine(root, "bin", "new")) && !File.Exists(Path.Combine(root, "bin", "old"))
             && File.ReadAllText(sentinel) == "keep", "Retry updates engine and preserves user files");
         Assert(File.ReadAllText(Path.Combine(root, "data", "profiles", "user.json")) == "custom" &&
@@ -3494,6 +4009,22 @@ internal static class RuntimeChecks
         var dualEntry = (Dictionary<string, object>)((IList)LauncherConfig.Read(dual)["models"])[0];
         Assert(Equals(dualEntry["gpu"], "0,1") && Equals(dualEntry["gpu-mode"], "peer"),
             "A peer model launches on both cards");
+        var pairDoc = LauncherConfig.DocumentForLaunch(root, "basalt_config_1m.json", qwen, "qwen",
+            8081, false, new[] { 1, 0 }, false, 768);
+        var pairFlags = new StringBuilder();
+        ControlForm.AppendPlanFlags(pairFlags, pairDoc);
+        Assert(Convert.ToInt32(LauncherConfig.Section(pairDoc, "engine")["peer-reserve-mib"]) == 768 &&
+            pairFlags.ToString().Contains("--peer-reserve-mib \"768\""), "Peer reserve reaches GPU preflight");
+        var manual = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
+        LauncherConfig.Section(manual, "engine")["peer-reserve-mib"] = 1408;
+        LauncherConfig.Write(Path.Combine(root, "manual-peer.json"), LauncherConfig.Serialize(manual));
+        var manualPair = LauncherConfig.DocumentForLaunch(root, "manual-peer.json", qwen, "qwen",
+            8081, false, new[] { 1, 0 }, false, 768);
+        var manualSingle = LauncherConfig.DocumentForLaunch(root, "manual-peer.json", qwen, "qwen",
+            8081, false, new[] { 0 });
+        Assert(Convert.ToInt32(LauncherConfig.Section(manualPair, "engine")["peer-reserve-mib"]) == 1408 &&
+            !LauncherConfig.Section(manualSingle, "engine").ContainsKey("peer-reserve-mib"),
+            "Explicit peer reserve survives on dual GPU only");
 
         string capped = LauncherConfig.ForLaunch(root, "basalt_config_1m.json", qwen, "qwen",
             8081, false, new[] { 2, 0, 1 });
@@ -3924,6 +4455,152 @@ internal static class RuntimeChecks
         }
     }
 
+    private static void UpdateDownloadChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        byte[] payload = new byte[512 * 1024];
+        for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(i * 31 + 7);
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+
+        var listener = new HttpListener();
+        listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
+        listener.Start();
+        int requests = 0;
+        int resumedAt = -1;
+        bool stop = false;
+        int split = payload.Length / 2;
+        var worker = new Thread(delegate()
+        {
+            while (!stop)
+            {
+                HttpListenerContext context;
+                try { context = listener.GetContext(); }
+                catch { return; }
+                try
+                {
+                    string range = context.Request.Headers["Range"] ?? "";
+                    if (requests == 0)
+                    {
+                        // Drop the first attempt halfway, like a GitHub CDN EOF.
+                        requests++;
+                        context.Response.StatusCode = 200;
+                        context.Response.ContentLength64 = payload.Length;
+                        context.Response.OutputStream.Write(payload, 0, split);
+                        context.Response.OutputStream.Flush();
+                        context.Response.Abort();
+                        continue;
+                    }
+                    int offset = -1;
+                    if (range.StartsWith("bytes=", StringComparison.Ordinal) &&
+                        range.EndsWith("-", StringComparison.Ordinal))
+                    {
+                        int.TryParse(range.Substring(6, range.Length - 7), out offset);
+                    }
+                    if (offset > 0 && offset < payload.Length)
+                    {
+                        resumedAt = offset;
+                        context.Response.StatusCode = 206;
+                        context.Response.AddHeader("Content-Range",
+                            "bytes " + offset + "-" + (payload.Length - 1) + "/" + payload.Length);
+                        context.Response.ContentLength64 = payload.Length - offset;
+                        context.Response.OutputStream.Write(payload, offset, payload.Length - offset);
+                    }
+                    else
+                    {
+                        context.Response.StatusCode = 200;
+                        context.Response.ContentLength64 = payload.Length;
+                        context.Response.OutputStream.Write(payload, 0, payload.Length);
+                    }
+                    requests++;
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    try { context.Response.Close(); } catch { }
+                }
+            }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+        try
+        {
+            string target = Path.Combine(root, "update.zip");
+            int lastPercent = -1;
+            Exception failure = null;
+            try
+            {
+                BasaltUpdater.DownloadFile("http://127.0.0.1:" + port + "/asset", target,
+                    delegate(int percent, long received, long total) { lastPercent = percent; },
+                    CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+            string expected = Path.Combine(root, "expected.bin");
+            File.WriteAllBytes(expected, payload);
+            Assert(failure == null && File.Exists(target) &&
+                RuntimeEnvironment.Hash(target) == RuntimeEnvironment.Hash(expected),
+                "Interrupted update download resumes and completes: " +
+                (failure == null ? "content mismatch" : failure.ToString()));
+            Assert(resumedAt > 0 && resumedAt <= split && requests == 2 && lastPercent == 100,
+                "Resume sends Range for the remaining bytes and reports 100% (resumedAt=" +
+                resumedAt + ", requests=" + requests + ", percent=" + lastPercent + ")");
+        }
+        finally
+        {
+            stop = true;
+            try { listener.Stop(); } catch { }
+            worker.Join(2000);
+        }
+    }
+
+    private static void UpdateNoticeLinkChecks()
+    {
+        Assert(BasaltUpdateChecker.IsReleaseTagUrl(
+            BasaltUpdateChecker.RepositoryUrl + "/releases/tag/" + Uri.EscapeDataString("v0.8.0-test.vmm1")),
+            "Basalt notice links are routed to the in-app update flow");
+        Assert(!BasaltUpdateChecker.IsReleaseTagUrl(
+            "https://github.com/BasaltLauncher/Basalt-Control-Panel/releases/tag/v3.1.16") &&
+            !BasaltUpdateChecker.IsReleaseTagUrl(null) &&
+            !BasaltUpdateChecker.IsReleaseTagUrl("models"),
+            "Console and model links keep their own handlers");
+
+        Assert(SetupWizardForm.BuildBrowserArguments("--single-argument %1",
+                "file:///C:/guide.html") == "--single-argument \"file:///C:/guide.html\"",
+            "Default-browser command substitutes the quoted URL for %1");
+        Assert(SetupWizardForm.BuildBrowserArguments("", "https://example.com") ==
+            "\"https://example.com\"",
+            "Default-browser command without a placeholder appends the quoted URL");
+        string browserExe;
+        string browserArgs;
+        if (SetupWizardForm.TryResolveDefaultBrowserCommand(out browserExe, out browserArgs))
+        {
+            Assert(File.Exists(browserExe),
+                "Resolved default web browser exists: " + browserExe);
+        }
+    }
+
+    private static void UpdateSourceFallbackChecks()
+    {
+        Assert(RuntimeEnvironment.ShouldTryNextIndex(
+            "Because foo was not found in the package registry and you require foo==1.0"),
+            "Missing package on a domestic mirror falls through to the next index");
+        Assert(RuntimeEnvironment.ShouldTryNextIndex(
+            "Because there is no version of numpy==2.5.3 and you require numpy==2.5.3"),
+            "Missing pinned version on a mirror falls through to the next index");
+        Assert(RuntimeEnvironment.ShouldTryNextIndex("error sending request for url"),
+            "Network failures still fall through to the next index");
+        Assert(!RuntimeEnvironment.ShouldTryNextIndex(
+            "error: Failed to parse `pyproject.toml`\n  TOML parse error"),
+            "Invalid project files fail immediately instead of retrying every mirror");
+    }
+
     private static void LogRetention(string root)
     {
         Directory.CreateDirectory(root);
@@ -4077,6 +4754,46 @@ internal static class RuntimeChecks
             }
             Assert(inputs == 3, "Supported advanced categories show all three advanced numeric controls");
         }
+        using (var budget = new AdvancedTuningForm(BasaltModelInspector.Inspect(model), "",
+            0, 0, 32768, true, 96, 4, "direct", 256, 512, 4096, true,
+            root, 2, 3, 3072))
+        {
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var values = (int[])typeof(AdvancedTuningForm)
+                .GetField("residentBudgetValues", flags).GetValue(budget);
+            Assert(Array.IndexOf(values, 4) >= 0 && Array.IndexOf(values, 12) >= 0 &&
+                Array.IndexOf(values, 96) >= 0 && budget.ResidentBudgetGibValue == 4,
+                "Expert cache resident cap offers finer 4/12/96 GiB options");
+        }
+        var advanceFlags = System.Reflection.BindingFlags.Static |
+            System.Reflection.BindingFlags.NonPublic;
+        Func<string, int[]> preset = name =>
+            (int[])typeof(AdvancedTuningForm).GetField(name, advanceFlags).GetValue(null);
+        Assert(Array.IndexOf(preset("DraftExpertBase"), 16) >= 0 &&
+            Array.IndexOf(preset("DraftExpertBase"), 48) >= 0 &&
+            Array.IndexOf(preset("DraftExpertBase"), 112) >= 0 &&
+            Array.IndexOf(preset("MtpMaxTBase"), 2) >= 0 &&
+            Array.IndexOf(preset("MtpMaxTBase"), 14) >= 0 &&
+            Array.IndexOf(preset("MtpWindowBase"), 4096) >= 0 &&
+            Array.IndexOf(preset("MtpWindowBase"), 8192) >= 0 &&
+            Array.IndexOf(preset("AdaptSwapBase"), 16) >= 0 &&
+            Array.IndexOf(preset("AdaptSwapBase"), 256) >= 0 &&
+            Array.IndexOf(preset("PleInflightBase"), 384) >= 0 &&
+            Array.IndexOf(preset("PleInflightBase"), 1536) >= 0 &&
+            Array.IndexOf(preset("ConversationRamBase"), 256) >= 0 &&
+            Array.IndexOf(preset("ConversationRamBase"), 6144) >= 0 &&
+            Array.IndexOf(preset("ConversationDiskBase"), 512) >= 0 &&
+            Array.IndexOf(preset("ConversationDiskBase"), 65536) >= 0,
+            "Advanced dropdowns expose finer presets for every VRAM/compute tier");
+        Assert(EngineTuning.IsDraftExpertsChoice(16) &&
+            EngineTuning.IsDraftExpertsChoice(48) &&
+            EngineTuning.IsDraftExpertsChoice(80) &&
+            EngineTuning.IsDraftExpertsChoice(112) &&
+            EngineTuning.IsDraftExpertsChoice(128) &&
+            !EngineTuning.IsDraftExpertsChoice(12) &&
+            !EngineTuning.IsDraftExpertsChoice(136) &&
+            !EngineTuning.IsDraftExpertsChoice(-16),
+            "Draft experts accept 16-step choices between 0 and 128");
         DateTime engineTime = File.GetLastWriteTimeUtc(engine);
         File.WriteAllText(engine + ".legacy", "");
         File.SetLastWriteTimeUtc(engine, engineTime.AddSeconds(2));
@@ -4554,6 +5271,10 @@ internal static class RuntimeChecks
                 DiagnosticsChecks(Path.Combine(root, "diagnostics"));
                 LogRetention(Path.Combine(root, "retention"));
                 RuntimeFallback(Path.Combine(root, "runtime"));
+                RuntimeManifestChecks(Path.Combine(root, "manifest"));
+                UpdateDownloadChecks(Path.Combine(root, "update-download"));
+                UpdateNoticeLinkChecks();
+                UpdateSourceFallbackChecks();
                 Update(Path.Combine(root, "update"));
                 SetupWizardLayout(Path.Combine(root, "wizard"));
                 WizardCacheChecks(Path.Combine(root, "wizard-cache"));
@@ -4587,6 +5308,10 @@ internal static class RuntimeChecks
             SettingsSafetyChecks(Path.Combine(root, "settings"));
             LanShareChecks(Path.Combine(root, "lan"));
             RuntimeFallback(Path.Combine(root, "runtime"));
+            RuntimeManifestChecks(Path.Combine(root, "manifest"));
+            UpdateDownloadChecks(Path.Combine(root, "update-download"));
+            UpdateNoticeLinkChecks();
+            UpdateSourceFallbackChecks();
             Update(Path.Combine(root, "update"));
             Assert(DiagnosticsLog.FilePath.StartsWith(logs.FullName + Path.DirectorySeparatorChar,
                 StringComparison.OrdinalIgnoreCase), "Diagnostics isolated from the real profile");

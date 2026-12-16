@@ -51,6 +51,8 @@ namespace BasaltLauncher
         public int ConversationCacheDiskMib;
         public bool SupportsConversationCache;
         public BasaltModelInfo ModelInfo;
+        // Input for automatic recommendations only. Never persist this as a context override.
+        internal long TuningContext = 524288;
         public string ModelAlias;
         public int MaxRunningLimit = 64;
         public int DefaultSpecValue;
@@ -98,7 +100,13 @@ namespace BasaltLauncher
                 AdaptSwaps == other.AdaptSwaps &&
                 ResidentBudgetGib == other.ResidentBudgetGib &&
                 string.Equals(PleIo ?? "direct", other.PleIo ?? "direct", StringComparison.OrdinalIgnoreCase) &&
-                PleInflight == other.PleInflight;
+                PleInflight == other.PleInflight &&
+                string.Equals(Drafter ?? "", other.Drafter ?? "", StringComparison.OrdinalIgnoreCase) &&
+                DraftExperts == other.DraftExperts &&
+                MtpMaxT == other.MtpMaxT && MtpWindow == other.MtpWindow &&
+                PoolWorkers == other.PoolWorkers &&
+                ConversationCacheMib == other.ConversationCacheMib &&
+                ConversationCacheDiskMib == other.ConversationCacheDiskMib;
         }
 
         internal string ExportJson()
@@ -733,7 +741,9 @@ namespace BasaltLauncher
 
         internal static bool IsDraftExpertsChoice(int value)
         {
-            return value == 0 || value == 32 || value == 64 || value == 96 || value == 128;
+            // 16-expert steps cover 8-128, so 8/12/16/24/32GB drafter tiers can
+            // use matching draft-expert budgets instead of only 32-step values.
+            return value >= 0 && value <= 128 && value % 16 == 0;
         }
 
         public static int LoadAutoStopMinutes()
@@ -2823,6 +2833,15 @@ namespace BasaltLauncher
             copy.ResidentBudgetGib = supportsExpertCache ? plan.ResidentBudgetGib : 0;
             copy.PleIo = supportsPleIo ? plan.PleIo : "direct";
             copy.PleInflight = supportsPleInflight ? plan.PleInflight : 0;
+            copy.Drafter = baseline.SupportsDrafterChoice ? (plan.Drafter ?? "") : "";
+            copy.DraftExperts = baseline.SupportsDraftExperts ? plan.DraftExperts : 0;
+            copy.MtpMaxT = baseline.SupportsMtpMaxT ? plan.MtpMaxT : 0;
+            copy.MtpWindow = baseline.SupportsMtpWindow ? plan.MtpWindow : 32768;
+            copy.PoolWorkers = plan.PoolWorkers;
+            copy.ConversationCacheMib = baseline.SupportsConversationCache
+                ? plan.ConversationCacheMib : 0;
+            copy.ConversationCacheDiskMib = baseline.SupportsConversationCache
+                ? plan.ConversationCacheDiskMib : 0;
             return copy;
         }
 
@@ -3757,20 +3776,8 @@ namespace BasaltLauncher
             }
             bool autoSelected = autoResidentTokens > 0 && tokens == autoResidentTokens;
             int recommendedFloor = GpuMemory.RecommendKvResidentTokens(precision, modelInfo);
-            int safeCeiling = recommendedFloor;
-            try
-            {
-                AutoTuningPlan qualityPlan = AutoTuning.Recommend(source, AutoTuningProfile.Quality);
-                if (qualityPlan != null && qualityPlan.CanApply &&
-                    string.Equals(qualityPlan.Kv, precision, StringComparison.OrdinalIgnoreCase) &&
-                    qualityPlan.KvResidentTokens > safeCeiling)
-                {
-                    safeCeiling = qualityPlan.KvResidentTokens;
-                }
-            }
-            catch
-            {
-            }
+            int safeCeiling = ResidentSafeCeiling(source, precision, recommendedFloor,
+                null, 0);
             bool aboveRecommended = !autoSelected && safeCeiling > 0 && tokens > safeCeiling;
             string text = amount + (mib > 0
                 ? UiLanguage.T(" 主模型 KV", " KV")
@@ -3803,6 +3810,47 @@ namespace BasaltLauncher
             residentDetailLabel.ForeColor = aboveRecommended
                 ? Color.FromArgb(219, 132, 132)
                 : Color.FromArgb(106, 119, 133);
+        }
+
+        /// <summary>
+        /// Highest KV residency that auto tuning recommends for the selected
+        /// precision. Balanced can recommend a larger window than the legacy
+        /// VRAM-tier table (for example 128K int8 on a 16GB card with 48GB RAM),
+        /// so a saved auto recommendation must not be flagged as high.
+        /// </summary>
+        internal static int ResidentSafeCeiling(EngineTuning baseline, string precision,
+            int fallback, IList<GpuReading> gpus, double totalRamMib)
+        {
+            int ceiling = fallback;
+            if (baseline == null)
+            {
+                return ceiling;
+            }
+            AutoTuningProfile[] profiles =
+            {
+                AutoTuningProfile.Quality,
+                AutoTuningProfile.Balanced,
+                AutoTuningProfile.Speed
+            };
+            foreach (AutoTuningProfile profile in profiles)
+            {
+                try
+                {
+                    AutoTuningPlan plan = gpus != null
+                        ? AutoTuning.Recommend(baseline, gpus, totalRamMib, profile)
+                        : AutoTuning.Recommend(baseline, profile);
+                    if (plan != null && plan.CanApply &&
+                        string.Equals(plan.Kv, precision, StringComparison.OrdinalIgnoreCase) &&
+                        plan.KvResidentTokens > ceiling)
+                    {
+                        ceiling = plan.KvResidentTokens;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return ceiling;
         }
 
         private static int GpuCardPreferenceCount()
@@ -4597,6 +4645,7 @@ namespace BasaltLauncher
         private readonly float scale;
         private readonly Font itemFont;
         private readonly Font detailFont;
+        private readonly int rowHeight;
         private int hover = -1;
         private int keyboardIndex;
         private bool readyToClose;
@@ -4628,11 +4677,11 @@ namespace BasaltLauncher
             itemFont = UiScale.CreateFont("Microsoft YaHei UI", 8.6F, FontStyle.Bold, scale);
             detailFont = UiScale.CreateFont("Microsoft YaHei UI", 6.7F, FontStyle.Regular, scale);
 
-            int rowHeight = S(44);
             // Size the popup to its longest label/detail so hints like the
             // one-card KV conflict or the fixed-window note are not cut off
             // by the single-line ellipsis.
             int contentWidth = Math.Max(S(190), anchor.Width);
+            bool hasDetails = false;
             using (Graphics measure = anchor.CreateGraphics())
             {
                 for (int i = 0; i < this.labels.Length; i++)
@@ -4641,11 +4690,15 @@ namespace BasaltLauncher
                     contentWidth = Math.Max(contentWidth, labelSize.Width + S(64));
                     if (i < this.details.Length && !string.IsNullOrEmpty(this.details[i]))
                     {
+                        hasDetails = true;
                         Size detailSize = TextRenderer.MeasureText(measure, this.details[i], detailFont);
                         contentWidth = Math.Max(contentWidth, detailSize.Width + S(64));
                     }
                 }
             }
+            // Long single-line lists (finer-grained advanced options) use
+            // tighter rows so the popup stays on a 1080p screen at 200% DPI.
+            rowHeight = S(this.labels.Length > 7 && !hasDetails ? 32 : 44);
             ClientSize = new Size(
                 Math.Min(contentWidth, S(420)),
                 S(8) + rowHeight * Math.Max(1, this.labels.Length) + S(8));
@@ -4771,7 +4824,6 @@ namespace BasaltLauncher
         private int RowAt(Point point)
         {
             int top = S(8);
-            int rowHeight = S(44);
             if (point.Y < top || point.Y >= top + rowHeight * labels.Length)
             {
                 return -1;
@@ -4855,7 +4907,6 @@ namespace BasaltLauncher
             }
 
             int top = S(8);
-            int rowHeight = S(44);
             for (int i = 0; i < labels.Length; i++)
             {
                 Rectangle row = new Rectangle(S(5), top + rowHeight * i,

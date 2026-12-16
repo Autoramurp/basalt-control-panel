@@ -4,15 +4,12 @@
 
 启动器只负责启动、停止、监控和配置 Basalt，不包含 Basalt 引擎源码、Python 运行环境或模型文件。
 
-> 当前版本 `3.1.15`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
+> 当前版本 `3.1.16`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
 
-## 3.1.15 更新内容
+## 3.1.16 更新内容
 
-- **自动调优：显存与内存两级预算**：权重溢出量 $S=\max(0,W-\min(10.73,0.4W)-V_{\mathrm{base}}-V_{\mathrm{exp}})$，其中 $V_{\mathrm{exp}}$ 为专家可用显存；当 $S>0.85(\mathrm{RAM}-R_{\mathrm{reserve}})$ 时，自动切换文件映射并关闭投机解码。
-- **KV 驻留与预留量**：按档位计算可驻留位置数 $N=\min(N_{\mathrm{cap}},\lfloor\eta V_{\mathrm{free}}/b_{\mathrm{kv}}\rfloor)$，其中 $\eta=0.85/0.55/0.40/0.30$ 分别对应全权重上卡、质量、平衡、速度；预留量按 $R=\mathrm{clamp}(R_0k,R_{\min},R_{\max})$ 缩放。
-- **虚拟内存与带宽感知**：系统预算纳入物理内存与页面文件，余量接近阈值时提示风险；按显存带宽选择 KV 精度，带宽受限时优先使用 fp8 / nvfp4。
-- **调优与界面**：新增性能悬浮窗；支持 JSON 导出 / 导入 22 项参数；新增浅色模式。
-- **优化使用体验**。
+- **优化 Basalt 0.8.0 支持**：适配 pyproject.toml / uv.lock 依赖校验与托管环境识别，在线更新支持断点续传与自动重试。
+- **优化性能自动调优**：覆盖 8–96GB 显存与 16–256GB 内存，细化质量/平衡/速度三档调优。
 
 <details>
 <summary>历史版本更新（3.1.11 – 3.1.13）</summary>
@@ -185,7 +182,7 @@ powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
 输出：
 
 ```text
-dist\BasaltControlPanel-Setup-3.1.15.exe
+dist\BasaltControlPanel-Setup-3.1.16.exe
 dist\SHA256SUMS.txt
 ```
 

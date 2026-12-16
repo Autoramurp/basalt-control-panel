@@ -93,7 +93,7 @@ namespace BasaltLauncher
                     (string.IsNullOrWhiteSpace(version) ? "未知" : version) + " OS=" + Environment.OSVersion.Version +
                     " 进程=" + IntPtr.Size * 8 + "位 CPU逻辑核=" + Environment.ProcessorCount);
                 text.AppendLine("引擎=" + engine + " Python=" + (python ?? "未找到") +
-                    " requirements=" + File.Exists(Path.Combine(root, "requirements.txt")));
+                    " requirements=" + File.Exists(RuntimeEnvironment.RequirementsPath(root)));
                 if (model != null)
                     text.AppendLine("模型=" + Path.GetFileName(model.Path) + " bytes=" + model.Length +
                         " arch=" + model.Architecture + " experts=" + model.ExpertFormat +

@@ -46,6 +46,13 @@ namespace BasaltLauncher
         internal int ResidentBudgetGib;
         internal string PleIo = "direct";
         internal int PleInflight = 256;
+        internal string Drafter = "";
+        internal int DraftExperts;
+        internal int MtpMaxT;
+        internal int MtpWindow = 32768;
+        internal int PoolWorkers = -1;
+        internal int ConversationCacheMib;
+        internal int ConversationCacheDiskMib;
 
         internal string Summary = "";
         internal string Warning = "";
@@ -91,6 +98,7 @@ namespace BasaltLauncher
             internal double WeightGib;
             internal double BaseVramGib;
             internal double PleTableGib;
+            internal double ExpertGib;
             internal int MinVram;
             internal int PreferredVram;
             internal int MinRam;
@@ -198,6 +206,13 @@ namespace BasaltLauncher
             plan.ResidentBudgetGib = baseline.ResidentBudgetGib;
             plan.PleIo = string.IsNullOrWhiteSpace(baseline.PleIo) ? "direct" : baseline.PleIo;
             plan.PleInflight = baseline.SupportsPleInflight ? baseline.PleInflight : 0;
+            plan.Drafter = baseline.Drafter ?? "";
+            plan.DraftExperts = baseline.DraftExperts;
+            plan.MtpMaxT = baseline.MtpMaxT;
+            plan.MtpWindow = baseline.MtpWindow > 0 ? baseline.MtpWindow : 32768;
+            plan.PoolWorkers = baseline.PoolWorkers;
+            plan.ConversationCacheMib = baseline.ConversationCacheMib;
+            plan.ConversationCacheDiskMib = baseline.ConversationCacheDiskMib;
 
             BasaltModelInfo info = baseline.ModelInfo;
             bool knownModel = info != null && info.Valid;
@@ -228,25 +243,42 @@ namespace BasaltLauncher
             // Stage 3: Model & memory budget calculation
             plan.VramReserveMib = VramReserve(info, hw.PrimaryVramGib, knownModel, profile);
             plan.RamReserveMib = RamReserve(info, totalRamMib, knownModel, profile);
-            ModelBudget budget = ComputeBudget(info, hw, ramGib, plan.VramReserveMib,
+            int combinedReserve = plan.VramReserveMib +
+                (hw.IsPeerPair ? PeerReserve(hw.Cards[1].MemoryTotalMib) : 0);
+            // Size optional caches against available physical memory, never the pagefile.
+            double usableRamGib = ramGib > 0 && availRamMib >= 0
+                ? Math.Min(ramGib, availRamMib / 1024.0) : ramGib;
+            ModelBudget budget = ComputeBudget(info, hw, ramGib, usableRamGib, combinedReserve,
                 plan.RamReserveMib, baseline.SupportsExpertCache);
 
             // Stage 4: Parameter solving across Quality / Balanced / Speed
-            plan.Kv = ChooseKv(info, baseline.Kv, hw, budget, plan.VramReserveMib, profile);
+            plan.Kv = ChooseKv(info, baseline.Kv, hw, budget, combinedReserve, profile);
+            bool qwen4 = IsQwen4Pack(info);
+            bool flashPack = IsFlashNvfp4(info);
+            bool mx = qwen4 && BasaltModelInspector.HasMxfp8Experts(info);
+            if (qwen4)
+                FitQwenKv(plan, info, hw, budget, baseline.TuningContext, ramGib);
             plan.KvResidentAuto = false;
             plan.KvResidentTokens = ChooseResidentTokens(info, hw, budget, plan.Kv,
-                plan.VramReserveMib, profile);
+                combinedReserve, profile, ramGib);
+            if (qwen4)
+                FitQwenCache(plan, baseline, hw, ref budget, ramGib, combinedReserve);
 
             plan.ResidentExperts = ChooseResidentExperts(baseline.SupportsExpertCache,
                 budget, ramGib);
             plan.AdaptSwaps = ChooseAdaptSwaps(baseline.SupportsExpertCache,
-                plan.ResidentExperts, ramGib, budget.WeightGib, hw.BandwidthScore);
+                plan.ResidentExperts, ramGib, budget, hw, profile);
             plan.ResidentBudgetGib = 0;
+            plan.PoolWorkers = knownModel ? -1 : baseline.PoolWorkers;
 
             plan.Spec = ChooseSpec(info, hw, budget, plan.ResidentExperts,
                 baseline.SupportsExpertCache, profile, baseline.Spec);
             plan.SuffixDraft = ChooseSuffixDraft(info, knownModel, plan.Spec,
                 baseline.SuffixDraft, hw.ComputeScore, profile);
+            plan.Drafter = ChooseDrafter(info, baseline, hw, plan.Spec, profile);
+            plan.DraftExperts = ChooseDraftExperts(info, baseline, hw, ramGib, profile);
+            plan.MtpMaxT = ChooseMtpMaxT(info, baseline, plan.Spec);
+            plan.MtpWindow = ChooseMtpWindow(info, baseline, hw, ramGib, plan.Spec, profile);
 
             plan.Prefill = ChoosePrefill(hw.TotalVramGib, ramGib,
                 BasaltModelInspector.SupportsPrefill(info), knownModel,
@@ -254,9 +286,58 @@ namespace BasaltLauncher
             plan.PrefillCpuSharePercent = ChoosePrefillShare(
                 baseline.SupportsPrefillCpuShare, hw, budget, plan.ResidentExperts, profile);
             plan.MaxRunning = ChooseMaxRunning(hw, budget, baseline.MaxRunningLimit, profile);
+            if (qwen4 && (hw.PrimaryVramGib < 14 || (ramGib > 0 && budget.EffRamGib < 12)))
+            {
+                plan.MaxRunning = 1;
+                plan.Prefill = "auto:8192";
+            }
             plan.PleIo = ChoosePleIo(baseline.SupportsPleIo, budget, plan.ResidentExperts, ramGib);
-            plan.PleInflight = ChoosePleInflight(baseline.SupportsPleInflight, hw.TotalVramGib,
-                hw.ComputeScore, profile);
+            plan.PleInflight = ChoosePleInflight(baseline.SupportsPleInflight,
+                qwen4 ? hw.PrimaryVramGib : hw.TotalVramGib,
+                hw, ramGib, profile);
+            ChooseConversationCache(plan, baseline, hw, budget, ramGib, profile);
+            plan.ResidentBudgetGib = ChooseResidentBudget(baseline.SupportsExpertCache,
+                plan.ResidentExperts, budget, plan);
+            if (qwen4 && hw.PrimaryVramGib < 9.7 && plan.Spec > 0)
+            {
+                // 8GB cards can still use a very small speculative window when
+                // the model fits and experts stay resident in RAM; keep it
+                // tight so the drafter doesn't crowd out KV/experts.
+                int smallCap = profile == AutoTuningProfile.Speed ? 4 : 2;
+                if (plan.Spec > smallCap)
+                {
+                    plan.Spec = smallCap;
+                    plan.MtpMaxT = ChooseMtpMaxT(info, baseline, plan.Spec);
+                    if (plan.Spec <= 2)
+                    {
+                        plan.SuffixDraft = Math.Min(plan.SuffixDraft, 1);
+                    }
+                }
+            }
+            if ((mx || flashPack) && profile == AutoTuningProfile.Balanced) plan.Spec = Math.Min(plan.Spec, 6);
+            if (mx && (!plan.ResidentExperts || budget.EffRamGib - budget.SpillGib < budget.PleTableGib + 18))
+                plan.PleIo = "direct";
+            if (flashPack)
+            {
+                plan.PleIo = "direct";
+                plan.MaxRunning = 1;
+                if (hw.PrimaryVramGib < 28)
+                {
+                    plan.Prefill = "auto:8192";
+                    if (plan.Kv == "fp16") plan.Kv = "int8";
+                }
+                if (hw.PrimaryVramGib < 23.75) plan.Spec = 0;
+                // Only the main card holds streamed KV. A peer can take experts, not this window.
+                long bytes = GpuMemory.KvBytesPerPosition(info, plan.Kv);
+                if (bytes > 0)
+                {
+                    double room = hw.PrimaryVramGib - budget.BaseVramGib - plan.VramReserveMib / 1024.0 - 1;
+                    int cap = (int)(Math.Max(0, room) * 1073741824.0 / bytes);
+                    plan.KvResidentTokens = PickResident(Math.Min(plan.KvResidentTokens, cap),
+                        BasaltModelInspector.MinKvResident(info));
+                }
+            }
+            string denseWarning = IsQwen27(info) ? FitQwen27(plan, baseline, hw, budget, ramGib) : null;
 
             // Stage 5: Hard invariants & zero-misjudgment guard
             VerifyAndGuard(plan, baseline, info, hw, budget);
@@ -264,6 +345,24 @@ namespace BasaltLauncher
             // Summary & 3-color status diagnostic
             BuildDiagnostic(plan, info, hw, budget, ramGib, ramText,
                 availRamMib, totalCommitMib, availCommitMib);
+            if (denseWarning != null && !hw.HasUnsupportedMain)
+            {
+                plan.Severity = AutoTuningSeverity.Error;
+                plan.Warning = denseWarning;
+            }
+            if (flashPack && !hw.HasUnsupportedMain && hw.PrimaryVramGib < 23.75)
+            {
+                plan.Warning = UiLanguage.T("Flash-Next 建议主卡至少有 24 GB 显存。peer 副卡只能分担部分计算和专家权重。",
+                    "Flash-Next needs a main GPU with at least 24 GB recommended. A peer only shares expert weights and computation.");
+                plan.Severity = AutoTuningSeverity.Error;
+            }
+            else if (flashPack && plan.ResidentExperts && budget.SpillGib > budget.EffRamGib &&
+                plan.Severity == AutoTuningSeverity.Ok)
+            {
+                plan.Warning = UiLanguage.T("Flash-Next 将按可用内存缓存部分专家，其余按需从磁盘读取，解码可能变慢。",
+                    "Flash-Next will cache some experts in RAM. Reading the rest from disk can slow decoding.");
+                plan.Severity = AutoTuningSeverity.Notice;
+            }
             return plan;
         }
 
@@ -281,7 +380,7 @@ namespace BasaltLauncher
             }
             double totalVramGib = totalVramMib / 1024.0;
             double primaryVramGib = cards.Count > 0 && cards[0].MemoryTotalMib > 0
-                ? cards[0].MemoryTotalMib / 1024.0 : totalVramGib;
+                ? cards[0].MemoryTotalMib / 1024.0 : 0;
 
             int compScore = GpuPerformanceScore(cards);
             int bwScore = GpuBandwidthScore(cards);
@@ -303,7 +402,7 @@ namespace BasaltLauncher
         }
 
         private static ModelBudget ComputeBudget(BasaltModelInfo info, HardwareProfile hw,
-            double ramGib, int vramReserveMib, int ramReserveMib, bool supportsExpertCache)
+            double ramGib, double usableRamGib, int vramReserveMib, int ramReserveMib, bool supportsExpertCache)
         {
             bool knownModel = info != null && info.Valid;
             string architecture = info == null || info.Architecture == null
@@ -325,28 +424,36 @@ namespace BasaltLauncher
             bool canOffload = knownModel && CanOffloadToRam(info, architecture);
             double baseVramGib = BaseVramGib(info, architecture, weightGib, allWeightsOnCard);
 
-            // Qwen4-35B-A3B stores its 10.73 GiB IQ4_NL PLE table inside the
-            // .basalt file and reads it from SSD by default (not loaded into
-            // VRAM or expert RAM unless ple-io=ram). Subtract it before
-            // estimating host-RAM expert spill so 32GB/48GB machines aren't
-            // falsely forced into mmap.
+            // The full MXFP8 pack uses a Q8_0 table. An expert-only splice
+            // can retain the smaller IQ4_NL table, so prefer the section size.
             double pleTableGib = 0;
             if (string.Equals(architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase) &&
                 !flashNext && weightGib > 15.0)
             {
-                pleTableGib = Math.Min(10.73, weightGib * 0.4);
+                bool q8 = info.GgufBytes > 0 ? info.GgufBytes > 20L * 1073741824 :
+                    BasaltModelInspector.HasMxfp8Experts(info);
+                pleTableGib = Math.Min(q8 ? 20.3 : 10.73, weightGib * 0.4);
             }
 
             double vramReserveGib = vramReserveMib / 1024.0;
             double vramForExperts = Math.Max(0, hw.TotalVramGib - baseVramGib - vramReserveGib);
-            double residentNeedGib = Math.Max(0, weightGib - pleTableGib);
+            bool flashPack = IsFlashNvfp4(info);
+            double experts = (IsQwen4Pack(info) || flashPack) && info.ExpertBytes > 0
+                ? info.ExpertBytes / 1073741824.0 : Math.Max(0, weightGib - pleTableGib - baseVramGib);
             double spillGib = (!knownModel || weightGib <= 0 || allWeightsOnCard)
                 ? 0
-                : Math.Max(0, residentNeedGib - baseVramGib - vramForExperts);
+                : Math.Max(0, experts - vramForExperts);
 
-            double effRamGib = ramGib > 0 ? Math.Max(0, ramGib - ramReserveMib / 1024.0) : 0;
+            double effRamGib = Math.Max(0, usableRamGib - ramReserveMib / 1024.0);
             bool r4Mmap = supportsExpertCache && !allWeightsOnCard &&
-                effRamGib > 0 && spillGib > effRamGib * 0.85;
+                ramGib > 0 && spillGib > 0.1 && spillGib > effRamGib * 0.85;
+            if (flashPack && ramGib > 0)
+            {
+                // Allow for prompt buffers, checkpoints and the engine's copy/top-up margin.
+                // Basalt sizes the partial expert tier itself; never force a fixed host copy.
+                effRamGib = Math.Max(0, effRamGib - 6);
+                r4Mmap = supportsExpertCache && spillGib > 0.1 && effRamGib < 8;
+            }
 
             return new ModelBudget
             {
@@ -361,6 +468,7 @@ namespace BasaltLauncher
                 WeightGib = weightGib,
                 BaseVramGib = baseVramGib,
                 PleTableGib = pleTableGib,
+                ExpertGib = experts,
                 MinVram = minVram,
                 PreferredVram = preferredVram,
                 MinRam = minRam,
@@ -409,6 +517,15 @@ namespace BasaltLauncher
                 string[] supported = BasaltModelInspector.SupportedKvValues(info);
                 plan.Kv = ContainsKv(supported, "fp8") ? "fp8"
                     : (ContainsKv(supported, "int8") ? "int8" : supported[0]);
+            }
+
+            if (budget.R4Mmap)
+            {
+                plan.MaxRunning = 1;
+                plan.PleIo = "direct";
+                plan.Prefill = "auto:8192";
+                plan.KvResidentTokens = Math.Min(plan.KvResidentTokens,
+                    Math.Max(32768, BasaltModelInspector.MinKvResident(info)));
             }
 
             // I-4: R4 mmap mode vs speculative decoding mutual exclusion.
@@ -464,6 +581,37 @@ namespace BasaltLauncher
             if (!BasaltModelInspector.SupportsSuffixDraft(info))
             {
                 plan.SuffixDraft = 0;
+            }
+            if (!baseline.SupportsDrafterChoice)
+            {
+                plan.Drafter = "";
+            }
+            if (!baseline.SupportsDraftExperts)
+            {
+                plan.DraftExperts = 0;
+            }
+            if (!baseline.SupportsMtpMaxT)
+            {
+                plan.MtpMaxT = 0;
+            }
+            if (!baseline.SupportsMtpWindow)
+            {
+                plan.MtpWindow = 32768;
+            }
+            if (plan.Spec <= 0)
+            {
+                plan.Drafter = "";
+                plan.MtpMaxT = 0;
+            }
+            if (!baseline.SupportsConversationCache)
+            {
+                plan.ConversationCacheMib = 0;
+                plan.ConversationCacheDiskMib = 0;
+            }
+            if (budget.R4Mmap || (baseline.SupportsExpertCache && !plan.ResidentExperts))
+            {
+                plan.ConversationCacheMib = 0;
+                plan.ConversationCacheDiskMib = 0;
             }
         }
 
@@ -868,55 +1016,215 @@ namespace BasaltLauncher
             }
         }
 
+        private static int ReserveOffset(AutoTuningProfile profile)
+        {
+            return profile == AutoTuningProfile.Speed ? -1 : profile == AutoTuningProfile.Quality ? 1 : 0;
+        }
+
         private static int VramReserve(BasaltModelInfo info, double primaryVramGib,
             bool known, AutoTuningProfile profile)
         {
-            int reserve;
-            if (!known) reserve = 1024;
-            else if (BasaltModelInspector.IsFlashNext(info)) reserve = 700;
-            else
-            {
-                string architecture = (info.Architecture ?? "").Trim().ToLowerInvariant();
-                if (architecture == "hy4flash") reserve = 1536;
-                // The reserve is per physical card, so a pair of 16GB cards keeps
-                // the 12-16GB card's 512 MiB rather than a 32GB card's 1 GiB.
-                else reserve = primaryVramGib > 0 && primaryVramGib <= 20 ? 512 : 1024;
-            }
-            return ScaleReserve(reserve, profile, 256, 2048);
+            // Round to 4 GiB bands so driver overhead doesn't move a card down a tier.
+            int bands = primaryVramGib > 0 ? (int)Math.Round(primaryVramGib / 4) : 4;
+            int balanced = bands <= 2 ? 640 : bands == 3 ? 768 :
+                Math.Min(3072, 384 + 128 * bands);
+            if (IsQwen27(info) && bands <= 8)
+                balanced = bands <= 6 ? 768 : 1152;
+            if (IsQwen4Pack(info) && BasaltModelInspector.HasMxfp8Experts(info) && bands >= 4)
+                balanced -= 128;
+            if (IsFlashNvfp4(info) && bands <= 8)
+                balanced = (bands <= 6 ? 896 : 1280) - (IsFlashDq8(info) ? 128 : 0);
+            int reserve = balanced + 128 * ReserveOffset(profile);
+            int floor = known ? 512 : 1024;
+            if (known && BasaltModelInspector.IsFlashNext(info)) floor = 768;
+            if (known && string.Equals(info.Architecture, "hy4flash", StringComparison.OrdinalIgnoreCase))
+                floor = 1536;
+            return Math.Max(floor, Math.Min(4096, reserve));
+        }
+
+        // The peer holds experts and prompt buffers. It has a separate engine flag.
+        internal static int PeerReserve(double memoryMib)
+        {
+            if (memoryMib <= 0) return 600;
+            return Math.Min(3072, 512 + 128 * Math.Max(1, (int)Math.Round(memoryMib / 8192)));
+        }
+
+        internal static int SelectedPeerReserve(IList<GpuReading> readings, IList<int> physicalCards)
+        {
+            if (physicalCards == null || physicalCards.Count < 2) return 0;
+            foreach (GpuReading gpu in readings)
+                if (gpu != null && gpu.Index == physicalCards[1]) return PeerReserve(gpu.MemoryTotalMib);
+            return 600;
         }
 
         private static int RamReserve(BasaltModelInfo info, double totalRamMib,
             bool known, AutoTuningProfile profile)
         {
-            int modelFloor = known ? BasaltModelInspector.DefaultRamReserve(info) : 2048;
-            int reserve = modelFloor;
-            if (totalRamMib > 0)
+            int floor = known ? BasaltModelInspector.DefaultRamReserve(info) : 2048;
+            if (totalRamMib <= 0) return Math.Max(floor, 4096);
+            // 16 GiB hosts keep a leaner reserve so Qwen4 can use more RAM
+            // for experts and pinned KV; 32 GiB adds 100 MiB to Balanced and
+            // Speed headroom.
+            bool smallHost = totalRamMib < 20 * 1024;
+            if (smallHost && floor == 2048)
             {
-                int scaled = (int)Math.Round(totalRamMib * 0.08 / 512.0) * 512;
-                if (scaled > reserve) reserve = scaled;
-                int quarter = (int)(totalRamMib * 0.25);
-                if (quarter < 2048) quarter = 2048;
-                if (reserve > quarter && modelFloor <= 2048) reserve = quarter;
+                floor = 1536;
             }
-            int upper = Math.Max(16384, modelFloor);
-            if (reserve < 2048) reserve = 2048;
-            if (reserve > upper) reserve = upper;
-            if (reserve > 32768) reserve = 32768;
-            int minFloor = Math.Max(2048, modelFloor);
-            return ScaleReserve(reserve, profile, minFloor, 32768);
+            int tier = (int)Math.Round(totalRamMib / 8192);
+            int minimumBaseline = smallHost ? 2048 : 2560;
+            int baseline = (int)Math.Round(totalRamMib * 0.075 / 512.0) * 512;
+            if (baseline < minimumBaseline) baseline = minimumBaseline;
+            if (baseline > 19456) baseline = 19456;
+            if (tier > 4 && IsQwen27(info)) baseline = Math.Min(19456, baseline + 512);
+            if (tier > 4 && IsQwen4Pack(info) && BasaltModelInspector.HasMxfp8Experts(info))
+                baseline -= 512;
+            if (tier > 4 && IsFlashNvfp4(info)) baseline -= 512;
+            int reserve = baseline - 512 * ReserveOffset(profile);
+            if (tier == 4 && (profile == AutoTuningProfile.Balanced ||
+                profile == AutoTuningProfile.Speed))
+            {
+                reserve += 100;
+            }
+            return Math.Max(floor, reserve);
         }
 
-        private static int ScaleReserve(int reserve, AutoTuningProfile profile,
-            int minimum, int maximum)
+        private static bool IsFlashNvfp4(BasaltModelInfo info)
         {
-            // Reserves are a safety floor, not a quality knob. Keep the
-            // balanced floor for Quality, and only let Speed trim by 10%
-            // above the model's hard minimum floor.
-            double factor = profile == AutoTuningProfile.Speed ? 0.90 : 1.0;
-            int scaled = (int)Math.Round(reserve * factor / 128.0) * 128;
-            if (scaled < minimum) scaled = minimum;
-            if (scaled > maximum) scaled = maximum;
-            return scaled;
+            return BasaltModelInspector.IsFlashNext(info) && info.HasExperts &&
+                string.Equals(info.ExpertFormat, "nvfp4", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsFlashDq8(BasaltModelInfo info)
+        {
+            // Both community packs share the same experts. The Q8 projections
+            // add 685,277,184 bytes to the Q6_K GGUF section.
+            if (!string.IsNullOrEmpty(info.DenseFormat)) return info.DenseFormat == "Q8_0";
+            return info.GgufBytes == 60381535232L ||
+                (info.GgufBytes == 0 && (info.Name ?? "").IndexOf("DQ8", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static bool IsQwen4Pack(BasaltModelInfo info)
+        {
+            return info != null && info.Valid && info.HasExperts &&
+                string.Equals(info.Architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase) &&
+                !BasaltModelInspector.IsFlashNext(info) &&
+                (BasaltModelInspector.HasMxfp8Experts(info) ||
+                 string.Equals(info.ExpertFormat, "nvfp4", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool IsQwen27(BasaltModelInfo info)
+        {
+            return info != null && info.Valid && !info.HasExperts &&
+                string.Equals(info.Architecture, "qwen35", StringComparison.OrdinalIgnoreCase) &&
+                (info.BlockCount == 64 && info.KvAttentionLayers == 16 ||
+                 (info.Name ?? "").IndexOf("27B", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 info.Length == 21149505930L);
+        }
+
+        private static string FitQwen27(AutoTuningPlan plan, EngineTuning baseline,
+            HardwareProfile hw, ModelBudget budget, double ramGib)
+        {
+            BasaltModelInfo info = baseline.ModelInfo;
+            long context = baseline.TuningContext;
+            if (info.ContextLength > 0) context = Math.Min(context, info.ContextLength);
+            // Peer only pipelines prompts. Dense weights, draft and the KV pool stay on main.
+            plan.MaxRunning = 1;
+            plan.KvResidentTokens = 0;
+            plan.Kv = "int8";
+            if (hw.PrimaryVramGib < 23.75)
+            {
+                plan.Spec = 0;
+                return UiLanguage.T("Qwen3.8-27B 建议使用至少 24 GB 显存的主卡。peer 副卡不能分担主卡权重。",
+                    "A main GPU with at least 24 GB is recommended for Qwen3.8-27B. A peer cannot share its weights.");
+            }
+            double hostRoom = ramGib > 0 ? Math.Max(0, budget.EffRamGib - 3.5) : 0;
+            double gpuRoom = hw.PrimaryVramGib - plan.VramReserveMib / 1024.0 -
+                (plan.Spec > 0 ? 16 : 14) - (info.HasVision ? 1.5 : 1) - 1.0;
+            // NVFP4 requires an extra 2 KiB per position for prompt reads.
+            // It cannot stream or use a peer. Prefer on-device INT8 over spilling FP16
+            // on the balanced path. A streamed layer needs one device staging buffer.
+            string[] layouts = plan.Profile == AutoTuningProfile.Quality
+                ? new[] { "fp16", "int8", "nvfp4" }
+                : plan.Profile == AutoTuningProfile.Speed
+                    ? new[] { "nvfp4", "int8" } : new[] { "int8", "nvfp4" };
+            foreach (string layout in layouts)
+            {
+                if (layout == "nvfp4" && (hw.IsPeerPair || budget.ExtremeLowBit)) continue;
+                double perToken = GpuMemory.KvBytesPerPosition(info, layout) / 1073741824.0;
+                double full = perToken * context;
+                if (layout == "nvfp4") full += context * 2048.0 / 1073741824.0;
+                if (full <= gpuRoom)
+                {
+                    plan.Kv = layout;
+                    return null;
+                }
+                if (hw.IsPeerPair || layout == "nvfp4") continue;
+                int tokens = PickResident((int)Math.Max(0, (gpuRoom - full / 16) / perToken), 0);
+                if (tokens > 0 && (context - tokens) * perToken <= hostRoom)
+                {
+                    plan.Kv = layout;
+                    plan.KvResidentTokens = tokens;
+                    return null;
+                }
+            }
+            plan.Spec = 0;
+            return hw.IsPeerPair
+                ? UiLanguage.T("27B 的 peer 模式要求完整 KV 放在主卡上。请缩短上下文或切回单卡。",
+                    "27B peer mode needs the full KV on the main card. Shorten context or use one GPU.")
+                : UiLanguage.T("27B 当前上下文的 KV 预算不足，请缩短上下文或释放内存。",
+                    "Insufficient KV space for 27B. Shorten context or free memory.");
+        }
+
+        private static double QwenPinnedGib(BasaltModelInfo info, string kv, long context)
+        {
+            long tokens = info.ContextLength > 0 ? Math.Min(info.ContextLength, context) : context;
+            // The streamed NVFP4 layout includes block metadata (2.81 GiB at 512K).
+            long bytes = GpuMemory.KvBytesPerPosition(info, kv);
+            if (kv == "nvfp4") bytes = Math.Max(bytes, 576L * info.KvAttentionLayers);
+            return bytes * (double)tokens / 1073741824.0;
+        }
+
+        private static void FitQwenKv(AutoTuningPlan plan, BasaltModelInfo info, HardwareProfile hw,
+            ModelBudget budget, long context, double ramGib)
+        {
+            // Host staging, vision and the drafter need space alongside the full pinned KV.
+            // Leave room for a portion of the experts; the remainder can be file-backed.
+            if (ramGib <= 0 || info.KvAttentionLayers <= 0) return;
+            double room = budget.EffRamGib - 3.5 - budget.SpillGib / 0.85;
+            double fp16Window = QwenPinnedGib(info, "fp16", Math.Min(context, 131072));
+            if (plan.Kv == "fp16" && (hw.PrimaryVramGib < 14 ||
+                QwenPinnedGib(info, "fp16", context) + fp16Window > room)) plan.Kv = "int8";
+            if (plan.Kv == "int8" && !budget.ExtremeLowBit &&
+                (hw.PrimaryVramGib < 10 || QwenPinnedGib(info, "int8", context) > room) &&
+                (!hw.IsPeerPair || BasaltModelInspector.SupportsKvOnSecondCard(info, "nvfp4")))
+                plan.Kv = "nvfp4";
+        }
+
+        private static void FitQwenCache(AutoTuningPlan plan, EngineTuning baseline,
+            HardwareProfile hw, ref ModelBudget budget, double ramGib, int combinedReserve)
+        {
+            // Peer memory can hold experts, but the main card still owns the KV workspace.
+            BasaltModelInfo info = baseline.ModelInfo;
+            long bytes = GpuMemory.KvBytesPerPosition(info, plan.Kv);
+            if (bytes <= 0) return;
+            double mainRoom = hw.PrimaryVramGib - plan.VramReserveMib / 1024.0 - budget.BaseVramGib;
+            int cap = hw.PrimaryVramGib < 10 ? 32768 : hw.PrimaryVramGib < 14 ? 65536 : 1048576;
+            int byMemory = (int)(Math.Max(0, mainRoom - 1) * 1073741824.0 / bytes);
+            plan.KvResidentTokens = PickResident(Math.Min(plan.KvResidentTokens, Math.Min(cap, byMemory)),
+                BasaltModelInspector.MinKvResident(info));
+            if (ramGib <= 0) return;
+            double pinned = QwenPinnedGib(info, plan.Kv, baseline.TuningContext);
+            if (budget.EffRamGib < pinned + 3.5 && mainRoom >= pinned + 1)
+                plan.KvResidentTokens = 0;
+            double hostKv = plan.KvResidentTokens > 0 ? pinned : 0;
+            budget.EffRamGib = Math.Max(0, budget.EffRamGib - hostKv - 3.5);
+            double gpuKv = plan.KvResidentTokens > 0
+                ? plan.KvResidentTokens * (double)bytes / 1073741824.0 : pinned;
+            double expertSpace = Math.Max(0, hw.TotalVramGib - budget.BaseVramGib - gpuKv -
+                combinedReserve / 1024.0);
+            budget.SpillGib = Math.Max(0, budget.ExpertGib - expertSpace);
+            budget.R4Mmap = baseline.SupportsExpertCache && budget.SpillGib > 0.1 &&
+                budget.SpillGib > budget.EffRamGib * 0.85;
         }
 
         private static string ChooseKv(BasaltModelInfo info, string current,
@@ -945,6 +1253,8 @@ namespace BasaltLauncher
 
             if (profile == AutoTuningProfile.Speed)
             {
+                // Speed is the throughput tier: packed KV layouts cut the
+                // per-token memory read and open a clear gap from Balanced.
                 string[] speedOrder = { "nvfp4", "q4_0", "fp8", "int8", "k8v4", "k8v5", "fp16" };
                 foreach (string candidate in speedOrder)
                 {
@@ -1108,7 +1418,8 @@ namespace BasaltLauncher
         }
 
         private static int ChooseResidentTokens(BasaltModelInfo info, HardwareProfile hw,
-            ModelBudget budget, string kv, int vramReserveMib, AutoTuningProfile profile)
+            ModelBudget budget, string kv, int vramReserveMib, AutoTuningProfile profile,
+            double ramGib)
         {
             if (!budget.Known || info == null || !BasaltModelInspector.CanUseKvResident(info, kv))
             {
@@ -1130,7 +1441,9 @@ namespace BasaltLauncher
             }
             else if (profile == AutoTuningProfile.Quality)
             {
-                kvShare = 0.55;
+                // 60% lets a 24GB fast card reach its 512K quality window;
+                // 55% capped just below the 512K step on 23.9GiB cards.
+                kvShare = 0.60;
             }
             else if (profile == AutoTuningProfile.Balanced)
             {
@@ -1141,8 +1454,52 @@ namespace BasaltLauncher
                 kvShare = 0.30;
             }
 
-            int cap = ResidentCap(budget.Architecture, hw.TotalVramGib, budget.WeightGib,
-                info.ContextLength);
+            int baseCap = ResidentCap(budget.Architecture, hw.TotalVramGib,
+                budget.WeightGib, info.ContextLength);
+            int nominalCap = HardwareResidentCap(hw.TotalVramGib);
+            int contextLimit = info.ContextLength > 0
+                ? (int)Math.Min(int.MaxValue, info.ContextLength) : 1048576;
+            // Quality can use one larger prefix-residency window on 16/24 GB
+            // fast cards when VRAM and RAM allow; Balanced uses half of that
+            // window and Speed halves Balanced again so the three profiles have
+            // a clear, measurable residency ladder instead of collapsing to the
+            // same value. Entry 16GB cards keep the conservative caps.
+            int qualityCap = baseCap;
+            if (hw.ComputeScore >= 62 && hw.TotalVramGib < 28 && baseCap >= 131072 &&
+                baseCap == Math.Min(nominalCap, contextLimit) && baseCap < 1048576)
+            {
+                qualityCap = Math.Min(1048576,
+                    Math.Min(contextLimit, baseCap * 2));
+            }
+            // 12 GB Quality can hold 64K when the host has real room for the
+            // pinned window plus spilled experts. A 16 GB or nearly-full host
+            // keeps 32K so residency doesn't push the process into the pagefile.
+            if (profile == AutoTuningProfile.Quality && baseCap >= 65536 &&
+                hw.TotalVramGib >= 10 && hw.TotalVramGib < 14 &&
+                !HasHostRoomForResidentWindow(info, budget, kv, 65536, ramGib))
+            {
+                qualityCap = Math.Min(qualityCap, 32768);
+            }
+            int balancedCap = qualityCap <= 32768
+                ? qualityCap : Math.Max(32768, qualityCap / 2);
+            if (hw.ComputeScore < 62 && hw.TotalVramGib < 20)
+            {
+                balancedCap = Math.Min(balancedCap, 65536);
+            }
+            int cap;
+            if (profile == AutoTuningProfile.Quality)
+            {
+                cap = qualityCap;
+            }
+            else if (profile == AutoTuningProfile.Balanced)
+            {
+                cap = balancedCap;
+            }
+            else
+            {
+                cap = balancedCap <= 32768
+                    ? balancedCap : Math.Max(32768, balancedCap / 2);
+            }
             long bytes = GpuMemory.KvBytesPerPosition(info, kv);
             int byMemory = cap;
             if (bytes > 0)
@@ -1164,13 +1521,6 @@ namespace BasaltLauncher
                     limit = speedCeiling;
                 }
             }
-            else if (profile == AutoTuningProfile.Balanced &&
-                hw.ComputeScore < 62 && hw.TotalVramGib < 20)
-            {
-                // Entry-level 16GB cards (e.g. 5060 Ti 16GB) keep balanced
-                // residency capped at 64K to leave more room for experts.
-                limit = Math.Min(limit, 65536);
-            }
 
             int minimum = BasaltModelInspector.MinKvResident(info);
             if (minimum > 0 && limit > 0 && limit < minimum)
@@ -1189,18 +1539,41 @@ namespace BasaltLauncher
             return PickResident(limit, minimum);
         }
 
+        private static bool HasHostRoomForResidentWindow(BasaltModelInfo info,
+            ModelBudget budget, string kv, int tokens, double ramGib)
+        {
+            if (info == null || ramGib < 24.0)
+            {
+                return false;
+            }
+            long bytes = GpuMemory.KvBytesPerPosition(info, kv);
+            if (string.Equals(kv, "nvfp4", StringComparison.OrdinalIgnoreCase) &&
+                info.KvAttentionLayers > 0)
+            {
+                bytes = Math.Max(bytes, 576L * info.KvAttentionLayers);
+            }
+            if (bytes <= 0)
+            {
+                bytes = 1024;
+            }
+            double pinnedGib = bytes * (double)tokens / 1073741824.0;
+            // EffRamGib already excludes the host reserve; keep 3.5 GiB for
+            // host buffers plus ~2 GiB cushion before accepting the pinned window.
+            double spareGib = budget.EffRamGib - Math.Max(0, budget.SpillGib) - pinnedGib;
+            return spareGib >= 5.5;
+        }
+
         private static int SpeedResidentCeiling(double totalVramGib, int gpuScore)
         {
             int ceiling;
             if (totalVramGib < 14) ceiling = 32768;
-            else if (totalVramGib < 20) ceiling = 32768;
-            else if (totalVramGib < 28) ceiling = 65536;
-            else if (totalVramGib < 40) ceiling = 131072;
-            else ceiling = 262144;
+            else if (totalVramGib < 20) ceiling = gpuScore >= 65 ? 131072 : 65536;
+            else if (totalVramGib < 28) ceiling = gpuScore >= 80 ? 131072 : 65536;
+            else if (totalVramGib < 40) ceiling = 262144;
+            else ceiling = 524288;
 
-            if (gpuScore < 45) ceiling = Math.Min(ceiling, 20480);
-            else if (gpuScore < 80) ceiling = Math.Min(ceiling, 32768);
-            else if (gpuScore < 90) ceiling = Math.Min(ceiling, 65536);
+            if (gpuScore < 45) ceiling = Math.Min(ceiling, 32768);
+            else if (gpuScore < 65) ceiling = Math.Min(ceiling, 65536);
             return ceiling;
         }
 
@@ -1211,7 +1584,8 @@ namespace BasaltLauncher
             switch (architecture)
             {
                 case "qwen4exp":
-                    return BasaltModelInspector.IsFlashNext(info) ? 20.0 : 4.5;
+                    if (!BasaltModelInspector.IsFlashNext(info)) return 4.5;
+                    return IsFlashDq8(info) ? 20.64 : 20.0;
                 case "deepseek41":
                     return 8.0;
                 case "hy4flash":
@@ -1229,21 +1603,25 @@ namespace BasaltLauncher
             }
         }
 
+        private static int HardwareResidentCap(double totalVramGib)
+        {
+            if (totalVramGib < 10) return 32768;
+            if (totalVramGib < 14) return 65536;
+            if (totalVramGib < 20) return 131072;
+            if (totalVramGib < 28) return 262144;
+            if (totalVramGib < 40) return 524288;
+            return 1048576;
+        }
+
         private static int ResidentCap(string architecture, double totalVramGib,
             double weightGib, long modelContext)
         {
-            int cap;
-            if (totalVramGib < 10) cap = 32768;
-            else if (totalVramGib < 14) cap = 65536;
-            else if (totalVramGib < 20) cap = 131072;
-            else if (totalVramGib < 28) cap = 262144;
-            else if (totalVramGib < 40) cap = 524288;
-            else cap = 1048576;
+            int cap = HardwareResidentCap(totalVramGib);
 
             switch (architecture)
             {
                 case "qwen4exp":
-                    if (totalVramGib < 12) cap = Math.Min(cap, 32768);
+                    if (totalVramGib < 11.5) cap = Math.Min(cap, 32768);
                     break;
                 case "qwen35":
                     cap = Math.Min(cap, totalVramGib < 28 ? 65536 : 262144);
@@ -1292,7 +1670,6 @@ namespace BasaltLauncher
             AutoTuningProfile profile, int currentSpec)
         {
             if (!budget.Known || info == null || !info.HasDrafter) return 0;
-            if (hw.TotalVramGib < 10) return 0;
             if (hw.TotalVramGib + 0.25 < budget.MinVram) return 0;
             if (supportsExpertCache && !residentExperts) return 0;
 
@@ -1342,6 +1719,13 @@ namespace BasaltLauncher
                     : (hw.ComputeScore >= 65 && hw.TotalVramGib >= 14 ? 6 : 4);
                 if (value > bCap) value = bCap;
             }
+            if (hw.TotalVramGib < 9.7)
+            {
+                // 8GB cards have very little spare VRAM; still allow a small
+                // speculative window when the model fits and experts stay in RAM.
+                int smallCap = profile == AutoTuningProfile.Speed ? 4 : 2;
+                if (value > smallCap) value = smallCap;
+            }
             return value;
         }
 
@@ -1378,7 +1762,7 @@ namespace BasaltLauncher
             {
                 if (profile == AutoTuningProfile.Quality)
                 {
-                    return gpuScore >= 80 ? "auto:16384" : "auto:8192";
+                    return gpuScore >= 65 ? "auto:16384" : "auto:8192";
                 }
                 if (profile == AutoTuningProfile.Balanced)
                 {
@@ -1479,14 +1863,44 @@ namespace BasaltLauncher
         }
 
         private static int ChooseAdaptSwaps(bool supported, bool residentExperts,
-            double ramGib, double weightGib, int bwScore)
+            double ramGib, ModelBudget budget, HardwareProfile hw, AutoTuningProfile profile)
         {
             if (!supported || !residentExperts) return 0;
-            if (weightGib > 100 && ramGib > 0 && ramGib < 128) return 32;
-            if (ramGib > 0 && ramGib < 32) return 32;
-            if ((ramGib > 0 && ramGib < 64) || bwScore < 35) return 64;
-            if (ramGib >= 128 && bwScore >= 70) return 128;
-            return 96;
+            // Keep a memory-scaled swap batch even when the whole model fits on
+            // the card: a later context/model change can spill experts, and a
+            // non-zero batch avoids the "0 = disabled" state on big-VRAM hosts.
+            // Only file-mapping / unsupported models really disable swapping.
+            int[] steps = { 16, 32, 48, 64, 96, 128, 192, 256 };
+            int index;
+            if (ramGib <= 0) index = 2;
+            else if (ramGib < 20) index = 0;
+            else if (ramGib < 28) index = 1;
+            else if (ramGib < 40) index = 2;
+            else if (ramGib < 56) index = 3;
+            else if (ramGib < 80) index = 4;
+            else if (ramGib < 112) index = 5;
+            else if (ramGib < 160) index = 6;
+            else index = 7;
+            if (hw.BandwidthScore > 0 && hw.BandwidthScore < 35) index--;
+            else if (hw.BandwidthScore >= 70) index++;
+            if (hw.ComputeScore > 0 && hw.ComputeScore < 45) index--;
+            else if (hw.ComputeScore >= 80) index++;
+            if (profile == AutoTuningProfile.Speed) index++;
+            index = Math.Max(0, Math.Min(steps.Length - 1, index));
+            // The RAM copy keeps four places free for every swapped-in expert
+            // (~3 MiB budget per NVFP4 place). Cap the batch by real host
+            // headroom after OS reserve, spilled experts and cache overhead,
+            // not just total installed RAM.
+            if (budget.EffRamGib > 0)
+            {
+                double headroom = budget.EffRamGib - Math.Max(0, budget.SpillGib) - 1.5;
+                int fit = headroom > 0
+                    ? (int)(headroom * 1024.0 / (4.0 * 3.0))
+                    : 0;
+                while (index > 0 && steps[index] > fit) index--;
+                if (fit < steps[0]) index = 0;
+            }
+            return steps[index];
         }
 
         private static string ChoosePleIo(bool supported, ModelBudget budget,
@@ -1501,7 +1915,7 @@ namespace BasaltLauncher
             double ramAfterExperts = budget.EffRamGib - ramUsedByExperts;
             if (ramUsedByExperts > 0.1)
             {
-                // Experts spill to host RAM: only lock the 10.73 GiB PLE table in
+                // Experts spill to host RAM: only lock the pack's PLE table in
                 // RAM on 64GB+ machines with >=18 GiB headroom beyond OS + experts;
                 // on 32GB/48GB desktops keep PLE on DirectIO so experts stay in RAM.
                 if (ramGib >= 63.0 && ramAfterExperts >= budget.PleTableGib + 18.0)
@@ -1519,19 +1933,292 @@ namespace BasaltLauncher
             return "direct";
         }
 
-        private static int ChoosePleInflight(bool supported, double totalVramGib,
-            int gpuScore, AutoTuningProfile profile)
+        private static int ChoosePleInflight(bool supported, double capacityVramGib,
+            HardwareProfile hw, double ramGib, AutoTuningProfile profile)
         {
             if (!supported) return 0;
+            int tier = VramTier(capacityVramGib);
+            if (hw.ComputeScore < 45) tier = Math.Max(0, tier - 1);
+            else if (hw.ComputeScore >= 85) tier = Math.Min(6, tier + 1);
+            int value;
             if (profile == AutoTuningProfile.Speed)
             {
-                return totalVramGib < 14 || gpuScore < 45 ? 512 : 1024;
+                int[] speed = { 256, 512, 1024, 1536, 1536, 1536, 1536 };
+                value = speed[tier];
             }
+            else if (profile == AutoTuningProfile.Quality)
+            {
+                int[] quality = { 64, 128, 256, 384, 512, 768, 1024 };
+                value = quality[tier];
+            }
+            else
+            {
+                int[] balanced = { 128, 256, 512, 768, 1024, 1536, 1536 };
+                value = balanced[tier];
+            }
+            if (ramGib > 0 && ramGib < 20 && value > 256)
+            {
+                value = 256;
+            }
+            return value;
+        }
+
+        private static string ChooseDrafter(BasaltModelInfo info, EngineTuning baseline,
+            HardwareProfile hw, int spec, AutoTuningProfile profile)
+        {
+            if (info == null || !info.Valid || !info.HasDrafter || spec <= 0 ||
+                !baseline.SupportsDrafterChoice ||
+                !BasaltModelInspector.SupportsDrafterChoice(info))
+            {
+                return "";
+            }
+            double vramGib = ProfileVramGib(info, hw);
+            // Quality keeps the model-native MTP head; Speed prefers the
+            // dedicated block drafter when the pack ships one and the card has
+            // enough compute/VRAM; Balanced leaves the engine's own choice
+            // untouched. Entry cards stay on auto so the engine picks the
+            // lightest drafter that fits.
             if (profile == AutoTuningProfile.Quality)
             {
-                return totalVramGib < 14 ? 128 : 256;
+                return info.HasMtp && BasaltModelInspector.HasDrafter(info, "mtp")
+                    ? "mtp" : "";
             }
-            return totalVramGib < 14 ? 128 : 512;
+            if (profile == AutoTuningProfile.Speed)
+            {
+                if (hw.ComputeScore >= 45 && VramTier(vramGib) >= 1 &&
+                    info.HasDflash2 && BasaltModelInspector.HasDrafter(info, "dflash2"))
+                {
+                    return "dflash2";
+                }
+                if (hw.ComputeScore >= 40 && VramTier(vramGib) >= 1 &&
+                    info.HasDmtp && BasaltModelInspector.HasDrafter(info, "dmtp"))
+                {
+                    return "dmtp";
+                }
+            }
+            return "";
+        }
+
+        private static double ProfileVramGib(BasaltModelInfo info, HardwareProfile hw)
+        {
+            return IsQwen4Pack(info) && hw.PrimaryVramGib > 0
+                ? hw.PrimaryVramGib : hw.TotalVramGib;
+        }
+
+        private static int ChooseDraftExperts(BasaltModelInfo info, EngineTuning baseline,
+            HardwareProfile hw, double ramGib, AutoTuningProfile profile)
+        {
+            if (info == null || !info.Valid || !baseline.SupportsDraftExperts ||
+                !BasaltModelInspector.SupportsDraftExperts(info))
+            {
+                return 0;
+            }
+            int fallback = baseline.DefaultDraftExperts > 0
+                ? baseline.DefaultDraftExperts
+                : BasaltModelInspector.DefaultDraftExperts(info);
+            if (string.Equals(info.Architecture, "deepseek41",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                int tier = VramTier(ProfileVramGib(info, hw));
+                int value;
+                if (profile == AutoTuningProfile.Quality)
+                {
+                    int[] values = { 32, 32, 48, 64, 96, 112, 128 };
+                    value = values[tier];
+                }
+                else if (profile == AutoTuningProfile.Balanced)
+                {
+                    int[] values = { 16, 32, 32, 48, 64, 80, 96 };
+                    value = values[tier];
+                }
+                else
+                {
+                    int[] values = { 16, 16, 32, 32, 48, 64, 80 };
+                    value = values[tier];
+                }
+                if (hw.ComputeScore < 45) value -= 16;
+                else if (hw.ComputeScore >= 90) value += 16;
+                if (ramGib > 0 && ramGib < 32) value -= 16;
+                value = Math.Max(16, Math.Min(128, value));
+                value = (value / 16) * 16;
+                return value;
+            }
+            return fallback;
+        }
+
+        private static int ChooseMtpMaxT(BasaltModelInfo info, EngineTuning baseline,
+            int spec)
+        {
+            if (info == null || !info.Valid || !baseline.SupportsMtpMaxT ||
+                !BasaltModelInspector.SupportsMtpMaxT(info))
+            {
+                return 0;
+            }
+            return spec > 0 ? Math.Max(0, Math.Min(16, spec)) : 0;
+        }
+
+        private static int ChooseMtpWindow(BasaltModelInfo info, EngineTuning baseline,
+            HardwareProfile hw, double ramGib, int spec, AutoTuningProfile profile)
+        {
+            if (info == null || !info.Valid || !baseline.SupportsMtpWindow ||
+                !BasaltModelInspector.SupportsMtpWindow(info))
+            {
+                return 32768;
+            }
+            if (spec <= 0)
+            {
+                return 32768;
+            }
+            int tier = VramTier(ProfileVramGib(info, hw));
+            int value;
+            if (profile == AutoTuningProfile.Quality)
+            {
+                if (tier == 0) value = 16384;
+                else if (tier == 1) value = 32768;
+                else if (tier == 2) value = hw.ComputeScore >= 65 ? 65536 : 32768;
+                else if (tier == 3 || tier == 4) value = 131072;
+                else if (tier == 5) value = 262144;
+                else value = 524288;
+            }
+            else if (profile == AutoTuningProfile.Balanced)
+            {
+                int[] windows = { 8192, 16384, 32768, 32768, 65536, 65536, 131072 };
+                value = windows[tier];
+            }
+            else
+            {
+                int[] windows = { 8192, 16384, 16384, 16384, 32768, 32768, 65536 };
+                value = windows[tier];
+            }
+            if (hw.ComputeScore < 45 && value > 16384)
+            {
+                value = 16384;
+            }
+            // Low physical RAM can't back a large attention window while
+            // experts are spilled; keep the drafter window conservative.
+            if (ramGib > 0 && ramGib < 24)
+            {
+                if (profile == AutoTuningProfile.Quality)
+                {
+                    value = Math.Min(value, 32768);
+                }
+                else
+                {
+                    value = Math.Min(value, 16384);
+                }
+            }
+            if (info.ContextLength > 0 && value > info.ContextLength)
+            {
+                value = (int)Math.Min(int.MaxValue, info.ContextLength);
+            }
+            return value;
+        }
+
+        private static void ChooseConversationCache(AutoTuningPlan plan,
+            EngineTuning baseline, HardwareProfile hw, ModelBudget budget,
+            double ramGib, AutoTuningProfile profile)
+        {
+            if (!baseline.SupportsConversationCache)
+            {
+                plan.ConversationCacheMib = 0;
+                plan.ConversationCacheDiskMib = 0;
+                return;
+            }
+            int tier = VramTier(ProfileVramGib(baseline.ModelInfo, hw));
+            if (hw.ComputeScore > 0 && hw.ComputeScore < 45)
+            {
+                tier = Math.Max(0, tier - 1);
+            }
+            else if (hw.ComputeScore >= 85)
+            {
+                tier = Math.Min(6, tier + 1);
+            }
+            int[] ramQuality = { 256, 512, 1024, 1024, 1536, 2048, 4096 };
+            int[] ramBalanced = { 256, 512, 512, 512, 768, 1024, 2048 };
+            int[] ramSpeed = { 512, 1024, 2048, 2048, 3072, 4096, 6144 };
+            int[] diskQuality = { 2048, 4096, 4096, 8192, 8192, 12288, 16384 };
+            int[] diskBalanced = { 1024, 2048, 2048, 4096, 4096, 6144, 8192 };
+            int[] diskSpeed = { 512, 1024, 1024, 2048, 2048, 3072, 4096 };
+            int desiredRam;
+            int desiredDisk;
+            if (profile == AutoTuningProfile.Speed)
+            {
+                desiredRam = ramSpeed[tier];
+                desiredDisk = diskSpeed[tier];
+            }
+            else if (profile == AutoTuningProfile.Quality)
+            {
+                desiredRam = ramQuality[tier];
+                desiredDisk = diskQuality[tier];
+            }
+            else
+            {
+                desiredRam = ramBalanced[tier];
+                desiredDisk = diskBalanced[tier];
+            }
+            bool streaming = budget.R4Mmap || !plan.ResidentExperts;
+            if (streaming || ramGib < 24.0)
+            {
+                plan.ConversationCacheMib = 0;
+                plan.ConversationCacheDiskMib = streaming ? 0 : desiredDisk;
+                return;
+            }
+            double spareGib = budget.EffRamGib -
+                (plan.ResidentExperts ? Math.Max(0, budget.SpillGib) : 0);
+            int ramCache = 0;
+            if (spareGib >= 5.5 + desiredRam / 1024.0)
+            {
+                ramCache = desiredRam;
+            }
+            else if (desiredRam > 512 && spareGib >= 5.5 + 0.5)
+            {
+                ramCache = 512;
+            }
+            else if (desiredRam > 256 && spareGib >= 5.5 + 0.25)
+            {
+                ramCache = 256;
+            }
+            plan.ConversationCacheMib = ramCache;
+            plan.ConversationCacheDiskMib = desiredDisk;
+        }
+
+        private static int ChooseResidentBudget(bool supported, bool residentExperts,
+            ModelBudget budget, AutoTuningPlan plan)
+        {
+            if (!supported || !residentExperts) return 0;
+            // Flash-Next sizes its own partial expert tier; keep that automatic.
+            if (budget.FlashNext) return 0;
+            if (budget.SpillGib < 4.0) return 0;
+            double usable = budget.EffRamGib
+                - (string.Equals(plan.PleIo, "ram", StringComparison.OrdinalIgnoreCase)
+                    ? budget.PleTableGib : 0)
+                - plan.ConversationCacheMib / 1024.0
+                - 1.5;
+            if (usable < 4.0) return 0;
+            int[] presets = { 4, 8, 12, 16, 24, 32, 48, 64, 96 };
+            int ceiling = 0;
+            int floor = 0;
+            foreach (int preset in presets)
+            {
+                if (preset <= usable) floor = preset;
+                if (ceiling == 0 && preset >= budget.SpillGib) ceiling = preset;
+            }
+            if (floor == 0) return 0;
+            // Prefer the smallest preset that covers the whole spill, but never
+            // exceed the RAM actually usable after reserves and session cache.
+            if (ceiling > 0 && ceiling <= usable) return ceiling;
+            return floor;
+        }
+
+        private static int VramTier(double totalVramGib)
+        {
+            if (totalVramGib < 9.7) return 0;   // 8GB
+            if (totalVramGib < 13.5) return 1;  // 12GB
+            if (totalVramGib < 20.0) return 2;  // 16GB
+            if (totalVramGib < 28.0) return 3;  // 24GB
+            if (totalVramGib < 40.0) return 4;  // 32GB
+            if (totalVramGib < 60.0) return 5;  // 48GB
+            return 6;                           // 96GB+
         }
 
         internal static int GpuPerformanceScore(IList<GpuReading> cards)

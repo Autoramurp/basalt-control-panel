@@ -274,10 +274,10 @@ namespace BasaltLauncher
             {
                 return 0;
             }
-            if (BasaltModelInspector.HasMxfp8Experts(info) ||
+            if ((BasaltModelInspector.HasMxfp8Experts(info) && !BasaltModelInspector.FullQwenMxfp8(info)) ||
                 BasaltModelInspector.IsStqOrExl3(info))
             {
-                // 0.7.2+ refuses a peer card or a layer split for MXFP8 and STQ/EXL3 experts.
+                // Expert-only MXFP8 splices and STQ/EXL3 packs remain single-card.
                 return 1;
             }
             switch ((info.Architecture ?? "").Trim().ToLowerInvariant())

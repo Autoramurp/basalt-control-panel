@@ -97,9 +97,9 @@ namespace BasaltLauncher
                 string root = Path.Combine(staging, RootPrefix.Replace('/', Path.DirectorySeparatorChar));
                 if (!File.Exists(Path.Combine(root, "bin", "basalt.exe")) ||
                     !RuntimeLayout.HasServer(root) ||
-                    !File.Exists(Path.Combine(root, "requirements.txt")))
+                    !File.Exists(RuntimeEnvironment.RequirementsPath(root)))
                 {
-                    throw new InvalidDataException("压缩包缺少 bin\\basalt.exe、serve 或 requirements.txt。");
+                    throw new InvalidDataException("压缩包缺少 bin\\basalt.exe、serve 或 Python 依赖清单。");
                 }
 
                 string name = RootPrefix.Length == 0
@@ -180,12 +180,12 @@ namespace BasaltLauncher
                         string name = Normalize(entry.FullName);
                         string serve = string.IsNullOrWhiteSpace(prefix)
                             ? "serve/" : prefix + "/serve/";
-                        string requirements = string.IsNullOrWhiteSpace(prefix)
-                            ? "requirements.txt" : prefix + "/requirements.txt";
+                        string folder = prefix.Length == 0 ? "" : prefix + "/";
                         if (name.Equals(serve + "server.py", StringComparison.OrdinalIgnoreCase) ||
                             name.Equals(serve + "server/__main__.py", StringComparison.OrdinalIgnoreCase))
                             hasServe = true;
-                        if (string.Equals(name, requirements, StringComparison.OrdinalIgnoreCase))
+                        if (name.Equals(folder + "requirements.txt", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals(folder + "pyproject.toml", StringComparison.OrdinalIgnoreCase))
                             hasRequirements = true;
                     }
                     if (!hasServe || !hasRequirements) return null;

@@ -12,16 +12,22 @@ namespace BasaltLauncher
     /// </summary>
     internal sealed class AdvancedTuningForm : ScaledForm
     {
-        private static readonly int[] DraftExpertBase = { 0, 32, 64, 96, 128 };
-        private static readonly int[] MtpMaxTBase = { 0, 4, 8, 12, 16 };
+        private static readonly int[] DraftExpertBase =
+            { 0, 16, 32, 48, 64, 80, 96, 112, 128 };
+        private static readonly int[] MtpMaxTBase =
+            { 0, 2, 4, 6, 8, 10, 12, 14, 16 };
         private static readonly int[] MtpWindowBase =
-            { 0, 16384, 32768, 65536, 131072, 262144, 524288, 1048576 };
-        private static readonly int[] AdaptSwapBase = { 0, 32, 64, 96, 128, 192 };
-        private static readonly int[] ResidentBudgetBase = { 0, 8, 16, 24, 32, 48, 64 };
-        private static readonly int[] PleInflightBase = { 64, 128, 256, 512, 1024 };
-        private static readonly int[] ConversationRamBase = { 0, 512, 1024, 2048, 4096 };
+            { 0, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576 };
+        private static readonly int[] AdaptSwapBase =
+            { 0, 16, 32, 48, 64, 96, 128, 192, 256 };
+        private static readonly int[] ResidentBudgetBase =
+            { 0, 4, 8, 12, 16, 24, 32, 48, 64, 96 };
+        private static readonly int[] PleInflightBase =
+            { 32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536 };
+        private static readonly int[] ConversationRamBase =
+            { 0, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192 };
         private static readonly int[] ConversationDiskBase =
-            { 0, 1024, 2048, 4096, 8192, 16384, 32768 };
+            { 0, 512, 1024, 2048, 4096, 8192, 12288, 16384, 32768, 65536 };
 
         private readonly BasaltModelInfo info;
         private readonly bool supportsDrafterChoice;

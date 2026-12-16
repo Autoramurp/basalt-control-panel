@@ -77,7 +77,7 @@ namespace BasaltLauncher
 
         internal static string ManagedDirectory(string root, string requirements)
         {
-            string prefix = "v1-" + Hash(requirements).Substring(0, 16);
+            string prefix = ManagedPrefix(requirements);
             string selector = Path.Combine(root, Selector);
             if (File.Exists(selector))
             {
@@ -91,6 +91,33 @@ namespace BasaltLauncher
             return Path.Combine(RuntimeRoot(root), prefix);
         }
 
+        /// <summary>
+        /// Side-by-side environment identity. A manifest that shares its folder
+        /// with uv.lock also hashes the lock file, so a lock-only upgrade (same
+        /// pyproject.toml, different pinned versions) never reuses a stale venv.
+        /// </summary>
+        private static string ManagedPrefix(string requirements)
+        {
+            string identity = Hash(requirements);
+            try
+            {
+                string directory = Path.GetDirectoryName(Path.GetFullPath(requirements));
+                string lockPath = string.IsNullOrWhiteSpace(directory) ? null :
+                    Path.Combine(directory, "uv.lock");
+                if (!string.IsNullOrWhiteSpace(lockPath) && File.Exists(lockPath))
+                    identity = HashText(identity + "|" + Hash(lockPath));
+            }
+            catch (IOException)
+            {
+                // An unreadable lock file must not make the runtime folder vanish;
+                // fall back to the manifest hash and let installation report errors.
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+            return "v1-" + identity.Substring(0, 16);
+        }
+
         internal const string Selector = ".basalt-python";
 
         internal static string Selection(string python)
@@ -98,9 +125,10 @@ namespace BasaltLauncher
             return Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(python)));
         }
 
-        private static string RequirementsPath(string package)
+        internal static string RequirementsPath(string package)
         {
-            return Path.Combine(package, "requirements.txt");
+            string project = Path.Combine(package, "pyproject.toml");
+            return File.Exists(project) ? project : Path.Combine(package, "requirements.txt");
         }
 
         private static string ManagedPython(string env)
@@ -295,7 +323,7 @@ namespace BasaltLauncher
             if (!File.Exists(requirements))
             {
                 throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Check,
-                    "运行目录缺少 requirements.txt，无法创建 Python 环境。请重新解压官方 ZIP。", null,
+                    "运行目录缺少 pyproject.toml 或 requirements.txt，无法创建 Python 环境。请重新解压官方 ZIP。", null,
                     requirements, null, 0, 0);
             }
 
@@ -350,8 +378,8 @@ namespace BasaltLauncher
                 string python = managedReusable ? managedPython : (venvReusable ? userVenv : null);
                 // Rebuild side by side. Moving a populated venv can invalidate absolute paths.
                 if (!pythonReused && (staged || forceManaged || Directory.Exists(env)))
-                    env = Path.Combine(home, "v1-" + Hash(requirements).Substring(0, 16) +
-                        "-" + Guid.NewGuid().ToString("N"));
+                    env = Path.Combine(home, ManagedPrefix(requirements) + "-" +
+                        Guid.NewGuid().ToString("N"));
                 if (staged && !pythonReused && update != null)
                 {
                     update.TrackRuntime(root, env);
@@ -1293,10 +1321,11 @@ namespace BasaltLauncher
         private static void InstallRequirements(string uvExe, string python, string root,
             string requirements, Action<SetupProgressUpdate> progress, string operationId, CancellationToken cancel)
         {
-            Step(progress, 5, "正在读取 Python 依赖列表", 0.1, null, "requirements.txt");
-            int count = CountRequirements(requirements);
+            string manifest = Path.GetFileName(requirements);
+            Step(progress, 5, "正在读取 Python 依赖列表", 0.1, null, manifest);
+            int count = manifest == "requirements.txt" ? CountRequirements(requirements) : 0;
             Step(progress, 5, "正在准备 Python 依赖", 0.25, null,
-                count > 0 ? count + " 个依赖" : "requirements.txt");
+                count > 0 ? count + " 个依赖" : manifest);
             InstallPackages(uvExe, python, root, "-r " + Quote(requirements), progress, 5,
                 "Python 依赖", operationId, 0.35, 0.95, cancel);
             Step(progress, 5, "Python 依赖已安装", 1, "Python 依赖已安装",
@@ -1450,7 +1479,7 @@ namespace BasaltLauncher
                 }
 
                 attempts.Add(indexName + ": " + Tail(result.AllText, 300));
-                if (!LooksLikeNetwork(result.AllText))
+                if (!ShouldTryNextIndex(result.AllText))
                 {
                     throw new SetupException(InstallFailureKind.ProcessExit, StepStage(step),
                         "安装 " + component + " 失败：" + Tail(result.AllText, 1200), null,
@@ -1465,11 +1494,36 @@ namespace BasaltLauncher
             int status = HttpStatusFromText(detail);
             InstallFailureKind kind = status == 403
                 ? InstallFailureKind.HttpForbidden
-                : (status == 429 ? InstallFailureKind.HttpRateLimited : InstallFailureKind.DownloadTimeout);
+                : (status == 429 ? InstallFailureKind.HttpRateLimited :
+                    (IsMirrorUnavailableOutput(detail)
+                        ? InstallFailureKind.ProcessExit : InstallFailureKind.DownloadTimeout));
             throw new SetupException(kind, StepStage(step),
                 "所有下载来源都未完成：" + string.Join("；", attempts.ToArray()), null,
                 detail + Environment.NewLine + "尝试过的来源：" + string.Join("；", attempts.ToArray()),
                 FileDownloader.HostOf(lastIndexUrl), status, 0);
+        }
+
+        internal static bool ShouldTryNextIndex(string text)
+        {
+            return LooksLikeNetwork(text) || IsMirrorUnavailableOutput(text);
+        }
+
+        private static bool IsMirrorUnavailableOutput(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            string[] markers =
+            {
+                "was not found in the package registry",
+                "there is no version of",
+                "no versions of",
+                "404 not found",
+                "status code: 404"
+            };
+            for (int i = 0; i < markers.Length; i++)
+            {
+                if (text.IndexOf(markers[i], StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
         }
 
         private static string ParsePackageName(string line)
@@ -1587,7 +1641,15 @@ namespace BasaltLauncher
             catch (IOException) { return false; }
         }
 
-        private static bool ProbeModules(string python, string workingDirectory, out string detail)
+        /// <summary>
+        /// Compares exact version pins from pyproject.toml ([project].dependencies,
+        /// PEP 621 / PEP 508) or legacy requirements.txt against the installed
+        /// distributions, then imports the service modules. Extras are stripped
+        /// before lookup. Lines carrying an environment marker are skipped here
+        /// because evaluating markers needs packaging (not shipped by Basalt);
+        /// the module imports below still cover the packages that matter at runtime.
+        /// </summary>
+        internal static bool ProbeModules(string python, string workingDirectory, out string detail)
         {
             detail = "";
             var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -1595,14 +1657,22 @@ namespace BasaltLauncher
                 { "PYTHONNOUSERSITE", "1" },
                 { "PYTHONIOENCODING", "utf-8" }
             };
-            CommandResult result = RunCommand(python,
-                "-B -c \"import importlib.metadata as md, pathlib, sys; " +
-                "req=pathlib.Path('requirements.txt'); lines=req.read_text(encoding='utf-8-sig').splitlines() if req.is_file() else []; " +
-                "pins=[s.split('#')[0].strip().split('==',1) for s in lines if '==' in s.split('#')[0]]; " +
-                "bad=[n+'=='+v+' (found '+md.version(n.strip())+')' for n,v in pins if md.version(n.strip())!=v.strip()]; " +
+            const string pinPattern = @"^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*==\s*([^,\s;]+)$";
+            string script =
+                "import importlib.metadata as md, pathlib, re, sys, tomllib; " +
+                "project=pathlib.Path('pyproject.toml'); req=pathlib.Path('requirements.txt'); " +
+                "lines=tomllib.loads(project.read_text(encoding='utf-8-sig')).get('project',{}).get('dependencies',[]) if project.is_file() else " +
+                "(req.read_text(encoding='utf-8-sig').splitlines() if req.is_file() else []); " +
+                "pat=re.compile(r'" + pinPattern + "'); " +
+                "pins=[m.groups() for s in [raw.split('#',1)[0].strip() for raw in lines] if s and ';' not in s for m in [pat.match(s)] if m]; " +
+                "norm=lambda n: re.sub(r'[-_.]+','-',n).lower(); " +
+                "vers={norm(d.metadata.get('Name')): d.version for d in md.distributions() if d.metadata and d.metadata.get('Name')}; " +
+                "bad=[n+'=='+v+' ('+('found '+vers[k] if k in vers else 'not installed')+')' for n,v in pins for k in [norm(n)] if vers.get(k)!=v]; " +
                 "bad and sys.exit('Version mismatch: '+', '.join(bad)); " +
                 "import jinja2, numpy, PIL, pypdf, psutil, regex, yaml, serve.server; " +
-                "pathlib.Path('serve/engine/modelfile.py').is_file() and __import__('serve.engine.modelfile')\"",
+                "pathlib.Path('serve/engine/modelfile.py').is_file() and __import__('serve.engine.modelfile')";
+            CommandResult result = RunCommand(python,
+                "-B -c \"" + script + "\"",
                 workingDirectory, variables, 5 * 60 * 1000, null);
             if (result.TimedOut)
             {
