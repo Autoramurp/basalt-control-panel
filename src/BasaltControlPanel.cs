@@ -23,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.17.0")]
-[assembly: AssemblyFileVersion("3.1.17.0")]
+[assembly: AssemblyVersion("3.1.18.0")]
+[assembly: AssemblyFileVersion("3.1.18.0")]
 
 namespace BasaltLauncher
 {
@@ -356,6 +356,12 @@ namespace BasaltLauncher
         private string modelNoticeFolder;
         private Process serverProcess;
         private ServerState lastState;
+        // The server reports live decode rate over a 2 s window (~240 samples
+        // at 120-260 tok/s), so per-poll numbers jump when draft acceptance or
+        // an adaptive expert swap round changes. Ease the displayed live rate
+        // toward the engine value while keeping the transition immediate.
+        private double smoothedLiveDecodeTokS;
+        private bool smoothedDecodeLive;
         private AgentConfigForm agentDialog;
         private bool agentDialogOpening;
         private ModelPickerForm modelPicker;
@@ -1811,6 +1817,20 @@ namespace BasaltLauncher
             if (!wasRunning) lastServiceActivityUtc = DateTime.UtcNow;
             modelId = state.ModelId;
             bool completed = lastState != null && lastState.CompletedRequests != state.CompletedRequests;
+            if (state.DecodeLive)
+            {
+                smoothedLiveDecodeTokS = smoothedDecodeLive && smoothedLiveDecodeTokS > 0
+                    ? smoothedLiveDecodeTokS + (state.TokS - smoothedLiveDecodeTokS) * 0.4
+                    : state.TokS;
+                smoothedDecodeLive = true;
+                state.DisplayTokS = smoothedLiveDecodeTokS;
+            }
+            else
+            {
+                smoothedLiveDecodeTokS = 0;
+                smoothedDecodeLive = false;
+                state.DisplayTokS = state.LastDecodeTokS;
+            }
             lastState = state;
             if (serviceTrace != null && !busy)
                 serviceTrace.State(state.Status, state.LiveState, state.Context, state.ContextUsed,
@@ -1915,6 +1935,13 @@ namespace BasaltLauncher
             UpdatePerformanceOverlay(sample);
         }
 
+        private static double DisplayedDecodeRate(ServerState state)
+        {
+            if (state == null) return 0;
+            if (!state.DecodeLive) return state.LastDecodeTokS;
+            return state.DisplayTokS > 0 ? state.DisplayTokS : state.TokS;
+        }
+
         private void UpdatePerformanceOverlay(ServerState state)
         {
             var snapshot = new PerformanceOverlaySnapshot();
@@ -1924,7 +1951,7 @@ namespace BasaltLauncher
             snapshot.Loaded = loaded;
             if (state != null)
             {
-                snapshot.DecodeTokS = state.DecodeLive ? state.TokS : state.LastDecodeTokS;
+                snapshot.DecodeTokS = DisplayedDecodeRate(state);
                 snapshot.DecodeLive = state.DecodeLive;
                 snapshot.PrefillTokS = state.PrefillTokS;
                 snapshot.PrefillLive = state.PrefillLive;
@@ -2098,7 +2125,7 @@ namespace BasaltLauncher
             Color activeGold = Color.FromArgb(246, 183, 89);
             Color idleValue = Color.FromArgb(226, 232, 240);
             Color dimValue = Color.FromArgb(125, 138, 153);
-            double decodeTokS = state.DecodeLive ? state.TokS : state.LastDecodeTokS;
+            double decodeTokS = DisplayedDecodeRate(state);
             Color decodeColor = !loaded
                 ? dimValue
                 : (state.DecodeLive
@@ -3876,7 +3903,12 @@ namespace BasaltLauncher
                     }
                     if (startupClock.ElapsedMilliseconds >= nextPollMs)
                     {
-                        nextPollMs += 1000;
+                        // Poll faster while the model loads: the engine usually
+                        // answers /v1/models within a second of becoming ready,
+                        // and a 1 s probe cadence used to add up to a second of
+                        // dead time after the load itself had already finished.
+                        nextPollMs = Math.Max(nextPollMs + 250,
+                            startupClock.ElapsedMilliseconds + 50);
                         // One probe in flight at a time. A half-open listener makes
                         // FetchState block for seconds; launching a new one every
                         // tick stacked them up until the pool ran dry, and the log
@@ -3891,7 +3923,7 @@ namespace BasaltLauncher
                             pollTask = null;
                         }
                         if (state != null && (state.Status == "failed" || state.Status == "error" ||
-                            (!lazyLaunch && !state.Asleep && unloadedPolls >= 5)))
+                            (!lazyLaunch && !state.Asleep && unloadedPolls >= 20)))
                         {
                             serviceTrace.Step("模型加载失败", state.Status, state.LoadError);
                             KillServerProcess();
@@ -3912,7 +3944,6 @@ namespace BasaltLauncher
                             }
                             DeleteLanKeyFile();
                             ShowStartupProgress(100, "服务已就绪");
-                            await Task.Delay(200);
                             if (serverProcess != null && serverProcess.HasExited)
                             {
                                 RestoreEndpointPort(previousPort, savePreferencesOnReady);
@@ -8089,6 +8120,7 @@ namespace BasaltLauncher
             public double RamUsed;
             public double RamTotal;
             public double TokS;
+            public double DisplayTokS;
             public double LastDecodeTokS;
             public bool DecodeLive;
             public long LastPromptTokens;

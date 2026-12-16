@@ -4,12 +4,13 @@
 
 启动器只负责启动、停止、监控和配置 Basalt，不包含 Basalt 引擎源码、Python 运行环境或模型文件。
 
-> 当前版本 `3.1.17`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
+> 当前版本 `3.1.18`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
 
-## 3.1.17 更新内容
+## 3.1.18 更新内容
 
-- **优化 Basalt 0.8.0 支持**：适配 pyproject.toml / uv.lock 依赖校验与托管环境识别，在线更新支持断点续传与自动重试。
-- **优化性能自动调优**：覆盖 8–96GB 显存与 16–256GB 内存，细化质量/平衡/速度三档调优。
+- **优化性能自动调优**：推荐值改为按硬件真实容量（总显存、总物理内存）计算，不再随实时剩余内存/显存缩小；Qwen4 平衡档按总显存统一为 INT8（12GB 及以上）。
+- **优化性能档位差异**：Qwen4 高性能卡质量/平衡/速度档采用 4/6/8 投机窗口与 FP16/INT8/NVFP4 KV 阶梯，拉开三档吞吐差距。
+- **优化速度显示与启动等待**：实时生成速度显示更平滑，启动阶段服务就绪探测更快。
 
 <details>
 <summary>历史版本更新（3.1.11 – 3.1.13）</summary>
@@ -182,7 +183,7 @@ powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
 输出：
 
 ```text
-dist\BasaltControlPanel-Setup-3.1.17.exe
+dist\BasaltControlPanel-Setup-3.1.18.exe
 dist\SHA256SUMS.txt
 ```
 

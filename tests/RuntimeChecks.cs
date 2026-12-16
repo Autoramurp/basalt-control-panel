@@ -2847,8 +2847,11 @@ internal static class RuntimeChecks
             Assert(smallPair.Severity == AutoTuningSeverity.Error && smallPair.Spec == 0,
                 "Flash-Next must fit its base weights on the main card");
             var low = AutoTuning.Recommend(flash, gpuConfigs[6], 32768, AutoTuningProfile.Quality, null, 8192);
-            Assert(!low.ResidentExperts && low.Spec == 0 && low.PleIo == "direct" && low.MaxRunning == 1,
-                "Flash-Next avoids locking RAM under severe pressure");
+            var lowFull = AutoTuning.Recommend(flash, gpuConfigs[6], 32768, AutoTuningProfile.Quality);
+            Assert(low.ResidentExperts && low.Spec == lowFull.Spec && low.PleIo == lowFull.PleIo &&
+                low.Kv == lowFull.Kv && low.KvResidentTokens == lowFull.KvResidentTokens &&
+                low.MaxRunning == lowFull.MaxRunning,
+                "Flash-Next plan follows installed RAM instead of live free memory");
         }
 
         // 1. 5060 Ti 16G Speed keeps Spec=4 & Suffix=4 (never falls back to 0)
@@ -2888,12 +2891,18 @@ internal static class RuntimeChecks
             int expected = profile == AutoTuningProfile.Speed ? 3172 :
                 profile == AutoTuningProfile.Balanced ? 2660 : 2048;
             Assert(tight.RamReserveMib == expected, "32 GiB RAM reserve / " + profile);
-            Assert(!tight.ResidentExperts && tight.Spec == 0 && tight.PleIo == "direct" &&
-                tight.MaxRunning == 1 && tight.KvResidentTokens <= 32768 && tight.Prefill == "auto:8192",
-                "Low available memory reduces optional allocations / " + profile);
             var comfortable = AutoTuning.Recommend(q4Base, gpuConfigs[4], 32768, profile, null, 24576);
             Assert(comfortable.ResidentExperts && comfortable.RamReserveMib == expected,
                 "32 GiB with space for experts retains normal caching / " + profile);
+            Assert(tight.ResidentExperts == comfortable.ResidentExperts &&
+                tight.Spec == comfortable.Spec &&
+                tight.PleIo == comfortable.PleIo &&
+                tight.MaxRunning == comfortable.MaxRunning &&
+                tight.KvResidentTokens == comfortable.KvResidentTokens &&
+                tight.Prefill == comfortable.Prefill &&
+                tight.AdaptSwaps == comfortable.AdaptSwaps &&
+                tight.ConversationCacheMib == comfortable.ConversationCacheMib,
+                "32 GiB plan ignores live free RAM / " + profile);
         }
         Assert(AutoTuning.Recommend(q4Base, gpuConfigs[4], 16384, AutoTuningProfile.Quality).RamReserveMib == 1536 &&
             AutoTuning.Recommend(q4Base, gpuConfigs[4], 16384, AutoTuningProfile.Balanced).RamReserveMib == 2048 &&
@@ -3007,7 +3016,7 @@ internal static class RuntimeChecks
         var mxSpeed = AutoTuning.Recommend(mxBase, gpuConfigs[7], 65536, AutoTuningProfile.Speed, null, 45056);
         var mxBalanced = AutoTuning.Recommend(mxBase, gpuConfigs[7], 65536, AutoTuningProfile.Balanced, null, 45056);
         var mxQuality = AutoTuning.Recommend(mxBase, gpuConfigs[7], 65536, AutoTuningProfile.Quality, null, 45056);
-        Assert(mxSpeed.ResidentExperts && mxSpeed.PleIo == "direct" &&
+        Assert(mxSpeed.ResidentExperts && mxSpeed.PleIo == "ram" && mxBalanced.PleIo == "ram" &&
             mxSpeed.Spec >= mxBalanced.Spec && mxBalanced.Spec > mxQuality.Spec &&
             mxSpeed.Kv == "nvfp4" && mxBalanced.Kv == "int8" && mxQuality.Kv == "fp16",
             "MXFP8 budgets the Q8 PLE table separately and differentiates three decode paths");
@@ -3173,7 +3182,7 @@ internal static class RuntimeChecks
             else if (File.Exists(realPrefsPath)) File.Delete(realPrefsPath);
         }
 
-        // 10. 5070 Ti 16G + 48GB RAM Qwen4 3-tier convergence (Spec 6/8/8, Prefill capped at auto:16384, cpu-share 15/20/20 on a 14-core AVX2 CPU)
+        // 10. 5070 Ti 16G + 48GB RAM Qwen4 3-tier convergence (Spec 4/6/8, Prefill capped at auto:16384, cpu-share 15/20/20 on a 14-core AVX2 CPU)
         var strongCpu = new AutoTuning.CpuProfile
         {
             PhysicalCores = 14,
@@ -3183,13 +3192,13 @@ internal static class RuntimeChecks
         AutoTuningPlan p5070TiQ = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Quality, null, -1, -1, -1, strongCpu);
         AutoTuningPlan p5070TiB = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Balanced, null, -1, -1, -1, strongCpu);
         AutoTuningPlan p5070TiS = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Speed, null, -1, -1, -1, strongCpu);
-        Assert(p5070TiQ.Spec == 6 && p5070TiQ.Prefill == "auto:16384" &&
+        Assert(p5070TiQ.Spec == 4 && p5070TiQ.Prefill == "auto:16384" &&
             p5070TiQ.PrefillCpuSharePercent == 15 && p5070TiQ.PleIo == "direct",
             "5070 Ti 16G Quality keeps the quality tier with a 16K prefill chunk");
-        Assert(p5070TiQ.Kv == "fp16" && p5070TiB.Kv == "nvfp4" && p5070TiS.Kv == "nvfp4" &&
+        Assert(p5070TiQ.Kv == "fp16" && p5070TiB.Kv == "int8" && p5070TiS.Kv == "nvfp4" &&
             p5070TiQ.KvResidentTokens == 262144 && p5070TiB.KvResidentTokens == 131072 &&
             p5070TiS.KvResidentTokens == 65536,
-            "5070 Ti 16G + 48GB uses a 256K / 128K / 64K KV residency ladder and nvfp4 KV on the 16GB card for expert slots");
+            "5070 Ti 16G + 48GB uses fp16/int8/nvfp4 KV with a 256K / 128K / 64K KV residency ladder");
         AutoTuningPlan p5090Q = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Quality);
         AutoTuningPlan p5090B = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Balanced);
         AutoTuningPlan p5090S = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Speed);
@@ -3210,9 +3219,9 @@ internal static class RuntimeChecks
             p5070TiQ.RamReserveMib == 3072 && p5070TiB.RamReserveMib == 3584 &&
             p5070TiS.RamReserveMib == 4096,
             "5070 Ti 16G + 48GB keeps lean reserves (Speed: 768 MiB VRAM / 4 GiB RAM)");
-        Assert(p5070TiB.Spec == 8 && p5070TiB.Prefill == "auto:16384" &&
+        Assert(p5070TiB.Spec == 6 && p5070TiB.Prefill == "auto:16384" &&
             p5070TiB.PrefillCpuSharePercent == 20 && p5070TiB.PleIo == "direct",
-            "5070 Ti 16G Balanced keeps Spec=8 and Prefill=auto:16384 sweet spot");
+            "5070 Ti 16G Balanced keeps Spec=6 and Prefill=auto:16384 with a clear gap to Speed Spec=8");
         Assert(p5070TiS.Spec == 8 && p5070TiS.Prefill == "auto:16384" &&
             p5070TiS.PrefillCpuSharePercent == 20 && p5070TiS.PleIo == "direct",
             "5070 Ti 16G Speed caps Prefill at auto:16384 and cpu-share at 20%");
@@ -3225,11 +3234,11 @@ internal static class RuntimeChecks
             AutoTuning.CapPrefillShareForCpu(20,
                 new AutoTuning.CpuProfile { PhysicalCores = 14, LogicalCores = 20, HasAvx2 = false }) == 15,
             "Prefill CPU share is capped from the detected physical cores and AVX2 support");
-        Assert(EngineTuningForm.ResidentSafeCeiling(q4Base, "nvfp4", 0, gpuConfigs[4], 49152) ==
+        Assert(EngineTuningForm.ResidentSafeCeiling(q4Base, p5070TiB.Kv, 0, gpuConfigs[4], 49152) ==
                 p5070TiB.KvResidentTokens &&
-            EngineTuningForm.ResidentSafeCeiling(q4Base, "fp16", 0, gpuConfigs[4], 49152) ==
+            EngineTuningForm.ResidentSafeCeiling(q4Base, p5070TiQ.Kv, 0, gpuConfigs[4], 49152) ==
                 p5070TiQ.KvResidentTokens,
-            "Saved auto recommendations (including Balanced 128K nvfp4) stay within the resident ceiling");
+            "Saved auto recommendations (including Balanced 128K int8) stay within the resident ceiling");
         Assert(EngineTuningForm.ResidentSafeCeiling(q4Base, "int8", 32768, gpuConfigs[4], 16384) ==
                 32768,
             "16GB RAM does not treat 128K int8 as a recommended resident ceiling");
@@ -3250,13 +3259,13 @@ internal static class RuntimeChecks
             "12GB Quality falls back to 32K on a 16GB host");
         AutoTuningPlan p5070QPressure = AutoTuning.Recommend(q4Base, gpuConfigs[3], 49152,
             AutoTuningProfile.Quality, null, 8192);
-        Assert(p5070QPressure.KvResidentTokens <= 32768,
-            "12GB Quality checks available host memory, not only installed RAM");
+        Assert(p5070QPressure.KvResidentTokens == p5070Q.KvResidentTokens,
+            "12GB Quality uses installed RAM, not live free memory");
 
         // 10c. Automatic profiles also drive the advanced settings dialog.
         Assert(p5070TiQ.Drafter == "" && p5070TiB.Drafter == "" &&
             p5070TiS.Drafter == "" &&
-            p5070TiQ.MtpMaxT == 6 && p5070TiB.MtpMaxT == 8 && p5070TiS.MtpMaxT == 8 &&
+            p5070TiQ.MtpMaxT == 4 && p5070TiB.MtpMaxT == 6 && p5070TiS.MtpMaxT == 8 &&
             p5070TiQ.MtpWindow == 32768 && p5070TiB.MtpWindow == 32768 &&
             p5070TiS.MtpWindow == 32768,
             "Automatic profiles keep the engine drafter choice and compact MTP windows");

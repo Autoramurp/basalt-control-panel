@@ -333,10 +333,12 @@ namespace BasaltLauncher
             plan.RamReserveMib = RamReserve(info, totalRamMib, knownModel, profile);
             int combinedReserve = plan.VramReserveMib +
                 (hw.IsPeerPair ? PeerReserve(hw.Cards[1].MemoryTotalMib) : 0);
-            // Size optional caches against available physical memory, never the pagefile.
-            double usableRamGib = ramGib > 0 && availRamMib >= 0
-                ? Math.Min(ramGib, availRamMib / 1024.0) : ramGib;
-            ModelBudget budget = ComputeBudget(info, hw, ramGib, usableRamGib, combinedReserve,
+            // Recommendations are tied to installed hardware capacity only:
+            // VRAM-bound choices use total VRAM, RAM-bound choices use total
+            // physical RAM. Live free/commit readings are kept for diagnostics
+            // and must never shrink the plan just because the service or
+            // another app is currently holding memory.
+            ModelBudget budget = ComputeBudget(info, hw, ramGib, combinedReserve,
                 plan.RamReserveMib, baseline.SupportsExpertCache);
 
             // Stage 4: Parameter solving across Quality / Balanced / Speed
@@ -495,7 +497,7 @@ namespace BasaltLauncher
         }
 
         private static ModelBudget ComputeBudget(BasaltModelInfo info, HardwareProfile hw,
-            double ramGib, double usableRamGib, int vramReserveMib, int ramReserveMib, bool supportsExpertCache)
+            double ramGib, int vramReserveMib, int ramReserveMib, bool supportsExpertCache)
         {
             bool knownModel = info != null && info.Valid;
             string architecture = info == null || info.Architecture == null
@@ -537,7 +539,7 @@ namespace BasaltLauncher
                 ? 0
                 : Math.Max(0, experts - vramForExperts);
 
-            double effRamGib = Math.Max(0, usableRamGib - ramReserveMib / 1024.0);
+            double effRamGib = Math.Max(0, ramGib - ramReserveMib / 1024.0);
             bool r4Mmap = supportsExpertCache && !allWeightsOnCard &&
                 ramGib > 0 && spillGib > 0.1 && spillGib > effRamGib * 0.85;
             if (flashPack && ramGib > 0)
@@ -1375,13 +1377,12 @@ namespace BasaltLauncher
             switch (budget.Architecture)
             {
                 case "qwen4exp":
-                    // Small cards spend their VRAM on expert slots, not on KV
-                    // precision: nvfp4 roughly halves the KV footprint and its
-                    // reads, which puts more experts on the card and raises
-                    // decode throughput on 8/12/16GB. 24GB+ has room to keep
-                    // int8 for the extra KV quality.
-                    if (hw.TotalVramGib < 17.5) preferred = "nvfp4";
-                    else if (hw.TotalVramGib < 28) preferred = fastCard ? "int8" : "nvfp4";
+                    // Balanced keeps int8 on 12GB and larger cards so the
+                    // quality/speed midpoint is decided by the installed VRAM
+                    // tier rather than by whichever tier happens to leave
+                    // more free memory. Only 8GB cards drop to nvfp4 to leave
+                    // room for experts; Speed remains nvfp4 on every tier.
+                    if (hw.TotalVramGib < 10.0) preferred = "nvfp4";
                     else preferred = "int8";
                     if (budget.FlashNext && hw.TotalVramGib < 24) preferred = "nvfp4";
                     break;
@@ -1806,7 +1807,21 @@ namespace BasaltLauncher
             // wide verify window on capable cards: more accepted draft tokens
             // per step is the cheapest decode speedup. Entry cards stay at 4,
             // and 8GB cards cap it separately below.
-            if (profile == AutoTuningProfile.Quality)
+            //
+            // Qwen4 on a capable 14GB+ card uses a clear 4 / 6 / 8 ladder:
+            // verification is the largest profile-dependent decode cost on this
+            // hybrid CPU + GPU expert layout, and a 6 vs 8 draft window was too
+            // small a throughput gap to feel in real chats (bench ~534 vs ~621
+            // tok/s on structured output, 5070 Ti 16GB + 48GB RAM).
+            bool qwen4Family = string.Equals(budget.Architecture, "qwen4exp",
+                    StringComparison.OrdinalIgnoreCase) && !budget.FlashNext;
+            if (qwen4Family && hw.ComputeScore >= 62 && hw.TotalVramGib >= 14)
+            {
+                int tierCap = profile == AutoTuningProfile.Quality ? 4
+                    : (profile == AutoTuningProfile.Balanced ? 6 : 8);
+                if (value > tierCap) value = tierCap;
+            }
+            else if (profile == AutoTuningProfile.Quality)
             {
                 int qCap = hw.ComputeScore < 45 ? 2
                     : (hw.ComputeScore >= 65 && hw.TotalVramGib >= 14 ? 6 : 4);
