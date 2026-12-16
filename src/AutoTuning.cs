@@ -251,6 +251,15 @@ namespace BasaltLauncher
             IList<int> preferredCards, double availRamMib,
             double totalCommitMib, double availCommitMib)
         {
+            return Recommend(baseline, gpus, totalRamMib, profile, preferredCards,
+                availRamMib, totalCommitMib, availCommitMib, CpuInfo.Read());
+        }
+
+        internal static AutoTuningPlan Recommend(EngineTuning baseline,
+            IList<GpuReading> gpus, double totalRamMib, AutoTuningProfile profile,
+            IList<int> preferredCards, double availRamMib,
+            double totalCommitMib, double availCommitMib, CpuProfile cpu)
+        {
             if (profile == AutoTuningProfile.Custom)
             {
                 // Custom is a UI state, not a solver. If it reaches here, use
@@ -298,7 +307,7 @@ namespace BasaltLauncher
 
             // Stage 1 & 2: Hardware probe (honoring saved GPU preferences)
             HardwareProfile hw = ProbeHardware(info, gpus, preferredCards);
-            hw.Cpu = CpuInfo.Read();
+            hw.Cpu = cpu;
             plan.HasGpu = hw.Cards.Count > 0;
             plan.CanApply = plan.HasGpu && hw.TotalVramGib > 0;
 

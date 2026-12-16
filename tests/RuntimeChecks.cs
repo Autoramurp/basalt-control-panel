@@ -3173,10 +3173,16 @@ internal static class RuntimeChecks
             else if (File.Exists(realPrefsPath)) File.Delete(realPrefsPath);
         }
 
-        // 10. 5070 Ti 16G + 48GB RAM Qwen4 3-tier convergence (Spec 6/8/8, Prefill capped at auto:16384, cpu-share 15/20/20)
-        AutoTuningPlan p5070TiQ = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Quality);
-        AutoTuningPlan p5070TiB = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Balanced);
-        AutoTuningPlan p5070TiS = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Speed);
+        // 10. 5070 Ti 16G + 48GB RAM Qwen4 3-tier convergence (Spec 6/8/8, Prefill capped at auto:16384, cpu-share 15/20/20 on a 14-core AVX2 CPU)
+        var strongCpu = new AutoTuning.CpuProfile
+        {
+            PhysicalCores = 14,
+            LogicalCores = 20,
+            HasAvx2 = true
+        };
+        AutoTuningPlan p5070TiQ = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Quality, null, -1, -1, -1, strongCpu);
+        AutoTuningPlan p5070TiB = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Balanced, null, -1, -1, -1, strongCpu);
+        AutoTuningPlan p5070TiS = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Speed, null, -1, -1, -1, strongCpu);
         Assert(p5070TiQ.Spec == 6 && p5070TiQ.Prefill == "auto:16384" &&
             p5070TiQ.PrefillCpuSharePercent == 15 && p5070TiQ.PleIo == "direct",
             "5070 Ti 16G Quality keeps the quality tier with a 16K prefill chunk");
