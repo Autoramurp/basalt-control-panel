@@ -287,9 +287,10 @@ namespace BasaltLauncher
 
             envNoteLabel = AddLabel(envCard, "修复环境会保留模型和模型配置。", 56, 166, 236, 18,
                 7.1F, Color.FromArgb(96, 109, 123), false);
-            envDownloadLink = AddExternalLink(envCard,
+            envDownloadLink = AddLabel(envCard,
                 "官方下载：github.com/jesdga95/basalt/releases",
-                300, 166, 360, 18, 7.1F, Color.FromArgb(201, 161, 96));
+                300, 166, 360, 18, 7.1F, Color.FromArgb(201, 161, 96), false);
+            envDownloadLink.Cursor = Cursors.Hand;
             envDownloadLink.Click += delegate { OpenExternal("https://github.com/jesdga95/basalt/releases"); };
 
             var modelCard = new CardPanel();
@@ -356,12 +357,14 @@ namespace BasaltLauncher
             AddLabel(modelCard, "推荐模型下载：", 272, 168, 80, 22,
                 7.5F, Color.FromArgb(126, 139, 153), false);
 
-            var downloadLink = AddExternalLink(modelCard, "Hugging Face", 360, 168, 86, 22,
-                7.5F, Color.FromArgb(201, 161, 96));
+            var downloadLink = AddLabel(modelCard, "Hugging Face", 360, 168, 86, 22,
+                7.5F, Color.FromArgb(201, 161, 96), false);
+            downloadLink.Cursor = Cursors.Hand;
             downloadLink.Click += delegate { OpenExternal("https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"); };
 
-            var modelScopeLink = AddExternalLink(modelCard, "ModelScope", 454, 168, 80, 22,
-                7.5F, Color.FromArgb(201, 161, 96));
+            var modelScopeLink = AddLabel(modelCard, "ModelScope", 454, 168, 80, 22,
+                7.5F, Color.FromArgb(201, 161, 96), false);
+            modelScopeLink.Cursor = Cursors.Hand;
             modelScopeLink.Click += delegate { OpenExternal("https://www.modelscope.cn/models"); };
 
             tuningButton = MakeButton("性能调优", 540, 164, 140, 28, false);
