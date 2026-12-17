@@ -10144,12 +10144,17 @@ private static string[] BenchFixtureLines(string profile)
                 scaled.Show();
                 Application.DoEvents();
                 string scaledText = scaled.DetailsText;
-                Assert(scaled.EffectiveScale > 1.2f &&
-                    scaledText.IndexOf("解码 tok/s\t269.7\t4.0\t516.0", StringComparison.Ordinal) >= 0 &&
-                    scaledText.IndexOf("更多详情", StringComparison.Ordinal) >= 0 &&
-                    LayoutProblems(scaled).Count == 0,
-                    "D compact: 125% scaling keeps key values and has no clipped/overlapping controls: " +
-                    string.Join("; ", LayoutProblems(scaled).ToArray()));
+                bool scaledDecode = scaledText.IndexOf("解码 tok/s\t269.7\t4.0\t516.0", StringComparison.Ordinal) >= 0;
+                bool scaledMore = scaledText.IndexOf("更多详情", StringComparison.Ordinal) >= 0;
+                var scaledProblems = LayoutProblems(scaled);
+                // The form clamps zoom to the monitor work area, so small CI
+                // desktops may realize a smaller scale than 125%.
+                Assert(scaled.EffectiveScale > 1.0f && scaled.EffectiveScale <= 1.26f &&
+                    scaledDecode && scaledMore && scaledProblems.Count == 0,
+                    "D compact: 125% scaling keeps key values and has no clipped/overlapping controls [scale=" +
+                    scaled.EffectiveScale.ToString("0.###", CultureInfo.InvariantCulture) +
+                    "; decode=" + scaledDecode + "; more=" + scaledMore + "; problems=" +
+                    string.Join("; ", scaledProblems.ToArray()) + "]");
                 scaled.Close();
             }
         }
