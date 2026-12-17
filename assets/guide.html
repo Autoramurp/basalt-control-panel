@@ -193,7 +193,8 @@
       <span class="num">1</span>
       <div>
         <h2>配置运行环境</h2>
-        <p>在“运行环境”选择已解压的 Basalt 根目录；还没有引擎时，选一个空目录（如 <code>D://Basalt</code>）后点“立即在线配置”，程序会自动下载并配置 Python 环境。也可以点“导入本地 ZIP”直接解压。</p>
+        <p>在“运行环境”选择已有 Basalt 根目录；还没有引擎时，选一个空目录（如 <code>D://Basalt</code>）后点“立即在线配置”，也可以点“导入本地 ZIP”并指定安装目录。三个渠道都支持这三种方式，完成后会自动配置对应的 Python 与 CUDA 环境。</p>
+        <p>空目录在线配置提供官方 Basalt、Basalt-Ada、Basalt-RTX40 三个渠道：x64 的官方版面向 NVIDIA Blackwell（sm_120，RTX 50 系），ARM64 官方版仅面向兼容 sm_121 设备；Basalt-Ada（推荐）与 Basalt-RTX40（备选）是 Windows x64 上仅接受已确认 sm_89（RTX 40 系）主卡的社区渠道。向导会按实际物理主卡给出建议并允许手动选择；切换不兼容渠道会先提示，实际启动仍由显卡预检校验。官方版使用官方签名清单 release.json + MiniSign + SHA-256；社区版使用固定版本和固定资产 SHA-256，不受官方签名保护，不跟随 latest 自动更新，当前仅支持单主卡。</p>
         <p>完成后确认 <code>basalt.exe</code>、<code>serve</code>、<code>Python</code> 都是绿色对勾。</p>
       </div>
     </div>
@@ -251,7 +252,14 @@
     <ul>
       <li>安装时提示“未知发布者”不是安装失败；安装包目前没有代码签名。</li>
       <li>在线配置和模型下载需要联网，访问不畅时可切换网络或开启加速后重试。</li>
-      <li>控制台仅支持 Windows x64 + NVIDIA Blackwell（RTX 50 系列）显卡，请先装好显卡驱动。</li>
+      <li>控制台提供 Windows x64 与 Windows ARM64 两个安装包：x64 用 <code>BasaltControlPanel-Setup-版本.exe</code>，ARM64 用 <code>BasaltControlPanel-Install-版本-arm64.exe</code>；控制台自身更新会按原生系统架构选择对应版本。x64 官方渠道支持 NVIDIA Blackwell（sm_120，RTX 50 系列）且需 R580 分支或更新驱动；Basalt-Ada 与 Basalt-RTX40 是 Windows x64 社区渠道，面向已确认的 sm_89（RTX 40 系）主卡（Ada 为推荐、RTX40 为备选），使用固定版本与固定资产 SHA-256，不冒充官方签名且仅支持单主卡；ARM64 不提供社区渠道，本地推理仅面向兼容的 NVIDIA Blackwell（sm_121，如 RTX Spark N1X），需要 Windows 11 ARM64 与 R616 分支或更新驱动（RTX Spark / CUDA 13.5），普通骁龙等 ARM 笔记本没有 CUDA 推理能力。无法读取驱动版本时诊断会标记“未验证”，不会误报为支持。</li>
+      <li>曾在 ARM64 电脑上通过兼容层装过旧 x64 版本的用户不会自动迁移到 ARM64 包：请先备份偏好和路径，再手动卸载旧版并安装 ARM64 包。</li>
+      <li>正式发布仅提供 x64 与 ARM64 两个安装包，不再提供便携版包；便携版副本不会自动更新，也不会误下安装版，请手动下载对应架构安装包迁移，现有配置、历史、模型和运行目录保留。安装包不包含引擎、Python 环境或模型；首次启动仍需在向导中准备运行环境和模型。</li>
+      <li>旧版未认证官方目录可用同版官方 ZIP 或官方下载只读核对后恢复官方身份，不会改动引擎本体、模型和配置。若该历史版本 Release 没有签名清单 release.json / release.json.minisig，界面会明确说明并保留旧目录：旧目录可继续使用，或在新空目录安装已签名官方最新版并把模型目录指向原 models；控制台不会绕过 MiniSign 签名，也不会用 GitHub 摘要代替签名，这类历史版本不能宣称自动原地升级。</li>
+      <li>运行记录保存在本地，支持导出 CSV；显示输入、输出、总量与缓存命中率（重复上下文计入输入）；多引擎、选卡建议与恢复界面均适配深浅主题、中英文与 DPI 缩放。</li>
+      <li>新版安装版把偏好和路径放在 <code>Config</code>、最近运行记录放在 <code>Data</code>、错误日志放在 <code>Logs</code>，随包说明放在 <code>Docs</code>。直接在旧版上覆盖安装即可原位升级，不必先卸载；旧版根目录或 <code>%LOCALAPPDATA%\Basalt</code> 里的偏好、路径、历史和日志会自动保留并迁移。安装目录只读时会使用用户级回退，便携版仍保持旧约定。单个文件迁移失败或目标损坏/冲突时，会继续读写已验证的旧位置并提示，不会用空文件覆盖，也不会清理旧文件。</li>
+      <li>迁移状态保存失败时，新版会撤销本次未确认副本并禁止继续迁移及自动清理，但用户正常保存仍写入已验证的旧有效位置，并非整个程序只读；重启通常会重试迁移。新版仅在偏好读取、可选向导、首次刷新与必要保存全部成功后确认清理旧根文件，启动中断或失败不会删除旧源。</li>
+      <li>如需退回旧版，请先完全退出控制台和服务并备份数据，按实际安装目录设置 <code>$dir</code> 后运行下面的命令等待进程退出并检查这一次的退出码（普通启动和卸载不会自动回滚；不要用旧的 <code>$LASTEXITCODE</code>）：<br><code>$proc = Start-Process -FilePath (Join-Path $dir 'Basalt控制台.exe') -ArgumentList '--prepare-legacy-rollback' -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop; $proc.ExitCode</code><br>命令先校验报告/备份路径并独占创建本次 <code>Backups\rollback-时间\report.txt</code>，再恢复文件；路径含联接/符号链接或报告无法创建时会先失败，不恢复文件。退出码 <code>0</code> 只表示本次报告可读且无失败项；<code>1</code> 表示失败或报告可能只写了一半（可能已部分处理，不能直接视为已降级）。查看本次新报告：“已恢复”或“内容一致”的文件旧版可直接读取；若同名不同内容会保留原冲突文件和最新副本两份，旧版仍读到原冲突文件，核对本次报告并人工处理后再决定是否降级。</li>
       <li>模型要放在 <code>models</code> 第一层；模型文件较大，建议放在空间充足的磁盘。</li>
     </ul>
   </div>

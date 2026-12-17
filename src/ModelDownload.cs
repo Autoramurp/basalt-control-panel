@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -51,51 +52,92 @@ namespace BasaltLauncher
             if (model == null) throw new ArgumentNullException("model");
             cancel.ThrowIfCancellationRequested();
             Directory.CreateDirectory(folder);
-            string target = model.FullPath(folder);
-
-            // Download the exact snapshot shown to the user, including its digest.
-            if (File.Exists(target))
+            string primaryTarget = model.FullPath(folder);
+            int fileCount = model.FileCount;
+            string[] targets = new string[fileCount];
+            long[] lengths = new long[fileCount];
+            string[] digests = new string[fileCount];
+            for (int i = 0; i < fileCount; i++)
             {
-                bool usable = BasaltModelValidator.IsUsable(target);
-                if (usable && new FileInfo(target).Length == model.Length &&
-                    RuntimeEnvironment.Hash(target) == model.Digest)
+                targets[i] = model.FullPath(folder, model.FileNameAt(i));
+                lengths[i] = model.LengthAt(i);
+                digests[i] = model.DigestAt(i);
+            }
+
+            bool[] targetReady = new bool[fileCount];
+            bool anyTargetInvalid = false;
+            for (int i = 0; i < fileCount; i++)
+            {
+                if (!File.Exists(targets[i])) continue;
+                targetReady[i] = VerifyExact(targets[i], lengths[i], digests[i]);
+                if (!targetReady[i]) anyTargetInvalid = true;
+            }
+            bool allTargetsExact = true;
+            for (int i = 0; i < fileCount; i++)
+                if (!targetReady[i]) allTargetsExact = false;
+            if (allTargetsExact)
+            {
+                if (BasaltModelValidator.IsUsable(primaryTarget))
                 {
                     model.UpdateAvailable = false;
-                    return target;
+                    return primaryTarget;
                 }
                 if (!replaceExisting)
                     throw new IOException("同名文件与目标模型不一致，请先将它移出 models 目录。");
+                anyTargetInvalid = true;
+            }
+            if (anyTargetInvalid && !replaceExisting)
+                throw new IOException("同名文件与目标模型不一致，请先把它移出 models 目录。");
+
+            bool[] stagedReady = new bool[fileCount];
+            for (int i = 0; i < fileCount; i++)
+            {
+                if (targetReady[i]) continue;
+                string staged = model.DownloadPath(folder, i);
+                if (!File.Exists(staged)) continue;
+                if (VerifyExact(staged, lengths[i], digests[i]))
+                {
+                    stagedReady[i] = true;
+                }
+                else
+                {
+                    QuarantineFile(staged);
+                }
             }
 
-            string downloadBase = model.DownloadPath(folder);
-            string partial = downloadBase + ".part";
-            long offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
-            if (offset > 0 && offset < model.Length)
-                offset = FileDownloader.PreparePartial(partial, partial + ".meta", model.Digest, model.Length, false);
-            bool verifiedDownload = false;
-            string completed = File.Exists(downloadBase) ? downloadBase : partial;
-            if (File.Exists(completed) && completed == downloadBase) offset = model.Length;
-            if (offset > model.Length)
+            // Space is estimated from bytes still missing after reused targets
+            // and already verified staging files.
+            long missingBytes = 0;
+            for (int i = 0; i < fileCount; i++)
             {
-                throw new InvalidDataException("临时下载文件过大，请删除 " + partial);
+                if (targetReady[i] || stagedReady[i]) continue;
+                string partial = model.DownloadPath(folder, i) + ".part";
+                long offset = 0;
+                if (File.Exists(partial))
+                {
+                    offset = FileDownloader.PreparePartial(partial, partial + ".meta",
+                        digests[i], lengths[i], false);
+                    if (offset < 0 || offset > lengths[i]) offset = 0;
+                }
+                missingBytes += Math.Max(0, lengths[i] - offset);
             }
-            progress.Report(new ModelDownloadProgress
+            if (missingBytes > 0)
             {
-                Received = offset,
-                Total = model.Length
-            });
-            try
-            {
-                var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder)));
-                if (drive.AvailableFreeSpace < model.Length - offset)
-                    throw new IOException("目标磁盘空间不足。完整模型需要约 " + model.SizeText + "。");
-            }
-            catch (IOException)
-            {
-                throw;
-            }
-            catch
-            {
+                try
+                {
+                    var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder)));
+                    if (drive.AvailableFreeSpace < missingBytes)
+                        throw new IOException("目标磁盘空间不足。仍需约 " +
+                            ModelCatalog.FormatSize(missingBytes) + "，完整模型共约 " +
+                            model.SizeText + "。");
+                }
+                catch (IOException)
+                {
+                    throw;
+                }
+                catch
+                {
+                }
             }
 
             var endpoints = DownloadMirrors.Model(model);
@@ -103,81 +145,147 @@ namespace BasaltLauncher
                 model.FileName + " · " + DownloadMirrors.Describe(endpoints));
             try
             {
-                if (offset < model.Length)
+                for (int i = 0; i < fileCount; i++)
                 {
+                    if (targetReady[i] || stagedReady[i]) continue;
+                    cancel.ThrowIfCancellationRequested();
+                    long baseOffset = 0;
+                    for (int before = 0; before < i; before++) baseOffset += lengths[before];
+                    string staged = model.DownloadPath(folder, i);
+                    string partial = staged + ".part";
+                    long offset = File.Exists(partial)
+                        ? FileDownloader.PreparePartial(partial, partial + ".meta",
+                            digests[i], lengths[i], false)
+                        : 0;
+                    if (offset > lengths[i]) offset = 0;
+                    if (progress != null) progress.Report(new ModelDownloadProgress
+                    {
+                        Received = baseOffset + offset,
+                        Total = model.Length
+                    });
+
+                    var partEndpoints = DownloadMirrors.Model(model, model.FileNameAt(i));
                     var monitor = new DownloadSpeedMonitor();
-                    monitor.Reset(offset);
+                    monitor.Reset(baseOffset + offset);
+                    string switchedReason = "";
                     Action<DownloadTick> tick = delegate(DownloadTick sample)
                     {
+                        long absoluteReceived = baseOffset + sample.Received;
                         monitor.SourceName = sample.SourceName;
-                        monitor.Report(sample.Received);
+                        monitor.Report(absoluteReceived);
                         DownloadSlowState slow = monitor.Evaluate(true, sample.Received >= 0);
-                        long total = sample.Total > 0 ? sample.Total : model.Length;
                         double speed = monitor.BytesPerSecond;
-                        progress.Report(new ModelDownloadProgress
+                        if (progress != null) progress.Report(new ModelDownloadProgress
                         {
-                            Received = sample.Received,
-                            Total = total,
+                            Received = absoluteReceived,
+                            Total = model.Length,
                             BytesPerSecond = speed,
                             RemainingSeconds = speed > 0
-                                ? (total - sample.Received) / speed
+                                ? (model.Length - absoluteReceived) / speed
                                 : -1,
                             Slow = slow == DownloadSlowState.Slow,
-                            Source = sample.SourceName
+                            Source = sample.SourceName,
+                            SwitchedReason = switchedReason
                         });
                     };
 
-                    DownloadOutcome outcome = FileDownloader.Download(endpoints, downloadBase,
-                        model.Digest, model.Length, cancel, tick);
-                    completed = outcome.Path;
-                    verifiedDownload = true;
-                    if (!string.Equals(outcome.SourceName, endpoints[0].Name,
-                            StringComparison.Ordinal))
+                    DownloadOutcome outcome = FileDownloader.Download(partEndpoints, staged,
+                        digests[i], lengths[i], cancel, tick);
+                    switchedReason = string.Equals(outcome.SourceName, partEndpoints[0].Name,
+                        StringComparison.Ordinal) ? "" : (outcome.SwitchedReason ?? "");
+                    if (switchedReason.Length > 0 && progress != null)
                     {
                         progress.Report(new ModelDownloadProgress
                         {
-                            Received = model.Length,
+                            Received = baseOffset + lengths[i],
                             Total = model.Length,
                             Source = outcome.SourceName,
-                            SwitchedReason = outcome.SwitchedReason
+                            SwitchedReason = switchedReason
                         });
                     }
+                    if (!VerifyExact(outcome.Path, lengths[i], digests[i]))
+                        throw new InvalidDataException("分片校验失败：" + model.FileNameAt(i));
+                    stagedReady[i] = true;
                 }
 
                 cancel.ThrowIfCancellationRequested();
-                progress.Report(new ModelDownloadProgress
+                if (progress != null) progress.Report(new ModelDownloadProgress
                 {
                     Received = model.Length,
                     Total = model.Length,
                     Verifying = true
                 });
-                if (!verifiedDownload && (new FileInfo(completed).Length != model.Length ||
-                    RuntimeEnvironment.Hash(completed) != model.Digest))
+
+                if (fileCount == 1 && !targetReady[0])
                 {
-                    try { File.Delete(completed); }
-                    catch { }
-                    throw new InvalidDataException("模型校验失败，请重新下载。");
+                    string staged = model.DownloadPath(folder, 0);
+                    if (!BasaltModelInspector.Inspect(staged).Valid)
+                    {
+                        try { File.Delete(staged); } catch (IOException) { }
+                        throw new InvalidDataException("下载文件未通过 Basalt 模型结构检查，未替换原文件。");
+                    }
                 }
+
                 cancel.ThrowIfCancellationRequested();
-                if (!BasaltModelInspector.Inspect(completed).Valid)
+                var moved = new List<string>();
+                var backups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                try
                 {
-                    try { File.Delete(completed); } catch (IOException) { }
-                    throw new InvalidDataException("下载文件未通过 Basalt 模型结构检查，未替换原文件。");
+                    for (int i = 0; i < fileCount; i++)
+                    {
+                        if (targetReady[i]) continue;
+                        string staged = model.DownloadPath(folder, i);
+                        string target = targets[i];
+                        if (File.Exists(target))
+                        {
+                            if (!replaceExisting) throw new IOException("目标模型已存在。");
+                            string backup = target + ".previous-" + Guid.NewGuid().ToString("N");
+                            File.Replace(staged, target, backup);
+                            backups[target] = backup;
+                        }
+                        else
+                        {
+                            File.Move(staged, target);
+                            moved.Add(target);
+                        }
+                    }
+                    BasaltModelInfo installed = BasaltModelInspector.Inspect(primaryTarget);
+                    if (!installed.Valid || installed.PartCount != fileCount)
+                        throw new InvalidDataException("下载文件未通过 Basalt 模型结构检查，未替换原文件。");
                 }
-                cancel.ThrowIfCancellationRequested();
-                if (File.Exists(target))
+                catch
                 {
-                    if (!replaceExisting) throw new IOException("目标模型已存在。");
-                    File.Replace(completed, target, target + ".previous-" + Guid.NewGuid().ToString("N"));
+                    // Roll back only files this operation created or replaced.
+                    for (int i = moved.Count - 1; i >= 0; i--)
+                    {
+                        try { if (File.Exists(moved[i])) File.Delete(moved[i]); }
+                        catch { }
+                    }
+                    foreach (var pair in backups)
+                    {
+                        try
+                        {
+                            if (File.Exists(pair.Value))
+                            {
+                                if (File.Exists(pair.Key)) File.Delete(pair.Key);
+                                File.Move(pair.Value, pair.Key);
+                            }
+                        }
+                        catch { }
+                    }
+                    throw;
                 }
-                else File.Move(completed, target);
-                try { File.Delete(partial + ".meta"); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+
+                for (int i = 0; i < fileCount; i++)
+                {
+                    try { File.Delete(model.DownloadPath(folder, i) + ".part.meta"); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
                 model.UpdateAvailable = false;
                 DiagnosticsLog.EndOperation(operationId, true,
                     "模型下载完成：" + model.FileName);
-                return target;
+                return primaryTarget;
             }
             catch (OperationCanceledException)
             {
@@ -195,6 +303,35 @@ namespace BasaltLauncher
                     operationId);
                 DiagnosticsLog.EndOperation(operationId, false, "模型下载失败：" + model.FileName);
                 throw;
+            }
+        }
+
+        private static bool VerifyExact(string path, long length, string digest)
+        {
+            try
+            {
+                if (!File.Exists(path)) return false;
+                if (new FileInfo(path).Length != length) return false;
+                return string.Equals(RuntimeEnvironment.Hash(path), digest,
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void QuarantineFile(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+                string rejected = path + ".rejected-" + Guid.NewGuid().ToString("N");
+                File.Move(path, rejected);
+            }
+            catch
+            {
+                try { File.Delete(path); } catch { }
             }
         }
 
@@ -231,9 +368,19 @@ namespace BasaltLauncher
             if (model == null || string.IsNullOrWhiteSpace(folder)) return false;
             try
             {
-                string path = model.DownloadPath(folder);
-                foreach (string suffix in new[] { ".part", ".part.meta", "" })
-                    File.Delete(path + suffix);
+                for (int i = 0; i < model.FileCount; i++)
+                {
+                    string path = model.DownloadPath(folder, i);
+                    foreach (string suffix in new[] { ".part", ".part.meta", "" })
+                        File.Delete(path + suffix);
+                    string directory = Path.GetDirectoryName(path);
+                    string pattern = Path.GetFileName(path) + ".part.rejected-*";
+                    if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
+                    {
+                        foreach (string rejected in Directory.GetFiles(directory, pattern))
+                            File.Delete(rejected);
+                    }
+                }
                 return true;
             }
             catch (IOException) { return false; }

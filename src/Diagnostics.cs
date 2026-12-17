@@ -782,8 +782,23 @@ namespace BasaltLauncher
                 DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture));
             report.AppendLine("控制台版本: " + LauncherUpdateChecker.CurrentVersion);
             report.AppendLine("会话: " + SessionId);
+            WindowsArchitectureSnapshot architecture = WindowsArchitecture.Current;
             report.AppendLine("系统: " + Environment.OSVersion.VersionString + " · " +
-                (Environment.Is64BitOperatingSystem ? "x64" : "x86"));
+                WindowsArchitecture.WindowsLabel(architecture.Os) +
+                " · 进程架构 " + WindowsArchitecture.Label(architecture.Process) +
+                " · 安装包架构 " + WindowsArchitecture.Label(architecture.Package) +
+                " · 识别来源 " + architecture.Source);
+            string driverVersion = "";
+            try
+            {
+                driverVersion = GpuInfo.ReadDriverVersion();
+            }
+            catch
+            {
+            }
+            DriverRequirementCheck driverCheck =
+                WindowsDriverRequirements.Evaluate(architecture.Os, driverVersion);
+            report.AppendLine("驱动要求: " + driverCheck.Summary);
             report.AppendLine("日志文件: " +
                 (string.IsNullOrWhiteSpace(FilePath) ? "（不可写，仅内存）" : FilePath));
             if (usingFallback)
@@ -1011,7 +1026,7 @@ namespace BasaltLauncher
                 string folder = DirectoryPath;
                 if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
                 {
-                    MessageBox.Show("还没有生成日志文件。", "Basalt 控制台",
+                    UiPrompt.Show("还没有生成日志文件。", "Basalt 控制台",
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
@@ -1022,7 +1037,7 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.Message, "Basalt 控制台",
+                UiPrompt.Show(ex.Message, "Basalt 控制台",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }

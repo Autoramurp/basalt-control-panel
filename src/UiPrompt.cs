@@ -1,0 +1,122 @@
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+
+namespace BasaltLauncher
+{
+    internal sealed class UiPrompt : ScaledForm
+    {
+        private readonly NoticeText body;
+        private readonly MessageBoxIcon kind;
+        protected internal override bool AllowCloseToTray { get { return false; } }
+
+        internal static DialogResult Show(string message, string title, MessageBoxButtons buttons,
+            MessageBoxIcon icon, MessageBoxDefaultButton focus = MessageBoxDefaultButton.Button1)
+        {
+            return Show(Form.ActiveForm, message, title, buttons, icon, focus);
+        }
+
+        internal static DialogResult Show(IWin32Window owner, string message, string title,
+            MessageBoxButtons buttons = MessageBoxButtons.OK, MessageBoxIcon icon = MessageBoxIcon.Information,
+            MessageBoxDefaultButton focus = MessageBoxDefaultButton.Button1)
+        {
+            using (var prompt = new UiPrompt(message, title, buttons, icon, focus))
+            {
+                if (owner == null) prompt.StartPosition = FormStartPosition.CenterScreen;
+                return prompt.ShowDialog(owner);
+            }
+        }
+
+        internal UiPrompt(string message, string title, MessageBoxButtons buttons,
+            MessageBoxIcon icon, MessageBoxDefaultButton focus)
+        {
+            kind = icon;
+            Text = "Basalt";
+            AccessibleName = title;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = ShowIcon = ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = Color.FromArgb(12, 16, 22);
+            Font = new Font("Microsoft YaHei UI", 9f);
+            body = new NoticeText(title, null, null, message, null) {
+                BackColor = Color.Transparent, Bounds = new Rectangle(76, 22, 390, 290), TabStop = false
+            };
+            Controls.Add(body);
+            body.Reflow(1f, true);
+            int height = Math.Min(290, Math.Max(68, 28 + 21 * body.LineCount));
+            body.Height = height;
+            ClientSize = new Size(480, height + 100);
+            bool yesNo = buttons == MessageBoxButtons.YesNo || buttons == MessageBoxButtons.YesNoCancel;
+            bool cancel = buttons == MessageBoxButtons.OKCancel || buttons == MessageBoxButtons.YesNoCancel;
+            int count = 1 + (yesNo ? 1 : 0) + (cancel ? 1 : 0);
+            int index = focus == MessageBoxDefaultButton.Button2 && count > 1 ? 1 : 0;
+            for (int i = 0; i < count; i++)
+            {
+                DialogResult result = i == 0 ? (yesNo ? DialogResult.Yes : DialogResult.OK)
+                    : i == 1 && yesNo ? DialogResult.No : DialogResult.Cancel;
+                string label = result == DialogResult.Yes ? UiLanguage.T("是", "Yes")
+                    : result == DialogResult.No ? UiLanguage.T("否", "No")
+                    : result == DialogResult.Cancel ? UiLanguage.T("取消", "Cancel")
+                    : UiLanguage.T("确定", "OK");
+                var button = NoticeDialog.MakeButton(this, label, i == index);
+                button.SetBounds(468 - (count - i) * 102, height + 48, 92, 34);
+                button.TabIndex = i;
+                button.DialogResult = result;
+                button.Click += delegate { DialogResult = result; };
+                if (i == index) { AcceptButton = button; ActiveControl = button; }
+                if (i == count - 1 && buttons != MessageBoxButtons.YesNo) CancelButton = button;
+            }
+            // A Yes/No decision has no implicit third result.
+            if (buttons == MessageBoxButtons.YesNo) ControlBox = false;
+        }
+
+        protected override void OnUiScaleApplied() { body.Reflow(EffectiveScale, true); }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiTheme.PaintNoticeBackground(e.Graphics, ClientRectangle, kind);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            body.ScrollWheel(e.Delta);
+            base.OnMouseWheel(e);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys key)
+        {
+            if (key == (Keys.Control | Keys.C))
+            {
+                try { Clipboard.SetText(body.AccessibleName); }
+                catch (System.Runtime.InteropServices.ExternalException) { }
+                return true;
+            }
+            return body.Navigate(key) || base.ProcessCmdKey(ref msg, key);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = EffectiveScale;
+            bool error = kind == MessageBoxIcon.Error;
+            Color ink = error ? (UiTheme.IsLight ? Color.Firebrick : Color.LightCoral)
+                : kind == MessageBoxIcon.Information ? (UiTheme.IsLight ? Color.SteelBlue : Color.LightSkyBlue)
+                : UiTheme.FocusRing;
+            using (var wash = new SolidBrush(Color.FromArgb(26, ink)))
+            using (var ring = new Pen(ink, 1.6f * s))
+            using (var glyph = new Font("Segoe UI", 16 * s, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                g.FillEllipse(wash, 22*s, 21*s, 38*s, 38*s);
+                g.DrawEllipse(ring, 31*s, 30*s, 20*s, 20*s);
+                TextRenderer.DrawText(g, kind == MessageBoxIcon.Information ? "i" :
+                    kind == MessageBoxIcon.Question ? "?" : "!", glyph,
+                    Rectangle.Round(new RectangleF(22*s, 21*s, 38*s, 38*s)), ink,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+        }
+    }
+}

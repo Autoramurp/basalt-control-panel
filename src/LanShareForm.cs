@@ -322,12 +322,6 @@ namespace BasaltLauncher
             {
             }
 
-            var accent = new Panel();
-            accent.Dock = DockStyle.Top;
-            accent.Height = 3;
-            accent.BackColor = Color.FromArgb(240, 166, 58);
-            Controls.Add(accent);
-
             var title = new Label();
             title.AutoSize = false;
             title.Location = new Point(20, 10);

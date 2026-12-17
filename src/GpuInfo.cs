@@ -22,6 +22,11 @@ namespace BasaltLauncher
         internal double Power = -1;
         internal double PowerLimit = -1;
         internal double ComputeCapability = -1;
+        /// <summary>
+        /// True for Windows ARM64 integrated Blackwell (RTX Spark / sm_121),
+        /// where GPU memory comes from the same physical pool as system RAM.
+        /// </summary>
+        internal bool UnifiedMemory;
     }
 
     /// <summary>
@@ -59,6 +64,7 @@ namespace BasaltLauncher
                 }
                 ApplyTaskManagerNumbers(rows);
                 EnsureUniqueDisplayNumbers(rows);
+                ApplyUnifiedMemoryFlag(rows, WindowsArchitecture.CurrentOs);
 #if BASALT_GPU_SIMULATION
                 if (SimulationMode)
                 {
@@ -135,6 +141,25 @@ namespace BasaltLauncher
         }
 
         /// <summary>
+        /// Returns the existing card list without spawning nvidia-smi when the
+        /// last poll is recent enough. The monitor polls continuously, so UI
+        /// dialogs can use that snapshot and open immediately instead of
+        /// forcing a cold 150-250 ms probe on the UI thread.
+        /// </summary>
+        internal static List<GpuReading> PeekCached(int maxAgeMs)
+        {
+            lock (cacheLock)
+            {
+                if (cached != null &&
+                    (DateTime.UtcNow - cachedAt).TotalMilliseconds <= maxAgeMs)
+                {
+                    return cached;
+                }
+                return null;
+            }
+        }
+
+        /// <summary>
         /// The cards this model can use together. A non-empty result always
         /// starts with the main card. Models without a peer mode get one card,
         /// not a multi-card mode the engine would refuse.
@@ -192,6 +217,12 @@ namespace BasaltLauncher
             {
                 return result;
             }
+            // Unified-memory GPUs and Windows ARM64 sm_121 systems are
+            // single-device only; never treat their shared pool as a peer card.
+            if (main.UnifiedMemory || WindowsArchitecture.CurrentOs == WindowsArchitectureKind.Arm64)
+            {
+                return result;
+            }
             for (int i = 0; i < gpus.Count && result.Count < limit; i++)
             {
                 if (gpus[i] == main || TierOf(gpus[i]) != GpuTier.Supported)
@@ -220,9 +251,44 @@ namespace BasaltLauncher
             {
                 return GpuTier.Unverified;
             }
+            bool arm64 = gpu.UnifiedMemory ||
+                WindowsArchitecture.CurrentOs == WindowsArchitectureKind.Arm64;
+            if (arm64)
+            {
+                // Windows ARM64 builds only support integrated sm_121 (RTX Spark).
+                // Do not let a desktop Blackwell or emulated device look supported.
+                return Math.Abs(gpu.ComputeCapability - 12.1) < 0.05
+                    ? GpuTier.Supported
+                    : GpuTier.Unsupported;
+            }
             return gpu.ComputeCapability >= 11.9
                 ? GpuTier.Supported
                 : GpuTier.Unsupported;
+        }
+
+        internal static bool IsUnifiedMemoryDevice(string name, double computeCapability,
+            WindowsArchitectureKind architecture)
+        {
+            if (architecture != WindowsArchitectureKind.Arm64) return false;
+            string text = (name ?? "").Trim().ToLowerInvariant();
+            if (text.IndexOf("rtx spark", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("n1x", StringComparison.Ordinal) >= 0)
+                return true;
+            return Math.Abs(computeCapability - 12.1) < 0.05;
+        }
+
+        internal static void ApplyUnifiedMemoryFlag(IList<GpuReading> rows,
+            WindowsArchitectureKind architecture)
+        {
+            if (rows == null) return;
+            foreach (GpuReading gpu in rows)
+            {
+                if (gpu != null)
+                {
+                    gpu.UnifiedMemory = IsUnifiedMemoryDevice(gpu.Name,
+                        gpu.ComputeCapability, architecture);
+                }
+            }
         }
 
         internal static bool CanBeMain(GpuReading gpu)
@@ -235,6 +301,14 @@ namespace BasaltLauncher
 
         internal static bool CanBePeer(GpuReading gpu, BasaltModelInfo info)
         {
+            if (gpu != null && gpu.UnifiedMemory)
+            {
+                return false;
+            }
+            if (WindowsArchitecture.CurrentOs == WindowsArchitectureKind.Arm64)
+            {
+                return false;
+            }
             GpuTier tier = TierOf(gpu);
             if (tier == GpuTier.Supported || tier == GpuTier.Unverified)
             {
@@ -291,6 +365,24 @@ namespace BasaltLauncher
                 case "glm5next": return 2;
                 default: return 0;
             }
+        }
+
+        /// <summary>
+        /// Reads the first saved physical main-card UUID from control_prefs.ini.
+        /// Used only for channel guidance; launch selection keeps its own
+        /// validation and fallback rules.
+        /// </summary>
+        internal static string ReadPreferredPrimaryUuid()
+        {
+            string raw = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "gpu_cards_uuid");
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            foreach (string part in raw.Split(new[] { ',', ' ', ';' },
+                         StringSplitOptions.RemoveEmptyEntries))
+            {
+                string uuid = part.Trim();
+                if (uuid.Length >= 8) return uuid;
+            }
+            return "";
         }
 
         /// <summary>
@@ -369,6 +461,217 @@ namespace BasaltLauncher
             // only an explicitly peer-capable architecture gets a second
             // slot, and the console never grows past two.
             return engineLimit <= 0 ? 1 : Math.Min(2, engineLimit);
+        }
+
+        // ---- Channel-aware rules (official path above stays unchanged) ----
+
+        private static bool IsCommunityChannel(EngineChannelSnapshot channel)
+        {
+            return channel != null && channel.IsCommunity;
+        }
+
+        internal static bool IsSm89(GpuReading gpu)
+        {
+            return gpu != null && gpu.ComputeCapability >= 0 &&
+                Math.Abs(gpu.ComputeCapability - 8.9) < 0.01;
+        }
+
+        /// <summary>Community channels only accept a confirmed sm_89 card as main.</summary>
+        internal static bool CommunityMainEligible(GpuReading gpu, EngineChannelSnapshot channel)
+        {
+            if (gpu == null || channel == null || !channel.IsCommunity) return false;
+            if (WindowsArchitecture.CurrentOs != WindowsArchitectureKind.X64) return false;
+            if (gpu.UnifiedMemory) return false;
+            return IsSm89(gpu);
+        }
+
+        internal static GpuTier TierOf(GpuReading gpu, EngineChannelSnapshot channel)
+        {
+            if (!IsCommunityChannel(channel)) return TierOf(gpu);
+            if (gpu == null) return GpuTier.Unsupported;
+            if (gpu.ComputeCapability < 0) return GpuTier.Unverified;
+            if (WindowsArchitecture.CurrentOs != WindowsArchitectureKind.X64)
+            {
+                return GpuTier.Unsupported;
+            }
+            return IsSm89(gpu) ? GpuTier.Supported : GpuTier.Unsupported;
+        }
+
+        internal static bool CanBeMain(GpuReading gpu, EngineChannelSnapshot channel)
+        {
+            if (!IsCommunityChannel(channel)) return CanBeMain(gpu);
+            return TierOf(gpu, channel) == GpuTier.Supported;
+        }
+
+        internal static bool CanBePeer(GpuReading gpu, BasaltModelInfo info,
+            EngineChannelSnapshot channel)
+        {
+            if (!IsCommunityChannel(channel)) return CanBePeer(gpu, info);
+            // RTX40 has no dual-card mode; Ada peer requires an explicitly
+            // confirmed build capability (PEER_AMPERE), which neither pinned
+            // community build declares, so never inherit the official rule.
+            return false;
+        }
+
+        internal static int SelectionLimit(BasaltModelInfo info, EngineChannelSnapshot channel)
+        {
+            if (!IsCommunityChannel(channel)) return SelectionLimit(info);
+            if (info == null || !info.Valid) return 0;
+            return 1;
+        }
+
+        internal static List<int> CardsFor(BasaltModelInfo info, EngineChannelSnapshot channel)
+        {
+            return AutomaticCards(info, Read(), channel);
+        }
+
+        internal static List<int> AutomaticCards(BasaltModelInfo info, IList<GpuReading> gpus,
+            EngineChannelSnapshot channel)
+        {
+            if (!IsCommunityChannel(channel)) return AutomaticCards(info, gpus);
+            var result = new List<int>();
+            if (gpus == null || gpus.Count == 0) return result;
+            // Only a confirmed sm_89 card is eligible. Unknown capability stays
+            // "pending verification" and is never auto-promoted; unsupported
+            // cards never fall back to the first detected card.
+            for (int i = 0; i < gpus.Count; i++)
+            {
+                if (CommunityMainEligible(gpus[i], channel))
+                {
+                    result.Add(gpus[i].Index);
+                    return result;
+                }
+            }
+            return result;
+        }
+
+        internal static string ChannelPreferenceSuffix(EngineChannelSnapshot channel)
+        {
+            if (channel == null || !channel.IsCommunity) return "";
+            return channel.Kind == EngineChannelKind.BasaltAda ? "ada" : "rtx40";
+        }
+
+        internal static List<int> ReadPreferredCardIndices(IList<GpuReading> gpus,
+            EngineChannelSnapshot channel, out string noticeZh, out string noticeEn)
+        {
+            noticeZh = "";
+            noticeEn = "";
+            if (!IsCommunityChannel(channel))
+            {
+                return ReadPreferredCardIndices(gpus);
+            }
+            var resolved = new List<int>();
+            if (gpus == null || gpus.Count == 0) return resolved;
+            string suffix = ChannelPreferenceSuffix(channel);
+            string rawUuids = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath,
+                "gpu_cards_uuid_" + suffix);
+            string rawIndices = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath,
+                "gpu_cards_" + suffix);
+            bool hasScoped = !string.IsNullOrWhiteSpace(rawUuids) ||
+                !string.IsNullOrWhiteSpace(rawIndices);
+            if (!hasScoped)
+            {
+                string legacy = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "gpu_cards_uuid");
+                if (string.IsNullOrWhiteSpace(legacy))
+                {
+                    legacy = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "gpu_cards");
+                }
+                if (!string.IsNullOrWhiteSpace(legacy))
+                {
+                    noticeZh = "该渠道未保存手选显卡，已改用自动选卡；官方渠道原有的手选偏好保持不变。";
+                    noticeEn = "No manual cards saved for this channel; automatic selection is used. The existing official-channel preference is preserved.";
+                }
+                return resolved;
+            }
+            var candidates = new List<int>();
+            if (!string.IsNullOrWhiteSpace(rawUuids))
+            {
+                foreach (string part in rawUuids.Split(new[] { ',', ' ', ';' },
+                             StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string uuid = part.Trim();
+                    if (uuid.Length < 8) continue;
+                    foreach (GpuReading gpu in gpus)
+                    {
+                        if (gpu != null && !string.IsNullOrWhiteSpace(gpu.Uuid) &&
+                            string.Equals(gpu.Uuid, uuid, StringComparison.OrdinalIgnoreCase) &&
+                            !candidates.Contains(gpu.Index))
+                        {
+                            candidates.Add(gpu.Index);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (candidates.Count == 0 && !string.IsNullOrWhiteSpace(rawIndices))
+            {
+                foreach (string part in rawIndices.Split(new[] { ',', ' ', ';' },
+                             StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int index;
+                    if (!int.TryParse(part.Trim(), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out index) || index < 0) continue;
+                    foreach (GpuReading gpu in gpus)
+                    {
+                        if (gpu != null && gpu.Index == index && !candidates.Contains(index))
+                        {
+                            candidates.Add(index);
+                            break;
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                GpuReading gpu = null;
+                for (int j = 0; j < gpus.Count; j++)
+                {
+                    if (gpus[j] != null && gpus[j].Index == candidates[i]) { gpu = gpus[j]; break; }
+                }
+                if (CommunityMainEligible(gpu, channel))
+                {
+                    resolved.Add(gpu.Index);
+                    break; // community channels are single-card
+                }
+                noticeZh = "原手选显卡在 " + channel.LabelZh + " 渠道不可用（仅确认 sm_89 主卡），已改用自动选卡；未修改已保存的偏好。";
+                noticeEn = "A manually selected card is unavailable for " + channel.LabelEn +
+                    " (only confirmed sm_89 main cards); automatic selection is used and saved preferences were not overwritten.";
+            }
+            if (candidates.Count > 0 && resolved.Count == 0 && noticeZh.Length == 0)
+            {
+                noticeZh = "原手选显卡在当前渠道不可用，已改用自动选卡；未修改已保存的偏好。";
+                noticeEn = "The manually selected card is unavailable for this channel; automatic selection is used and saved preferences were not overwritten.";
+            }
+            return resolved;
+        }
+
+        /// <summary>Saves card selection under a channel-scoped key so one channel never clobbers another.</summary>
+        internal static bool SavePreferredCardIndices(IList<GpuReading> gpus, IList<int> indices,
+            EngineChannelSnapshot channel)
+        {
+            var uuids = new List<string>();
+            var numbers = new List<string>();
+            if (gpus != null && indices != null)
+            {
+                foreach (int index in indices)
+                {
+                    foreach (GpuReading gpu in gpus)
+                    {
+                        if (gpu == null || gpu.Index != index) continue;
+                        numbers.Add(gpu.Index.ToString(CultureInfo.InvariantCulture));
+                        if (!string.IsNullOrWhiteSpace(gpu.Uuid)) uuids.Add(gpu.Uuid);
+                        break;
+                    }
+                }
+            }
+            string suffix = ChannelPreferenceSuffix(channel);
+            string uuidKey = suffix.Length == 0 ? "gpu_cards_uuid" : "gpu_cards_uuid_" + suffix;
+            string indexKey = suffix.Length == 0 ? "gpu_cards" : "gpu_cards_" + suffix;
+            return LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+            {
+                new KeyValuePair<string, string>(indexKey, string.Join(",", numbers.ToArray())),
+                new KeyValuePair<string, string>(uuidKey, string.Join(",", uuids.ToArray()))
+            });
         }
 
         internal static int DisplayNumber(GpuReading gpu)
@@ -763,6 +1066,63 @@ namespace BasaltLauncher
                 }
             }
             return new List<GpuReading>();
+        }
+
+        internal static string ReadDriverVersion()
+        {
+            string system32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string[] candidates =
+            {
+                "nvidia-smi",
+                "nvidia-smi.exe",
+                Path.Combine(system32, "nvidia-smi.exe"),
+                Path.Combine(programFiles, "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe")
+            };
+            string arguments = "--query-gpu=driver_version --format=csv,noheader";
+            foreach (string candidate in candidates)
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo(candidate, arguments)
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    using (var process = Process.Start(psi))
+                    {
+                        if (process == null)
+                        {
+                            continue;
+                        }
+                        if (!process.WaitForExit(2200))
+                        {
+                            try { process.Kill(); } catch { }
+                            continue;
+                        }
+                        string text = process.StandardOutput.ReadToEnd();
+                        if (string.IsNullOrWhiteSpace(text))
+                        {
+                            continue;
+                        }
+                        string[] lines = text.Split(new[] { '\r', '\n' },
+                            StringSplitOptions.RemoveEmptyEntries);
+                        foreach (string line in lines)
+                        {
+                            if (!string.IsNullOrWhiteSpace(line))
+                            {
+                                return line.Trim();
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return "";
         }
 
         private static double Number(string text)

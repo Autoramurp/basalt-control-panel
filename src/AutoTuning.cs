@@ -84,20 +84,33 @@ namespace BasaltLauncher
             internal bool HasUnsupportedMain;
             internal bool HasUnverified;
             internal bool IsPeerPair;
+            internal bool UnifiedMemory;
             internal CpuProfile Cpu;
             internal string Label;
         }
 
         internal struct CpuProfile
         {
+            internal string ProcessorName;
             internal int PhysicalCores;
             internal int LogicalCores;
             internal bool HasAvx2;
             internal bool HasAvx512;
             internal bool Detected;
+            /// <summary>
+            /// Physical core counts by Windows efficiency class. On a hybrid
+            /// part PerformanceCores and EfficiencyCores are both positive;
+            /// on a homogeneous part PerformanceCores equals PhysicalCores and
+            /// EfficiencyCores is zero. Both stay zero when the topology could
+            /// not be read reliably.
+            /// </summary>
+            internal int PerformanceCores;
+            internal int EfficiencyCores;
+            /// <summary>Arm64 kernels are NEON; missing x86 AVX2 is not a slowdown signal.</summary>
+            internal bool IsArm64;
         }
 
-        private static class CpuInfo
+        internal static class CpuInfo
         {
             private const uint PfAvx2InstructionsAvailable = 40;
             private const uint PfAvx512InstructionsAvailable = 41;
@@ -112,6 +125,7 @@ namespace BasaltLauncher
                 }
                 read = true;
                 var result = new CpuProfile();
+                result.IsArm64 = WindowsArchitecture.CurrentOs == WindowsArchitectureKind.Arm64;
                 result.LogicalCores = Math.Max(1, Environment.ProcessorCount);
                 result.PhysicalCores = result.LogicalCores;
                 try
@@ -119,8 +133,9 @@ namespace BasaltLauncher
                     // Physical cores, not logical threads: the engine's expert
                     // pool is sized by physical cores, and a 4c/8t part should
                     // count as four cores here as well.
+                    string processorName = "";
                     using (var searcher = new ManagementObjectSearcher(
-                        "SELECT NumberOfCores FROM Win32_Processor"))
+                        "SELECT NumberOfCores, Name FROM Win32_Processor"))
                     {
                         int cores = 0;
                         foreach (ManagementBaseObject item in searcher.Get())
@@ -132,19 +147,44 @@ namespace BasaltLauncher
                                 {
                                     cores += Convert.ToInt32(value, CultureInfo.InvariantCulture);
                                 }
+                                object nameValue = item["Name"];
+                                if (nameValue != null && processorName.Length == 0)
+                                {
+                                    processorName = Convert.ToString(nameValue,
+                                        CultureInfo.InvariantCulture).Trim();
+                                }
                             }
                         }
                         if (cores > 0)
                         {
                             result.PhysicalCores = Math.Min(cores, result.LogicalCores);
                         }
+                        result.ProcessorName = processorName;
                     }
-                    result.Detected = true;
+                    // Windows reports one entry per physical core with an
+                    // EfficiencyClass; the highest class is P-cores and the
+                    // lower class is E-cores. This is topology, not thread count:
+                    // a 14-core/20-thread hybrid must expose P=6, E=8, not 20.
+                    int performance;
+                    int efficiency;
+                    int topologyCores;
+                    if (TryReadEfficiencyClasses(out performance, out efficiency, out topologyCores) &&
+                        topologyCores > 0 && topologyCores == result.PhysicalCores)
+                    {
+                        result.PerformanceCores = performance;
+                        result.EfficiencyCores = efficiency;
+                        result.Detected = true;
+                    }
                 }
                 catch
                 {
                     // Stripped-down systems may not expose WMI; the logical
                     // count keeps the caps on the safe side.
+                }
+                if (string.IsNullOrWhiteSpace(result.ProcessorName))
+                {
+                    result.ProcessorName = (Environment.GetEnvironmentVariable(
+                        "PROCESSOR_IDENTIFIER") ?? "").Trim();
                 }
                 try
                 {
@@ -158,9 +198,85 @@ namespace BasaltLauncher
                 return result;
             }
 
+            private static bool TryReadEfficiencyClasses(out int performance,
+                out int efficiency, out int totalCores)
+            {
+                performance = 0;
+                efficiency = 0;
+                totalCores = 0;
+                uint length = 0;
+                // RelationProcessorCore = 0. One entry per physical core, not
+                // per logical processor, and EfficiencyClass separates P/E.
+                GetLogicalProcessorInformationEx(0, IntPtr.Zero, ref length);
+                if (length == 0)
+                {
+                    return false;
+                }
+                IntPtr buffer = Marshal.AllocHGlobal((int)length);
+                try
+                {
+                    if (!GetLogicalProcessorInformationEx(0, buffer, ref length))
+                    {
+                        return false;
+                    }
+                    var classes = new SortedDictionary<byte, int>();
+                    int offset = 0;
+                    while (offset + 8 <= length)
+                    {
+                        int relationship = Marshal.ReadInt32(buffer, offset);
+                        int size = Marshal.ReadInt32(buffer, offset + 4);
+                        if (size < 8 || offset + size > length)
+                        {
+                            return false;
+                        }
+                        if (relationship == 0)
+                        {
+                            // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX header
+                            // (8) + Flags (1) + EfficiencyClass (1) + Reserved (20)
+                            // + GroupCount (2) = 32 bytes before group masks.
+                            if (size < 32)
+                            {
+                                return false;
+                            }
+                            byte cls = Marshal.ReadByte(buffer, offset + 9);
+                            int count;
+                            classes.TryGetValue(cls, out count);
+                            classes[cls] = count + 1;
+                            totalCores++;
+                        }
+                        offset += size;
+                    }
+                    if (offset != length || totalCores <= 0 ||
+                        classes.Count == 0 || classes.Count > 2)
+                    {
+                        return false;
+                    }
+                    byte highest = 0;
+                    foreach (KeyValuePair<byte, int> pair in classes)
+                    {
+                        if (pair.Key >= highest) highest = pair.Key;
+                    }
+                    foreach (KeyValuePair<byte, int> pair in classes)
+                    {
+                        if (pair.Key == highest) performance += pair.Value;
+                        else efficiency += pair.Value;
+                    }
+                    return performance > 0;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+
             [DllImport("kernel32.dll")]
             [return: MarshalAs(UnmanagedType.Bool)]
             private static extern bool IsProcessorFeaturePresent(uint feature);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool GetLogicalProcessorInformationEx(
+                int relationshipType, IntPtr buffer, ref uint returnedLength);
         }
 
         private struct ModelBudget
@@ -256,9 +372,38 @@ namespace BasaltLauncher
         }
 
         internal static AutoTuningPlan Recommend(EngineTuning baseline,
+            AutoTuningProfile profile, string evidenceRoot, string modelPath,
+            AutoTuningEnvironment environment = null, EngineChannelSnapshot channel = null)
+        {
+            AutoTuningEnvironment env = environment ?? AutoTuningEnvironment.ReadLive(channel);
+            if (channel == null) channel = env.Channel;
+            IList<int> preferred = env.PreferredCards;
+            if (channel != null && channel.IsCommunity)
+            {
+                string noticeZh, noticeEn;
+                preferred = GpuInfo.ReadPreferredCardIndices(env.Gpus, channel,
+                    out noticeZh, out noticeEn);
+            }
+            return Recommend(baseline, env.Gpus, env.TotalRamMib, profile,
+                preferred, env.FreeRamMib, env.TotalCommitMib,
+                env.AvailableCommitMib, env.Cpu, evidenceRoot, modelPath, channel);
+        }
+
+        internal static AutoTuningPlan Recommend(EngineTuning baseline,
             IList<GpuReading> gpus, double totalRamMib, AutoTuningProfile profile,
             IList<int> preferredCards, double availRamMib,
             double totalCommitMib, double availCommitMib, CpuProfile cpu)
+        {
+            return Recommend(baseline, gpus, totalRamMib, profile, preferredCards,
+                availRamMib, totalCommitMib, availCommitMib, cpu, null, null);
+        }
+
+        internal static AutoTuningPlan Recommend(EngineTuning baseline,
+            IList<GpuReading> gpus, double totalRamMib, AutoTuningProfile profile,
+            IList<int> preferredCards, double availRamMib,
+            double totalCommitMib, double availCommitMib, CpuProfile cpu,
+            string evidenceRoot = null, string evidenceModelPath = null,
+            EngineChannelSnapshot channel = null)
         {
             if (profile == AutoTuningProfile.Custom)
             {
@@ -304,16 +449,56 @@ namespace BasaltLauncher
             BasaltModelInfo info = baseline.ModelInfo;
             bool knownModel = info != null && info.Valid;
             plan.HasKnownModel = knownModel;
+            if (channel != null && channel.IsCommunity)
+            {
+                bool hasEligible = false;
+                if (gpus != null)
+                {
+                    foreach (GpuReading candidate in gpus)
+                    {
+                        if (GpuInfo.CommunityMainEligible(candidate, channel)) { hasEligible = true; break; }
+                    }
+                }
+                if (!hasEligible)
+                {
+                    plan.Summary = UiLanguage.T(
+                        "未检测到已确认的 sm_89 显卡，" + channel.LabelZh + " 渠道无法自动调优。",
+                        "No confirmed sm_89 GPU was detected; " + channel.LabelEn + " cannot auto tune.");
+                    plan.Warning = UiLanguage.T(
+                        "社区渠道只对已确认的 sm_89 主卡生成建议，未知算力不会猜测；请改用官方渠道或确认显卡后重试。",
+                        "Community channels only tune for a confirmed sm_89 main card; unknown capabilities are not guessed. Use the official channel or confirm the GPU.");
+                    plan.Severity = AutoTuningSeverity.Error;
+                    plan.CanApply = false;
+                    return plan;
+                }
+            }
 
             // Stage 1 & 2: Hardware probe (honoring saved GPU preferences)
-            HardwareProfile hw = ProbeHardware(info, gpus, preferredCards);
+            HardwareProfile hw = ProbeHardware(info, gpus, preferredCards, channel);
             hw.Cpu = cpu;
             plan.HasGpu = hw.Cards.Count > 0;
             plan.CanApply = plan.HasGpu && hw.TotalVramGib > 0;
 
             double ramGib = totalRamMib > 0 ? totalRamMib / 1024.0 : 0;
+            if (hw.UnifiedMemory)
+            {
+                // Integrated Blackwell (RTX Spark): GPU and CPU share one
+                // physical pool. Use the larger reported figure once, never
+                // VRAM + RAM as two separate capacities.
+                double poolGib = Math.Max(ramGib, Math.Max(hw.TotalVramGib, hw.PrimaryVramGib));
+                if (poolGib > 0)
+                {
+                    hw.TotalVramGib = poolGib;
+                    hw.PrimaryVramGib = poolGib;
+                    ramGib = poolGib;
+                }
+                hw.Cpu.IsArm64 = true;
+                totalRamMib = ramGib * 1024.0;
+                plan.CanApply = plan.HasGpu && hw.TotalVramGib > 0;
+            }
             string ramText = ramGib > 0
-                ? Math.Round(ramGib).ToString("0", CultureInfo.InvariantCulture) + "GB"
+                ? (hw.UnifiedMemory ? UiLanguage.T("统一内存 ", "Unified ") : "") +
+                    Math.Round(ramGib).ToString("0", CultureInfo.InvariantCulture) + "GB"
                 : UiLanguage.T("内存未知", "RAM unknown");
 
             if (!plan.HasGpu)
@@ -351,6 +536,19 @@ namespace BasaltLauncher
             plan.KvResidentAuto = false;
             plan.KvResidentTokens = ChooseResidentTokens(info, hw, budget, plan.Kv,
                 combinedReserve, profile, ramGib);
+            // On fast 16 GiB cards a large FP16 window displaces hot experts.
+            // Apply the ceiling before budgeting the host copy and expert spill.
+            // Limit the measured policy to the single-card NVFP4 35B layout.
+            bool fastQwen16 = qwen4 && !hw.IsPeerPair && BasaltModelInspector.IsQwen4Nvfp4BlockDrafter(info) &&
+                hw.PrimaryVramGib >= 14 && hw.PrimaryVramGib < 20 &&
+                hw.ComputeScore >= 62;
+            bool quality16 = fastQwen16 && profile == AutoTuningProfile.Quality;
+            if (quality16)
+                plan.KvResidentTokens = Math.Min(plan.KvResidentTokens,
+                    plan.Kv == "fp16" ? 65536 : 131072);
+            // Only widen verification with the measured RAM headroom (48 GiB
+            // nominal, allowing 1 GiB for hardware-reserved memory).
+            bool fastQuality = quality16 && plan.Kv == "fp16" && ramGib >= 47;
             if (qwen4)
                 FitQwenCache(plan, baseline, hw, ref budget, ramGib, combinedReserve);
 
@@ -359,10 +557,8 @@ namespace BasaltLauncher
             plan.AdaptSwaps = ChooseAdaptSwaps(baseline.SupportsExpertCache,
                 plan.ResidentExperts, ramGib, budget, hw, profile);
             plan.ResidentBudgetGib = 0;
-            plan.PoolWorkers = knownModel ? -1 : baseline.PoolWorkers;
-
             plan.Spec = ChooseSpec(info, hw, budget, plan.ResidentExperts,
-                baseline.SupportsExpertCache, profile, baseline.Spec);
+                baseline.SupportsExpertCache, profile, baseline.Spec, fastQuality);
             plan.SuffixDraft = ChooseSuffixDraft(info, knownModel, plan.Spec,
                 baseline.SuffixDraft, hw.ComputeScore, profile);
             // Leave the drafter on the engine's automatic choice: on a Qwen4
@@ -437,9 +633,24 @@ namespace BasaltLauncher
             // Stage 5: Hard invariants & zero-misjudgment guard
             VerifyAndGuard(plan, baseline, info, hw, budget);
 
+            PoolWorkerEvidenceRecord poolEvidence = null;
+            // Official 13→12 pool-worker evidence is only validated for the official
+            // engine; community builds stay on the engine's own automatic value.
+            if (!string.IsNullOrWhiteSpace(evidenceRoot) && qwen4 && hw.Cards.Count == 1 &&
+                (channel == null || !channel.IsCommunity))
+            {
+                string evidenceModel = !string.IsNullOrWhiteSpace(evidenceModelPath)
+                    ? evidenceModelPath : info.Path;
+                poolEvidence = PoolWorkerEvidence.Find(evidenceRoot, evidenceModel, profile,
+                    EffectivePoolSettings(baseline, plan), gpus, totalRamMib, cpu, hw.Cards[0].Index);
+            }
+            plan.PoolWorkers = knownModel
+                ? ChoosePoolWorkers(info, hw, budget, ramGib, profile, poolEvidence)
+                : baseline.PoolWorkers;
+
             // Summary & 3-color status diagnostic
             BuildDiagnostic(plan, info, hw, budget, ramGib, ramText,
-                availRamMib, totalCommitMib, availCommitMib);
+                availRamMib, totalCommitMib, availCommitMib, channel);
             if (denseWarning != null && !hw.HasUnsupportedMain)
             {
                 plan.Severity = AutoTuningSeverity.Error;
@@ -462,9 +673,10 @@ namespace BasaltLauncher
         }
 
         private static HardwareProfile ProbeHardware(BasaltModelInfo info,
-            IList<GpuReading> gpus, IList<int> preferredCards)
+            IList<GpuReading> gpus, IList<int> preferredCards,
+            EngineChannelSnapshot channel = null)
         {
-            List<GpuReading> cards = SelectCards(info, gpus, preferredCards);
+            List<GpuReading> cards = SelectCards(info, gpus, preferredCards, channel);
             double totalVramMib = 0;
             foreach (GpuReading card in cards)
             {
@@ -480,7 +692,10 @@ namespace BasaltLauncher
             int compScore = GpuPerformanceScore(cards);
             int bwScore = GpuBandwidthScore(cards);
             bool unsupportedMain = cards.Count > 0 &&
-                GpuInfo.TierOf(cards[0]) == GpuInfo.GpuTier.Unsupported;
+                (channel != null && channel.IsCommunity
+                    ? !GpuInfo.CommunityMainEligible(cards[0], channel)
+                    : GpuInfo.TierOf(cards[0]) == GpuInfo.GpuTier.Unsupported);
+            bool unified = cards.Count > 0 && cards[0] != null && cards[0].UnifiedMemory;
 
             return new HardwareProfile
             {
@@ -490,8 +705,9 @@ namespace BasaltLauncher
                 ComputeScore = compScore,
                 BandwidthScore = bwScore,
                 HasUnsupportedMain = unsupportedMain,
-                HasUnverified = HasUnverifiedCard(cards),
+                HasUnverified = HasUnverifiedCard(cards, channel),
                 IsPeerPair = cards.Count >= 2,
+                UnifiedMemory = unified,
                 Label = GpuLabel(cards)
             };
         }
@@ -531,15 +747,32 @@ namespace BasaltLauncher
             }
 
             double vramReserveGib = vramReserveMib / 1024.0;
-            double vramForExperts = Math.Max(0, hw.TotalVramGib - baseVramGib - vramReserveGib);
             bool flashPack = IsFlashNvfp4(info);
             double experts = (IsQwen4Pack(info) || flashPack) && info.ExpertBytes > 0
                 ? info.ExpertBytes / 1073741824.0 : Math.Max(0, weightGib - pleTableGib - baseVramGib);
-            double spillGib = (!knownModel || weightGib <= 0 || allWeightsOnCard)
-                ? 0
-                : Math.Max(0, experts - vramForExperts);
-
-            double effRamGib = Math.Max(0, ramGib - ramReserveMib / 1024.0);
+            double spillGib;
+            double vramForExperts;
+            double effRamGib;
+            if (hw.UnifiedMemory)
+            {
+                // One shared physical pool: both reserve flags refer to the same
+                // pool and are deducted once together, never as two capacities.
+                double poolGib = Math.Max(hw.TotalVramGib, ramGib);
+                double usableGib = Math.Max(0, poolGib - vramReserveGib - ramReserveMib / 1024.0);
+                vramForExperts = Math.Max(0, usableGib - baseVramGib);
+                spillGib = (!knownModel || weightGib <= 0 || allWeightsOnCard)
+                    ? 0 : Math.Max(0, experts - vramForExperts);
+                effRamGib = spillGib > 0.1
+                    ? 0 : Math.Max(0, usableGib - baseVramGib - experts);
+            }
+            else
+            {
+                vramForExperts = Math.Max(0, hw.TotalVramGib - baseVramGib - vramReserveGib);
+                spillGib = (!knownModel || weightGib <= 0 || allWeightsOnCard)
+                    ? 0
+                    : Math.Max(0, experts - vramForExperts);
+                effRamGib = Math.Max(0, ramGib - ramReserveMib / 1024.0);
+            }
             bool r4Mmap = supportsExpertCache && !allWeightsOnCard &&
                 ramGib > 0 && spillGib > 0.1 && spillGib > effRamGib * 0.85;
             if (flashPack && ramGib > 0)
@@ -612,6 +845,9 @@ namespace BasaltLauncher
                 string[] supported = BasaltModelInspector.SupportedKvValues(info);
                 plan.Kv = ContainsKv(supported, "fp8") ? "fp8"
                     : (ContainsKv(supported, "int8") ? "int8" : supported[0]);
+                // I-3 changes the KV layout after I-2 validated residency;
+                // re-run the KV/resident guard against the final layout.
+                GuardKvResident(plan, baseline, info, budget);
             }
 
             if (budget.R4Mmap)
@@ -696,8 +932,10 @@ namespace BasaltLauncher
             if (plan.Spec <= 0)
             {
                 plan.Drafter = "";
+                plan.DraftExperts = 0;
                 plan.MtpMaxT = 0;
             }
+            GuardKvResident(plan, baseline, info, budget);
             if (!baseline.SupportsConversationCache)
             {
                 plan.ConversationCacheMib = 0;
@@ -707,17 +945,59 @@ namespace BasaltLauncher
             {
                 plan.ConversationCacheMib = 0;
                 plan.ConversationCacheDiskMib = 0;
+                if (plan.Spec > 0 && baseline.SupportsExpertCache && !plan.ResidentExperts)
+                {
+                    plan.Spec = 0;
+                    plan.SuffixDraft = 0;
+                    plan.Drafter = "";
+                    plan.DraftExperts = 0;
+                    plan.MtpMaxT = 0;
+                }
+            }
+        }
+
+        private static void GuardKvResident(AutoTuningPlan plan, EngineTuning baseline,
+            BasaltModelInfo info, ModelBudget budget)
+        {
+            if (plan == null) return;
+            if (!budget.Known || info == null || !info.Valid ||
+                !BasaltModelInspector.CanUseKvResident(info, plan.Kv))
+            {
+                plan.KvResidentAuto = false;
+                plan.KvResidentTokens = 0;
+                return;
+            }
+            if (plan.KvResidentTokens <= 0) return;
+            int minRes = BasaltModelInspector.MinKvResident(info);
+            long context = info.ContextLength;
+            if (context > 0 && plan.KvResidentTokens > context)
+            {
+                plan.KvResidentTokens = PickResident((int)Math.Min(int.MaxValue, context), minRes);
+            }
+            if (minRes > 0 && plan.KvResidentTokens < minRes)
+            {
+                plan.KvResidentTokens = minRes;
+            }
+            if (plan.KvResidentTokens <= 0)
+            {
+                plan.KvResidentAuto = false;
             }
         }
 
         private static void BuildDiagnostic(AutoTuningPlan plan, BasaltModelInfo info,
             HardwareProfile hw, ModelBudget budget, double ramGib, string ramText,
-            double availRamMib, double totalCommitMib, double availCommitMib)
+            double availRamMib, double totalCommitMib, double availCommitMib,
+            EngineChannelSnapshot channel)
         {
-            plan.Summary = string.Format(
-                UiLanguage.T("【{0}】已按 {1} + {2} 内存适配 {3}",
-                    "[{0}] Tuned for {1} + {2} RAM, {3}"),
-                ProfileLabel(plan.Profile), hw.Label, ramText, budget.Label);
+            plan.Summary = hw.UnifiedMemory
+                ? string.Format(
+                    UiLanguage.T("【{0}】已按 {1} 适配 {2}",
+                        "[{0}] Tuned for {1}, {2}"),
+                    ProfileLabel(plan.Profile), ramText, budget.Label)
+                : string.Format(
+                    UiLanguage.T("【{0}】已按 {1} + {2} 内存适配 {3}",
+                        "[{0}] Tuned for {1} + {2} RAM, {3}"),
+                    ProfileLabel(plan.Profile), hw.Label, ramText, budget.Label);
 
             double availRamGib = availRamMib > 0 ? availRamMib / 1024.0 : -1;
             double totalCommitGib = totalCommitMib > 0 ? totalCommitMib / 1024.0 : -1;
@@ -825,13 +1105,17 @@ namespace BasaltLauncher
                 plan.Severity = AutoTuningSeverity.Notice;
             }
             else if (budget.Known && budget.WeightGib > 0 &&
-                hw.TotalVramGib + ramGib > 0 &&
+                (hw.UnifiedMemory ? Math.Max(hw.TotalVramGib, ramGib) : hw.TotalVramGib + ramGib) > 0 &&
                 (budget.WeightGib - (string.Equals(plan.PleIo, "ram", StringComparison.OrdinalIgnoreCase) ? 0 : budget.PleTableGib)) >
-                    hw.TotalVramGib + ramGib - 2.0)
+                    (hw.UnifiedMemory ? Math.Max(hw.TotalVramGib, ramGib) : hw.TotalVramGib + ramGib) - 2.0)
             {
-                plan.Warning = UiLanguage.T(
-                    "显存加物理内存小于模型文件，专家会频繁读硬盘，启动和生成都会很慢；请确保虚拟内存足够以防爆内存。",
-                    "VRAM plus physical RAM is smaller than the model file; disk streaming will be slow—keep enough virtual memory to prevent OOM.");
+                plan.Warning = hw.UnifiedMemory
+                    ? UiLanguage.T(
+                        "统一内存小于模型文件，专家会频繁读硬盘，启动和生成都会很慢；请确保虚拟内存足够以防爆内存。",
+                        "Unified memory is smaller than the model file; disk streaming will be slow—keep enough virtual memory to prevent OOM.")
+                    : UiLanguage.T(
+                        "显存加物理内存小于模型文件，专家会频繁读硬盘，启动和生成都会很慢；请确保虚拟内存足够以防爆内存。",
+                        "VRAM plus physical RAM is smaller than the model file; disk streaming will be slow—keep enough virtual memory to prevent OOM.");
                 plan.Severity = AutoTuningSeverity.Notice;
             }
             else if (commitTightForSpill)
@@ -851,7 +1135,7 @@ namespace BasaltLauncher
                     Math.Round(availRamGib).ToString("0", CultureInfo.InvariantCulture));
                 plan.Severity = AutoTuningSeverity.Notice;
             }
-            else if (budget.Known && hw.HasUnverified)
+            else if (budget.Known && hw.HasUnverified && (channel == null || !channel.IsCommunity))
             {
                 plan.Warning = UiLanguage.T(
                     "未能确认显卡为 Blackwell（sm_120）；请先用启动预检验证。",
@@ -868,17 +1152,21 @@ namespace BasaltLauncher
         }
 
         private static List<GpuReading> SelectCards(BasaltModelInfo info,
-            IList<GpuReading> gpus, IList<int> preferredCards)
+            IList<GpuReading> gpus, IList<int> preferredCards,
+            EngineChannelSnapshot channel = null)
         {
             var result = new List<GpuReading>();
             if (gpus == null || gpus.Count == 0)
             {
                 return result;
             }
+            bool community = channel != null && channel.IsCommunity;
 
-            int limit = info != null && info.Valid
-                ? Math.Max(1, GpuInfo.SelectionLimit(info))
-                : 2;
+            int limit = community
+                ? 1
+                : (info != null && info.Valid
+                    ? Math.Max(1, GpuInfo.SelectionLimit(info))
+                    : 2);
 
             if (preferredCards != null && preferredCards.Count > 0)
             {
@@ -887,7 +1175,8 @@ namespace BasaltLauncher
                     if (result.Count >= limit) break;
                     foreach (GpuReading gpu in gpus)
                     {
-                        if (gpu != null && gpu.Index == id && !ContainsCard(result, gpu))
+                        if (gpu != null && gpu.Index == id && !ContainsCard(result, gpu) &&
+                            (!community || GpuInfo.CommunityMainEligible(gpu, channel)))
                         {
                             result.Add(gpu);
                             break;
@@ -901,7 +1190,12 @@ namespace BasaltLauncher
             }
 
             List<int> ids = null;
-            if (info != null && info.Valid)
+            if (community)
+            {
+                ids = GpuInfo.AutomaticCards(info, gpus, channel);
+                if (ids.Count == 0) return result;
+            }
+            else if (info != null && info.Valid)
             {
                 try
                 {
@@ -928,6 +1222,7 @@ namespace BasaltLauncher
             }
             if (result.Count == 0)
             {
+                if (community) return result;
                 GpuReading fallback = null;
                 foreach (GpuReading gpu in gpus)
                 {
@@ -962,11 +1257,12 @@ namespace BasaltLauncher
             return false;
         }
 
-        private static bool HasUnverifiedCard(IList<GpuReading> cards)
+        private static bool HasUnverifiedCard(IList<GpuReading> cards,
+            EngineChannelSnapshot channel = null)
         {
             foreach (GpuReading card in cards)
             {
-                if (card != null && GpuInfo.TierOf(card) == GpuInfo.GpuTier.Unverified)
+                if (card != null && GpuInfo.TierOf(card, channel) == GpuInfo.GpuTier.Unverified)
                 {
                     return true;
                 }
@@ -1303,6 +1599,8 @@ namespace BasaltLauncher
             long bytes = GpuMemory.KvBytesPerPosition(info, plan.Kv);
             if (bytes <= 0) return;
             double mainRoom = hw.PrimaryVramGib - plan.VramReserveMib / 1024.0 - budget.BaseVramGib;
+            if (hw.UnifiedMemory)
+                mainRoom -= plan.RamReserveMib / 1024.0;
             int cap = hw.PrimaryVramGib < 10 ? 32768 : hw.PrimaryVramGib < 14 ? 65536 : 1048576;
             int byMemory = (int)(Math.Max(0, mainRoom - 1) * 1073741824.0 / bytes);
             plan.KvResidentTokens = PickResident(Math.Min(plan.KvResidentTokens, Math.Min(cap, byMemory)),
@@ -1313,13 +1611,52 @@ namespace BasaltLauncher
                 plan.KvResidentTokens = 0;
             double hostKv = plan.KvResidentTokens > 0 ? pinned : 0;
             budget.EffRamGib = Math.Max(0, budget.EffRamGib - hostKv - 3.5);
-            double gpuKv = plan.KvResidentTokens > 0
-                ? plan.KvResidentTokens * (double)bytes / 1073741824.0 : pinned;
-            double expertSpace = Math.Max(0, hw.TotalVramGib - budget.BaseVramGib - gpuKv -
-                combinedReserve / 1024.0);
-            budget.SpillGib = Math.Max(0, budget.ExpertGib - expertSpace);
-            budget.R4Mmap = baseline.SupportsExpertCache && budget.SpillGib > 0.1 &&
-                budget.SpillGib > budget.EffRamGib * 0.85;
+            // The launch document clips residency to the active context. Before
+            // falling back to mapped experts, try smaller GPU windows with the
+            // same precision. Charge the host staging buffer only once.
+            int floor = Math.Max(32768, BasaltModelInspector.MinKvResident(info));
+            while (true)
+            {
+                long resident = plan.KvResidentTokens;
+                if (baseline.TuningContext > 0) resident = Math.Min(resident, baseline.TuningContext);
+                double gpuKv = resident > 0 ? resident * (double)bytes / 1073741824.0 : pinned;
+                double expertSpace;
+                if (hw.UnifiedMemory)
+                {
+                    // Unified memory has one shared pool. The RAM reserve, host
+                    // KV/copy and the 3.5 GiB staging margin come from the same
+                    // capacity as GPU KV and experts; never reassign one of
+                    // those reservations to make a spilled plan look resident.
+                    double sharedReserve = combinedReserve / 1024.0 +
+                        plan.RamReserveMib / 1024.0;
+                    expertSpace = Math.Max(0, hw.TotalVramGib - budget.BaseVramGib -
+                        gpuKv - hostKv - 3.5 - sharedReserve);
+                }
+                else
+                {
+                    expertSpace = Math.Max(0, hw.TotalVramGib - budget.BaseVramGib - gpuKv -
+                        combinedReserve / 1024.0);
+                }
+                budget.SpillGib = Math.Max(0, budget.ExpertGib - expertSpace);
+                if (hw.UnifiedMemory)
+                {
+                    double leftover = Math.Max(0, expertSpace - budget.ExpertGib);
+                    budget.EffRamGib = budget.SpillGib > 0.1 ? 0 : leftover;
+                    budget.R4Mmap = baseline.SupportsExpertCache && budget.SpillGib > 0.1;
+                }
+                else
+                {
+                    budget.R4Mmap = baseline.SupportsExpertCache && budget.SpillGib > 0.1 &&
+                        budget.SpillGib > budget.EffRamGib * 0.85;
+                }
+                // Preserve conservative streaming on 16 GiB hosts. A smaller
+                // window there leaves too little margin for expert workers.
+                if (!budget.R4Mmap || resident <= floor || ramGib < 23 ||
+                    !BasaltModelInspector.IsQwen4Nvfp4BlockDrafter(info)) break;
+                int smaller = PickResident((int)resident - 1, floor);
+                if (smaller < floor || smaller >= resident) break;
+                plan.KvResidentTokens = smaller;
+            }
         }
 
         private static string ChooseKv(BasaltModelInfo info, string current,
@@ -1766,7 +2103,7 @@ namespace BasaltLauncher
 
         private static int ChooseSpec(BasaltModelInfo info, HardwareProfile hw,
             ModelBudget budget, bool residentExperts, bool supportsExpertCache,
-            AutoTuningProfile profile, int currentSpec)
+            AutoTuningProfile profile, int currentSpec, bool fastQuality)
         {
             if (!budget.Known || info == null || !info.HasDrafter) return 0;
             if (hw.TotalVramGib + 0.25 < budget.MinVram) return 0;
@@ -1794,30 +2131,23 @@ namespace BasaltLauncher
             }
 
             int defaultSpec = BasaltModelInspector.DefaultSpec(info);
-            int fallbackSpec = currentSpec > 0
-                ? currentSpec
-                : Math.Min(8, BasaltModelInspector.MaxSpec(info));
+            // Path independence: when the pack publishes no default draft
+            // depth, the fallback must not depend on whatever custom value
+            // happened to be on disk before the user picked this profile.
+            int fallbackSpec = Math.Min(8, BasaltModelInspector.MaxSpec(info));
             int value = defaultSpec > 0 ? defaultSpec : fallbackSpec;
             if (value <= 0) return 0;
 
             if (hw.ComputeScore < 45 && value > 4) value = 4;
             else if (hw.ComputeScore < 62 && value > 8) value = 8;
 
-            // Drafting is bitwise lossless on Basalt, so every profile keeps a
-            // wide verify window on capable cards: more accepted draft tokens
-            // per step is the cheapest decode speedup. Entry cards stay at 4,
-            // and 8GB cards cap it separately below.
-            //
-            // Qwen4 on a capable 14GB+ card uses a clear 4 / 6 / 8 ladder:
-            // verification is the largest profile-dependent decode cost on this
-            // hybrid CPU + GPU expert layout, and a 6 vs 8 draft window was too
-            // small a throughput gap to feel in real chats (bench ~534 vs ~621
-            // tok/s on structured output, 5070 Ti 16GB + 48GB RAM).
+            // A smaller FP16 resident window frees room for hot experts and
+            // lets Quality verify more draft tokens without changing KV precision.
             bool qwen4Family = string.Equals(budget.Architecture, "qwen4exp",
                     StringComparison.OrdinalIgnoreCase) && !budget.FlashNext;
             if (qwen4Family && hw.ComputeScore >= 62 && hw.TotalVramGib >= 14)
             {
-                int tierCap = profile == AutoTuningProfile.Quality ? 4
+                int tierCap = profile == AutoTuningProfile.Quality ? (fastQuality ? 6 : 4)
                     : (profile == AutoTuningProfile.Balanced ? 6 : 8);
                 if (value > tierCap) value = tierCap;
             }
@@ -1947,7 +2277,7 @@ namespace BasaltLauncher
             {
                 cap = 10;
             }
-            else if (cpu.PhysicalCores <= 6 || !cpu.HasAvx2)
+            else if (cpu.PhysicalCores <= 6 || (!cpu.HasAvx2 && !cpu.IsArm64))
             {
                 cap = 15;
             }
@@ -2162,6 +2492,83 @@ namespace BasaltLauncher
                 return value;
             }
             return fallback;
+        }
+
+        internal static EngineTuning EffectivePoolSettings(EngineTuning baseline, AutoTuningPlan plan)
+        {
+            EngineTuning t = baseline.Copy();
+            t.Kv = plan.Kv;
+            t.KvResidentTokens = plan.KvResidentTokens;
+            t.Spec = plan.Spec;
+            t.SuffixDraft = plan.SuffixDraft;
+            t.Drafter = plan.Drafter;
+            t.DraftExperts = plan.DraftExperts;
+            t.MtpMaxT = plan.MtpMaxT;
+            t.MtpWindow = plan.MtpWindow;
+            t.VramReserveMib = plan.VramReserveMib;
+            t.RamReserveMib = plan.RamReserveMib;
+            t.ResidentExperts = plan.ResidentExperts;
+            t.AdaptSwaps = plan.AdaptSwaps;
+            t.ResidentBudgetGib = plan.ResidentBudgetGib;
+            t.MaxRunning = plan.MaxRunning;
+            t.PleIo = plan.PleIo;
+            t.PleInflight = plan.PleInflight;
+            return t;
+        }
+
+        private static int ChoosePoolWorkers(BasaltModelInfo info, HardwareProfile hw,
+            ModelBudget budget, double ramGib, AutoTuningProfile profile,
+            PoolWorkerEvidenceRecord evidence)
+        {
+            if (info == null || !info.Valid || !info.HasExperts)
+            {
+                return -1;
+            }
+            // Keep the engine's automatic expert pool unless both the model and
+            // the hardware are inside the supported range: a single fast 16 GiB
+            // class card with spilled experts, enough system RAM, and a CPU
+            // topology with matching observations from a prior automatic launch.
+            // Unknown topology, ARM64, low-core or unmeasured hybrid layouts and
+            // peer pairs stay automatic rather than receiving a fixed count.
+            if (profile == AutoTuningProfile.Custom ||
+                !(IsQwen4Pack(info) && BasaltModelInspector.IsQwen4Nvfp4BlockDrafter(info)))
+            {
+                return -1;
+            }
+            CpuProfile cpu = hw.Cpu;
+            if (cpu.IsArm64 || !cpu.Detected || cpu.PhysicalCores <= 0 ||
+                cpu.LogicalCores < cpu.PhysicalCores)
+            {
+                return -1;
+            }
+            if (hw.IsPeerPair || hw.UnifiedMemory || hw.HasUnsupportedMain ||
+                hw.HasUnverified || budget.Dense || !budget.CanOffload ||
+                budget.SpillGib <= 0)
+            {
+                return -1;
+            }
+            if (hw.PrimaryVramGib < 14 || hw.PrimaryVramGib >= 20 ||
+                hw.ComputeScore < 62 || ramGib < 47)
+            {
+                return -1;
+            }
+            bool hybrid = cpu.PerformanceCores > 0 && cpu.EfficiencyCores > 0 &&
+                cpu.PerformanceCores + cpu.EfficiencyCores == cpu.PhysicalCores;
+            if (hybrid)
+            {
+                // Only the measured 6P+8E hybrid topology (14 physical cores)
+                // has runtime evidence that auto-1 (12) is safe. The engine's
+                // actual final automatic count must have been observed on this
+                // same hardware/model/engine/profile/config: auto 13 lowers
+                // to 12, while auto 9, unknown, stale or mismatched evidence
+                // keeps the engine automatic pool. Never derive auto value
+                // from the topology formula.
+                if (cpu.PerformanceCores != 6 || cpu.EfficiencyCores != 8)
+                    return -1;
+                if (evidence == null || evidence.AutoWorkers != 13) return -1;
+                return 12;
+            }
+            return -1;
         }
 
         private static int ChooseMtpMaxT(BasaltModelInfo info, EngineTuning baseline,

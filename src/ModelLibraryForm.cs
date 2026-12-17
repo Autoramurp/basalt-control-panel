@@ -16,6 +16,8 @@ namespace BasaltLauncher
         private readonly List<ModelRow> communityRows = new List<ModelRow>();
         private List<ModelRow> rows;
         private readonly Panel rowsPanel;
+        private readonly UiBufferedPanel officialPagePanel;
+        private readonly UiBufferedPanel communityPagePanel;
         private readonly DarkScrollBar scrollBar;
         private readonly SetupProgressBar progressBar;
         private readonly Label footerStatus;
@@ -153,12 +155,6 @@ namespace BasaltLauncher
             {
             }
 
-            var accent = new Panel();
-            accent.Dock = DockStyle.Top;
-            accent.Height = 3;
-            accent.BackColor = Color.FromArgb(240, 166, 58);
-            Controls.Add(accent);
-
             officialTab = MakeFooterButton(UiLanguage.T("官方 Basalt 模型", "Official Basalt models"),
                 24, 12, 170);
             officialTab.Font = new Font("Microsoft YaHei UI", 7.8F,
@@ -187,19 +183,32 @@ namespace BasaltLauncher
             runtimeStatusLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             PositionRuntimeStatus();
 
-            rowsPanel = new Panel();
+            rowsPanel = new UiBufferedPanel();
             rowsPanel.Location = new Point(24, 72);
             rowsPanel.Size = new Size(640, 314);
             rowsPanel.BackColor = BackColor;
             rowsPanel.AutoScroll = false;
-            rowsPanel.Resize += delegate { ResizeRows(); };
+            rowsPanel.Resize += delegate
+            {
+                UiPageTransition.Finish(this);
+                ResizeRows();
+            };
             rowsPanel.MouseWheel += RowMouseWheel;
             Controls.Add(rowsPanel);
+
+            officialPagePanel = CreatePagePanel();
+            communityPagePanel = CreatePagePanel();
+            rowsPanel.Controls.Add(officialPagePanel);
+            rowsPanel.Controls.Add(communityPagePanel);
 
             scrollBar = new DarkScrollBar();
             scrollBar.Location = new Point(668, 72);
             scrollBar.Size = new Size(8, 314);
-            scrollBar.ValueChanged += delegate { ApplyScroll(scrollBar.Value); };
+            scrollBar.ValueChanged += delegate
+            {
+                UiPageTransition.Finish(this);
+                ApplyScroll(scrollBar.Value);
+            };
             Controls.Add(scrollBar);
 
             rows = officialRows;
@@ -249,7 +258,7 @@ namespace BasaltLauncher
             {
                 if (download != null)
                 {
-                    if (MessageBox.Show(this, UiLanguage.T(
+                    if (UiPrompt.Show(this, UiLanguage.T(
                             "下载尚未完成。取消会删除临时文件，确定继续吗？",
                             "The download is not finished. Cancelling deletes the temporary file. Continue?"),
                         UiLanguage.T("取消下载", "Cancel download"),
@@ -288,19 +297,24 @@ namespace BasaltLauncher
             };
 
             catalogTimer.Interval = 15 * 60 * 1000;
-            catalogTimer.Tick += async delegate { await CheckUpdatesAsync(false); };
+            catalogTimer.Tick += async delegate { await CheckUpdatesAsync(false, true); };
             Disposed += delegate { catalogTimer.Dispose(); };
             RefreshRows();
+            ResizeRows();
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            PositionRuntimeStatus();
             ResizeRows();
         }
 
         protected override async void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            PositionRuntimeStatus();
-            ResizeRows();
             catalogTimer.Start();
-            await CheckUpdatesAsync(false);
+            await CheckUpdatesAsync(false, true);
         }
 
         protected override void OnUiScaleApplied()
@@ -318,6 +332,17 @@ namespace BasaltLauncher
             runtimeStatusLabel.Location = new Point(
                 Math.Max(24, ClientSize.Width - 24 - runtimeStatusLabel.PreferredWidth), 15);
             runtimeStatusLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        }
+
+        private UiBufferedPanel CreatePagePanel()
+        {
+            var page = new UiBufferedPanel();
+            page.Dock = DockStyle.Fill;
+            page.BackColor = BackColor;
+            page.AutoScroll = false;
+            page.Visible = false;
+            page.MouseWheel += RowMouseWheel;
+            return page;
         }
 
         private void AddRow(ModelCatalogEntry entry, int index, List<ModelRow> target)
@@ -343,7 +368,7 @@ namespace BasaltLauncher
                 }
                 await DownloadAsync(entry);
             };
-            rowsPanel.Controls.Add(card);
+            (target == officialRows ? officialPagePanel : communityPagePanel).Controls.Add(card);
             target.Add(row);
         }
 
@@ -354,55 +379,52 @@ namespace BasaltLauncher
                 return;
             }
 
-            communityPage = community;
-            rows = community ? communityRows : officialRows;
-            UiPaint.Suspend(this);
-            SuspendLayout();
-            rowsPanel.SuspendLayout();
-            try
+            bool animate = !UiMotion.KeyboardTriggered &&
+                pageReady && IsHandleCreated && Visible && UiMotion.Enabled;
+            Control outgoingPage = pageReady
+                ? (community ? officialPagePanel : communityPagePanel)
+                : null;
+            Control incomingPage = community ? communityPagePanel : officialPagePanel;
+            Action apply = delegate
             {
-                List<ModelRow> outgoing = community ? officialRows : communityRows;
-                foreach (ModelRow row in outgoing)
-                {
-                    row.Card.Visible = false;
-                }
-
+                communityPage = community;
+                rows = community ? communityRows : officialRows;
                 subtitleLabel.Text = community
                     ? UiLanguage.T("第三方社区构建，非 Basalt 官方发布；请自行确认来源、许可与安全风险。",
                         "Third-party community builds, not official Basalt releases; verify source, license and safety.")
                     : UiLanguage.T("从 Hugging Face 下载官方 Basalt 模型到 models 文件夹。",
                         "Download official Basalt models from Hugging Face into the models folder.");
-                FadeSubtitle();
+                UiMotion.Stop(subtitleLabel, "subtitle");
+                subtitleLabel.ForeColor = Color.FromArgb(142, 156, 171);
 
                 UpdateTabStyle();
                 scrollOffset = 0;
-                ResizeRows();
+                if (outgoingPage != null && outgoingPage != incomingPage)
+                {
+                    outgoingPage.Visible = false;
+                }
+                incomingPage.Visible = true;
+                if (incomingPage.Dock == DockStyle.Fill)
+                {
+                    incomingPage.Bounds = new Rectangle(0, 0,
+                        rowsPanel.ClientSize.Width, rowsPanel.ClientSize.Height);
+                }
+                incomingPage.BringToFront();
                 RefreshRows(rows);
                 foreach (ModelRow row in rows)
                 {
                     row.Card.Visible = true;
                 }
+                rowsPanel.PerformLayout();
+                ResizeRows();
                 pageReady = true;
-            }
-            finally
-            {
-                rowsPanel.ResumeLayout(true);
-                ResumeLayout(true);
-                UiPaint.Resume(this);
-                rowsPanel.Invalidate(true);
-            }
-        }
+            };
 
-        private void FadeSubtitle()
-        {
-            Color surface = Color.FromArgb(12, 16, 22);
-            Color target = Color.FromArgb(142, 156, 171);
-            subtitleLabel.ForeColor = surface;
-            UiMotion.Animate(subtitleLabel, "subtitle", 0f, 1f, 200,
-                delegate(float amount)
-                {
-                    subtitleLabel.ForeColor = UiMotion.Blend(surface, target, amount);
-                });
+            // Snapshot only the page content host: tabs, caption and footer stay
+            // live and static, while the whole incoming list fades in as one
+            // complete surface (no partial loading, no whole-window shift).
+            UiPageTransition.TransitionSurface(this, rowsPanel, apply,
+                UiMotion.PageEntranceMs, animate);
         }
 
         private void UpdateTabStyle()
@@ -423,18 +445,24 @@ namespace BasaltLauncher
                 selected ? Color.FromArgb(219, 148, 46) : Color.FromArgb(23, 30, 38),
                 selected ? Color.FromArgb(27, 20, 9) : Color.FromArgb(190, 200, 211),
                 selected ? Color.Transparent : Color.FromArgb(44, 55, 68),
-                160);
+                0);
         }
 
         private void ResizeRows()
         {
             if (rowsPanel == null) return;
             int width = Math.Max(480, rowsPanel.ClientSize.Width - 2);
-            for (int i = 0; i < rows.Count; i++)
-            {
-                rows[i].Card.Width = width;
-            }
+            ResizePageRows(officialRows, width);
+            ResizePageRows(communityRows, width);
             UpdateScrollBar();
+        }
+
+        private static void ResizePageRows(List<ModelRow> pageRows, int width)
+        {
+            for (int i = 0; i < pageRows.Count; i++)
+            {
+                pageRows[i].Card.Width = width;
+            }
         }
 
         private void UpdateScrollBar()
@@ -479,6 +507,7 @@ namespace BasaltLauncher
 
         private void ApplyScroll(int offset)
         {
+            UiPageTransition.Finish(this);
             if (rowsPanel == null || rows.Count == 0)
             {
                 return;
@@ -563,34 +592,49 @@ namespace BasaltLauncher
 
                 if (update)
                 {
-                    row.Action.Text = UiLanguage.T("更新", "Update");
-                    row.Action.ForeColor = Color.FromArgb(240, 188, 116);
-                    row.Action.BorderColor = Color.FromArgb(92, 68, 35);
-                    row.Action.Enabled = !busy;
+                    SetActionState(row, UiLanguage.T("更新", "Update"),
+                        Color.FromArgb(240, 188, 116), Color.FromArgb(92, 68, 35), !busy);
                 }
                 else if (installed)
                 {
-                    row.Action.Text = UiLanguage.T("已安装", "Installed");
-                    row.Action.ForeColor = Color.FromArgb(106, 119, 133);
-                    row.Action.BorderColor = Color.FromArgb(40, 51, 63);
-                    row.Action.Enabled = false;
+                    SetActionState(row, UiLanguage.T("已安装", "Installed"),
+                        Color.FromArgb(136, 149, 164), Color.FromArgb(40, 51, 63), false);
                 }
                 else if (partial)
                 {
-                    row.Action.Text = UiLanguage.T("继续下载", "Resume download");
-                    row.Action.ForeColor = Color.FromArgb(240, 166, 58);
-                    row.Action.BorderColor = Color.FromArgb(92, 68, 35);
-                    row.Action.Enabled = !busy;
+                    SetActionState(row, UiLanguage.T("继续下载", "Resume download"),
+                        Color.FromArgb(240, 166, 58), Color.FromArgb(92, 68, 35), !busy);
                 }
                 else
                 {
-                    row.Action.Text = UiLanguage.T("下载", "Download");
-                    row.Action.ForeColor = Color.FromArgb(240, 166, 58);
-                    row.Action.BorderColor = Color.FromArgb(92, 68, 35);
-                    row.Action.Enabled = !busy;
+                    SetActionState(row, UiLanguage.T("下载", "Download"),
+                        Color.FromArgb(240, 166, 58), Color.FromArgb(92, 68, 35), !busy);
                 }
                 row.Card.Invalidate();
             }
+        }
+
+        private static void SetActionState(ModelRow row, string text, Color fore,
+            Color border, bool enabled)
+        {
+            if (row == null || row.Action == null || row.Action.IsDisposed)
+            {
+                return;
+            }
+            FlatButton button = row.Action;
+            bool changed = button.Text != text || button.ForeColor != fore ||
+                button.BorderColor != border || button.Enabled != enabled;
+            button.Text = text;
+            button.Enabled = enabled;
+            if (!changed)
+            {
+                return;
+            }
+            // Text and enabled state update immediately; only the palette
+            // eases so status changes read calmly without delaying the label.
+            button.AnimatePalette(button.NormalBack, button.HoverBack,
+                button.PressedBack, fore, border,
+                enabled ? UiMotion.PaletteMs : 0);
         }
 
         /// <summary>
@@ -635,28 +679,49 @@ namespace BasaltLauncher
             busy = true;
             SetBusy(true);
             footerStatus.Text = UiLanguage.T("正在核实模型版本…", "Verifying model version…");
-            try { await ModelCatalog.CheckAsync(modelsFolder, entry.CheckFailed); }
-            catch (Exception ex) { footerStatus.Text = ex.Message; return; }
-            finally
+            // A pinned ModelScope-first entry is verified by the pinned SHA-256
+            // after download, so clicking Download never waits for Hugging Face.
+            bool skipRepositoryCheck = entry.ModelScopeMaster;
+            if (!skipRepositoryCheck)
+            {
+                try { await ModelCatalog.CheckAsync(modelsFolder, entry.CheckFailed); }
+                catch (Exception ex) { footerStatus.Text = ex.Message; return; }
+                finally
+                {
+                    busy = false;
+                    if (!IsDisposed) { SetBusy(false); RefreshRows(); }
+                }
+            }
+            else
             {
                 busy = false;
                 if (!IsDisposed) { SetBusy(false); RefreshRows(); }
             }
             if (IsDisposed) return;
             var snapshot = entry.Snapshot();
-            if (snapshot.CheckFailed && File.Exists(snapshot.FullPath(modelsFolder)))
+            if (snapshot.CheckFailed && !snapshot.ModelScopeMaster && File.Exists(snapshot.FullPath(modelsFolder)))
             {
                 footerStatus.Text = UiLanguage.T("未能核实文件版本，请重新检查更新。",
                     "Could not verify the file version. Check for updates again.");
                 return;
             }
             if (snapshot.CheckFailed) TrayHost.RestoreIfBackground();
-            if (snapshot.CheckFailed && MessageBox.Show(this,
+            if (snapshot.CheckFailed && !snapshot.ModelScopeMaster && UiPrompt.Show(this,
                 UiLanguage.T("无法核实最新版本。是否下载已知版本并校验文件？",
                     "Latest version unverified. Download and verify the known version?"),
                 Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2)
                 != DialogResult.Yes) return;
-            footerStatus.Text = "";
+            if (snapshot.CheckFailed && snapshot.ModelScopeMaster)
+            {
+                footerStatus.ForeColor = Color.FromArgb(142, 156, 171);
+                footerStatus.Text = UiLanguage.T(
+                    "Hugging Face 仓库未能核实，将使用目录内固定版本并从魔搭优先下载。",
+                    "Hugging Face unverified; using the pinned catalog version with ModelScope first.");
+            }
+            if (!(snapshot.CheckFailed && snapshot.ModelScopeMaster))
+            {
+                footerStatus.Text = "";
+            }
             bool replace = File.Exists(snapshot.FullPath(modelsFolder));
             if (snapshot.IsInstalled(modelsFolder))
             {
@@ -666,9 +731,14 @@ namespace BasaltLauncher
             else if (replace)
             {
                 TrayHost.RestoreIfBackground();
-                if (MessageBox.Show(this, UiLanguage.T(
-                    "同名文件未通过结构检查或暂时无法读取。是否重新下载？校验成功后会备份原文件。",
-                    "The existing file is invalid or unreadable. Download again and back up the original after verification?"),
+                string replaceMessage = snapshot.FileCount > 1
+                    ? UiLanguage.T(
+                        "同名分片文件不完整或未通过检查。是否重新下载整组模型？校验成功后会备份原文件。",
+                        "The existing split model is incomplete or invalid. Download the whole pack again and back up the original after verification?")
+                    : UiLanguage.T(
+                        "同名文件未通过结构检查或暂时无法读取。是否重新下载？校验成功后会备份原文件。",
+                        "The existing file is invalid or unreadable. Download again and back up the original after verification?");
+                if (UiPrompt.Show(this, replaceMessage,
                     Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             }
 
@@ -678,9 +748,8 @@ namespace BasaltLauncher
             download = new CancellationTokenSource();
             if (activeRow != null)
             {
-                activeRow.Action.Text = UiLanguage.T("暂停", "Pause");
-                activeRow.Action.ForeColor = Color.FromArgb(240, 188, 116);
-                activeRow.Action.BorderColor = Color.FromArgb(92, 68, 35);
+                SetActionState(activeRow, UiLanguage.T("暂停", "Pause"),
+                    Color.FromArgb(240, 188, 116), Color.FromArgb(92, 68, 35), true);
             }
             SetBusy(true);
             progressBar.ShowProgress(null);
@@ -806,36 +875,45 @@ namespace BasaltLauncher
             }
         }
 
-        private async Task CheckUpdatesAsync(bool force = true)
+        private async Task CheckUpdatesAsync(bool force = true, bool silent = false)
         {
-            if (busy || !checkButton.Enabled) return;
-            checkButton.Enabled = false;
-            footerStatus.ForeColor = Color.FromArgb(142, 156, 171);
-            footerStatus.Text = UiLanguage.T("正在检查模型仓库…", "Checking model repositories…");
+            if (busy) return;
+            if (!silent)
+            {
+                if (!checkButton.Enabled) return;
+                checkButton.Enabled = false;
+                footerStatus.ForeColor = Color.FromArgb(142, 156, 171);
+                footerStatus.Text = UiLanguage.T("正在检查模型仓库…", "Checking model repositories…");
+            }
             try
             {
                 await ModelCatalog.CheckAsync(modelsFolder, force);
                 if (IsDisposed || busy) return;
-                RefreshRows();
-                int updates = 0, failures = 0, mirrors = 0;
-                foreach (var entry in ModelCatalog.Entries)
+                // Apply the row metadata and the summary in one batch so the
+                // library never paints half-updated rows before the footer.
+                UiPaint.Batch(this, delegate
                 {
-                    if (entry.HasUpdate(modelsFolder)) updates++;
-                    if (entry.CheckFailed) failures++;
-                    else if (entry.MirrorOnly) mirrors++;
-                }
-                footerStatus.ForeColor = failures + mirrors + updates > 0
-                    ? Color.FromArgb(240, 188, 116) : Color.FromArgb(78, 211, 154);
-                footerStatus.Text = UiLanguage.T("已安装模型可更新 " + updates, "Installed updates " + updates) +
-                    (failures > 0 ? UiLanguage.T(" · 未核实 ", " · Unverified ") + failures : "") +
-                    (mirrors > 0 ? UiLanguage.T(" · 仅镜像 ", " · Mirror only ") + mirrors : "") +
-                    UiLanguage.T(" · 点击日期查看文件提交", " · Click a date for its commit");
+                    RefreshRows();
+                    int updates = 0, failures = 0, mirrors = 0;
+                    foreach (var entry in ModelCatalog.Entries)
+                    {
+                        if (entry.HasUpdate(modelsFolder)) updates++;
+                        if (entry.CheckFailed) failures++;
+                        else if (entry.MirrorOnly) mirrors++;
+                    }
+                    footerStatus.ForeColor = failures + mirrors + updates > 0
+                        ? Color.FromArgb(240, 188, 116) : Color.FromArgb(78, 211, 154);
+                    footerStatus.Text = UiLanguage.T("已安装模型可更新 " + updates, "Installed updates " + updates) +
+                        (failures > 0 ? UiLanguage.T(" · 未核实 ", " · Unverified ") + failures : "") +
+                        (mirrors > 0 ? UiLanguage.T(" · 仅镜像 ", " · Mirror only ") + mirrors : "") +
+                        UiLanguage.T(" · 点击日期查看文件提交", " · Click a date for its commit");
+                });
             }
             catch (Exception ex)
             {
-                if (!IsDisposed && !busy) footerStatus.Text = ex.Message;
+                if (!silent && !IsDisposed && !busy) footerStatus.Text = ex.Message;
             }
-            finally { if (!IsDisposed && !busy) checkButton.Enabled = true; }
+            finally { if (!silent && !IsDisposed && !busy) checkButton.Enabled = true; }
         }
 
         private ModelRow FindRow(ModelCatalogEntry entry)

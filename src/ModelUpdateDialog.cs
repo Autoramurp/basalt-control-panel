@@ -43,12 +43,6 @@ namespace BasaltLauncher
             {
             }
 
-            var accent = new Panel();
-            accent.Dock = DockStyle.Top;
-            accent.Height = 3;
-            accent.BackColor = Color.FromArgb(240, 166, 58);
-            Controls.Add(accent);
-
             int y = 14;
             AddLabel(this, entry.DisplayName, 20, y, 400, 24, 12F, true,
                 Color.FromArgb(246, 248, 251));
@@ -144,7 +138,7 @@ namespace BasaltLauncher
             }
             catch
             {
-                MessageBox.Show(this,
+                UiPrompt.Show(this,
                     UiLanguage.T("无法打开浏览器，请手动访问：\n" + notesUrl,
                         "Could not open the browser. Open this URL manually:\n" + notesUrl),
                     Text, MessageBoxButtons.OK, MessageBoxIcon.Information);

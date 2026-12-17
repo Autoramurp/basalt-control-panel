@@ -43,6 +43,7 @@ namespace BasaltLauncher
         private readonly int selectionLimit;
         private readonly bool showMulti;
         private readonly bool multiAllowed;
+        private readonly EngineChannelSnapshot channel;
         private int mainIndex = -1;
         private int peerIndex = -1;
 
@@ -54,14 +55,21 @@ namespace BasaltLauncher
 
         public GpuConfigForm(IList<GpuReading> detected, IList<int> selected,
             BasaltModelInfo modelInfo)
-            : this(detected, selected, modelInfo, null)
+            : this(detected, selected, modelInfo, null, null)
         {
         }
 
         public GpuConfigForm(IList<GpuReading> detected, IList<int> selected,
             BasaltModelInfo modelInfo, GpuDeviceView deviceView)
+            : this(detected, selected, modelInfo, deviceView, null)
+        {
+        }
+
+        public GpuConfigForm(IList<GpuReading> detected, IList<int> selected,
+            BasaltModelInfo modelInfo, GpuDeviceView deviceView, EngineChannelSnapshot engineChannel)
         {
             info = modelInfo;
+            channel = engineChannel;
             if (detected != null)
             {
                 foreach (GpuReading gpu in detected)
@@ -78,7 +86,7 @@ namespace BasaltLauncher
                 return byDisplay != 0 ? byDisplay : a.Index.CompareTo(b.Index);
             });
             view = deviceView ?? GpuDeviceView.Create(gpus, null);
-            selectionLimit = GpuInfo.SelectionLimit(info);
+            selectionLimit = GpuInfo.SelectionLimit(info, channel);
             showMulti = gpus.Count > 1;
             multiAllowed = selectionLimit >= 2;
             SelectedCards = new List<int>();
@@ -107,12 +115,6 @@ namespace BasaltLauncher
             catch
             {
             }
-
-            var accent = new Panel();
-            accent.Dock = DockStyle.Top;
-            accent.Height = 3;
-            accent.BackColor = Color.FromArgb(240, 166, 58);
-            Controls.Add(accent);
 
             var title = new Label();
             title.AutoSize = false;
@@ -330,7 +332,7 @@ namespace BasaltLauncher
             int count = 0;
             foreach (GpuReading gpu in gpus)
             {
-                if (view.Contains(gpu) && GpuInfo.CanBeMain(gpu)) count++;
+                if (view.Contains(gpu) && GpuInfo.CanBeMain(gpu, channel)) count++;
             }
             return count;
         }
@@ -340,7 +342,7 @@ namespace BasaltLauncher
             int count = 0;
             foreach (GpuReading gpu in gpus)
             {
-                if (view.Contains(gpu) && GpuInfo.CanBePeer(gpu, info)) count++;
+                if (view.Contains(gpu) && GpuInfo.CanBePeer(gpu, info, channel)) count++;
             }
             return count;
         }
@@ -348,13 +350,13 @@ namespace BasaltLauncher
         private bool UsableMain(int rowIndex)
         {
             return rowIndex >= 0 && rowIndex < gpus.Count && view.Contains(gpus[rowIndex]) &&
-                GpuInfo.CanBeMain(gpus[rowIndex]);
+                GpuInfo.CanBeMain(gpus[rowIndex], channel);
         }
 
         private bool UsablePeer(int rowIndex)
         {
             return multiAllowed && rowIndex >= 0 && rowIndex < gpus.Count &&
-                view.Contains(gpus[rowIndex]) && GpuInfo.CanBePeer(gpus[rowIndex], info);
+                view.Contains(gpus[rowIndex]) && GpuInfo.CanBePeer(gpus[rowIndex], info, channel);
         }
 
         private int FirstUsableMain()
@@ -373,7 +375,7 @@ namespace BasaltLauncher
             {
                 if (view.Contains(gpu)) visible.Add(gpu);
             }
-            List<int> autoCards = GpuInfo.AutomaticCards(info, visible);
+            List<int> autoCards = GpuInfo.AutomaticCards(info, visible, channel);
             mainIndex = autoCards != null && autoCards.Count > 0 ? IndexOfGpu(autoCards[0]) : -1;
             peerIndex = multiAllowed && autoCards != null && autoCards.Count > 1
                 ? IndexOfGpu(autoCards[1])
@@ -543,7 +545,7 @@ namespace BasaltLauncher
         private bool ConfirmReplace(string text)
         {
             if (SuppressRoleConfirmation) return true;
-            return MessageBox.Show(this, text, UiLanguage.T("确认角色变化", "Confirm role change"),
+            return UiPrompt.Show(this, text, UiLanguage.T("确认角色变化", "Confirm role change"),
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
         }
 
@@ -700,9 +702,18 @@ namespace BasaltLauncher
             {
                 return view.Reason(gpus[rowIndex]);
             }
-            if (GpuInfo.TierOf(gpus[rowIndex]) == GpuInfo.GpuTier.Unsupported)
+            if (GpuInfo.TierOf(gpus[rowIndex], channel) == GpuInfo.GpuTier.Unsupported)
             {
-                return UiLanguage.T("架构不兼容：需要 Blackwell", "Incompatible: Blackwell required");
+                return channel != null && channel.IsCommunity
+                    ? UiLanguage.T("架构不兼容：当前社区渠道仅确认 sm_89 主卡",
+                        "Incompatible: this community channel only confirms sm_89 main cards")
+                    : UiLanguage.T("架构不兼容：需要 Blackwell", "Incompatible: Blackwell required");
+            }
+            if (channel != null && channel.IsCommunity &&
+                GpuInfo.TierOf(gpus[rowIndex], channel) == GpuInfo.GpuTier.Unverified)
+            {
+                return UiLanguage.T("算力待验证：社区渠道不自动选为主卡",
+                    "Capability unverified: community channel will not select it automatically");
             }
             return UiLanguage.T("不可作为主卡", "Cannot be main");
         }
@@ -717,9 +728,11 @@ namespace BasaltLauncher
             {
                 return view.Reason(gpus[rowIndex]);
             }
-            if (!GpuInfo.CanBePeer(gpus[rowIndex], info))
+            if (!GpuInfo.CanBePeer(gpus[rowIndex], info, channel))
             {
-                return UiLanguage.T("架构不兼容或缺少副卡支持", "Not supported as a peer");
+                return channel != null && channel.IsCommunity
+                    ? UiLanguage.T("当前社区渠道未确认副卡支持", "Peer mode is not confirmed for this community channel")
+                    : UiLanguage.T("架构不兼容或缺少副卡支持", "Not supported as a peer");
             }
             return UiLanguage.T("副卡不可用", "Peer unavailable");
         }
@@ -734,15 +747,15 @@ namespace BasaltLauncher
             {
                 text += UiLanguage.T(" · 环境不可见", " · not visible");
             }
-            else if (GpuInfo.TierOf(gpu) == GpuInfo.GpuTier.Unsupported)
+            else if (GpuInfo.TierOf(gpu, channel) == GpuInfo.GpuTier.Unsupported)
             {
                 text += UiLanguage.T(" · 不可用", " · unavailable");
             }
-            else if (GpuInfo.TierOf(gpu) == GpuInfo.GpuTier.Unverified)
+            else if (GpuInfo.TierOf(gpu, channel) == GpuInfo.GpuTier.Unverified)
             {
                 text += UiLanguage.T(" · 待验证", " · unverified");
             }
-            else if (!GpuInfo.CanBeMain(gpu) && GpuInfo.CanBePeer(gpu, info))
+            else if (!GpuInfo.CanBeMain(gpu, channel) && GpuInfo.CanBePeer(gpu, info, channel))
             {
                 text += UiLanguage.T(" · 仅副卡", " · peer only");
             }
@@ -851,19 +864,26 @@ namespace BasaltLauncher
             UpdateScrollRange();
         }
 
-        protected override void OnShown(EventArgs e)
+        protected override void OnLoad(EventArgs e)
         {
-            base.OnShown(e);
+            base.OnLoad(e);
             UpdateScrollRange();
+            // Position relative to the owner before the window is shown so it
+            // never appears at one location and then jumps a frame later.
             if (Owner != null)
             {
                 int x = Owner.Left + (Owner.Width - Width) / 2;
-                int y = Owner.Top + 24;
+                int y = Owner.Top + (Owner.Height - Height) / 2;
                 Rectangle screen = Screen.FromControl(Owner).WorkingArea;
                 x = Math.Max(screen.Left + 12, Math.Min(x, screen.Right - Width - 12));
                 y = Math.Max(screen.Top + 12, Math.Min(y, screen.Bottom - Height - 12));
                 Location = new Point(x, y);
             }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
             if (save != null && save.Enabled && save.CanFocus)
             {
                 save.Focus();

@@ -85,6 +85,43 @@ namespace BasaltLauncher
                 @"(?m)^[ \t]*--" + System.Text.RegularExpressions.Regex.Escape(flag) + @"(?:\s|=|$)");
         }
 
+        internal static string ReadHelpText(string root)
+        {
+            return ReadHelp(root);
+        }
+
+        /// <summary>Drop cached help for one runtime root after repair/commit.</summary>
+        internal static void Invalidate(string root)
+        {
+            string exe = null;
+            try
+            {
+                exe = string.IsNullOrWhiteSpace(root) ? null : Path.GetFullPath(RuntimeLayout.Engine(root));
+            }
+            catch
+            {
+                exe = null;
+            }
+            lock (Gate)
+            {
+                if (string.IsNullOrWhiteSpace(exe))
+                {
+                    HelpCache.Clear();
+                    RetryAfter.Clear();
+                    return;
+                }
+                string prefix = exe + "|";
+                var stale = new List<string>();
+                foreach (string key in HelpCache.Keys)
+                    if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) stale.Add(key);
+                foreach (string key in stale) HelpCache.Remove(key);
+                stale.Clear();
+                foreach (string key in RetryAfter.Keys)
+                    if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) stale.Add(key);
+                foreach (string key in stale) RetryAfter.Remove(key);
+            }
+        }
+
         private static string ReadHelp(string root)
         {
             string exe = string.IsNullOrWhiteSpace(root)
@@ -94,9 +131,15 @@ namespace BasaltLauncher
             try
             {
                 string full = string.IsNullOrWhiteSpace(exe) ? "" : Path.GetFullPath(exe);
-                key = full + "|" + (File.Exists(full)
-                    ? File.GetLastWriteTimeUtc(full).Ticks.ToString()
-                    : "0");
+                string length = "0";
+                string ticks = "0";
+                if (File.Exists(full))
+                {
+                    var info = new FileInfo(full);
+                    length = info.Length.ToString();
+                    ticks = info.LastWriteTimeUtc.Ticks.ToString();
+                }
+                key = full + "|" + length + "|" + ticks;
             }
             catch
             {
@@ -147,15 +190,21 @@ namespace BasaltLauncher
                 using (var process = StartProbe(start))
                 {
                     if (process == null) return null;
-                    var stdout = process.StandardOutput.ReadToEndAsync();
-                    var stderr = process.StandardError.ReadToEndAsync();
+                    var stdout = System.Threading.Tasks.Task.Run(
+                        delegate { return ReadBounded(process.StandardOutput, 262144); });
+                    var stderr = System.Threading.Tasks.Task.Run(
+                        delegate { return ReadBounded(process.StandardError, 65536); });
                     if (!process.WaitForExit(4000))
                     {
                         try { process.Kill(); } catch { }
                         return null;
                     }
                     if (process.ExitCode != 0) return null;
-                    string text = (stdout.Result ?? "") + "\n" + (stderr.Result ?? "");
+                    string outText = "";
+                    string errText = "";
+                    try { if (stdout.Wait(1000)) outText = stdout.Result ?? ""; } catch { }
+                    try { if (stderr.Wait(1000)) errText = stderr.Result ?? ""; } catch { }
+                    string text = outText + "\n" + errText;
                     if (text.Trim().Length == 0) return null;
                     return text;
                 }
@@ -166,6 +215,26 @@ namespace BasaltLauncher
                 // flag; fall back to the pack's own section.
                 return null;
             }
+        }
+
+        private static string ReadBounded(StreamReader reader, int maxChars)
+        {
+            var builder = new System.Text.StringBuilder();
+            try
+            {
+                var buffer = new char[4096];
+                while (builder.Length < maxChars)
+                {
+                    int want = Math.Min(buffer.Length, maxChars - builder.Length);
+                    int read = reader.Read(buffer, 0, want);
+                    if (read <= 0) break;
+                    builder.Append(buffer, 0, read);
+                }
+            }
+            catch
+            {
+            }
+            return builder.ToString();
         }
     }
 }

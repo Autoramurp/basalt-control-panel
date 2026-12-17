@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 
 namespace BasaltLauncher
@@ -56,10 +57,11 @@ namespace BasaltLauncher
         }
 
         /// <summary>
-        /// True when the port can be bound. Always probe the wildcard address:
-        /// on Windows a non-exclusive listener on 0.0.0.0 still lets a loopback
-        /// bind succeed, so probing 127.0.0.1 can wrongly report a busy port as
-        /// free. The wildcard probe catches listeners on any local address.
+        /// True when the port can be used. Check the OS listener table for any
+        /// wildcard/local listener first, then probe 127.0.0.1 exclusively.
+        /// Never bind 0.0.0.0 here: a transient wildcard listener makes Windows
+        /// Firewall show the "allow public/private network access" prompt for
+        /// Basalt Panel every time the port pool is probed.
         /// </summary>
         internal static bool IsFree(int candidate)
         {
@@ -67,10 +69,26 @@ namespace BasaltLauncher
             {
                 return false;
             }
+            try
+            {
+                foreach (IPEndPoint endpoint in
+                         IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                {
+                    if (endpoint != null && endpoint.Port == candidate)
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch
+            {
+                // Fall through to the loopback bind probe if enumeration is
+                // unavailable on this system.
+            }
             TcpListener listener = null;
             try
             {
-                listener = new TcpListener(IPAddress.Any, candidate);
+                listener = new TcpListener(IPAddress.Loopback, candidate);
                 listener.ExclusiveAddressUse = true;
                 listener.Start();
                 return true;

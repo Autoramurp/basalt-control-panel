@@ -4,13 +4,18 @@
 
 启动器只负责启动、停止、监控和配置 Basalt，不包含 Basalt 引擎源码、Python 运行环境或模型文件。
 
-> 当前版本 `3.1.18`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
+> 当前版本 `3.1.20`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
 
-## 3.1.18 更新内容
+## 3.1.20 更新内容
+
+- **界面、动效与监控**：统一动效曲线与节奏，改进页面切换、缩放过渡、窗口首帧和控件反馈，减少闪烁、残影与弹窗首帧卡顿；设置项选择后实时生效并支持未保存提醒；竖版悬浮窗支持解码速度趋势和资源占用显示。新增运行记录查看与导出。
 
 - **优化性能自动调优**：推荐值改为按硬件真实容量（总显存、总物理内存）计算，不再随实时剩余内存/显存缩小；Qwen4 平衡档按总显存统一为 INT8（12GB 及以上）。
 - **优化性能档位差异**：Qwen4 高性能卡质量/平衡/速度档采用 4/6/8 投机窗口与 FP16/INT8/NVFP4 KV 阶梯，拉开三档吞吐差距。
-- **优化速度显示与启动等待**：实时生成速度显示更平滑，启动阶段服务就绪探测更快。
+- **优化速度显示与启动等待**：实时解码速度显示更平滑，启动阶段服务就绪探测更快。
+- **三个引擎渠道统一安装与隔离**：官方 Basalt、Basalt-Ada、Basalt-RTX40 均支持选择已有目录、空目录在线配置、导入本地 ZIP 并指定目录三种方式，并自动配置对应 Python / CUDA 环境；按实际物理主卡给出建议并允许手动选择，跨渠道写入与更新相互隔离。官方版继续使用 release.json + MiniSign 官方签名，社区包只使用固定版本与固定资产 SHA-256，不支持自动跟随 latest。
+- **旧版官方引擎恢复与运行记录**：未认证官方目录可用同版官方 ZIP 或官方下载只读核对后恢复官方身份；历史版本缺少签名清单时明确提示并保留旧目录，可继续使用旧目录或在新空目录安装已签名官方版并指向原 models，不绕过签名。运行记录保存在本地，支持导出 CSV；显示输入、输出、总量与缓存命中率。
+- **Windows 双架构安装包与自身更新**：同时提供 x64 与 ARM64 独立安装包及仅列出本次两个安装包的 `SHA256SUMS.txt`；控制台自身更新按原生系统架构精确匹配同版本安装包，旧 x64 用户保留原安装目录、偏好与模型路径，ARM64 不会误选 x64 包；正式发布不提供便携版包，便携版副本请手动下载对应架构安装包迁移。
 
 <details>
 <summary>历史版本更新（3.1.11 – 3.1.13）</summary>
@@ -50,9 +55,19 @@
 
 ## 适配范围
 
-- **系统**：Windows 10/11 x64，需要 .NET Framework 4.8。
-- **显卡**：NVIDIA Blackwell（sm_120）主卡，覆盖 RTX 50 系列；实际可用性取决于模型、显存、上下文和启动前预检。
-- **不支持**：AMD / Intel 显卡、macOS、Linux。
+- **系统**：Windows 10/11 x64（.NET Framework 4.8）与 Windows ARM64（.NET Framework 4.8.1），分别使用独立安装包。
+- **显卡与渠道**：官方 Basalt 在 x64 支持 NVIDIA Blackwell（sm_120）主卡，覆盖 RTX 50 系列；在 ARM64 本地推理仅面向带兼容 NVIDIA Blackwell（sm_121，如 RTX Spark N1X）的设备，普通骁龙等 ARM 笔记本不提供 CUDA 推理能力。Basalt-Ada 与 Basalt-RTX40 为 Windows x64 社区渠道，仅接受已确认的 sm_89（RTX 40 系）主卡；Basalt-Ada 作为默认社区推荐，Basalt-RTX40 作为备选。驱动要求按平台区分：Windows x64 需 NVIDIA R580 分支或更新（CUDA 13.0.x）；Windows 11 ARM64 本地推理需 NVIDIA R616 分支或更新（RTX Spark / CUDA 13.5，616.41 是 CUDA 13.4 的首个命名版本）。无法读取或解析驱动版本时，诊断会标记为“未验证”，不会视为已满足；实际可用性取决于模型、显存、上下文和启动前预检。
+- **不支持**：AMD / Intel 显卡、未配备兼容 NVIDIA Blackwell GPU 的 ARM64 设备、ARM64 社区渠道、macOS、Linux。
+
+### 引擎渠道与校验边界
+
+| 渠道 | 适用主卡 | 校验与更新方式 |
+| --- | --- | --- |
+| 官方 Basalt（`jesdga95/basalt`） | x64：Blackwell sm_120（RTX 50 系）；ARM64：兼容 sm_121 设备 | 官方签名清单 `release.json` + MiniSign + SHA-256；保留官方在线更新与恢复机制 |
+| Basalt-Ada（第三方社区，`KurrynDev13/Basalt-Ada`） | Windows x64 已确认 sm_89（RTX 40 系）主卡 | 固定版本 `v0.8.0-ada.1` 与固定资产 SHA-256；不受官方 MiniSign 保护，不跟随 latest，当前仅支持单主卡 |
+| Basalt-RTX40（第三方社区，`FahadAlAlawi/basalt-RTX40`） | Windows x64 已确认 sm_89（RTX 40 系）主卡，Basalt-Ada 的备选 | 固定版本 `Basalt-RTX40-v0.3.12` 与固定资产 SHA-256；不受官方 MiniSign 保护，不跟随 latest，当前仅支持单主卡 |
+
+选择空目录在线配置时会优先采用当前明确保存且可识别的物理主卡 UUID：没有明确主卡时，有兼容 Blackwell 推荐官方，否则有已确认 sm_89 推荐 Basalt-Ada 并标注 RTX40 为备选；仅不兼容卡显示“暂无兼容主卡”，信息不足显示“待检测”，不会默认推荐官方或自动下载。用户仍可手动选择渠道，切换不兼容渠道会明确提示，实际启动预检仍按当前渠道主卡规则拒绝不兼容显卡。每个渠道的识别、下载、来源记录、选卡偏好与更新互不覆盖。
 
 ## 功能
 
@@ -85,25 +100,37 @@
 
 - 从 `models` 目录识别可用的 `.basalt` 模型
 - 多显卡配置：支持主显卡、副显卡和停用角色，保存前检查模型与 GPU 约束
-- 首次启动配置向导：选择本地 Basalt 目录，或从官方 Release 在线安装运行时
+- 首次启动配置向导：选择已有运行目录、选择空目录立即在线配置，或导入本地 ZIP 到指定目录；统一支持官方 Basalt、Basalt-Ada、Basalt-RTX40 三个渠道，自动配置对应的 Python 与 CUDA 运行环境。空目录在线配置会按物理主卡给出渠道建议并保留手动选择，详情与操作说明见 `assets/guide.html`（安装后位于 `Docs\guide.html`）
+- 官方引擎恢复：对未认证的旧官方目录，可用同版官方 ZIP 或同版官方下载在只读核对后恢复官方身份；历史版本缺少签名清单时准确提示并保留旧目录，可继续使用旧目录或在新空目录安装已签名官方最新版并指向原 models，不绕过 MiniSign 签名
 - 自动检查 `bin\basalt.exe`、`serve`、Python 环境（`.venv` 或 `.basalt-runtime`）、配置和模型；同模型会保留有效调优，切换模型时将单模型预设按路径、别名和上下文保存到运行目录的 `console-profiles/`
 - 模型库内置官方目录与社区目录：官方页保留 12 个可下载的主目录包，社区页列出 7 个第三方 Basalt v2 构建；卡片显示最大上下文，下载前来自已核实目录，安装后以本地文件元数据为准。社区包不属于官方发布，下载前请自行确认来源、许可和安全风险
-- 按模型架构自动校正 `kv`、`vision`、`prefill`、专家常驻/文件映射和草稿参数，避免换模型后被引擎拒绝
+- 运行记录保存在本地，支持导出 CSV；显示输入、输出、总量与缓存命中率（重复上下文计入输入）
+- 按模型架构自动校正 `kv`、`vision`、`prefill`、专家常驻/文件映射和草稿参数，避免换模型后被引擎拒绝；RTX 40 社区渠道按 sm_89 参与模型识别、调优、三档建议与单卡限制
 - Agent 配置查看与复制
-- 在 GUI 内检查并安装 Basalt 上游更新
+- 在 GUI 内检查并安装 Basalt 上游官方更新；社区渠道固定版本不跟随 latest 自动更新，跨渠道不会互相覆盖
 - 可选的“启动时打开 Web UI”开关
 - 自动寻找 Basalt 根目录；找不到时打开配置向导
 
 ## 运行前提
 
-- Windows 10/11 x64，.NET Framework 4.8。
-- 主卡要求 NVIDIA Blackwell（sm_120），当前界面最多两张卡；RTX 50 系列中符合该架构的显卡可用。实际显存、模型和上下文组合以启动前 `--gpu-plan` 预检为准。
-- 不需要用户单独安装 Python 或 CUDA Toolkit。配置向导支持 Python 3.12 及以上 x64，优先复用兼容环境，需要下载解释器时默认使用 Python 3.13。向导会检查服务依赖和 CUDA 运行库（`nvidia-cuda-runtime` / `nvidia-cublas`）；如果目录已有可用 `.venv` 也可以直接使用。
-- 首次在线安装默认优先使用国内镜像；镜像不可用时回退 GitHub、PyPI、python.org 等官方源。
+- Windows 10/11 x64 + .NET Framework 4.8，或 Windows ARM64 + .NET Framework 4.8.1。
+- x64 主卡要求 NVIDIA Blackwell（sm_120）与 R580 分支或更新驱动（官方渠道），或已确认的 sm_89（RTX 40 系）主卡（社区渠道）；当前界面最多两张卡，社区渠道仅支持单主卡。ARM64 仅面向兼容的 NVIDIA Blackwell（sm_121，如 RTX Spark N1X）、R616 分支或更新驱动并采用统一内存预算，最多单卡。实际显存、模型和上下文组合以启动前 `--gpu-plan` 预检为准。
+- 不需要用户单独安装 Python 或 CUDA Toolkit。配置向导会按所选渠道和原生架构选择对应的 Python 3.12 及以上环境（默认 3.13）与 CUDA 运行库（x64 CUDA 13.0.x，ARM64 CUDA 13.5.x）；优先复用兼容环境，现有 `.venv` 只要架构与版本匹配也可直接使用。
+- 首次在线安装默认优先使用国内镜像；镜像不可用时回退 GitHub、PyPI、python.org 等官方源。ARM64 环境使用独立的 `uv`、CUDA wheel 与运行环境缓存，不与 x64 混用；社区渠道使用固定 Windows x64 资产与固定资产 SHA-256 校验。
+
+## 三种安装入口
+
+配置向导提供三种并列入口，三个引擎渠道均可使用：
+
+1. **选择已有运行目录**：识别目录内的引擎与渠道来源；官方、Basalt-Ada、Basalt-RTX40 的来源记录相互隔离，冲突或不完整目录不会被其他渠道覆盖。缺少运行环境时可自动配置 Python 与 CUDA。
+2. **选择空目录，立即在线配置**：按当前主卡给出官方 / Basalt-Ada / Basalt-RTX40 建议并允许手动选择；官方版使用官方签名清单与 MiniSign 校验，社区版下载固定版本并校验固定资产 SHA-256，随后自动配置对应 Python 与 CUDA 环境。社区版解压到所选目录下的新子目录，不覆盖已有目录。
+3. **导入本地 ZIP，指定安装目录**：选择本地压缩包并指定安装目标，先确认渠道来源和架构，再校验与解压并自动配置对应 Python、CUDA 环境；不属于该渠道或架构不匹配的包会被拒绝，不进行跨渠道覆盖。
+
+旧版未认证官方目录的恢复只做只读核对，不修改引擎本体、模型和配置。若该历史版本 Release 未提供签名清单 `release.json / release.json.minisig`，控制台会明确说明并保留当前目录：旧目录可继续使用，或在新空目录安装已签名的官方最新版并把模型目录指向原 `models`，不会绕过 MiniSign 签名、也不会用 GitHub 摘要代替官方签名；这类旧版本目前不能宣称自动原地升级。
 
 ## 最简单的手动配置
 
-1. 下载 Basalt Windows x64 压缩包并解压到任意目录，例如 `D:\Basalt`。确认目录里能看到 `bin\basalt.exe`。
+1. 下载与系统原生架构匹配的 Basalt Windows 压缩包（x64 或 ARM64），并解压到任意目录，例如 `D:\Basalt`。确认目录里能看到 `bin\basalt.exe`。
    如果解压后多了一层文件夹，选择里面包含 `bin\basalt.exe` 的那一层。
 2. 把下载好的 `.basalt` 模型文件放进 `D:\Basalt\models`。没有 `models` 文件夹就新建一个；Windows 下 `Models` 也可以。
 3. 双击 `Basalt控制台.exe`。首次启动会自动打开“配置向导”。没有手动选择过目录时，默认使用 `D:\Basalt`；如果本机没有 D 盘，会回退到 `%LOCALAPPDATA%\Basalt`。
@@ -125,7 +152,7 @@ D:\Basalt\
 
 ### 也可以在线安装运行环境
 
-如果没有本地 Basalt 压缩包，可以在配置向导里选择目标目录，点“立即在线配置”。启动器会从官方 Release 下载 Windows x64 运行时并校验 SHA-256，模型仍然需要按上面的方式放进 `models`。
+如果没有本地 Basalt 压缩包，可以在配置向导里选择空目录，按主卡建议选择渠道后点“开始在线配置”。官方 Basalt 会从官方 Release 下载与原生系统架构匹配的 Windows 运行时（x64 或 ARM64），并以官方签名清单 `release.json` + MiniSign + SHA-256 验证；Basalt-Ada、Basalt-RTX40 下载固定 Windows x64 社区资产并验证固定资产 SHA-256，不冒充官方签名，也不跟随 latest 自动更新。模型仍然需要按上面的方式放进 `models`。已有运行目录和本地 ZIP 也会在替换前校验 `bin\basalt.exe` 的 PE 架构与渠道规则，错误架构或跨渠道内容会被拒绝。
 
 在已有完整引擎的目录中，“修复 / 更新环境”会检查 Python、固定版本依赖及 CUDA，必要时新建托管环境，保留用户的 .venv。向导会运行 `basalt.exe --version` 验证引擎。若确认 `bin` 中的 CUDA 13 DLL 与可用运行库冲突，修复会将冲突文件保存在 `.basalt-runtime/dll-backups/`，失败时尝试还原。引擎版本更新请使用主界面的在线更新功能。
 
@@ -144,7 +171,9 @@ D:\Basalt\
 3. 同级目录中的 `Basalt` 文件夹
 4. 打开配置向导，让用户选择或在线安装
 
-选择成功后，路径会写入启动器同目录的 `launcher_paths.ini`（目录只读时回退到 `%LOCALAPPDATA%\Basalt`），下次直接使用。要更换目录，点主界面的“配置向导”即可。
+选择成功后，路径会写入配置文件，下次直接使用。要更换目录，点主界面的“配置向导”即可。
+
+安装版将用户数据集中放在程序目录下：偏好 `Config\control_prefs.ini`、路径 `Config\launcher_paths.ini`、最近运行记录 `Data\run_history.json`、错误日志 `Logs\control_error.log`，随包说明位于 `Docs\`。从旧版原位覆盖升级时会自动识别并保留旧版根目录或 `%LOCALAPPDATA%\Basalt` 回退目录中的偏好、路径、历史与日志，按旧版读取优先级选择一个来源，不覆盖另一份，也不会在首次正常启动前删除旧文件。安装目录不可写时使用按安装位置隔离的用户级回退；便携版仍沿用旧约定，存在 `Config` 或 `Docs` 不会被误判为安装版。
 
 模型下载入口：
 
@@ -154,7 +183,7 @@ D:\Basalt\
 
 内置下载器包含 12 个官方主目录包和 7 个社区包；每一条都固定 revision、文件名、字节数和 Hugging Face LFS SHA-256，只扫描用户选定 Basalt 根目录下的 `models` 文件夹。社区包由第三方发布，控制台不代表其授权、安全对齐或回答质量；模型发布者与来源链接保留在模型库卡片中。
 
-本控制台当前只声明支持 Windows x64 和 NVIDIA 主 GPU；上游 Basalt 支持的其他平台不等于本控制台已支持。
+本控制台提供 Windows x64 与 Windows ARM64 两个安装包；ARM64 本地推理需要 ARM64 版 Windows、兼容的 NVIDIA Blackwell（sm_121）GPU 和可用的 ARM64 运行环境，不代表普通骁龙等 ARM 笔记本可以获得 CUDA 推理能力。上游 Basalt 和本控制台支持的其他平台不自动等同。
 
 ## 构建
 
@@ -170,9 +199,11 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 Basalt控制台.exe
 ```
 
+快速测试与发布流水线说明：开发阶段可运行 `pwsh -File .\tests\check.ps1 -Suite Engines`（引擎渠道专项）和 `pwsh -File .\tests\check.ps1 -Tray`（托盘专项）；收尾运行 `pwsh -File .\tests\check.ps1` 全量回归（已包含 Engines、Startup、Tuning 等）。仓库 `.github/workflows/build.yml` 在 main / PR 上构建、跑全量测试并生成双架构安装包；`.github/workflows/release.yml` 在推送 `vX.Y.Z` 标签时构建并测试一次，随后用 `-SkipBuild -LauncherSha256` 复用同一份已构建且已测试的启动器打包，校验 `SHA256SUMS.txt` 与两个安装包后发布 GitHub Release。推送标签会触发正式发布，必须由维护者明确授权后执行。安装后说明位于 `Docs\guide.html`；源码说明与详细操作见 `assets/guide.html` 与 <https://github.com/Autoramurp/basalt-control-panel>。
+
 ## 生成 Windows 安装包
 
-安装包使用 Inno Setup 6 构建，只包含启动器、README、许可和文档，不包含 Basalt 引擎、Python 环境或模型。安装完成后首次启动仍会打开配置向导，由向导安装运行时并选择模型目录。
+安装包使用 Inno Setup 6 构建，只包含启动器、`Docs` 目录下的 README、许可、第三方声明和使用说明，不包含 Basalt 引擎、Python 环境或模型，也不会分发默认 INI、空历史或空日志。安装完成后首次启动仍会打开配置向导，由向导安装运行时并选择模型目录。
 
 前提：已安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，或把 `ISCC.exe` 加入 `PATH`。本机默认查找 `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe` 和 `Program Files` 下的安装目录。
 
@@ -180,20 +211,41 @@ Basalt控制台.exe
 powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
 ```
 
-输出：
+脚本默认先重新运行 `build.ps1`，不会直接打包同版本的旧 EXE；编译前检查必需文档、图标、界面说明、架构标记与 Inno 脚本资产，编译后校验安装包文件名、文件版本、输出非空与本次编译时间，并只把本次实际生成的两个安装包写入 `SHA256SUMS.txt`。流水线使用 `-SkipBuild -LauncherSha256 <构建后记录的哈希>` 显式复用同一次已构建并已测试的启动器，哈希或文件版本不匹配会直接失败。
+
+默认依次生成 x64 与 ARM64 安装包（可用 `-Architectures x64` 或 `-Architectures arm64` 只构建单个架构）：
 
 ```text
-dist\BasaltControlPanel-Setup-3.1.18.exe
+dist\BasaltControlPanel-Setup-3.1.20.exe
+dist\BasaltControlPanel-Install-3.1.20-arm64.exe
 dist\SHA256SUMS.txt
 ```
 
 安装包行为：
 
-- 按当前用户安装到 `%LOCALAPPDATA%\Programs\BasaltControlPanel`，不触发 UAC，不需要管理员权限。
+- 按当前用户安装到 `%LOCALAPPDATA%\Programs\BasaltControlPanel`，不触发 UAC，不需要管理员权限；x64 与 ARM64 包沿用同一 `AppId` 与默认安装目录。
+- x64 包只允许原生 x64（不接受 ARM64）；ARM64 包只允许原生 ARM64。装错架构会在安装开始前被拒绝，不影响现有文件、偏好或卸载记录。
 - 创建开始菜单快捷方式；桌面快捷方式为可选项。
-- 安装前检查 .NET Framework 4.8；缺少时给出提示并中止。
-- 卸载器只删除安装目录内的启动器和文档，不删除用户选择的 Basalt 运行时目录、模型、配置或用户数据。
+- 安装前检查 .NET Framework 版本：x64 需要 4.8，ARM64 需要 4.8.1；缺少时给出提示并中止。
+- 控制台自身更新从同一 `SHA256SUMS.txt` 核对精确文件名与 SHA-256，并按系统原生架构选择本版本对应的安装包；缺少对应版本/架构安装包或架构未知时明确提示并保留当前版本，不跨架构回退。正式发布仅提供 x64 与 ARM64 两个安装包，不提供便携版包；便携版副本不会自动更新、也不会误下安装版，请手动下载对应架构安装包迁移，现有配置、历史、模型和运行目录保留。
+- 随包说明安装到 `Docs\`；升级时只清理能够确认属于旧安装包原件（已知旧版 SHA-256 且新版 `Docs` 副本可读）的根目录旧说明，用户修改过的 README、`*.exe.bak-*`、`.old`、未知文件和其他数据一律保留。
+- 卸载器只删除自己安装的启动器、架构标记、`Docs` 和卸载器文件，不删除安装目录内的 `Config`、`Data`、`Logs`，也不删除用户选择的 Basalt 运行时目录、模型、配置或用户数据。
+- 从旧版原位覆盖升级无需先卸载，不会丢失偏好、路径、历史或日志；新版本仅在偏好读取、可选向导、首次刷新与必要保存全部成功完成后，才整理已验证归属的根目录旧数据文件，启动中断或异常不会确认清理。旧版 `%LOCALAPPDATA%\Basalt` 回退副本和任何未确认/失败/冲突/被修改的文件始终保留。单个文件迁移失败只影响该文件，其余文件的读写路径独立判定。迁移状态持久化失败时，新版会撤销未确认副本并禁止继续迁移及自动清理旧文件（降级保护），但正常保存仍写入已验证的旧有效位置，并非整个程序都不能保存；重新启动通常会重试迁移。
+- 手动回滚准备（仅在确认要退回旧版时执行；普通启动、升级安装和卸载都不会自动回滚）：
+  1. 先完全退出控制台和正在运行的服务，备份实际安装目录（默认 `%LOCALAPPDATA%\Programs\BasaltControlPanel`）及 `%LOCALAPPDATA%\Basalt`。
+  2. 按实际安装目录设置 `$dir`（ARM64 使用同一命令），用下面命令等待 GUI 进程退出并读取**该进程**的退出码：
+     ```powershell
+     $dir = "$env:LOCALAPPDATA\Programs\BasaltControlPanel"
+     $proc = Start-Process -FilePath (Join-Path $dir 'Basalt控制台.exe') -ArgumentList '--prepare-legacy-rollback' -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+     $proc.ExitCode
+     ```
+  3. 命令会先校验授权目录（安装根或旧用户回退）、`Backups`、本次批次目录和报告文件的路径安全性，并独占创建本次 `Backups\rollback-<时间>\report.txt`，再恢复文件；遇到 junction/symlink 等重解析点、路径被占用或无法确认落点时，会在恢复任何文件前失败，不换路径绕过，也不删除联接或其指向内容。退出码 `0` 仅表示本次报告独占创建、写入并回读一致且没有失败项（不代表冲突已解决）；`1` 表示未安装、数据目录处于迁移降级保护状态、锁定、权限不足、回滚路径不安全，或报告创建/写入/刷新/关闭/回读失败。最终报告写失败时可能已有文件被部分处理，错误信息会明确提示，不能直接视为已降级。
+  4. 检查**本次命令新生成**的报告（不要读取旧报告）；安装目录只读时，报告和备份位于旧版实际读取的 `%LOCALAPPDATA%\Basalt\Backups\rollback-<时间>\`。文件归属与恢复验证：旧版只读取安装根目录（根目录只读时为 `%LOCALAPPDATA%\Basalt`）中的同名 `control_prefs.ini`、`launcher_paths.ini`、`run_history.json`，不能读取 `Config\`、`Data\`。报告结果为“已恢复到旧版可读位置”或“已在旧版位置且内容一致”的文件，旧版可直接读到最新新版内容；复制后已做格式与 SHA-256 回读校验。
+  5. 冲突处理：报告为“检测到旧版位置已有不同文件，未覆盖；最新新版数据已保全”时，旧版仍读取原来的冲突文件（不是新值），最新新版副本保存在同一报告目录的同名文件中，写入前独占新建并复验落点，报告会写明具体路径。请先备份两份文件并人工核对，再决定是否用副本替换旧位置文件；不能把“备份已生成”理解为“旧版已读到新值”。
+  6. 旧版数据文件本身包含重解析点时仍会保守跳过并在报告注明；遇到冲突时保留两份文件，不覆盖旧版位置。回滚完成后请先用旧版 EXE 启动并核对偏好/路径/历史，再决定是否降级及删除备份。
 - 安装包未做代码签名，Windows SmartScreen 可能显示“未知发布者”；这是当前发布边界，不是安装失败。
+
+> 旧版没有架构分支：老 x64 用户可继续用原文件名 `BasaltControlPanel-Setup-{version}.exe` 自动更新。曾在 ARM64 电脑上通过 x64 兼容层装过旧版控制台的用户不会自动切到 ARM64 包，请先备份偏好与路径，再手动卸载旧版并安装 `BasaltControlPanel-Install-{version}-arm64.exe`；否则可能保留 x64 模拟安装。
 
 > 安装包不会把 34.4GB 模型或约 272MB 引擎打进安装程序。用户仍需有可用的 NVIDIA 驱动，并在首次向导中准备运行时和模型；在线安装需要访问 GitHub、PyPI 和 python.org。
 
@@ -217,10 +269,13 @@ dist\SHA256SUMS.txt
 
 日志保存在本机。导出时会遮盖常见凭据和 Windows 用户目录中的用户名。公开上传前请检查自定义路径、模型名称和第三方程序输出，删除不希望公开的内容。
 
+## 验证边界
+
+发布前已通过离线夹具与模拟发布/托管服务验证渠道隔离、选卡与启动预检、历史版本缺签名清单提示、双架构打包与 `SHA256SUMS.txt` 校验以及托盘窗口职责；尚未在真实 Windows 虚拟机中执行安装、升级、卸载实测，也未在实机验证 Basalt-Ada / Basalt-RTX40（RTX 40 系）、官方 RTX 50 系、ARM64 设备或具体模型的完整加载与推理。上述项目需在目标硬件与正式签名后纳入人工发布复核。
+
 ## 后续计划
 
-- 启动器自身更新（当前仅支持更新上游 Basalt，启动器自身更新尚未实现）
-- 代码签名和安装包自动发布（当前可本地生成安装包，但未签名）
+- 启动器自身更新已支持按原生架构校验并选择安装包；安装包代码签名尚未完成，发布由推送 `v*` 标签的 GitHub Actions 工作流在明确授权后触发
 - 更细的模型兼容性提示（显存、上下文、量化格式）
 
 ## 许可

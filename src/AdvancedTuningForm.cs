@@ -57,6 +57,8 @@ namespace BasaltLauncher
         private readonly List<Panel> pages = new List<Panel>();
         private readonly List<string> tabTitles = new List<string>();
         private readonly List<FlatButton> tabs = new List<FlatButton>();
+        private readonly UiBufferedPanel pageHost = new UiBufferedPanel();
+        private int currentPageIndex = -1;
 
         private int drafterIndex;
         private int draftExpertIndex;
@@ -167,7 +169,9 @@ namespace BasaltLauncher
                 draftExpertLabels[i] = DraftExpertsLabel(draftExpertValues[i]);
             }
 
-            mtpMaxTValues = BuildIntValues(MtpMaxTBase, Math.Max(0, Math.Min(16, mtpMaxT)));
+            int mtpLimit = BasaltModelInspector.MaxMtpWindowTokens(info);
+            mtpMaxT = Math.Max(0, Math.Min(mtpLimit, mtpMaxT));
+            mtpMaxTValues = BuildIntValues(Array.FindAll(MtpMaxTBase, n => n <= mtpLimit), mtpMaxT);
             mtpMaxTLabels = new string[mtpMaxTValues.Length];
             for (int i = 0; i < mtpMaxTValues.Length; i++)
             {
@@ -198,7 +202,7 @@ namespace BasaltLauncher
             drafterIndex = Math.Max(0, IndexOf(drafterValues, drafter));
             draftExpertIndex = IndexOf(draftExpertValues,
                 IsDraftExpertsChoice(draftExperts) ? draftExperts : defaultDraftExperts);
-            mtpMaxTIndex = IndexOf(mtpMaxTValues, Math.Max(0, Math.Min(16, mtpMaxT)));
+            mtpMaxTIndex = IndexOf(mtpMaxTValues, mtpMaxT);
             mtpWindowIndex = IndexOf(mtpWindowValues,
                 Math.Max(0, Math.Min(1048576, mtpWindow)));
             residentModeIndex = residentExperts ? 0 : 1;
@@ -228,18 +232,18 @@ namespace BasaltLauncher
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
-            var accent = new Panel();
-            accent.Dock = DockStyle.Top;
-            accent.Height = 3;
-            accent.BackColor = Color.FromArgb(240, 166, 58);
-            Controls.Add(accent);
-
             AddLabel(this, UiLanguage.T("性能调优 · 高级", "Performance · advanced"),
                 18, 8, 360, 26, 14.5F, Color.FromArgb(246, 248, 251), true);
             AddLabel(this,
                 UiLanguage.T("按分类调整高级参数；仅显示当前模型支持的项。",
                     "Advanced tuning by category; only flags this model supports."),
                 20, 38, 430, 18, 7.2F, Color.FromArgb(126, 139, 153), false);
+
+            pageHost.Location = new Point(18, 94);
+            pageHost.Size = new Size(434, 150);
+            pageHost.BackColor = Color.FromArgb(12, 16, 22);
+            pageHost.Visible = false;
+            Controls.Add(pageHost);
 
             if (supportsDrafterChoice || supportsDraftExperts ||
                 supportsMtpMaxT || supportsMtpWindow)
@@ -331,12 +335,11 @@ namespace BasaltLauncher
 
         private void AddPage(string title, Action<Panel> build)
         {
-            var page = new Panel();
-            page.Location = new Point(18, 94);
-            page.Size = new Size(434, 150);
+            var page = new UiBufferedPanel();
+            page.Dock = DockStyle.Fill;
             page.BackColor = Color.FromArgb(12, 16, 22);
             page.Visible = false;
-            Controls.Add(page);
+            pageHost.Controls.Add(page);
             build(page);
             pages.Add(page);
             tabTitles.Add(title);
@@ -350,11 +353,14 @@ namespace BasaltLauncher
             }
             if (pages.Count == 1)
             {
-                pages[0].Bounds = new Rectangle(18, 70, 434, 174);
-                pages[0].Visible = true;
+                pageHost.Bounds = new Rectangle(18, 70, 434, 174);
+                pageHost.Visible = true;
+                ShowPage(0);
                 return;
             }
 
+            pageHost.Bounds = new Rectangle(18, 94, 434, 150);
+            pageHost.Visible = true;
             int gap = 6;
             int width = (434 - gap * (pages.Count - 1)) / pages.Count;
             for (int i = 0; i < pages.Count; i++)
@@ -381,30 +387,48 @@ namespace BasaltLauncher
             {
                 return;
             }
-            UiPaint.Suspend(this);
-            try
+            bool shouldAnimate = !UiMotion.KeyboardTriggered &&
+                currentPageIndex >= 0 && currentPageIndex != index &&
+                IsHandleCreated && Visible && UiMotion.Enabled;
+            Action apply = delegate
             {
+                currentPageIndex = index;
                 for (int i = 0; i < pages.Count; i++)
                 {
-                    pages[i].Visible = i == index;
+                    Control page = pages[i];
+                    if (i == index)
+                    {
+                        page.Visible = true;
+                        if (page.Dock == DockStyle.Fill)
+                        {
+                            page.Bounds = new Rectangle(0, 0,
+                                pageHost.ClientSize.Width, pageHost.ClientSize.Height);
+                        }
+                        page.BringToFront();
+                    }
+                    else
+                    {
+                        page.Visible = false;
+                    }
                 }
+                pageHost.PerformLayout();
                 for (int i = 0; i < tabs.Count; i++)
                 {
                     bool selected = i == index;
                     FlatButton tab = tabs[i];
+                    // Tabs live outside the content snapshot; update them
+                    // immediately so only the page body breathes in.
                     tab.AnimatePalette(
                         selected ? Color.FromArgb(240, 166, 58) : Color.FromArgb(24, 31, 39),
                         selected ? Color.FromArgb(247, 183, 89) : Color.FromArgb(42, 53, 65),
                         selected ? Color.FromArgb(219, 148, 46) : Color.FromArgb(23, 30, 38),
                         selected ? Color.FromArgb(27, 20, 9) : Color.FromArgb(190, 200, 211),
                         selected ? Color.Transparent : Color.FromArgb(44, 55, 68),
-                        160);
+                        0);
                 }
-            }
-            finally
-            {
-                UiPaint.Resume(this);
-            }
+            };
+            UiPageTransition.TransitionSurface(this, pageHost, apply,
+                UiMotion.PageEntranceMs, shouldAnimate);
         }
 
         private void BuildSpecPage(Panel page)
@@ -505,7 +529,7 @@ namespace BasaltLauncher
             label.Text = overridden ? overrideText : (original ?? "");
             label.ForeColor = overridden
                 ? Color.FromArgb(201, 161, 96)
-                : Color.FromArgb(106, 119, 133);
+                : Color.FromArgb(136, 149, 164);
         }
 
         internal bool DrafterRowEnabled
@@ -570,6 +594,23 @@ namespace BasaltLauncher
             SetRowDetail(residentBudgetSelect, resident ? null : UiLanguage.T(
                 "仅“常驻内存”专家缓存可用；文件映射不需要上限",
                 "Only for resident expert cache; file mapping has no cap"));
+            if (adaptSwapsSelect != null)
+            {
+                adaptSwapsSelect.Enabled = resident;
+                SetRowDetail(adaptSwapsSelect, resident ? null : UiLanguage.T(
+                    "仅“常驻内存”专家缓存可用；文件映射不适用换入批量",
+                    "Only for resident expert cache; file mapping has no swap batches"));
+            }
+        }
+
+        internal bool AdaptSwapsRowEnabled
+        {
+            get { return adaptSwapsSelect != null && adaptSwapsSelect.Enabled; }
+        }
+
+        internal bool ResidentBudgetRowEnabled
+        {
+            get { return residentBudgetSelect != null && residentBudgetSelect.Enabled; }
         }
 
         private void BuildPlePage(Panel page)
@@ -614,16 +655,16 @@ namespace BasaltLauncher
         {
             int total = 2 + (slotsSupported ? 1 : 0) + (minFreeSupported ? 1 : 0);
             AddRow(page, 0, total, UiLanguage.T("内存缓存", "RAM cache"),
-                UiLanguage.T("0 = 关闭；运行中切回先前会话更快",
-                    "0 = off; faster when switching back while running"),
+                UiLanguage.T("独立开关；0 = 关闭（不影响磁盘缓存）",
+                    "Independent; 0 = off (disk cache unaffected)"),
                 ConversationRamLabels(conversationRamValues), conversationRamIndex,
                 delegate(int index)
                 {
                     conversationRamIndex = index;
                 });
             AddRow(page, 1, total, UiLanguage.T("磁盘缓存", "Disk cache"),
-                UiLanguage.T("0 = 关闭；符合条件的会话可跨重启恢复",
-                    "0 = off; eligible conversations survive restarts"),
+                UiLanguage.T("独立开关；0 = 关闭（不影响内存缓存）",
+                    "Independent; 0 = off (RAM cache unaffected)"),
                 ConversationDiskLabels(conversationDiskValues), conversationDiskIndex,
                 delegate(int index)
                 {
@@ -672,7 +713,7 @@ namespace BasaltLauncher
             }
             ShowPage(pages.IndexOf((Panel)input.Parent));
             input.Focus();
-            MessageBox.Show(this, input.AccessibleName + " · " + min + "–" + max,
+            UiPrompt.Show(this, input.AccessibleName + " · " + min + "–" + max,
                 UiLanguage.T("请输入有效整数", "Enter a valid integer"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
@@ -710,7 +751,7 @@ namespace BasaltLauncher
             };
             page.Controls.Add(select);
             var detailLabel = AddLabel(page, detail, 312, top - 2, 122, 28, 6.7F,
-                Color.FromArgb(106, 119, 133), false);
+                Color.FromArgb(136, 149, 164), false);
             rowDetails[select] = detailLabel;
             rowDetailDefaults[select] = detail ?? "";
             return select;

@@ -298,13 +298,16 @@ namespace BasaltLauncher
 
         // The section table and the scanned meta bytes can be gigabytes apart.
         // Hash both ranges without reading the intervening weights.
-        private static string FileStamp(FileStream stream, BasaltModelInfo info)
+        private static string FileStamp(FileStream stream, BasaltModelInfo info, int partIndex)
         {
             using (var hash = SHA256.Create())
             {
                 var buffer = new byte[BasaltModelInspector.HeaderBytes];
                 HashRange(stream, hash, buffer, 0, buffer.Length);
-                HashRange(stream, hash, buffer, info.MetaOffset, info.MetaBytesRead);
+                if (partIndex == info.MetaPartIndex && info.MetaBytesRead > 0)
+                {
+                    HashRange(stream, hash, buffer, info.MetaOffset, info.MetaBytesRead);
+                }
                 hash.TransformFinalBlock(buffer, 0, 0);
                 return Convert.ToBase64String(hash.Hash);
             }
@@ -323,18 +326,73 @@ namespace BasaltLauncher
             }
         }
 
-        private sealed class CachedInspection
+        private sealed class CachedPart
         {
+            internal string Path;
             internal long Length;
             internal DateTime WriteUtc;
             internal DateTime CreationUtc;
             internal string Stamp;
+        }
+
+        private sealed class CachedInspection
+        {
+            internal CachedPart[] Parts;
             internal BasaltModelInfo Info;
         }
 
         private static readonly object cacheLock = new object();
         private static readonly Dictionary<string, CachedInspection> cache =
             new Dictionary<string, CachedInspection>(StringComparer.OrdinalIgnoreCase);
+
+        private static CachedPart[] CaptureParts(BasaltModelInfo info)
+        {
+            var parts = new CachedPart[info.PartPaths.Length];
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string partPath = info.PartPaths[i];
+                var file = new FileInfo(partPath);
+                using (var stream = new FileStream(file.FullName, FileMode.Open,
+                    FileAccess.Read, FileShare.Read))
+                {
+                    parts[i] = new CachedPart
+                    {
+                        Path = file.FullName,
+                        Length = stream.Length,
+                        WriteUtc = file.LastWriteTimeUtc,
+                        CreationUtc = file.CreationTimeUtc,
+                        Stamp = FileStamp(stream, info, i)
+                    };
+                }
+            }
+            return parts;
+        }
+
+        private static bool PartsMatch(CachedInspection hit)
+        {
+            if (hit == null || hit.Info == null || hit.Parts == null) return false;
+            for (int i = 0; i < hit.Parts.Length; i++)
+            {
+                CachedPart cached = hit.Parts[i];
+                var file = new FileInfo(cached.Path);
+                if (!file.Exists || file.Length != cached.Length ||
+                    file.LastWriteTimeUtc != cached.WriteUtc ||
+                    file.CreationTimeUtc != cached.CreationUtc) return false;
+                try
+                {
+                    using (var stream = new FileStream(file.FullName, FileMode.Open,
+                        FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        if (FileStamp(stream, hit.Info, i) != cached.Stamp) return false;
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
 
         internal static BasaltModelInfo Inspect(string path)
         {
@@ -353,10 +411,7 @@ namespace BasaltLauncher
                     {
                         cache.TryGetValue(file.FullName, out hit);
                     }
-                    if (hit != null && hit.Length == stream.Length &&
-                        hit.WriteUtc == file.LastWriteTimeUtc &&
-                        hit.CreationUtc == file.CreationTimeUtc &&
-                        hit.Stamp == FileStamp(stream, hit.Info))
+                    if (hit != null && PartsMatch(hit))
                     {
                         return hit.Info;
                     }
@@ -365,10 +420,7 @@ namespace BasaltLauncher
                     if (!info.Valid) return info;
                     var entry = new CachedInspection
                     {
-                        Length = stream.Length,
-                        WriteUtc = file.LastWriteTimeUtc,
-                        CreationUtc = file.CreationTimeUtc,
-                        Stamp = FileStamp(stream, info),
+                        Parts = CaptureParts(info),
                         Info = info
                     };
                     lock (cacheLock)

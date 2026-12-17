@@ -4,23 +4,28 @@ using System.IO;
 namespace BasaltLauncher
 {
     /// <summary>
-    /// Preferences normally live next to the launcher. That fails when the
-    /// launcher is unpacked into Program Files or a read-only USB stick, so a
-    /// writable per-user copy under %LOCALAPPDATA%\Basalt is used instead.
+    /// Central storage entry point for the control panel.
+    ///
+    /// Confirmed installed copies migrate legacy files once into
+    /// {app}\Config / Data / Logs (or an isolated per-install fallback when
+    /// the install directory is read-only). Portable and uncertain copies keep
+    /// the legacy locations. Relative engine/model paths are still resolved
+    /// against LauncherDirectory, never against Config.
     /// </summary>
     internal static class LauncherStorage
     {
+        private static readonly object Sync = new object();
+        private static LauncherStorageLayoutEngine engine;
+
         internal static string LauncherDirectory
         {
             get
             {
-                string directory = AppDomain.CurrentDomain.BaseDirectory;
-                if (string.IsNullOrWhiteSpace(directory))
+                lock (Sync)
                 {
-                    directory = Environment.CurrentDirectory;
+                    if (engine != null) return engine.RootDirectory;
                 }
-                string full = Path.GetFullPath(directory);
-                return full.Length > 3 ? full.TrimEnd('\\') : full;
+                return ComputeLauncherDirectory();
             }
         }
 
@@ -28,8 +33,13 @@ namespace BasaltLauncher
         {
             get
             {
-                string directory = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Basalt");
+                string directory;
+                lock (Sync)
+                {
+                    directory = engine != null
+                        ? engine.LegacyFallbackDirectory
+                        : ComputeLegacyFallbackDirectory();
+                }
                 try
                 {
                     Directory.CreateDirectory(directory);
@@ -44,10 +54,156 @@ namespace BasaltLauncher
             }
         }
 
-        internal static string PathsReadPath { get { return ChooseRead("launcher_paths.ini"); } }
-        internal static string PathsWritePath { get { return ChooseWrite("launcher_paths.ini"); } }
-        internal static string PrefsReadPath { get { return ChooseRead("control_prefs.ini"); } }
-        internal static string PrefsWritePath { get { return ChooseWrite("control_prefs.ini"); } }
+        internal static string PathsReadPath { get { return PreparedEngine().GetReadPath("launcher_paths.ini"); } }
+        internal static string PathsWritePath { get { return PreparedEngine().GetWritePath("launcher_paths.ini"); } }
+        internal static string PrefsReadPath { get { return PreparedEngine().GetReadPath("control_prefs.ini"); } }
+        internal static string PrefsWritePath { get { return PreparedEngine().GetWritePath("control_prefs.ini"); } }
+        internal static string OfficialCredentialWritePath { get { return PreparedEngine().GetWritePath("official_install_credentials.ini"); } }
+        internal static string HistoryPath { get { return PreparedEngine().HistoryPath; } }
+        internal static string ErrorLogPath { get { return PreparedEngine().ErrorLogPath; } }
+
+        /// <summary>
+        /// Must be called by the UI process before the first read of language,
+        /// theme, paths or history. Every property also calls it lazily so unit
+        /// tests and helper entry points get the same ordering guarantee.
+        /// </summary>
+        internal static void PrepareAtStartup()
+        {
+            EnsurePrepared(true);
+        }
+
+        internal static bool AppendErrorLog(string message)
+        {
+            LauncherStorageLayoutEngine current = PreparedEngine();
+            string actualPath;
+            return current.AppendErrorLog(message, out actualPath);
+        }
+
+        internal static string ConsumeStartupNotice()
+        {
+            LauncherStorageLayoutEngine current = PreparedEngine();
+            return current.StartupNotice;
+        }
+
+        internal static bool ConfirmFirstRunHealthy()
+        {
+            LauncherStorageLayoutEngine current = PreparedEngine();
+            int before = current.Warnings.Count;
+            bool changed = current.ConfirmFirstRunHealthy();
+            LogNewWarnings(current, before);
+            return changed;
+        }
+
+        internal static LauncherStorageRollbackReport PrepareLegacyRollback()
+        {
+            LauncherStorageLayoutEngine current = PreparedEngine();
+            return current.PrepareLegacyRollback();
+        }
+
+        /// <summary>Deterministic test seam: restore with ResetForTests().</summary>
+        internal static void ConfigureForTests(string rootDirectory, string legacyFallbackDirectory,
+            LauncherInstallationState installState, Func<string, bool> canWriteOverride,
+            Action<string> testHook)
+        {
+            lock (Sync)
+            {
+                engine = new LauncherStorageLayoutEngine(rootDirectory, legacyFallbackDirectory,
+                    installState, canWriteOverride, testHook);
+            }
+        }
+
+        internal static void ResetForTests()
+        {
+            lock (Sync)
+            {
+                engine = null;
+            }
+        }
+
+        private static LauncherStorageLayoutEngine PreparedEngine()
+        {
+            return EnsurePrepared(true);
+        }
+
+        private static LauncherStorageLayoutEngine EnsurePrepared(bool logWarnings)
+        {
+            LauncherStorageLayoutEngine current;
+            lock (Sync)
+            {
+                if (engine == null) engine = CreateDefaultEngine();
+                current = engine;
+            }
+            bool first = current.Prepare();
+            if (first && logWarnings)
+            {
+                LogNewWarnings(current, 0);
+            }
+            return current;
+        }
+
+        private static void LogNewWarnings(LauncherStorageLayoutEngine current, int startIndex)
+        {
+            try
+            {
+                var items = current.Warnings;
+                for (int i = Math.Max(0, startIndex); i < items.Count; i++)
+                {
+                    string warning = items[i] ?? "";
+                    if (warning.Length == 0) continue;
+                    DiagnosticsLog.Warn(DiagnosticsArea.Config, "数据目录迁移", "提示", warning, "");
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static LauncherStorageLayoutEngine CreateDefaultEngine()
+        {
+            string root = ComputeLauncherDirectory();
+            string legacyFallback = ComputeLegacyFallbackDirectory();
+            LauncherInstallationState state = LauncherInstallationState.Unconfirmed;
+            try
+            {
+                string executable = Path.Combine(root, "Basalt控制台.exe");
+                LauncherInstallationInspection inspection =
+                    LauncherInstallDetector.Inspect(executable);
+                if (inspection != null) state = inspection.State;
+            }
+            catch
+            {
+                state = LauncherInstallationState.Unconfirmed;
+            }
+            return new LauncherStorageLayoutEngine(root, legacyFallback, state, null, null);
+        }
+
+        private static string ComputeLauncherDirectory()
+        {
+            string directory = AppDomain.CurrentDomain.BaseDirectory;
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                directory = Environment.CurrentDirectory;
+            }
+            string full = Path.GetFullPath(directory);
+            return full.Length > 3 ? full.TrimEnd('\\') : full;
+        }
+
+        private static string ComputeLegacyFallbackDirectory()
+        {
+            try
+            {
+                string local = Environment.GetFolderPath(
+                    Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrWhiteSpace(local))
+                {
+                    return Path.Combine(local, "Basalt");
+                }
+            }
+            catch
+            {
+            }
+            return Path.Combine(Path.GetTempPath(), "Basalt");
+        }
 
         internal static string CustomModelsDirectoryOverride { get; set; }
 
@@ -149,56 +305,9 @@ namespace BasaltLauncher
             return fallback;
         }
 
-        private static string ChooseRead(string name)
-        {
-            string primary = Path.Combine(LauncherDirectory, name);
-            string fallback = Path.Combine(FallbackDirectory, name);
-            if (CanWrite(primary))
-            {
-                // The writable copy is authoritative. Only fall back when the
-                // primary file does not exist yet (for example after moving the
-                // launcher out of Program Files).
-                return File.Exists(primary) || !File.Exists(fallback) ? primary : fallback;
-            }
-            return File.Exists(fallback) ? fallback : primary;
-        }
-
-        private static string ChooseWrite(string name)
-        {
-            string primary = Path.Combine(LauncherDirectory, name);
-            if (CanWrite(primary)) return primary;
-            return Path.Combine(FallbackDirectory, name);
-        }
-
         internal static bool CanWrite(string file)
         {
-            try
-            {
-                if (File.Exists(file))
-                {
-                    using (new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
-                    {
-                    }
-                }
-                string directory = Path.GetDirectoryName(file);
-                if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return false;
-                string probe = file + "." + Guid.NewGuid().ToString("N") + ".probe";
-                try
-                {
-                    using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    {
-                    }
-                }
-                finally
-                {
-                    try { if (File.Exists(probe)) File.Delete(probe); } catch { }
-                }
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
+            return LauncherStorageLayoutEngine.CanWriteFileActual(file);
         }
 
         internal static string ReadValue(string file, string key)
@@ -264,9 +373,27 @@ namespace BasaltLauncher
                 }
                 if (updates.Count == 0) return true;
 
-                var lines = File.Exists(file)
-                    ? new System.Collections.Generic.List<string>(File.ReadAllLines(file))
-                    : new System.Collections.Generic.List<string>();
+                // Preserve the original byte encoding (including BOM) and every
+                // untouched line. Migrated files keep their exact bytes until a
+                // normal user save, and normal saves never reserialize values.
+                string originalText = null;
+                System.Text.Encoding encoding = new System.Text.UTF8Encoding(false);
+                bool hasPreamble = false;
+                if (File.Exists(file))
+                {
+                    byte[] originalBytes = File.ReadAllBytes(file);
+                    originalText = DecodeIniText(originalBytes, out encoding, out hasPreamble);
+                }
+
+                var lines = new System.Collections.Generic.List<string>();
+                if (originalText != null)
+                {
+                    using (var reader = new StringReader(originalText))
+                    {
+                        string item;
+                        while ((item = reader.ReadLine()) != null) lines.Add(item);
+                    }
+                }
                 for (int i = 0; i < lines.Count; i++)
                 {
                     string line = (lines[i] ?? "").Trim();
@@ -276,7 +403,11 @@ namespace BasaltLauncher
                     string key = line.Substring(0, split).Trim();
                     string value;
                     if (!remaining.TryGetValue(key, out value)) continue;
-                    lines[i] = key + "=" + value;
+                    // Preserve any surrounding spacing before/after the key.
+                    string rawLine = lines[i] ?? "";
+                    int rawSplit = rawLine.IndexOf('=');
+                    string prefix = rawSplit > 0 ? rawLine.Substring(0, rawSplit + 1) : (key + "=");
+                    lines[i] = prefix + value;
                     remaining.Remove(key);
                 }
                 foreach (var pair in updates)
@@ -288,10 +419,34 @@ namespace BasaltLauncher
                     }
                 }
 
+                bool useLfOnly = originalText != null &&
+                    originalText.IndexOf("\r\n", StringComparison.Ordinal) < 0 &&
+                    originalText.IndexOf('\n') >= 0;
+                string newline = useLfOnly ? "\n" : "\r\n";
+                string joined = string.Join(newline, lines.ToArray());
+                if (lines.Count > 0 || originalText == null) joined += newline;
+                byte[] output = encoding.GetBytes(joined);
+                if (hasPreamble)
+                {
+                    byte[] preamble = encoding.GetPreamble();
+                    if (preamble.Length > 0)
+                    {
+                        byte[] withPreamble = new byte[preamble.Length + output.Length];
+                        Buffer.BlockCopy(preamble, 0, withPreamble, 0, preamble.Length);
+                        Buffer.BlockCopy(output, 0, withPreamble, preamble.Length, output.Length);
+                        output = withPreamble;
+                    }
+                }
+
                 string tmp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    File.WriteAllLines(tmp, lines.ToArray(), new System.Text.UTF8Encoding(false));
+                    using (var stream = new FileStream(tmp, FileMode.CreateNew,
+                        FileAccess.Write, FileShare.None))
+                    {
+                        stream.Write(output, 0, output.Length);
+                        stream.Flush(true);
+                    }
                     if (File.Exists(file))
                     {
                         try
@@ -324,6 +479,33 @@ namespace BasaltLauncher
             {
                 return false;
             }
+        }
+
+        private static string DecodeIniText(byte[] bytes,
+            out System.Text.Encoding encoding, out bool hasPreamble)
+        {
+            hasPreamble = false;
+            encoding = new System.Text.UTF8Encoding(false);
+            if (bytes == null || bytes.Length == 0) return "";
+            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            {
+                hasPreamble = true;
+                encoding = new System.Text.UTF8Encoding(true);
+                return new System.Text.UTF8Encoding(false).GetString(bytes, 3, bytes.Length - 3);
+            }
+            if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            {
+                hasPreamble = true;
+                encoding = new System.Text.UnicodeEncoding(false, true);
+                return encoding.GetString(bytes, 2, bytes.Length - 2);
+            }
+            if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            {
+                hasPreamble = true;
+                encoding = new System.Text.UnicodeEncoding(true, true);
+                return encoding.GetString(bytes, 2, bytes.Length - 2);
+            }
+            return encoding.GetString(bytes);
         }
     }
 }

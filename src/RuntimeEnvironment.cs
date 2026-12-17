@@ -43,18 +43,124 @@ namespace BasaltLauncher
         internal const string UvVersion = "0.9.18";
         internal const string CudaRuntimeVersion = "13.0.96";
         internal const string CublasVersion = "13.0.2.14";
+        internal const string CudaRuntimeVersionArm64 = "13.5.76";
+        internal const string CublasVersionArm64 = "13.7.0.27";
+        internal const string CudaNvrtcVersionArm64 = "13.5.79";
 
         private const string UvFileName = "uv-0.9.18-py3-none-win_amd64.whl";
+        private const string UvFileNameArm64 = "uv-0.9.18-py3-none-win_arm64.whl";
         private const string UvWheelUrl =
             "https://files.pythonhosted.org/packages/11/0b/50e13ebc1eedb36d88524b7740f78351be33213073e3faf81ac8925d0c6e/" +
             "uv-0.9.18-py3-none-win_amd64.whl";
+        private const string UvWheelUrlArm64 =
+            "https://files.pythonhosted.org/packages/8c/d4/0bf338d863a3d9e5545e268d77a8e6afdd75d26bffc939603042f2e739f9/" +
+            "uv-0.9.18-py3-none-win_arm64.whl";
         private const string UvWheelRelative =
             "packages/11/0b/50e13ebc1eedb36d88524b7740f78351be33213073e3faf81ac8925d0c6e/" +
             "uv-0.9.18-py3-none-win_amd64.whl";
+        private const string UvWheelRelativeArm64 =
+            "packages/8c/d4/0bf338d863a3d9e5545e268d77a8e6afdd75d26bffc939603042f2e739f9/" +
+            "uv-0.9.18-py3-none-win_arm64.whl";
         private const string UvWheelHash =
             "c82b0e2e36b33e2146fba5f0ae6906b9679b3b5fe6a712e5d624e45e441e58e9";
+        private const string UvWheelHashArm64 =
+            "4c4ce0ed080440bbda2377488575d426867f94f5922323af6d4728a1cd4d091d";
+        private const string UvExeHashX64 =
+            "c2a8945544a94b91f5e9e2aee1515719db6460197f7a6f02ac3d238464e94159";
+        private const string UvExeHashArm64 =
+            "b438f0135f19b8011e7c303c1a241ad3df66906eab60470f2ba40057d381db35";
+
+        // ARM64 CUDA 13.4+ wheels verified on PyPI (win_arm64, CUDA 13.5 runtime).
+        internal const string Arm64CudaRuntimeWheelUrl =
+            "https://files.pythonhosted.org/packages/ad/19/9803a26ba75d3992391bdadf70621caf0162d2f1347da73618adff4db0c4/" +
+            "nvidia_cuda_runtime-13.5.76-py3-none-win_arm64.whl";
+        internal const string Arm64CudaRuntimeWheelRelative =
+            "packages/ad/19/9803a26ba75d3992391bdadf70621caf0162d2f1347da73618adff4db0c4/" +
+            "nvidia_cuda_runtime-13.5.76-py3-none-win_arm64.whl";
+        internal const string Arm64CudaRuntimeWheelHash =
+            "b6012ba478ec8dd01fdb0b5bf5259d5c05bb5be1c571fb27d090d810846e0d61";
+        internal const long Arm64CudaRuntimeWheelSize = 2778768;
+        internal const string Arm64CublasWheelUrl =
+            "https://files.pythonhosted.org/packages/dc/23/cd11c07b44a9c1c9f1d4da889f6aac473e43d433995be9d47b973aa96f1c/" +
+            "nvidia_cublas-13.7.0.27-py3-none-win_arm64.whl";
+        internal const string Arm64CublasWheelRelative =
+            "packages/dc/23/cd11c07b44a9c1c9f1d4da889f6aac473e43d433995be9d47b973aa96f1c/" +
+            "nvidia_cublas-13.7.0.27-py3-none-win_arm64.whl";
+        internal const string Arm64CublasWheelHash =
+            "4cf58f2c8a4743a2717b0f5c51a90f0d93ada416d71eb3d96b17ca29b7af0106";
+        internal const long Arm64CublasWheelSize = 154026995;
+        internal const string Arm64NvrtcWheelUrl =
+            "https://files.pythonhosted.org/packages/8c/ce/bf6974d1bcb0523fa82c9bbc52fd626b3ac8ba3be8d32366e120e515ee6c/" +
+            "nvidia_cuda_nvrtc-13.5.79-py3-none-win_arm64.whl";
+        internal const string Arm64NvrtcWheelRelative =
+            "packages/8c/ce/bf6974d1bcb0523fa82c9bbc52fd626b3ac8ba3be8d32366e120e515ee6c/" +
+            "nvidia_cuda_nvrtc-13.5.79-py3-none-win_arm64.whl";
+        internal const string Arm64NvrtcWheelHash =
+            "a26a83e9af8c924e815812345ef89797036f37f9831eeb2f631bc45da5489304";
+        internal const long Arm64NvrtcWheelSize = 45116821;
 
         private const int VcRedistMinimumMinor = 44;
+
+        internal static WindowsArchitectureKind TargetArchitecture
+        {
+            get { return WindowsArchitecture.CurrentOs; }
+        }
+
+        internal static bool IsArm64
+        {
+            get { return TargetArchitecture == WindowsArchitectureKind.Arm64; }
+        }
+
+        internal static string ActiveCudaRuntimeVersion
+        {
+            get { return IsArm64 ? CudaRuntimeVersionArm64 : CudaRuntimeVersion; }
+        }
+
+        internal static string ActiveCublasVersion
+        {
+            get { return IsArm64 ? CublasVersionArm64 : CublasVersion; }
+        }
+
+        internal static string UvFileNameFor(WindowsArchitectureKind architecture)
+        {
+            return architecture == WindowsArchitectureKind.Arm64
+                ? UvFileNameArm64 : UvFileName;
+        }
+
+        internal static string UvWheelUrlFor(WindowsArchitectureKind architecture)
+        {
+            return architecture == WindowsArchitectureKind.Arm64
+                ? UvWheelUrlArm64 : UvWheelUrl;
+        }
+
+        internal static string UvWheelRelativeFor(WindowsArchitectureKind architecture)
+        {
+            return architecture == WindowsArchitectureKind.Arm64
+                ? UvWheelRelativeArm64 : UvWheelRelative;
+        }
+
+        internal static string UvWheelHashFor(WindowsArchitectureKind architecture)
+        {
+            return architecture == WindowsArchitectureKind.Arm64
+                ? UvWheelHashArm64 : UvWheelHash;
+        }
+
+        internal static string UvExeHashFor(WindowsArchitectureKind architecture)
+        {
+            return architecture == WindowsArchitectureKind.Arm64
+                ? UvExeHashArm64 : UvExeHashX64;
+        }
+
+        internal static string UvCacheFolderName(WindowsArchitectureKind architecture)
+        {
+            return architecture == WindowsArchitectureKind.Arm64
+                ? "uv-" + UvVersion + "-arm64" : "uv-" + UvVersion;
+        }
+
+        internal static string PythonWheelTag(WindowsArchitectureKind architecture)
+        {
+            return architecture == WindowsArchitectureKind.Arm64 ? "win_arm64" : "win_amd64";
+        }
 
         internal static string Hash(string path)
         {
@@ -98,6 +204,11 @@ namespace BasaltLauncher
         /// </summary>
         private static string ManagedPrefix(string requirements)
         {
+            return ManagedPrefix(requirements, TargetArchitecture);
+        }
+
+        internal static string ManagedPrefix(string requirements, WindowsArchitectureKind architecture)
+        {
             string identity = Hash(requirements);
             try
             {
@@ -114,6 +225,12 @@ namespace BasaltLauncher
             }
             catch (UnauthorizedAccessException)
             {
+            }
+            // Keep the historical x64 folder name byte-for-byte identical so an
+            // existing x64 runtime is still selected after an in-place upgrade.
+            if (architecture == WindowsArchitectureKind.Arm64)
+            {
+                identity = HashText(identity + "|arch=arm64");
             }
             return "v1-" + identity.Substring(0, 16);
         }
@@ -254,7 +371,8 @@ namespace BasaltLauncher
                     status.PythonVersion = version;
                     if (!compatible)
                     {
-                        status.Note = "现有 Python " + version + " 与 Basalt 需要的 3.12 或更高版本 x64 不一致。";
+                        status.Note = "现有 Python " + version + " 与 Basalt 需要的 3.12 或更高版本的 " +
+                            WindowsArchitecture.Label(TargetArchitecture) + " 解释器不一致。";
                         return status;
                     }
                     string probe;
@@ -309,10 +427,11 @@ namespace BasaltLauncher
             CancellationToken cancel, BasaltPreparedUpdate update)
         {
             cancel.ThrowIfCancellationRequested();
-            if (!Environment.Is64BitOperatingSystem)
+            WindowsArchitectureKind architecture = TargetArchitecture;
+            if (architecture != WindowsArchitectureKind.X64 && architecture != WindowsArchitectureKind.Arm64)
             {
                 throw new SetupException(InstallFailureKind.Unsupported, SetupStage.Check,
-                    "需要 Windows x64。", null);
+                    "当前系统架构不受支持。仅支持 Windows x64 与 Windows ARM64。", null);
             }
             if (string.IsNullOrWhiteSpace(root))
             {
@@ -574,10 +693,11 @@ namespace BasaltLauncher
         {
             try
             {
+                string archKey = TargetArchitecture == WindowsArchitectureKind.Arm64 ? "arm64" : "x64";
                 using (var registry = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,
                            RegistryView.Registry64))
                 using (var key = registry.OpenSubKey(
-                           @"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"))
+                           @"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\" + archKey))
                 {
                     return key != null && Equals(key.GetValue("Installed"), 1) &&
                         Convert.ToInt32(key.GetValue("Minor", 0)) >= VcRedistMinimumMinor;
@@ -594,7 +714,9 @@ namespace BasaltLauncher
         {
             string temp = Path.Combine(Path.GetTempPath(), "basalt-vc-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(temp);
-            string installer = Path.Combine(temp, "vc_redist.x64.exe");
+            string installerName = TargetArchitecture == WindowsArchitectureKind.Arm64
+                ? "vc_redist.arm64.exe" : "vc_redist.x64.exe";
+            string installer = Path.Combine(temp, installerName);
             try
             {
                 var monitor = new DownloadSpeedMonitor();
@@ -628,7 +750,7 @@ namespace BasaltLauncher
                         ex.ToString(), FileDownloader.HostOf(DownloadMirrors.VcRedistPrimary), 0, 0);
                 }
 
-                Step(progress, 2, "正在验证安装包", 0.75, null, "vc_redist.x64.exe");
+                Step(progress, 2, "正在验证安装包", 0.75, null, installerName);
                 long installerBytes = 0;
                 try
                 {
@@ -652,7 +774,7 @@ namespace BasaltLauncher
                 }
 
                 Waiting(progress, 2, "等待 Windows 安装授权", "等待 Windows 安装授权",
-                    "vc_redist.x64.exe");
+                    installerName);
                 int exitCode;
                 using (var setup = Process.Start(new ProcessStartInfo(installer,
                            "/install /passive /norestart") { UseShellExecute = true }))
@@ -792,32 +914,39 @@ namespace BasaltLauncher
         // SHA-256 of scripts/uv.exe in the pinned, verified Windows wheel.
         internal static bool ValidUv(string exe)
         {
-            return File.Exists(exe) && string.Equals(Hash(exe),
-                "c2a8945544a94b91f5e9e2aee1515719db6460197f7a6f02ac3d238464e94159",
-                StringComparison.OrdinalIgnoreCase);
+            return ValidUv(exe, TargetArchitecture);
+        }
+
+        internal static bool ValidUv(string exe, WindowsArchitectureKind architecture)
+        {
+            if (!File.Exists(exe)) return false;
+            if (!string.Equals(Hash(exe), UvExeHashFor(architecture),
+                    StringComparison.OrdinalIgnoreCase)) return false;
+            return WindowsArchitecture.PeArchitecture(exe) == architecture;
         }
 
         private static string FindCachedUv(out bool reused)
         {
             reused = false;
+            WindowsArchitectureKind architecture = TargetArchitecture;
             try
             {
-                string folder = Path.Combine(ToolCacheDirectory, "uv-" + UvVersion);
+                string folder = Path.Combine(ToolCacheDirectory, UvCacheFolderName(architecture));
                 string exe = EnsureUvExecutable(folder);
-                if (ValidUv(exe))
+                if (ValidUv(exe, architecture))
                 {
                     reused = true;
                     return exe;
                 }
-                string wheel = Path.Combine(ToolCacheDirectory, UvFileName);
-                if (File.Exists(wheel) && string.Equals(Hash(wheel), UvWheelHash,
+                string wheel = Path.Combine(ToolCacheDirectory, UvFileNameFor(architecture));
+                if (File.Exists(wheel) && string.Equals(Hash(wheel), UvWheelHashFor(architecture),
                         StringComparison.OrdinalIgnoreCase))
                 {
                     if (Directory.Exists(folder)) Directory.Delete(folder, true);
                     Directory.CreateDirectory(folder);
                     ZipFile.ExtractToDirectory(wheel, folder);
                     exe = EnsureUvExecutable(folder);
-                    if (ValidUv(exe))
+                    if (ValidUv(exe, architecture))
                     {
                         reused = true;
                         return exe;
@@ -836,9 +965,10 @@ namespace BasaltLauncher
         private static string InstallUv(Action<SetupProgressUpdate> progress, string operationId,
             CancellationToken cancel)
         {
+            WindowsArchitectureKind architecture = TargetArchitecture;
             string folder = ToolCacheDirectory;
             Directory.CreateDirectory(folder);
-            string wheel = Path.Combine(folder, UvFileName);
+            string wheel = Path.Combine(folder, UvFileNameFor(architecture));
             var monitor = new DownloadSpeedMonitor();
             Step(progress, 3, "正在下载环境安装工具（uv）", 0.15, null, "uv " + UvVersion);
 
@@ -846,7 +976,7 @@ namespace BasaltLauncher
             try
             {
                 outcome = FileDownloader.Download(
-                    DownloadMirrors.UvWheel(UvWheelRelative, UvWheelUrl), wheel, UvWheelHash, -1,
+                    DownloadMirrors.UvWheel(UvWheelRelativeFor(architecture), UvWheelUrlFor(architecture)), wheel, UvWheelHashFor(architecture), -1,
                     cancel,
                     delegate(DownloadTick tick)
                     {
@@ -875,16 +1005,16 @@ namespace BasaltLauncher
             }
 
             Step(progress, 3, "正在校验安装工具", 0.9, null, "uv " + UvVersion);
-            string extract = Path.Combine(folder, "uv-" + UvVersion);
+            string extract = Path.Combine(folder, UvCacheFolderName(architecture));
             try
             {
                 if (Directory.Exists(extract)) Directory.Delete(extract, true);
                 Directory.CreateDirectory(extract);
                 ZipFile.ExtractToDirectory(wheel, extract);
                 string exe = EnsureUvExecutable(extract);
-                if (!ValidUv(exe))
+                if (!ValidUv(exe, architecture))
                 {
-                    throw new InvalidDataException("安装工具包里没有 uv.exe。");
+                    throw new InvalidDataException("安装工具包里没有与当前架构匹配的 uv.exe。");
                 }
                 return exe;
             }
@@ -1093,6 +1223,7 @@ namespace BasaltLauncher
             bool offline = IsTruthy(Environment.GetEnvironmentVariable("UV_OFFLINE"));
             string downloads = Environment.GetEnvironmentVariable("UV_PYTHON_DOWNLOADS");
 
+            string architectureLabel = WindowsArchitecture.Label(TargetArchitecture);
             string systemVersion = "";
             string systemPython = forceManaged ? null : FindSystemPython(out systemVersion);
             if (string.IsNullOrWhiteSpace(systemPython))
@@ -1100,14 +1231,14 @@ namespace BasaltLauncher
                 if (offline)
                 {
                     throw new SetupException(InstallFailureKind.OfflinePolicy, SetupStage.Python,
-                        "UV_OFFLINE 已启用，且本机没有可用的 Python 3.12 或更高版本 x64。", null,
+                        "UV_OFFLINE 已启用，且本机没有可用的 Python 3.12 或更高版本的 " + architectureLabel + " 解释器。", null,
                         "UV_OFFLINE=" + Environment.GetEnvironmentVariable("UV_OFFLINE") +
                         " UV_PYTHON_DOWNLOADS=" + (downloads ?? ""), null, 0, 0);
                 }
                 if (string.Equals(downloads, "never", StringComparison.OrdinalIgnoreCase))
                 {
                     throw new SetupException(InstallFailureKind.OfflinePolicy, SetupStage.Python,
-                        "UV_PYTHON_DOWNLOADS=never，且本机没有可用的 Python 3.12 或更高版本 x64。", null,
+                        "UV_PYTHON_DOWNLOADS=never，且本机没有可用的 Python 3.12 或更高版本的 " + architectureLabel + " 解释器。", null,
                         "UV_PYTHON_DOWNLOADS=never", null, 0, 0);
                 }
             }
@@ -1355,6 +1486,41 @@ namespace BasaltLauncher
             Action<SetupProgressUpdate> progress, string operationId, CancellationToken cancel)
         {
             Step(progress, 6, "正在检查 CUDA 运行库", 0.1, null, "cudart / cuBLAS");
+            if (TargetArchitecture == WindowsArchitectureKind.Arm64)
+            {
+                // Windows ARM64 requires CUDA 13.4+ (RTX Spark sm_121). Download
+                // the exact win_arm64 wheels with their known SHA-256 and sizes,
+                // then install those verified local files without index access.
+                Step(progress, 6, "正在下载 CUDA 运行库或显卡加速组件（cuBLAS）", 0.2, null,
+                    "nvidia-cuda-runtime " + CudaRuntimeVersionArm64 + " · nvidia-cublas " + CublasVersionArm64);
+                string cache = Path.Combine(ToolCacheDirectory, "cuda-arm64");
+                Directory.CreateDirectory(cache);
+                string runtime = DownloadVerifiedArm64Wheel(cache,
+                    "nvidia_cuda_runtime-13.5.76-py3-none-win_arm64.whl",
+                    Arm64CudaRuntimeWheelRelative, Arm64CudaRuntimeWheelUrl,
+                    Arm64CudaRuntimeWheelHash, Arm64CudaRuntimeWheelSize,
+                    "cudart " + CudaRuntimeVersionArm64, progress, cancel, 0.2, 0.34);
+                string cublas = DownloadVerifiedArm64Wheel(cache,
+                    "nvidia_cublas-13.7.0.27-py3-none-win_arm64.whl",
+                    Arm64CublasWheelRelative, Arm64CublasWheelUrl,
+                    Arm64CublasWheelHash, Arm64CublasWheelSize,
+                    "cuBLAS " + CublasVersionArm64, progress, cancel, 0.34, 0.86);
+                string nvrtc = DownloadVerifiedArm64Wheel(cache,
+                    "nvidia_cuda_nvrtc-13.5.79-py3-none-win_arm64.whl",
+                    Arm64NvrtcWheelRelative, Arm64NvrtcWheelUrl,
+                    Arm64NvrtcWheelHash, Arm64NvrtcWheelSize,
+                    "nvrtc " + CudaNvrtcVersionArm64, progress, cancel, 0.86, 0.94);
+                Step(progress, 6, "正在安装 CUDA 运行库", 0.96, null, "本地已校验安装包");
+                InstallPackages(uvExe, python, root,
+                    "--no-index --no-deps " + Quote(runtime) + " " + Quote(cublas) + " " + Quote(nvrtc),
+                    progress, 6, "CUDA 运行库", operationId, 0.96, 0.99, cancel,
+                    new List<DownloadEndpoint>
+                    {
+                        new DownloadEndpoint("本地已校验安装包", "", false)
+                    });
+                Step(progress, 6, "CUDA 组件已安装", 1, null, "cudart / cuBLAS");
+                return;
+            }
             Step(progress, 6, "正在下载 CUDA 运行库或显卡加速组件（cuBLAS）", 0.35, null,
                 "nvidia-cuda-runtime " + CudaRuntimeVersion + " · nvidia-cublas " + CublasVersion);
             InstallPackages(uvExe, python, root,
@@ -1363,6 +1529,52 @@ namespace BasaltLauncher
                 progress, 6, "CUDA 运行库", operationId, 0.4, 0.85, cancel,
                 DownloadMirrors.CudaPypiIndexes());
             Step(progress, 6, "CUDA 组件已安装", 0.9, null, "cudart / cuBLAS");
+        }
+
+        private static string DownloadVerifiedArm64Wheel(string folder, string fileName,
+            string relative, string url, string sha256, long expectedSize, string label,
+            Action<SetupProgressUpdate> progress, CancellationToken cancel, double start, double end)
+        {
+            string destination = Path.Combine(folder, fileName);
+            if (File.Exists(destination) &&
+                new FileInfo(destination).Length == expectedSize &&
+                string.Equals(Hash(destination), sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return destination;
+            }
+            var monitor = new DownloadSpeedMonitor();
+            try
+            {
+                FileDownloader.Download(
+                    DownloadMirrors.UvWheel(relative, url), destination, sha256, expectedSize,
+                    cancel,
+                    delegate(DownloadTick tick)
+                    {
+                        monitor.Report(tick.Received);
+                        DownloadSlowState slow = monitor.Evaluate(true, true);
+                        double fraction = tick.Total > 0
+                            ? Math.Min(1.0, (double)tick.Received / tick.Total) : 0;
+                        Bytes(progress, 6, "正在下载 CUDA 运行库", label,
+                            tick.Received, tick.Total > 0 ? tick.Total : expectedSize,
+                            monitor.BytesPerSecond, slow == DownloadSlowState.Slow, tick.SourceName);
+                        if (end > start)
+                        {
+                            Step(progress, 6, "正在下载 CUDA 运行库", start + (end - start) * fraction,
+                                null, label, tick.SourceName);
+                        }
+                    });
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new SetupException(InstallFailureKind.DownloadInterrupted, SetupStage.Cuda,
+                    "下载 " + label + " 失败：" + ex.Message, ex, ex.ToString(),
+                    FileDownloader.HostOf(url), 0, 0);
+            }
+            return destination;
         }
 
         private static void InstallPackages(string uvExe, string python, string root,
@@ -1583,7 +1795,7 @@ namespace BasaltLauncher
                 { "PYTHONIOENCODING", "utf-8" }
             };
             CommandResult result = RunCommand(python,
-                "-B -c \"import sys,struct;print('%d.%d.%d|%d' % (sys.version_info[0],sys.version_info[1],sys.version_info[2],struct.calcsize('P')*8))\"",
+                "-B -c \"import sys,struct,platform,sysconfig;print('%d.%d.%d|%d|%s|%s' % (sys.version_info[0],sys.version_info[1],sys.version_info[2],struct.calcsize('P')*8,sysconfig.get_platform(),platform.machine()))\"",
                 workingDirectory, variables, 90000, null);
             if (result.TimedOut)
             {
@@ -1597,7 +1809,7 @@ namespace BasaltLauncher
             }
             string line = FirstLine(result.Output.ToString());
             string[] parts = line.Split('|');
-            if (parts.Length != 2)
+            if (parts.Length < 2)
             {
                 detail = "解释器返回了无法识别的版本信息。";
                 return false;
@@ -1605,6 +1817,8 @@ namespace BasaltLauncher
             version = parts[0].Trim();
             int bits;
             int.TryParse(parts[1].Trim(), out bits);
+            string platformTag = parts.Length > 2 ? parts[2].Trim() : "";
+            string machine = parts.Length > 3 ? parts[3].Trim() : "";
             string[] numbers = version.Split('.');
             int major = 0, minor = 0;
             if (numbers.Length >= 2)
@@ -1612,17 +1826,80 @@ namespace BasaltLauncher
                 int.TryParse(numbers[0], out major);
                 int.TryParse(numbers[1], out minor);
             }
-            compatible = CompatiblePython(major, minor, bits);
+            WindowsArchitectureKind architecture = TargetArchitecture;
+            compatible = CompatiblePython(major, minor, bits, platformTag, machine, architecture);
             if (!compatible)
             {
-                detail = "版本 " + version + "（" + bits + " 位）";
+                string detected = string.IsNullOrWhiteSpace(platformTag) && string.IsNullOrWhiteSpace(machine)
+                    ? WindowsArchitecture.Label(PythonPlatformToArchitecture(platformTag, machine))
+                    : (platformTag + (string.IsNullOrWhiteSpace(machine) ? "" : " / " + machine)).Trim();
+                detail = "版本 " + version + "（" + bits + " 位，" + detected + "），需要 " +
+                    WindowsArchitecture.Label(architecture) + "；";
             }
             return true;
         }
 
         internal static bool CompatiblePython(int major, int minor, int bits)
         {
-            return major == 3 && minor >= 12 && bits == 64;
+            return CompatiblePython(major, minor, bits, TargetArchitecture);
+        }
+
+        internal static bool CompatiblePython(int major, int minor, int bits,
+            WindowsArchitectureKind architecture)
+        {
+            if (major != 3 || minor < 12 || bits != 64) return false;
+            return architecture == WindowsArchitectureKind.X64 ||
+                architecture == WindowsArchitectureKind.Arm64;
+        }
+
+        internal static bool CompatiblePython(int major, int minor, int bits,
+            string platformTag, string machine, WindowsArchitectureKind architecture)
+        {
+            if (!CompatiblePython(major, minor, bits, architecture)) return false;
+            return PythonPlatformMatches(platformTag, machine, architecture);
+        }
+
+        internal static bool PythonPlatformMatches(string platformTag, string machine,
+            WindowsArchitectureKind architecture)
+        {
+            string tag = (platformTag ?? "").Trim().ToLowerInvariant();
+            string cpu = (machine ?? "").Trim().ToLowerInvariant();
+            if (architecture == WindowsArchitectureKind.X64)
+            {
+                bool platformOk = tag.Length == 0 || tag.IndexOf("amd64", StringComparison.Ordinal) >= 0 ||
+                    tag.IndexOf("x86_64", StringComparison.Ordinal) >= 0 ||
+                    tag.IndexOf("x64", StringComparison.Ordinal) >= 0;
+                bool machineOk = cpu.Length == 0 || cpu == "amd64" || cpu == "x86_64" ||
+                    cpu == "x64";
+                return platformOk && machineOk &&
+                    (tag.Length > 0 || cpu.Length > 0) &&
+                    tag.IndexOf("arm", StringComparison.Ordinal) < 0 &&
+                    cpu.IndexOf("arm", StringComparison.Ordinal) < 0 &&
+                    cpu.IndexOf("aarch", StringComparison.Ordinal) < 0;
+            }
+            if (architecture == WindowsArchitectureKind.Arm64)
+            {
+                bool platformOk = tag.Length == 0 || tag.IndexOf("arm64", StringComparison.Ordinal) >= 0 ||
+                    tag.IndexOf("aarch64", StringComparison.Ordinal) >= 0;
+                bool machineOk = cpu.Length == 0 || cpu == "arm64" || cpu == "aarch64";
+                return platformOk && machineOk && (tag.Length > 0 || cpu.Length > 0);
+            }
+            return false;
+        }
+
+        internal static WindowsArchitectureKind PythonPlatformToArchitecture(string platformTag, string machine)
+        {
+            string tag = (platformTag ?? "").Trim().ToLowerInvariant();
+            string cpu = (machine ?? "").Trim().ToLowerInvariant();
+            if (tag.IndexOf("arm64", StringComparison.Ordinal) >= 0 ||
+                tag.IndexOf("aarch64", StringComparison.Ordinal) >= 0 ||
+                cpu == "arm64" || cpu == "aarch64")
+                return WindowsArchitectureKind.Arm64;
+            if (tag.IndexOf("amd64", StringComparison.Ordinal) >= 0 ||
+                tag.IndexOf("x86_64", StringComparison.Ordinal) >= 0 ||
+                cpu == "amd64" || cpu == "x86_64")
+                return WindowsArchitectureKind.X64;
+            return WindowsArchitectureKind.Unknown;
         }
 
         private static bool CanReuse(string python, string package, string root)
@@ -1708,8 +1985,18 @@ namespace BasaltLauncher
             if (!string.IsNullOrWhiteSpace(cudaPath))
             {
                 string bin = Path.Combine(cudaPath, "bin");
-                string x64 = Path.Combine(bin, "x86_64");
-                if (Directory.Exists(x64)) dirs.Add(x64);
+                if (TargetArchitecture == WindowsArchitectureKind.Arm64)
+                {
+                    // Windows-on-Arm CUDA toolkit stores ARM64 DLLs in bin\arm64;
+                    // x64 toolkit stores them in bin\x86_64. Keep bin as fallback.
+                    string arm64 = Path.Combine(bin, "arm64");
+                    if (Directory.Exists(arm64)) dirs.Add(arm64);
+                }
+                else
+                {
+                    string x64 = Path.Combine(bin, "x86_64");
+                    if (Directory.Exists(x64)) dirs.Add(x64);
+                }
                 if (Directory.Exists(bin)) dirs.Add(bin);
             }
             return dirs;
@@ -1721,20 +2008,47 @@ namespace BasaltLauncher
             var dirs = LibraryDirectories(python);
             var files = new List<string>();
             var missing = new List<string>();
+            var mismatched = new List<string>();
+            WindowsArchitectureKind architecture = TargetArchitecture;
+            string expectedLabel = WindowsArchitecture.Label(architecture);
             string env = Path.GetDirectoryName(Path.GetDirectoryName(python)) + Path.DirectorySeparatorChar;
             foreach (string name in new[] { "cudart64_13.dll", "cublasLt64_13.dll", "cublas64_13.dll" })
             {
-                string file = dirs.Select(dir => Path.Combine(dir, name)).FirstOrDefault(File.Exists);
-                if (file == null) missing.Add(name);
+                string file = null;
+                foreach (string dir in dirs)
+                {
+                    string candidate = Path.Combine(dir, name);
+                    if (!File.Exists(candidate)) continue;
+                    WindowsArchitectureKind pe = WindowsArchitecture.PeArchitecture(candidate);
+                    if (pe != architecture)
+                    {
+                        string entry = name + "（" + WindowsArchitecture.Label(pe) + "）";
+                        if (!mismatched.Contains(entry)) mismatched.Add(entry);
+                        continue;
+                    }
+                    file = candidate;
+                    break;
+                }
+                if (file == null)
+                {
+                    if (mismatched.Count == 0 || !mismatched.Exists(delegate(string item)
+                        { return item.StartsWith(name + "（", StringComparison.Ordinal); }))
+                        missing.Add(name);
+                }
                 else
                 {
                     files.Add(file);
                     if (!file.StartsWith(env, StringComparison.OrdinalIgnoreCase)) result.ReusedToolkit = true;
                 }
             }
-            if (missing.Count > 0)
+            if (files.Count != 3)
             {
-                result.Detail = "缺少 CUDA 13 运行库：" + string.Join("、", missing);
+                var parts = new List<string>();
+                if (missing.Count > 0)
+                    parts.Add("缺少 CUDA 13 运行库：" + string.Join("、", missing));
+                if (mismatched.Count > 0)
+                    parts.Add("架构不匹配（需要 " + expectedLabel + "）：" + string.Join("、", mismatched));
+                result.Detail = string.Join("；", parts.ToArray());
                 return result;
             }
 
@@ -1809,11 +2123,12 @@ namespace BasaltLauncher
             {
                 var lines = new List<string>();
                 lines.Add("schema=1");
+                lines.Add("arch=" + WindowsArchitecture.Label(WindowsArchitecture.CurrentOs).ToLowerInvariant());
                 lines.Add("python=" + pythonVersion);
                 lines.Add("uv=" + UvVersion);
                 lines.Add("requirements_sha256=" + Hash(requirements));
-                lines.Add("cuda_runtime=" + CudaRuntimeVersion);
-                lines.Add("cublas=" + CublasVersion);
+                lines.Add("cuda_runtime=" + ActiveCudaRuntimeVersion);
+                lines.Add("cublas=" + ActiveCublasVersion);
                 lines.Add("mode=" + mode);
                 lines.Add("verified=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 lines.Add("cuda_files=" + string.Join(";", cuda.Files.ToArray()));

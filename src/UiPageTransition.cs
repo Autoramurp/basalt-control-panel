@@ -1,0 +1,538 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Windows.Forms;
+
+namespace BasaltLauncher
+{
+    /// <summary>
+    /// A double-buffered container used for page hosts and page surfaces.
+    /// Keeping the host itself buffered prevents intermediate child layouts
+    /// from reaching the screen while a page swap is being prepared.
+    /// </summary>
+    internal sealed class UiBufferedPanel : Panel
+    {
+        internal UiBufferedPanel()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.ResizeRedraw, true);
+            Margin = new Padding(0);
+        }
+    }
+
+    /// <summary>
+    /// Presents a page change as a single Windows 11 Fluent entrance: the
+    /// complete new page snapshot rises a few pixels while fading in over the
+    /// page background with a quadratic ease-out. The old page is
+    /// never drawn underneath, so there is no cross-fade ghost; there is no
+    /// horizontal travel; and because the new snapshot enters immediately
+    /// there is no empty flash between two pages.
+    /// </summary>
+    internal sealed class UiPageTransitionOverlay : Control
+    {
+        private const float InitialProgress = 0.02f;
+        internal const float EntranceOffset = 2f;
+        private const int WmNcHitTest = 0x0084;
+        private const int HtTransparent = -1;
+
+        private readonly Bitmap frame;
+        private readonly Color background;
+        private float progress = InitialProgress;
+
+        internal UiPageTransitionOverlay(Bitmap frame, Color background)
+        {
+            this.frame = frame;
+            this.background = background;
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.Opaque |
+                     ControlStyles.ResizeRedraw, true);
+            TabStop = false;
+            Cursor = Cursors.Default;
+            BackColor = background;
+        }
+
+        internal void SetProgress(float value)
+        {
+            progress = UiMotion.Clamp01(value);
+            Invalidate();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            // The snapshot is purely visual. Let mouse, hover and wheel input
+            // go straight through to the live page underneath instead of
+            // swallowing interaction for the duration of the fade.
+            if (m.Msg == WmNcHitTest)
+            {
+                m.Result = (IntPtr)HtTransparent;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics graphics = e.Graphics;
+            graphics.CompositingQuality = CompositingQuality.HighSpeed;
+            graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            graphics.SmoothingMode = SmoothingMode.None;
+
+            int width = Math.Max(1, ClientSize.Width);
+            int height = Math.Max(1, ClientSize.Height);
+            if (frame == null) return;
+            // Keep the new content legible from the first frame. An unscaled
+            // blit and a solid veil avoid filtering the entire page each tick.
+            float remaining = 1f - progress;
+            float veil = remaining * remaining;
+            int offset = (int)Math.Round(EntranceOffset * veil);
+            if (offset > 0)
+            {
+                using (var strip = new SolidBrush(background))
+                    graphics.FillRectangle(strip, 0, 0, width, offset);
+            }
+            if (frame.Width == width && frame.Height == height)
+                graphics.DrawImageUnscaled(frame, 0, offset);
+            else
+                graphics.DrawImage(frame, new Rectangle(0, offset, width, height));
+            int opacity = (int)Math.Round(108f * veil);
+            if (opacity > 0)
+            {
+                using (var shade = new SolidBrush(Color.FromArgb(opacity, background)))
+                    graphics.FillRectangle(shade, 0, 0, width, height);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                frame.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// Opaque snapshot shown over a window while its in-place UI zoom animates.
+    /// The old UI is stretched uniformly to the current client rectangle; no
+    /// live controls and no second page are visible underneath, so the zoom
+    /// cannot leave a ghost image or flash an intermediate layout.
+    /// </summary>
+    // Informational comment left intentionally short; motion is handled by
+    // UiScale.StartUiZoomAnimation.
+    internal sealed class UiScaleSnapshotOverlay : Control
+    {
+        private const int WmNcHitTest = 0x0084;
+        private const int HtTransparent = -1;
+        private readonly Bitmap frame;
+        private readonly Color background;
+        private readonly Size fromSize;
+        private float progress;
+
+        internal UiScaleSnapshotOverlay(Bitmap frame, Color background, Size fromSize)
+        {
+            this.frame = frame;
+            this.background = background;
+            this.fromSize = fromSize;
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.Opaque |
+                     ControlStyles.ResizeRedraw, true);
+            TabStop = false;
+            Cursor = Cursors.Default;
+            BackColor = background;
+        }
+
+        internal void SetProgress(float value)
+        {
+            progress = UiMotion.Clamp01(value);
+            Invalidate();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WmNcHitTest)
+            {
+                m.Result = (IntPtr)HtTransparent;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics graphics = e.Graphics;
+            graphics.SmoothingMode = SmoothingMode.None;
+            int width = Math.Max(1, ClientSize.Width);
+            int height = Math.Max(1, ClientSize.Height);
+            using (var backdrop = new SolidBrush(background))
+            {
+                graphics.FillRectangle(backdrop, 0, 0, width, height);
+            }
+            if (frame == null || frame.Width <= 0 || frame.Height <= 0)
+            {
+                return;
+            }
+
+            float eased = UiMotion.Clamp01(progress);
+            int fromW = Math.Max(1, fromSize.Width);
+            int fromH = Math.Max(1, fromSize.Height);
+            int drawW = Math.Max(1, (int)Math.Round(fromW + (width - fromW) * eased));
+            int drawH = Math.Max(1, (int)Math.Round(fromH + (height - fromH) * eased));
+            int x = (width - drawW) / 2;
+            int y = (height - drawH) / 2;
+            if (drawW == width && drawH == height)
+            {
+                graphics.CompositingMode = CompositingMode.SourceCopy;
+                graphics.DrawImageUnscaled(frame, 0, 0);
+                return;
+            }
+            graphics.CompositingMode = CompositingMode.SourceOver;
+            graphics.InterpolationMode = InterpolationMode.Bilinear;
+            graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            using (var attributes = new ImageAttributes())
+            {
+                attributes.SetWrapMode(WrapMode.TileFlipXY);
+                graphics.DrawImage(frame, new Rectangle(x, y, drawW, drawH),
+                    0, 0, frame.Width, frame.Height, GraphicsUnit.Pixel, attributes);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && frame != null)
+            {
+                frame.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// Coordinates interruption-safe page switches. The caller keeps the
+    /// target page's controls laid out before invoking Switch, and wraps the
+    /// change in UiPaint.Suspend/Resume so no intermediate frame is shown.
+    /// </summary>
+    internal static class UiPageTransition
+    {
+        private sealed class ActiveState
+        {
+            internal Control Host;
+            internal UiPageTransitionOverlay Overlay;
+            internal EventHandler DisposedHandler;
+        }
+
+        private static readonly Dictionary<Control, ActiveState> Active =
+            new Dictionary<Control, ActiveState>();
+
+        internal static bool IsRunning(Control host)
+        {
+            return host != null && Active.ContainsKey(host);
+        }
+
+        internal static void Finish(Control host)
+        {
+            if (host == null)
+            {
+                return;
+            }
+            ActiveState state;
+            if (!Active.TryGetValue(host, out state))
+            {
+                return;
+            }
+            Active.Remove(host);
+            if (state.DisposedHandler != null)
+            {
+                try { host.Disposed -= state.DisposedHandler; }
+                catch { }
+            }
+            try
+            {
+                if (state.Overlay != null && !state.Overlay.IsDisposed)
+                {
+                    UiMotion.Stop(state.Overlay, "page-entrance");
+                    Control parent = state.Overlay.Parent;
+                    if (parent != null)
+                    {
+                        parent.Controls.Remove(state.Overlay);
+                    }
+                    state.Overlay.Dispose();
+                }
+            }
+            catch
+            {
+            }
+            try
+            {
+                if (!host.IsDisposed)
+                {
+                    host.Invalidate(true);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        /// <summary>
+        /// Applies a page state change atomically and, when the owning surface
+        /// is already visible, presents the new complete snapshot through a
+        /// single Windows 11 entrance animation. All controls have laid out
+        /// before the snapshot is captured, so nothing inside the page can
+        /// finish loading earlier than the rest of the page.
+        /// </summary>
+        internal static bool TransitionSurface(Control host, Action apply,
+            int duration, bool animate)
+        {
+            return TransitionSurface(host, host, apply, duration, animate);
+        }
+
+        /// <summary>
+        /// Same as TransitionSurface, but only snapshots and overlays the
+        /// supplied content surface (for example the page host) so static
+        /// chrome such as window titles and tabs never fades or shifts.
+        /// </summary>
+        internal static bool TransitionSurface(Control host, Control surface, Action apply,
+            int duration, bool animate)
+        {
+            if (host == null || apply == null)
+            {
+                return false;
+            }
+            if (surface == null || surface.IsDisposed)
+            {
+                surface = host;
+            }
+            // A rapid second switch applies the final page immediately instead
+            // of restarting from a dim first frame, which used to read as a
+            // flash when tabbing quickly.
+            bool interrupted = IsRunning(host);
+            Finish(host);
+            Size size = surface.ClientSize;
+            bool canAnimate = animate && !interrupted && UiMotion.Enabled && duration > 0 &&
+                host.IsHandleCreated && host.Visible && size.Width > 0 && size.Height > 0;
+
+            bool started = false;
+            Bitmap newFrame = null;
+            UiPaint.Suspend(host);
+            try
+            {
+                host.SuspendLayout();
+                try
+                {
+                    apply();
+                }
+                finally
+                {
+                    host.ResumeLayout(true);
+                }
+                if (surface != host) surface.PerformLayout();
+                if (canAnimate)
+                {
+                    newFrame = CaptureSurface(surface);
+                }
+                if (newFrame != null)
+                {
+                    BeginOverlay(host, surface, newFrame, duration);
+                    newFrame = null;
+                    started = true;
+                }
+            }
+            finally
+            {
+                if (newFrame != null)
+                {
+                    newFrame.Dispose();
+                }
+                UiPaint.Resume(host);
+            }
+            return started;
+        }
+
+        /// <summary>
+        /// Plays a short entrance for a container whose contents were already
+        /// updated in place. Used for occasional state swaps such as the setup
+        /// wizard's inline progress area.
+        /// </summary>
+        internal static bool PlayEntrance(Control host, Control surface, int duration)
+        {
+            if (host == null || surface == null || host.IsDisposed || surface.IsDisposed)
+            {
+                return false;
+            }
+            Finish(host);
+            Size size = surface.ClientSize;
+            if (!UiMotion.Enabled || duration <= 0 || !host.IsHandleCreated ||
+                !host.Visible || !surface.Visible || size.Width <= 0 || size.Height <= 0)
+            {
+                return false;
+            }
+            Bitmap frame = null;
+            try
+            {
+                UiPaint.Suspend(host);
+                try
+                {
+                    host.PerformLayout();
+                    surface.PerformLayout();
+                    frame = CaptureSurface(surface);
+                    if (frame != null)
+                    {
+                        BeginOverlay(host, surface, frame, duration);
+                        frame = null;
+                        return true;
+                    }
+                }
+                finally
+                {
+                    if (frame != null) frame.Dispose();
+                    UiPaint.Resume(host);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+            return false;
+        }
+
+        private static Color ResolveOverlayBackground(Control host, Control surface)
+        {
+            if (surface is CardPanel && host != null)
+            {
+                return host.BackColor;
+            }
+            Color back = surface != null ? surface.BackColor : Color.Empty;
+            if (back.A == 255)
+            {
+                return back;
+            }
+            return host != null ? host.BackColor : back;
+        }
+
+        private static void BeginOverlay(Control host, Control surface, Bitmap frame, int duration)
+        {
+            int width = Math.Max(1, surface.ClientSize.Width);
+            int height = Math.Max(1, surface.ClientSize.Height);
+            Color background = ResolveOverlayBackground(host, surface);
+            var overlay = new UiPageTransitionOverlay(frame, background);
+            // Cover the complete content surface instead of letting WinForms
+            // dock layout shrink the overlay below any docked children.
+            overlay.Dock = DockStyle.None;
+            overlay.Bounds = new Rectangle(0, 0, width, height);
+            surface.Controls.Add(overlay);
+            overlay.Bounds = new Rectangle(0, 0, width, height);
+            overlay.Visible = true;
+            overlay.BringToFront();
+
+            var state = new ActiveState { Host = host, Overlay = overlay };
+            state.DisposedHandler = delegate
+            {
+                ActiveState current;
+                if (Active.TryGetValue(host, out current) && current == state)
+                {
+                    Finish(host);
+                }
+            };
+            Active[host] = state;
+            try { host.Disposed += state.DisposedHandler; }
+            catch { }
+
+            UiMotion.Animate(overlay, "page-entrance", 0.02f, 1f, duration,
+                delegate(float amount)
+                {
+                    if (overlay.IsDisposed)
+                    {
+                        return;
+                    }
+                    overlay.SetProgress(amount);
+                    if (amount >= 0.999f)
+                    {
+                        ActiveState current;
+                        if (Active.TryGetValue(host, out current) && current.Overlay == overlay)
+                        {
+                            Finish(host);
+                        }
+                    }
+                }, UiMotionCurve.Linear, true);
+        }
+
+        internal static Bitmap CaptureSurface(Control control)
+        {
+            if (control == null || control.IsDisposed)
+            {
+                return null;
+            }
+            Size size = control is Form ? control.ClientSize : control.Size;
+            if (size.Width <= 0 || size.Height <= 0)
+            {
+                return null;
+            }
+            try
+            {
+                control.CreateControl();
+                if (control is Form)
+                {
+                    // DrawToBitmap renders the complete control tree through
+                    // WM_PRINT immediately, so the new frame is current even
+                    // while the live window has painting suspended. It also
+                    // includes the non-client frame, which is cropped out here
+                    // so the overlay only ever contains client pixels.
+                    using (var full = new Bitmap(control.Width, control.Height,
+                        PixelFormat.Format32bppPArgb))
+                    {
+                        control.DrawToBitmap(full,
+                            new Rectangle(0, 0, control.Width, control.Height));
+                        Point clientOrigin = control.PointToScreen(Point.Empty);
+                        int offsetX = Math.Max(0, clientOrigin.X - control.Location.X);
+                        int offsetY = Math.Max(0, clientOrigin.Y - control.Location.Y);
+                        if (offsetX + size.Width > full.Width) offsetX = Math.Max(0, full.Width - size.Width);
+                        if (offsetY + size.Height > full.Height) offsetY = Math.Max(0, full.Height - size.Height);
+                        var bitmap = new Bitmap(size.Width, size.Height,
+                            PixelFormat.Format32bppPArgb);
+                        using (Graphics graphics = Graphics.FromImage(bitmap))
+                        {
+                            graphics.CompositingMode = CompositingMode.SourceCopy;
+                            graphics.DrawImage(full,
+                                new Rectangle(0, 0, size.Width, size.Height),
+                                new Rectangle(offsetX, offsetY, size.Width, size.Height),
+                                GraphicsUnit.Pixel);
+                        }
+                        return bitmap;
+                    }
+                }
+                var controlBitmap = new Bitmap(size.Width, size.Height,
+                    PixelFormat.Format32bppPArgb);
+                control.DrawToBitmap(controlBitmap,
+                    new Rectangle(0, 0, size.Width, size.Height));
+                return controlBitmap;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static void FinishAll(IEnumerable<Control> hosts)
+        {
+            if (hosts == null) return;
+            var snapshot = new List<Control>();
+            foreach (Control host in hosts)
+            {
+                if (host != null) snapshot.Add(host);
+            }
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                Finish(snapshot[i]);
+            }
+        }
+    }
+}

@@ -46,12 +46,6 @@ namespace BasaltLauncher
             {
             }
 
-            var accent = new Panel();
-            accent.Dock = DockStyle.Top;
-            accent.Height = 3;
-            accent.BackColor = Color.FromArgb(240, 166, 58);
-            Controls.Add(accent);
-
             var title = new Label();
             title.AutoSize = false;
             title.Location = new Point(20, 10);
@@ -59,19 +53,19 @@ namespace BasaltLauncher
             title.Font = new Font("Microsoft YaHei UI", 14.5F, FontStyle.Bold, GraphicsUnit.Point);
             title.ForeColor = Color.FromArgb(246, 248, 251);
             title.BackColor = Color.Transparent;
-            title.Text = UiLanguage.T("关闭 Basalt 控制台", "Close Basalt Console");
+            title.Text = UiLanguage.T("要保留托盘图标吗？", "Keep the tray icon?");
             Controls.Add(title);
 
             var body = new Label();
             body.AutoSize = false;
             body.Location = new Point(22, 40);
             body.Size = new Size(342, 36);
-            body.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular, GraphicsUnit.Point);
+            body.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             body.ForeColor = Color.FromArgb(166, 178, 191);
             body.BackColor = Color.Transparent;
             body.Text = UiLanguage.T(
-                "点击 × 后要关闭控制台，还是让 Basalt 继续在托盘运行？",
-                "Close the console, or keep Basalt running in the tray?");
+                "关闭控制台后，模型仍会留在内存中。",
+                "Closing the console keeps the model loaded.");
             Controls.Add(body);
 
             var tray = MakeActionButton(UiLanguage.T("最小化到托盘", "Minimize to tray"),
@@ -95,8 +89,8 @@ namespace BasaltLauncher
             Controls.Add(exit);
 
             var rememberCheck = new ChoiceCheck(UiLanguage.T(
-                "记住我的选择，下次不再提醒",
-                "Remember my choice and don't ask again"));
+                "记住我的选择",
+                "Remember my choice"));
             rememberCheck.Location = new Point(22, 136);
             rememberCheck.Size = new Size(254, 24);
             rememberCheck.Checked = false;
@@ -137,7 +131,7 @@ namespace BasaltLauncher
             };
         }
 
-        private static FlatButton MakeActionButton(string text, int x, int y, int w, int h,
+        internal static FlatButton MakeActionButton(string text, int x, int y, int w, int h,
             bool accent)
         {
             var button = new FlatButton();
@@ -182,23 +176,34 @@ namespace BasaltLauncher
         public bool Checked
         {
             get { return isChecked; }
-            set
+            set { SetChecked(value, true); }
+        }
+
+        private void SetChecked(bool value, bool animate)
+        {
+            if (isChecked == value)
             {
-                if (isChecked == value)
-                {
-                    return;
-                }
-                isChecked = value;
-                UiMotion.Animate(this, "check", checkT, value ? 1f : 0f, 150,
+                return;
+            }
+            isChecked = value;
+            if (animate)
+            {
+                UiMotion.Spring(this, "check", checkT, value ? 1f : 0f, 0.20f, 1.0f,
                     delegate(float progress)
                     {
-                        checkT = progress;
+                        checkT = UiMotion.Clamp01(progress);
                         Invalidate();
                     });
-                if (CheckedChanged != null)
-                {
-                    CheckedChanged(this, EventArgs.Empty);
-                }
+            }
+            else
+            {
+                UiMotion.Stop(this, "check");
+                checkT = value ? 1f : 0f;
+                Invalidate();
+            }
+            if (CheckedChanged != null)
+            {
+                CheckedChanged(this, EventArgs.Empty);
             }
         }
 
@@ -226,7 +231,7 @@ namespace BasaltLauncher
             if (e.Button == MouseButtons.Left)
             {
                 if (CanFocus) Focus();
-                Checked = !Checked;
+                SetChecked(!isChecked, true);
             }
         }
 
@@ -235,7 +240,7 @@ namespace BasaltLauncher
             base.OnKeyDown(e);
             if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
             {
-                Checked = !Checked;
+                SetChecked(!isChecked, false);
                 e.Handled = true;
                 e.SuppressKeyPress = true;
             }
@@ -256,7 +261,7 @@ namespace BasaltLauncher
         protected override void OnMouseEnter(EventArgs e)
         {
             base.OnMouseEnter(e);
-            UiMotion.Animate(this, "check-hover", hoverT, 1f, 130, delegate(float value)
+            UiMotion.Animate(this, "check-hover", hoverT, 1f, UiMotion.HoverInMs, delegate(float value)
             {
                 hoverT = value;
                 Invalidate();
@@ -266,7 +271,7 @@ namespace BasaltLauncher
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            UiMotion.Animate(this, "check-hover", hoverT, 0f, 180, delegate(float value)
+            UiMotion.Animate(this, "check-hover", hoverT, 0f, UiMotion.HoverOutMs, delegate(float value)
             {
                 hoverT = value;
                 Invalidate();
@@ -297,19 +302,30 @@ namespace BasaltLauncher
                 graphics.DrawPath(pen, path);
             }
 
-            if (checkT > 0.01f)
+            if (checkT > 0.02f)
             {
-                using (var pen = new Pen(Color.FromArgb((int)Math.Round(255 * checkT), 27, 20, 9),
+                PointF p0 = new PointF(rect.Left + box * 0.25f, rect.Top + box * 0.52f);
+                PointF p1 = new PointF(rect.Left + box * 0.44f, rect.Top + box * 0.70f);
+                PointF p2 = new PointF(rect.Left + box * 0.77f, rect.Top + box * 0.29f);
+                float alphaT = UiMotion.Clamp01(checkT * 1.35f);
+                using (var pen = new Pen(Color.FromArgb((int)Math.Round(255 * alphaT), 27, 20, 9),
                            Math.Max(1.4f, S(1.7f))))
                 {
                     pen.StartCap = LineCap.Round;
                     pen.EndCap = LineCap.Round;
-                    graphics.DrawLines(pen, new[]
+                    pen.LineJoin = LineJoin.Round;
+                    if (checkT <= 0.42f)
                     {
-                        new PointF(rect.Left + box * 0.25f, rect.Top + box * 0.52f),
-                        new PointF(rect.Left + box * 0.44f, rect.Top + box * 0.70f),
-                        new PointF(rect.Left + box * 0.77f, rect.Top + box * 0.29f)
-                    });
+                        float seg = checkT / 0.42f;
+                        PointF mid = new PointF(p0.X + (p1.X - p0.X) * seg, p0.Y + (p1.Y - p0.Y) * seg);
+                        graphics.DrawLine(pen, p0, mid);
+                    }
+                    else
+                    {
+                        float seg = UiMotion.Clamp01((checkT - 0.42f) / 0.58f);
+                        PointF end = new PointF(p1.X + (p2.X - p1.X) * seg, p1.Y + (p2.Y - p1.Y) * seg);
+                        graphics.DrawLines(pen, new[] { p0, p1, end });
+                    }
                 }
             }
 

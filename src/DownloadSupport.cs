@@ -181,10 +181,15 @@ namespace BasaltLauncher
         internal const string OfficialPypiIndex = "https://pypi.org/simple";
         internal const string HfMirror = "https://hf-mirror.com/";
         internal const string HfOfficial = "https://huggingface.co/";
+        internal const string ModelScope = "https://modelscope.cn/models/";
         internal const string PythonStandaloneMirror =
             "https://registry.npmmirror.com/-/binary/python-build-standalone/";
 
         private const string PrefsKey = "download_source";
+
+        // Test seam: production leaves this null so real model downloads use
+        // the fixed source order above.
+        internal static Func<ModelCatalogEntry, string, List<DownloadEndpoint>> ModelEndpointOverride;
 
         private static bool? preferOfficial;
 
@@ -282,11 +287,24 @@ namespace BasaltLauncher
 
         internal static List<DownloadEndpoint> Model(ModelCatalogEntry entry)
         {
+            return Model(entry, entry.FileName);
+        }
+
+        internal static List<DownloadEndpoint> Model(ModelCatalogEntry entry, string fileName)
+        {
+            if (ModelEndpointOverride != null)
+            {
+                return ModelEndpointOverride(entry, fileName);
+            }
             var list = new List<DownloadEndpoint>();
-            string relative = entry.Repository + "/resolve/" + entry.Revision + "/" +
-                entry.FileName;
+            string relative = entry.Repository + "/resolve/" + entry.Revision + "/" + fileName;
             if (!PreferOfficial)
             {
+                if (entry.ModelScopeMaster)
+                {
+                    list.Add(new DownloadEndpoint("魔搭模型镜像",
+                        ModelScope + entry.Repository + "/resolve/master/" + fileName, true));
+                }
                 list.Add(new DownloadEndpoint("国内模型镜像", HfMirror + relative, true));
             }
             list.Add(new DownloadEndpoint("Hugging Face", HfOfficial + relative, false));
@@ -297,6 +315,10 @@ namespace BasaltLauncher
             "https://aka.ms/vs/17/release/vc_redist.x64.exe";
         internal const string VcRedistFallback =
             "https://aka.ms/vc14/vc_redist.x64.exe";
+        internal const string VcRedistPrimaryArm64 =
+            "https://aka.ms/vs/17/release/vc_redist.arm64.exe";
+        internal const string VcRedistFallbackArm64 =
+            "https://aka.ms/vc14/vc_redist.arm64.exe";
 
         /// <summary>
         /// Both entries are Microsoft-owned aka.ms links. There is no verified
@@ -305,10 +327,18 @@ namespace BasaltLauncher
         /// </summary>
         internal static List<DownloadEndpoint> VcRedist()
         {
+            return VcRedist(RuntimeEnvironment.TargetArchitecture);
+        }
+
+        internal static List<DownloadEndpoint> VcRedist(WindowsArchitectureKind architecture)
+        {
+            bool arm64 = architecture == WindowsArchitectureKind.Arm64;
             return new List<DownloadEndpoint>
             {
-                new DownloadEndpoint("Microsoft 官方 VC++", VcRedistPrimary, false),
-                new DownloadEndpoint("Microsoft 官方备用", VcRedistFallback, false)
+                new DownloadEndpoint("Microsoft 官方 VC++",
+                    arm64 ? VcRedistPrimaryArm64 : VcRedistPrimary, false),
+                new DownloadEndpoint("Microsoft 官方备用",
+                    arm64 ? VcRedistFallbackArm64 : VcRedistFallback, false)
             };
         }
 
@@ -463,6 +493,7 @@ namespace BasaltLauncher
                 catch (Exception ex)
                 {
                     cancel.ThrowIfCancellationRequested();
+                    if (IsDiskFull(ex)) throw;
                     lastError = ex;
                     var web = ex as WebException;
                     if (web != null && web.Response is HttpWebResponse)
@@ -495,6 +526,8 @@ namespace BasaltLauncher
                 request = (HttpWebRequest)WebRequest.Create(current);
                 request.UserAgent = "Basalt-Control-Panel/" + LauncherUpdateChecker.CurrentVersion;
                 request.AllowAutoRedirect = false;
+                request.UseDefaultCredentials = false;
+                request.Credentials = null;
                 request.Timeout = 15000;
                 request.ReadWriteTimeout = 20000;
                 if (offset > 0) request.AddRange(offset);
@@ -540,85 +573,137 @@ namespace BasaltLauncher
             long offset = PreparePartial(partial, meta, expectedSha256, expectedLength);
             if (offset > expectedLength && expectedLength > 0)
             {
-                DeleteQuiet(partial);
+                QuarantinePartial(partial, meta);
                 offset = 0;
             }
-
-            HttpWebRequest request;
-            using (var response = OpenDownload(endpoint.Url, offset, cancel, out request))
-            using (cancel.Register(request.Abort))
+            bool verifyHash = !string.IsNullOrWhiteSpace(expectedSha256);
+            bool complete = expectedLength > 0 && offset == expectedLength;
+            if (complete && verifyHash)
             {
-                string host = response.ResponseUri.Host;
-                if (endpoint.Mirror && endpoint.Url.StartsWith(DownloadMirrors.HfMirror, StringComparison.OrdinalIgnoreCase) &&
-                    (host == "huggingface.co" || host.EndsWith(".huggingface.co", StringComparison.OrdinalIgnoreCase) ||
-                     host == "hf.co" || host.EndsWith(".hf.co", StringComparison.OrdinalIgnoreCase)))
+                if (!string.Equals(RuntimeEnvironment.Hash(partial), expectedSha256,
+                    StringComparison.OrdinalIgnoreCase))
                 {
-                    endpoint = new DownloadEndpoint("Hugging Face CDN", endpoint.Url, false);
-                }
-                if (response.StatusCode == HttpStatusCode.PartialContent)
-                {
-                    long start, end, total;
-                    string range = response.Headers["Content-Range"] ?? "";
-                    if (!TryParseContentRange(range, out start, out end, out total) ||
-                        start != offset || (expectedLength > 0 && total != expectedLength))
-                    {
-                        DeleteQuiet(partial);
-                        throw new InvalidDataException("服务器返回了不一致的续传位置。");
-                    }
-                }
-                else
-                {
+                    QuarantinePartial(partial, meta);
                     offset = 0;
+                    complete = false;
                 }
+            }
 
-                if (expectedLength > 0 && response.ContentLength >= 0 &&
-                    response.ContentLength != expectedLength - offset)
-                    throw new InvalidDataException("下载源返回的文件长度与预期不符。");
-                long total2 = expectedLength > 0 ? expectedLength : response.ContentLength + offset;
-                if (offset == 0)
+            if (!complete)
+            {
+                HttpWebRequest request;
+                using (var response = OpenDownload(endpoint.Url, offset, cancel, out request))
+                using (cancel.Register(request.Abort))
                 {
-                    WriteMeta(meta, expectedSha256, expectedLength);
-                }
-                using (var input = response.GetResponseStream())
-                using (var output = new FileStream(partial, offset == 0 ? FileMode.Create : FileMode.Append,
-                           FileAccess.Write, FileShare.Read))
-                {
-                    var buffer = new byte[256 * 1024];
-                    long received = offset;
-                    int lastPercent = -1;
-                    var clock = Stopwatch.StartNew();
-                    long lastReport = -1;
-                    if (tick != null)
+                    string host = response.ResponseUri.Host;
+                    if (endpoint.Mirror && endpoint.Url.StartsWith(DownloadMirrors.HfMirror, StringComparison.OrdinalIgnoreCase) &&
+                        (host == "huggingface.co" || host.EndsWith(".huggingface.co", StringComparison.OrdinalIgnoreCase) ||
+                         host == "hf.co" || host.EndsWith(".hf.co", StringComparison.OrdinalIgnoreCase)))
                     {
-                        tick(new DownloadTick
-                        {
-                            Received = received,
-                            Total = total2,
-                            SourceName = endpoint.Name
-                        });
+                        endpoint = new DownloadEndpoint("Hugging Face CDN", endpoint.Url, false);
                     }
-                    int read;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                    if (response.StatusCode == HttpStatusCode.PartialContent)
                     {
-                        cancel.ThrowIfCancellationRequested();
-                        output.Write(buffer, 0, read);
-                        received += read;
-                        if (expectedLength > 0 && received > expectedLength)
+                        long start, end, total;
+                        string range = response.Headers["Content-Range"] ?? "";
+                        if (!TryParseContentRange(range, out start, out end, out total) ||
+                            start != offset || end < start || total <= 0 || end >= total ||
+                            (expectedLength > 0 && total != expectedLength) ||
+                            (response.ContentLength >= 0 && response.ContentLength != end - start + 1))
                         {
-                            throw new InvalidDataException("下载长度超过预期。");
+                            QuarantinePartial(partial, meta);
+                            throw new InvalidDataException("服务器返回了不一致的续传位置。");
                         }
-                        long now = clock.ElapsedMilliseconds;
-                        int percent = total2 > 0 ? (int)(received * 100 / total2) : -1;
-                        if (tick != null && (percent != lastPercent || now - lastReport >= 400))
+                    }
+                    else
+                    {
+                        offset = 0;
+                    }
+
+                    if (expectedLength > 0 && response.ContentLength >= 0 &&
+                        response.ContentLength != expectedLength - offset)
+                        throw new InvalidDataException("下载源返回的文件长度与预期不符。");
+                    long total2 = expectedLength > 0 ? expectedLength : response.ContentLength + offset;
+                    if (offset == 0)
+                    {
+                        WriteMeta(meta, expectedSha256, expectedLength);
+                    }
+                    using (var input = response.GetResponseStream())
+                    using (var output = new FileStream(partial, offset == 0 ? FileMode.Create : FileMode.Append,
+                               FileAccess.Write, FileShare.Read))
+                    using (var hasher = verifyHash ? System.Security.Cryptography.SHA256.Create() : null)
+                    {
+                        if (hasher != null && offset > 0)
                         {
-                            lastPercent = percent;
-                            lastReport = now;
+                            long remaining = offset;
+                            using (var existing = new FileStream(partial, FileMode.Open, FileAccess.Read,
+                                FileShare.ReadWrite))
+                            {
+                                var prefix = new byte[256 * 1024];
+                                while (remaining > 0)
+                                {
+                                    int got = existing.Read(prefix, 0,
+                                        (int)Math.Min(prefix.Length, remaining));
+                                    if (got <= 0)
+                                    {
+                                        QuarantinePartial(partial, meta);
+                                        throw new InvalidDataException("续传临时文件长度发生变化。");
+                                    }
+                                    hasher.TransformBlock(prefix, 0, got, null, 0);
+                                    remaining -= got;
+                                }
+                            }
+                        }
+                        var buffer = new byte[256 * 1024];
+                        long received = offset;
+                        int lastPercent = -1;
+                        var clock = Stopwatch.StartNew();
+                        long lastReport = -1;
+                        if (tick != null)
+                        {
                             tick(new DownloadTick
                             {
                                 Received = received,
                                 Total = total2,
                                 SourceName = endpoint.Name
                             });
+                        }
+                        int read;
+                        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            cancel.ThrowIfCancellationRequested();
+                            output.Write(buffer, 0, read);
+                            if (hasher != null) hasher.TransformBlock(buffer, 0, read, null, 0);
+                            received += read;
+                            if (expectedLength > 0 && received > expectedLength)
+                            {
+                                throw new InvalidDataException("下载长度超过预期。");
+                            }
+                            long now = clock.ElapsedMilliseconds;
+                            int percent = total2 > 0 ? (int)(received * 100 / total2) : -1;
+                            if (tick != null && (percent != lastPercent || now - lastReport >= 400))
+                            {
+                                lastPercent = percent;
+                                lastReport = now;
+                                tick(new DownloadTick
+                                {
+                                    Received = received,
+                                    Total = total2,
+                                    SourceName = endpoint.Name
+                                });
+                            }
+                        }
+                        if (hasher != null)
+                        {
+                            hasher.TransformFinalBlock(buffer, 0, 0);
+                            string actual = ToHex(hasher.Hash);
+                            if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                            {
+                                // Dispose output before quarantining the partial.
+                                output.Close();
+                                QuarantinePartial(partial, meta);
+                                throw new InvalidDataException("下载文件校验不通过（SHA-256 不一致）。");
+                            }
                         }
                     }
                 }
@@ -628,15 +713,6 @@ namespace BasaltLauncher
             if (expectedLength > 0 && length != expectedLength)
             {
                 throw new EndOfStreamException("下载的文件长度不一致。");
-            }
-            if (!string.IsNullOrWhiteSpace(expectedSha256))
-            {
-                string actual = RuntimeEnvironment.Hash(partial);
-                if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    DeleteQuiet(partial);
-                    throw new InvalidDataException("下载文件校验不通过（SHA-256 不一致）。");
-                }
             }
 
             cancel.ThrowIfCancellationRequested();
@@ -650,6 +726,51 @@ namespace BasaltLauncher
                 Mirror = endpoint.Mirror,
                 Bytes = length
             };
+        }
+
+        private static string ToHex(byte[] bytes)
+        {
+            var builder = new StringBuilder(bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++) builder.Append(bytes[i].ToString("x2"));
+            return builder.ToString();
+        }
+
+        private static void QuarantinePartial(string partial, string meta)
+        {
+            try
+            {
+                if (File.Exists(partial))
+                {
+                    string rejected = partial + ".rejected-" + Guid.NewGuid().ToString("N");
+                    File.Move(partial, rejected);
+                }
+            }
+            catch
+            {
+                DeleteQuiet(partial);
+            }
+            DeleteQuiet(meta);
+        }
+
+        internal static bool IsDiskFull(Exception error)
+        {
+            for (Exception current = error; current != null; current = current.InnerException)
+            {
+                int code = current.HResult;
+                if (code == unchecked((int)0x80070070) || code == unchecked((int)0x80070027) ||
+                    code == unchecked((int)0x8007006F))
+                {
+                    return true;
+                }
+                string message = current.Message ?? "";
+                if (message.IndexOf("磁盘空间不足", StringComparison.Ordinal) >= 0 ||
+                    message.IndexOf("not enough space", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    message.IndexOf("disk full", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         internal static long PreparePartial(string partial, string meta, string expectedSha256,

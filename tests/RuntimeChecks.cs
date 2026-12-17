@@ -2,12 +2,15 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using BasaltLauncher;
 
@@ -18,6 +21,101 @@ internal static class RuntimeChecks
         if (!condition) throw new Exception(message);
     }
 
+    private const ushort PeX64Machine = 0x8664;
+    private const ushort PeArm64Machine = 0xaa64;
+
+    // Minimal DOS + PE header accepted by WindowsArchitecture.PeArchitecture.
+    private static byte[] MakeNativePe(ushort machine)
+    {
+        var bytes = new byte[128];
+        bytes[0] = (byte)'M';
+        bytes[1] = (byte)'Z';
+        BitConverter.GetBytes(0x40).CopyTo(bytes, 0x3c);
+        bytes[0x40] = (byte)'P';
+        bytes[0x41] = (byte)'E';
+        BitConverter.GetBytes(machine).CopyTo(bytes, 0x44);
+        return bytes;
+    }
+
+    private static ushort CurrentPeMachine()
+    {
+        return WindowsArchitecture.CurrentOs == WindowsArchitectureKind.Arm64
+            ? PeArm64Machine : PeX64Machine;
+    }
+
+    private static void AddZipFile(System.IO.Compression.ZipArchive archive, string entryName,
+        byte[] content)
+    {
+        using (var stream = archive.CreateEntry(entryName).Open())
+        {
+            stream.Write(content, 0, content.Length);
+        }
+    }
+
+    private static void AddZipText(System.IO.Compression.ZipArchive archive, string entryName,
+        string text)
+    {
+        using (var stream = archive.CreateEntry(entryName).Open())
+        using (var writer = new StreamWriter(stream))
+        {
+            writer.Write(text);
+        }
+    }
+
+    private static object LaunchValue(Dictionary<string, object> doc, string key)
+    {
+        if (doc != null)
+        {
+            IList models = doc.ContainsKey("models") ? doc["models"] as IList : null;
+            if (models != null && models.Count > 0)
+            {
+                var entry = models[0] as Dictionary<string, object>;
+                if (entry != null && entry.ContainsKey(key)) return entry[key];
+            }
+            var engine = doc.ContainsKey("engine") ? doc["engine"] as Dictionary<string, object> : null;
+            if (engine != null && engine.ContainsKey(key)) return engine[key];
+        }
+        return null;
+    }
+
+    private static string LaunchValueText(Dictionary<string, object> doc, string key)
+    {
+        object value = LaunchValue(doc, key);
+        return value == null ? "" : Convert.ToString(value, CultureInfo.InvariantCulture);
+    }
+
+    private static bool SameBytes(byte[] a, byte[] b)
+    {
+        return a != null && b != null && Convert.ToBase64String(a) == Convert.ToBase64String(b);
+    }
+
+    private static string HashBytes(byte[] value)
+    {
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            return Convert.ToBase64String(sha.ComputeHash(value ?? new byte[0]));
+        }
+    }
+
+    private static string HexHashBytes(byte[] value)
+    {
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(value ?? new byte[0]);
+            var builder = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; i++) builder.Append(hash[i].ToString("x2"));
+            return builder.ToString();
+        }
+    }
+
+    private static bool IsTransientOverlay(Control control)
+    {
+        // Snapshot overlays are temporary paint-only surfaces that cover the
+        // whole page during a transition; they are not interactive controls
+        // and never participate in the permanent layout.
+        return control is UiPageTransitionOverlay || control is UiScaleSnapshotOverlay;
+    }
+
     private static List<string> LayoutProblems(Control root)
     {
         var problems = new List<string>();
@@ -26,7 +124,7 @@ internal static class RuntimeChecks
             var children = new List<Control>();
             foreach (Control child in parent.Controls)
             {
-                if (!child.Visible) continue;
+                if (!child.Visible || IsTransientOverlay(child)) continue;
                 children.Add(child);
                 if (child.Left < 0 || child.Top < 0 ||
                     child.Right > parent.ClientSize.Width ||
@@ -93,16 +191,26 @@ internal static class RuntimeChecks
         using (var archive = System.IO.Compression.ZipFile.Open(zip, System.IO.Compression.ZipArchiveMode.Create))
         {
             foreach (string name in new[] { "bin/basalt.exe", "serve/server.py", "requirements.txt" })
-                using (var writer = new StreamWriter(archive.CreateEntry("nested/release/" + name).Open()))
-                    writer.Write("fixture");
+            {
+                if (name == "bin/basalt.exe")
+                    AddZipFile(archive, "nested/release/" + name, MakeNativePe(CurrentPeMachine()));
+                else
+                    AddZipText(archive, "nested/release/" + name, "fixture");
+            }
         }
         var package = LocalBasaltPackage.Find(zip);
         string destination = Path.Combine(root, "指定目录");
         string modernZip = Path.Combine(root, "basalt-v0.8.0-windows-x64.zip");
         using (var archive = System.IO.Compression.ZipFile.Open(modernZip, System.IO.Compression.ZipArchiveMode.Create))
+        {
             foreach (string name in new[] { "bin/basalt.exe", "serve/server.py", "pyproject.toml", "uv.lock" })
-                using (var writer = new StreamWriter(archive.CreateEntry("modern/" + name).Open()))
-                    writer.Write("fixture");
+            {
+                if (name == "bin/basalt.exe")
+                    AddZipFile(archive, "modern/" + name, MakeNativePe(CurrentPeMachine()));
+                else
+                    AddZipText(archive, "modern/" + name, "fixture");
+            }
+        }
         var modern = LocalBasaltPackage.Find(modernZip);
         Assert(modern != null, "Accept Basalt 0.8 ZIP without requirements.txt");
         string extracted = modern.Extract(destination);
@@ -265,6 +373,481 @@ internal static class RuntimeChecks
             "Preflight card mismatch keeps multi-GPU mapping advice");
     }
 
+    private static void StartupDiagnosisStructuredChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string logRoot = Path.Combine(root, "log");
+        Directory.CreateDirectory(logRoot);
+        Func<string, StartupFailure> classify = delegate(string logText)
+        {
+            File.WriteAllText(Path.Combine(logRoot, "launcher_run.log"), logText);
+            return StartupFailure.FromLog(logRoot, "Qwen4", "128K", false, 1);
+        };
+
+        // Config format version mismatch vs unrelated normal log lines.
+        var cfgVersion = classify("basalt: error: this is a v1 config; this Basalt reads v2\n" +
+            "basalt: error: Basalt requires v2 config\n");
+        Assert(cfgVersion.Category == "config-version" &&
+            cfgVersion.Cause.Contains("v1") && cfgVersion.Cause.Contains("v2") &&
+            string.Join(" ", cfgVersion.Advice).Contains("备份") &&
+            !string.Join(" ", cfgVersion.Advice).Contains("重新下载该模型"),
+            "Config version mismatch is classified with versions and backup/regenerate advice");
+        var normalLog = classify("basalt: loaded 4096 MiB of model weights\n" +
+            "basalt: this is a v2 config; this Basalt reads v2\n");
+        Assert(normalLog.Category != "config-version",
+            "Normal config/version log lines do not trigger config-version mismatch");
+
+        // Component errors must stay line-scoped and not be swallowed by generic rules.
+        Assert(classify("basalt: error: vision projector file is missing: mmproj.gguf\n").Category ==
+            "vision-missing", "Missing vision projector is classified as vision component");
+        var visionOom = classify("basalt: CUDA error: out of memory while loading vision projector for block 0\n");
+        Assert(visionOom.Category == "vision-oom" &&
+            visionOom.Cause.Contains("视觉组件") && visionOom.Cause.Contains("显存"),
+            "Vision projector OOM keeps component context instead of generic CUDA OOM");
+        Assert(classify("basalt: error: vision projector architecture is not supported by this engine\n").Category ==
+            "vision-unsupported", "Unsupported vision architecture is a vision error");
+        var visionOnlyCapability = classify("basalt: capabilities: vision=true, projector=mmproj.gguf\n" +
+            "basalt: error: connection reset by peer\n");
+        Assert(visionOnlyCapability.Category == "" && !visionOnlyCapability.Cause.Contains("视觉"),
+            "Vision appearing only in a capability list does not hijack another error");
+
+        var cacheBad = classify("basalt: error: conversation cache file checksum mismatch\n");
+        Assert(cacheBad.Category == "cache-corrupt" && cacheBad.Cause.Contains("缓存") &&
+            !cacheBad.Cause.Contains("模型"), "Corrupted cache is classified as cache, not weights");
+        var modelBad = classify("basalt: error: model weights checksum mismatch in layer 3\n");
+        Assert(modelBad.Category != "cache-corrupt" && modelBad.Cause.Contains("模型"),
+            "Corrupted model weights are not classified as cache corruption");
+
+        var draftBad = classify("basalt: error: speculative decoding drafter unsupported by this model\n");
+        Assert(draftBad.Category == "draft-incompatible" && draftBad.Cause.Contains("投机"),
+            "Incompatible speculative draft is distinct from model corruption");
+        var draftLoadFail = classify("basalt: error: failed to load draft model: file truncated\n");
+        Assert(draftLoadFail.Category == "draft-failed" &&
+            !draftLoadFail.Cause.Contains("模型文件无法读取或已损坏"),
+            "Failed draft model load is not reported as main model corruption");
+
+        // Missing / truncated / mismatched model parts keep filenames and avoid full redownload advice.
+        var partMissing = classify("basalt: error: 缺少模型分片：DeepSeek-Test-1214-02.basalt\n");
+        Assert(partMissing.Category == "part-missing" &&
+            partMissing.Cause.Contains("DeepSeek-Test-1214-02.basalt") &&
+            string.Join(" ", partMissing.Advice).Contains("无需重新下载整个模型"),
+            "Missing part diagnosis names the missing shard and limits redownload advice");
+        var partTruncated = classify("basalt: error: model part truncated: DeepSeek-Test-1214-02.basalt\n");
+        Assert(partTruncated.Category == "part-truncated" &&
+            partTruncated.Cause.Contains("DeepSeek-Test-1214-02.basalt"),
+            "Truncated part diagnosis names the part");
+        var partMismatch = classify("basalt: error: shard pack_id mismatch: DeepSeek-Test-1214-02.basalt\n");
+        Assert(partMismatch.Category == "part-mismatch" &&
+            partMismatch.Cause.Contains("DeepSeek-Test-1214-02.basalt"),
+            "Mismatched part diagnosis names the part");
+
+        // RAM allocation vs expert resident budget, disk full vs read I/O vs port.
+        var ramFail = classify("basalt: error: out of system memory\n");
+        Assert(ramFail.Category == "ram-allocation" && ramFail.Cause.Contains("系统内存"),
+            "RAM allocation failure is distinct");
+        Assert(classify("basalt: error: RAM allocation failed for layer 1\n").Category == "ram-allocation",
+            "Explicit RAM allocation failure is classified as RAM");
+        var expert = classify("basalt: error: expert resident-budget exceeds available RAM\n");
+        Assert(expert.Category == "expert-budget" && expert.Cause.Contains("专家驻留预算") &&
+            expert.Category != "ram-allocation", "Expert resident budget rejection is distinct from RAM allocation");
+        var readIo = classify("basalt: error: failed to read model file: Input/output error\n");
+        Assert(readIo.Category == "read-io" && readIo.Cause.Contains("I/O") &&
+            !readIo.Cause.Contains("损坏"), "Read I/O error is classified as I/O");
+        var diskFull = classify("basalt: error: No space left on device while writing cache\n");
+        Assert(diskFull.Category != "read-io" && diskFull.Cause.Contains("磁盘空间不足"),
+            "Disk full stays distinct from read I/O failure");
+        var portBusy = classify("basalt: error: address already in use\n");
+        Assert(portBusy.Category != "read-io" && portBusy.Cause.Contains("端口"),
+            "Port conflict stays distinct from read I/O failure");
+
+        // Unknown argument vs config field value errors.
+        var unknownArg = classify("basalt: error: unknown argument --pool-workers\n");
+        Assert(unknownArg.Category == "unknown-argument" && unknownArg.Cause.Contains("--pool-workers"),
+            "Unknown CLI argument names the flag");
+        var fieldError = classify("basalt: error: unknown config field \"kv-resident\"\n");
+        Assert(fieldError.Category == "config-field" && fieldError.Cause.Contains("kv-resident") &&
+            !fieldError.Cause.Contains("模型"), "Config field error names the field and is not an argument error");
+        var fieldValue = classify("basalt: error: config field \"max-context\" has invalid value\n");
+        Assert(fieldValue.Category == "config-field" && fieldValue.Cause.Contains("max-context"),
+            "Invalid config field value is a field error");
+
+        // Timeout includes last stage, elapsed wait, and actionable advice.
+        File.WriteAllText(Path.Combine(logRoot, "launcher_run.log"), "");
+        var timeout = StartupFailure.FromLog(logRoot, "Qwen4", "128K", true, -1, 0, null,
+            "加载模型权重 42%", TimeSpan.FromSeconds(323));
+        Assert(timeout.TimedOut && timeout.Cause.Contains("超时") && timeout.Cause.Contains("323") &&
+            timeout.Cause.Contains("加载模型权重 42%") &&
+            string.Join(" ", timeout.Advice).Contains("加载进展"),
+            "Timeout cause includes elapsed time, last stage and progress advice");
+
+        // Config problem constructor keeps field/version details and avoids wipe/redownload.
+        var configProblem = StartupFailure.FromConfigProblem("Qwen4", "128K", "配置失败",
+            "配置版本不受支持：当前配置为 v1，需要 v2 配置");
+        Assert(configProblem.Cause.Contains("v1") && configProblem.Cause.Contains("v2") &&
+            string.Join(" ", configProblem.Advice).Contains("预设") &&
+            !string.Join(" ", configProblem.Advice).Contains("重新下载该模型") &&
+            !string.Join(" ", configProblem.Advice).Contains("请重新下载"),
+            "Config problem reports version details without wiping presets or redownloading");
+    }
+
+    private static void StartupModelValidationChecks(string root)
+    {
+        string folder = Path.Combine(root, "models");
+        Directory.CreateDirectory(folder);
+        string good = CreateModel(Path.Combine(folder, "good.basalt"), "deepseek41", 1048576,
+            false, false, false);
+        BasaltModelInfo goodInfo = BasaltModelInspector.Inspect(good);
+        Assert(goodInfo.Valid && goodInfo.Problem == BasaltModelProblem.None &&
+            ModelValidation.Describe(goodInfo, root, good, "0.8.0").Usable,
+            "Valid model passes structured validation");
+
+        string noTok = CreateModel(Path.Combine(folder, "notok.basalt"), "deepseek41", 1048576,
+            false, false, false, tokenizer: false);
+        BasaltModelInfo noTokInfo = BasaltModelInspector.Inspect(noTok);
+        Assert(!noTokInfo.Valid && noTokInfo.Problem == BasaltModelProblem.MissingTokenizer,
+            "Missing tokenizer yields structured MissingTokenizer problem: " +
+            noTokInfo.Problem + " / " + noTokInfo.Error);
+        ModelValidationResult noTokCheck = ModelValidation.Describe(noTokInfo, root, noTok, "0.8.0");
+        string noTokAdvice = string.Join(" ", noTokCheck.Advice);
+        Assert(!noTokCheck.Usable && noTokCheck.Cause.Contains("分词器") &&
+            noTokAdvice.Contains("tokenizer") && !noTokAdvice.Contains("重新下载该模型"),
+            "Missing tokenizer reports tokenizer cause and full-package/re-export advice");
+
+        string ghostPath = Path.Combine(folder, "ghost.basalt");
+        BasaltModelInfo ghost = BasaltModelInspector.Inspect(ghostPath);
+        Assert(ghost.Problem == BasaltModelProblem.NotFound && ghost.ProblemFile == "ghost.basalt",
+            "Missing model yields structured NotFound with filename");
+        ModelValidationResult ghostCheck = ModelValidation.Describe(ghost, root, ghostPath, "0.8.0");
+        Assert(ghostCheck.Cause.Contains("ghost.basalt") &&
+            string.Join(" ", ghostCheck.Advice).Contains("无需重新下载") &&
+            !string.Join(" ", ghostCheck.Advice).Contains("请重新下载"),
+            "Missing model does not advise blanket redownload");
+
+        string tiny = Path.Combine(folder, "tiny.basalt");
+        File.WriteAllBytes(tiny, new byte[10]);
+        Assert(BasaltModelInspector.Inspect(tiny).Problem == BasaltModelProblem.TooSmall,
+            "Too-small model yields TooSmall");
+
+        string notBasalt = Path.Combine(folder, "fake.basalt");
+        File.WriteAllBytes(notBasalt, new byte[3 * 1024 * 1024]);
+        Assert(BasaltModelInspector.Inspect(notBasalt).Problem == BasaltModelProblem.NotBasalt,
+            "Non-BASALTMF file yields NotBasalt");
+
+        string noMeta = Path.Combine(folder, "nometa.basalt");
+        File.Copy(good, noMeta, true);
+        RewriteHeader(noMeta, delegate(byte[] header)
+        {
+            header[64 + 3] = (byte)'x'; // meta -> metx
+        });
+        BasaltModelInfo noMetaInfo = BasaltModelInspector.Inspect(noMeta);
+        Assert(noMetaInfo.Problem == BasaltModelProblem.MissingMeta,
+            "Missing meta/gguf section yields MissingMeta: " + noMetaInfo.Error);
+
+        string future = Path.Combine(folder, "future.basalt");
+        File.Copy(good, future, true);
+        RewriteHeader(future, delegate(byte[] header)
+        {
+            BitConverter.GetBytes(9).CopyTo(header, 8);
+        });
+        BasaltModelInfo futureInfo = BasaltModelInspector.Inspect(future);
+        Assert(futureInfo.Problem == BasaltModelProblem.UnsupportedFormat && futureInfo.Version == 9,
+            "Unsupported BASALTMF version yields UnsupportedFormat");
+        ModelValidationResult futureCheck = ModelValidation.Describe(futureInfo, root, future, "0.8.0");
+        Assert(futureCheck.Cause.Contains("v9") &&
+            string.Join(" ", futureCheck.Advice).Contains("更新"),
+            "Unsupported model format advises matching console/engine update");
+
+        BasaltModelProblem lockedProblem;
+        using (var lockStream = new FileStream(good, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            lockedProblem = BasaltModelInspector.Inspect(good).Problem;
+        }
+        Assert(lockedProblem == BasaltModelProblem.ReadFailed || lockedProblem == BasaltModelProblem.AccessDenied,
+            "Locked/unreadable model yields structured read failure: " + lockedProblem);
+
+        string v3Folder = Path.Combine(folder, "v3");
+        string v3Part2;
+        long v3MetaOffset;
+        int v3MetaPart;
+        string v3Root = CreateV3Pack(v3Folder, "DeepSeek-Test-1214", true,
+            out v3Part2, out v3MetaOffset, out v3MetaPart);
+        BasaltModelInfo v3Info = BasaltModelInspector.Inspect(v3Root);
+        Assert(v3Info.Valid && v3Info.PartCount == 2, "V3 split model fixture is valid");
+        ModelValidationResult oldEngine = ModelValidation.Describe(v3Info, root, v3Root, "0.7.9");
+        Assert(!oldEngine.Usable && oldEngine.Cause.Contains("v3") && oldEngine.Cause.Contains("0.8.0") &&
+            string.Join(" ", oldEngine.Advice).Contains("无需重新下载模型") &&
+            !string.Join(" ", oldEngine.Advice).Contains("请重新下载"),
+            "Old engine rejects v3 with version-specific advice, not redownload advice");
+        Assert(ModelValidation.Describe(v3Info, root, v3Root, "0.8.0").Usable,
+            "Engine 0.8.0 supports v3 model");
+        ModelValidationResult unknownEngine = ModelValidation.Describe(v3Info, root, v3Root, "");
+        Assert(!unknownEngine.Usable && unknownEngine.Cause.Contains("无法确认") &&
+            unknownEngine.Cause.Contains("0.8.0") &&
+            string.Join(" ", unknownEngine.Advice).Contains("检查"),
+            "Unknown engine version states compatibility cannot be confirmed");
+
+        BasaltModelInfo secondInfo = BasaltModelInspector.Inspect(v3Part2);
+        Assert(secondInfo.Problem == BasaltModelProblem.SubsequentPart &&
+            secondInfo.ExpectedMainFile == "DeepSeek-Test-1214-01.basalt",
+            "Selecting a later part yields SubsequentPart and the -01 main file name");
+        ModelValidationResult secondCheck = ModelValidation.Describe(secondInfo, root, v3Part2, "0.8.0");
+        Assert(secondCheck.Cause.Contains("DeepSeek-Test-1214-02.basalt") &&
+            string.Join(" ", secondCheck.Advice).Contains("DeepSeek-Test-1214-01.basalt"),
+            "Later-part diagnosis points to the main file");
+
+        string missingFolder = Path.Combine(folder, "missingpart");
+        Directory.CreateDirectory(missingFolder);
+        string missingRoot = Path.Combine(missingFolder, "DeepSeek-Test-1214-01.basalt");
+        File.Copy(v3Root, missingRoot);
+        // Do not copy -02.
+        BasaltModelInfo missingInfo = BasaltModelInspector.Inspect(missingRoot);
+        Assert(missingInfo.Problem == BasaltModelProblem.MissingPart &&
+            missingInfo.ProblemFile == "DeepSeek-Test-1214-02.basalt",
+            "Missing subsequent part names the exact missing file");
+        ModelValidationResult missingCheck = ModelValidation.Describe(missingInfo, root, missingRoot, "0.8.0");
+        Assert(missingCheck.Cause.Contains("DeepSeek-Test-1214-02.basalt") &&
+            string.Join(" ", missingCheck.Advice).Contains("补齐") &&
+            string.Join(" ", missingCheck.Advice).Contains("无需重新下载整个模型"),
+            "Missing-part validation gives specific file and reuse advice");
+
+        string truncFolder = Path.Combine(folder, "truncated");
+        Directory.CreateDirectory(truncFolder);
+        string truncRoot = Path.Combine(truncFolder, "DeepSeek-Test-1214-01.basalt");
+        string truncPart = Path.Combine(truncFolder, "DeepSeek-Test-1214-02.basalt");
+        File.Copy(v3Root, truncRoot);
+        File.Copy(v3Part2, truncPart);
+        using (var fs = new FileStream(truncPart, FileMode.Open, FileAccess.ReadWrite))
+            fs.SetLength(100);
+        BasaltModelInfo truncInfo = BasaltModelInspector.Inspect(truncRoot);
+        Assert(truncInfo.Problem == BasaltModelProblem.TruncatedPart &&
+            truncInfo.ProblemFile == "DeepSeek-Test-1214-02.basalt",
+            "Truncated part yields TruncatedPart with exact filename");
+
+        string mismatchFolder = Path.Combine(folder, "mismatch");
+        Directory.CreateDirectory(mismatchFolder);
+        string mismatchRoot = Path.Combine(mismatchFolder, "DeepSeek-Test-1214-01.basalt");
+        string mismatchPart = Path.Combine(mismatchFolder, "DeepSeek-Test-1214-02.basalt");
+        File.Copy(v3Root, mismatchRoot);
+        File.Copy(v3Part2, mismatchPart);
+        RewriteHeader(mismatchPart, delegate(byte[] header) { header[32] ^= 0x5A; });
+        BasaltModelInfo mismatchInfo = BasaltModelInspector.Inspect(mismatchRoot);
+        Assert(mismatchInfo.Problem == BasaltModelProblem.PartMismatch &&
+            mismatchInfo.ProblemFile == "DeepSeek-Test-1214-02.basalt",
+            "Mismatched part yields PartMismatch with exact filename");
+
+        // DocumentForLaunch must carry the specific validation reason instead of a generic message.
+        string presetRoot = Path.Combine(root, "config-check");
+        Directory.CreateDirectory(presetRoot);
+        Assert(SetupWizardForm.EnsureConfigs(presetRoot, good, "good") == 7,
+            "Config fixture generated");
+        bool detailed = false;
+        try
+        {
+            LauncherConfig.DocumentForLaunch(presetRoot, "basalt_config_128k.json", noTok, "notok", 8081);
+        }
+        catch (InvalidDataException ex)
+        {
+            detailed = ex.Message.Contains("分词器");
+        }
+        Assert(detailed, "DocumentForLaunch preserves the specific model validation reason");
+
+        // Config version and field errors are checked explicitly.
+        string cfgFolder = Path.Combine(root, "config-version");
+        Directory.CreateDirectory(cfgFolder);
+        string cfgFile = Path.Combine(cfgFolder, "basalt_config.json");
+        File.Copy(Path.Combine(presetRoot, "basalt_config.json"), cfgFile, true);
+        var doc = LauncherConfig.Read(cfgFile);
+        doc["version"] = 1;
+        LauncherConfig.Write(cfgFile, LauncherConfig.Serialize(doc));
+        string err;
+        Assert(!LauncherConfig.IsUsableConfig(cfgFile, out err) &&
+            err.Contains("v1") && err.Contains("v2"),
+            "Config version mismatch is rejected explicitly: " + err);
+        doc["version"] = 2;
+        ((Dictionary<string, object>)((IList)doc["models"])[0])["max-context"] = "bad";
+        LauncherConfig.Write(cfgFile, LauncherConfig.Serialize(doc));
+        Assert(!LauncherConfig.IsUsableConfig(cfgFile, out err) && err.Contains("max-context"),
+            "Invalid config field is rejected with field name: " + err);
+    }
+
+    private static void ServerEndpointPortChecks()
+    {
+        int port = ServerEndpoint.FirstFree(ServerEndpoint.DefaultPort);
+        Assert(port > 0, "Port pool has a free candidate");
+        Assert(ServerEndpoint.IsFree(port), "Unused loopback port is reported free");
+        var loopback = new TcpListener(IPAddress.Loopback, port);
+        loopback.Start();
+        try
+        {
+            Assert(!ServerEndpoint.IsFree(port),
+                "A busy loopback port is rejected by IsFree");
+            Assert(ServerEndpoint.FirstFree(port) != port,
+                "FirstFree skips a busy loopback port without binding the wildcard address");
+        }
+        finally
+        {
+            loopback.Stop();
+        }
+        Assert(ServerEndpoint.IsFree(port),
+            "Port is free again after the loopback listener stops");
+    }
+
+    private static void StartupWatchdogChecks()
+    {
+        // Fast ready: stop before any limit.
+        var fast = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        Assert(fast.Observe(0, "loading model weights 0%\n") &&
+            fast.Observe(3, "loading model weights 50%\n") &&
+            fast.Observe(7, "loading model weights 100%\n"),
+            "Fast loading stays active until explicitly completed");
+        fast.Complete();
+        Assert(fast.IsFinished && !fast.IsTimedOut && fast.ProgressEvents == 3,
+            "Completed startup records progress without timing out");
+
+        // Silence then resume: progress resets the silence timer.
+        var resume = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        Assert(resume.Observe(0, "loading model 10%\n") &&
+            resume.Observe(60, "still loading heartbeat\n") &&
+            resume.Observe(100, "loading model 20%\n") &&
+            resume.Observe(200, "loading model 30%\n") &&
+            resume.Observe(280, "loading model 40%\n"),
+            "Resumed progress after silence keeps startup waiting");
+        Assert(resume.ProgressEvents == 4 && resume.ExtensionsUsed == 0 && !resume.IsTimedOut,
+            "Heartbeats do not count, real progress does");
+
+        // Repeated heartbeat never counts as progress and times out at silence.
+        var heartbeat = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        bool aliveAt119 = heartbeat.Observe(119, "still loading, heartbeat elapsed=119s\n");
+        bool aliveAt120 = heartbeat.Observe(120, "still loading, heartbeat elapsed=120s\n");
+        Assert(aliveAt119 && !aliveAt120 && heartbeat.IsTimedOut &&
+            heartbeat.Timeout == StartupWatchdog.TimeoutKind.NoProgress &&
+            heartbeat.ProgressEvents == 0,
+            "Repeated heartbeats do not prolong waiting and hit no-progress timeout");
+
+        // Duplicate identical lines never count as progress either.
+        var duplicate = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        duplicate.Observe(0, "loading model weights\n");
+        bool dupAlive = true;
+        for (int t = 30; t <= 120 && dupAlive; t += 30)
+            dupAlive = duplicate.Observe(t, "loading model weights\n");
+        Assert(!dupAlive && duplicate.IsTimedOut &&
+            duplicate.Timeout == StartupWatchdog.TimeoutKind.NoProgress,
+            "Duplicate identical log lines do not count as progress");
+
+        // Total stall with no output.
+        var stall = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        Assert(stall.Observe(60, "") && stall.Observe(119, "") &&
+            !stall.Observe(120, "") && stall.Timeout == StartupWatchdog.TimeoutKind.NoProgress,
+            "A completely silent startup times out after the silence window");
+
+        // Continuous progress exceeds the old 300 s cap but extensions are bounded.
+        var longLoad = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        longLoad.Observe(0, "loading model weights 0%\n");
+        for (int t = 50; t < 300; t += 50)
+            Assert(longLoad.Observe(t, "loading model weights " + t + "%\n"),
+                "Continuous progress active at " + t);
+        Assert(longLoad.Observe(300, "loading model weights 301%\n") &&
+            longLoad.ExtensionsUsed == 1 && !longLoad.IsTimedOut,
+            "Real progress at the old 300 s cap extends waiting once");
+        Assert(longLoad.Observe(480, "loading model weights 480%\n") &&
+            longLoad.ExtensionsUsed == 2,
+            "Continued progress extends once more within bounded total");
+        Assert(!longLoad.Observe(660, "loading model weights 660%\n") &&
+            longLoad.IsTimedOut && longLoad.Timeout == StartupWatchdog.TimeoutKind.WaitLimit,
+            "Bounded extensions still enforce an upper wait limit");
+
+        // Explicit total cap smaller than extension window.
+        var cap = new StartupWatchdog(0, 100, 80, 100, 5, 150);
+        cap.Observe(0, "loading model 0%\n");
+        Assert(cap.Observe(50, "loading model 50%\n") && cap.Observe(100, "loading model 100%\n") &&
+            cap.ExtensionsUsed == 1, "Single bounded extension respects maxTotal");
+        Assert(!cap.Observe(150, "loading model 150%\n") && cap.IsTimedOut &&
+            cap.Timeout == StartupWatchdog.TimeoutKind.WaitLimit,
+            "maxTotal is the hard upper bound");
+
+        // Service-owned I/O read growth counts only when the per-probe growth is
+        // large enough to be real loading; unchanged and periodic small reads do not.
+        long ioBase = 100L * 1024 * 1024;
+        long ioStep = StartupWatchdog.MinimumIoProgressBytes * 2;
+        var io = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        Assert(io.Observe(0, "", ioBase) && io.ProgressEvents == 0,
+            "Initial I/O baseline is not progress");
+        Assert(io.Observe(50, "", ioBase + ioStep) && io.ProgressEvents == 1,
+            "Service I/O read growth counts as progress");
+        Assert(io.Observe(100, "", ioBase + ioStep) && io.ProgressEvents == 1,
+            "Unchanged I/O counter is not progress");
+        Assert(io.Observe(150, "", ioBase + ioStep * 2) && io.ProgressEvents == 2,
+            "Continued service I/O growth counts as progress");
+        var periodicIo = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        periodicIo.Observe(0, "", ioBase);
+        bool periodicAlive = true;
+        for (int t = 10; t <= 110 && periodicAlive; t += 10)
+            periodicAlive = periodicIo.Observe(t, "", ioBase + t * 64L * 1024);
+        Assert(periodicAlive && !periodicIo.Observe(120, "", ioBase + 120 * 64L * 1024) &&
+            periodicIo.IsTimedOut && periodicIo.Timeout == StartupWatchdog.TimeoutKind.NoProgress &&
+            periodicIo.ProgressEvents == 0,
+            "Periodic small reads from the process tree never refresh startup progress");
+
+        // Elapsed/retry changes and repeated/regressing percentages are noise.
+        var fixedPercent = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        fixedPercent.Observe(0, "loading weights 10% elapsed=0s retry=1\n");
+        bool fixedAlive = true;
+        for (int t = 10; t <= 110 && fixedAlive; t += 10)
+            fixedAlive = fixedPercent.Observe(t,
+                "loading weights 10% elapsed=" + t + "s retry=" + (t / 10 + 1) + "\n");
+        Assert(fixedAlive && !fixedPercent.Observe(120,
+                "loading weights 10% elapsed=120s retry=9\n") &&
+            fixedPercent.IsTimedOut && fixedPercent.Timeout == StartupWatchdog.TimeoutKind.NoProgress &&
+            fixedPercent.ProgressEvents == 1,
+            "Elapsed/retry telemetry and repeated percentage do not keep a stalled weight load alive");
+
+        var jitter = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        Assert(jitter.Observe(0, "loading weights 50%\n") && jitter.ProgressEvents == 1 &&
+            jitter.Observe(30, "loading weights 40%\n") && jitter.ProgressEvents == 1 &&
+            jitter.Observe(60, "loading weights 50% elapsed=60s\n") && jitter.ProgressEvents == 1 &&
+            jitter.Observe(90, "loading weights 60%\n") && jitter.ProgressEvents == 2,
+            "Regressing or repeated percentages are ignored; a new high-water value counts");
+
+        // Distinct shards get their own high-water baseline and restart progress.
+        var shards = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        Assert(shards.Observe(0, "loading shard 1 50%\n") && shards.ProgressEvents == 1 &&
+            shards.Observe(30, "loading shard 1 40%\n") && shards.ProgressEvents == 1 &&
+            shards.Observe(60, "loading shard 2 0%\n") && shards.ProgressEvents == 2 &&
+            shards.Observe(90, "loading shard 2 25%\n") && shards.ProgressEvents == 3,
+            "Different shards reset progress while the same shard remains high-water bounded");
+
+        // Layer numbers within 120 seconds keep a long load alive with bounded extensions.
+        var layers = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        layers.Observe(0, "loading layer 0/1000\n");
+        for (int t = 10; t <= 650; t += 10)
+        {
+            Assert(layers.Observe(t, "loading layer " + (t / 10) + "/1000 elapsed=" + t +
+                    "s retry=2\n"),
+                "Incrementing layer number is real progress at " + t);
+        }
+        Assert(layers.ExtensionsUsed == 2 &&
+            layers.Observe(660, "loading layer 65/1000 elapsed=660s retry=2\n") == false &&
+            layers.IsTimedOut && layers.Timeout == StartupWatchdog.TimeoutKind.WaitLimit,
+            "Layer progress uses bounded default 300 + 2 x 180 = 660 second limit and stops on stall");
+
+        // Ordinary lines with percentages but no loading stage are not progress.
+        var noise = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        Assert(noise.Observe(0, "http request 90% cached\n") && noise.ProgressEvents == 0 &&
+            noise.Observe(60, "queue 80% busy\n") && noise.ProgressEvents == 0 &&
+            !noise.Observe(120, "queue 70% busy\n") &&
+            noise.Timeout == StartupWatchdog.TimeoutKind.NoProgress,
+            "Unrelated percentages and ordinary log lines do not count as loading progress");
+
+        // User cancellation and early completion are terminal states.
+        var cancel = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        cancel.Cancel();
+        Assert(cancel.IsCancelled && !cancel.IsTimedOut && !cancel.Observe(500, "loading"),
+            "User cancellation stops waiting without turning into a timeout");
+        var early = new StartupWatchdog(0, 300, 120, 180, 2, 900);
+        early.Complete();
+        Assert(!early.Observe(400, "loading"), "Early exit/completion stops the watchdog");
+    }
+
     private static void LayoutChecks(string parent)
     {
         string root = Path.Combine(parent, "整合包", "release", "AI-Qwen4-35B-A3B-Basalt");
@@ -315,6 +898,16 @@ internal static class RuntimeChecks
                 profileTuning.ModelAlias, profileTuning) == "balanced",
             "Auto profile label persists with its tuning signature");
         var changedProfile = profileTuning.Copy();
+        changedProfile.ConversationSlots = 0;
+        Assert(!changedProfile.SameAutoTunedSettings(profileTuning) &&
+            EngineTuning.ReadSavedAutoProfile(root, changedProfile.ModelInfo,
+                changedProfile.ModelAlias, changedProfile) == "", "Explicit slots invalidate profile");
+        changedProfile = profileTuning.Copy();
+        changedProfile.ConversationMinFreeMib = 8192;
+        Assert(!changedProfile.SameAutoTunedSettings(profileTuning) &&
+            EngineTuning.ReadSavedAutoProfile(root, changedProfile.ModelInfo,
+                changedProfile.ModelAlias, changedProfile) == "", "Manual cache floor invalidates profile");
+        changedProfile = profileTuning.Copy();
         changedProfile.AdaptSwaps += 1;
         Assert(EngineTuning.ReadSavedAutoProfile(root, changedProfile.ModelInfo,
                 changedProfile.ModelAlias, changedProfile) == "",
@@ -1152,6 +1745,65 @@ internal static class RuntimeChecks
         }
     }
 
+    private static void PerformanceOverlayChecks()
+    {
+        var type = typeof(PerformanceOverlayForm);
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        using (var overlay = (Form)Activator.CreateInstance(type, true))
+        {
+            var sample = new PerformanceOverlaySnapshot { ServiceRunning = true,
+                Loaded = true, DecodeLive = true, DecodeTokS = 1234, PrefillAvailable = true,
+                PrefillTokS = 12634, RamUsedMib = 160000, RamTotalMib = 262144 };
+            var update = type.GetMethod("ApplySnapshot", flags);
+            update.Invoke(overlay, new object[] { sample });
+            var handle = overlay.Handle;
+            foreach (PerformanceOverlayMode mode in Enum.GetValues(typeof(PerformanceOverlayMode)))
+            {
+                type.GetField("mode", flags).SetValue(overlay, mode);
+                int width = (int)type.GetProperty("DesignWidth", flags).GetValue(overlay, null);
+                int height = (int)type.GetProperty("DesignHeight", flags).GetValue(overlay, null);
+                Assert(height >= width * 1.3, "Overlay remains portrait in " + mode);
+                foreach (float scale in new float[] { 1, 1.5f, 2 })
+                {
+                    type.GetField("scale", flags).SetValue(overlay, scale);
+                    int w = (int)(width * scale), h = (int)(height * scale);
+                    overlay.ClientSize = new Size(w, h);
+                    var r = overlay.Region;
+                    Assert(r != null && r.IsVisible(w/2,h/2) && !r.IsVisible(1,1) &&
+                        !r.IsVisible(w-2,1) && !r.IsVisible(1,h-2) && !r.IsVisible(w-2,h-2),
+                        "Overlay clips all four corners at scale " + scale);
+                    using (var frame = new Bitmap(w,h)) overlay.DrawToBitmap(frame, overlay.ClientRectangle);
+                }
+            }
+            var states = new HashSet<string>();
+            foreach (string status in new[] { "loading", "failed", "unloaded", "unresponsive", "starting" })
+            {
+                update.Invoke(overlay, new object[] { new PerformanceOverlaySnapshot {
+                    ServiceRunning = true, Status = status } });
+                states.Add((string)type.GetMethod("StateText", flags).Invoke(overlay, null));
+            }
+            Assert(states.Count == 5, "Overlay differentiates startup, loading, failure, unloading and retry");
+            var currentField = type.GetField("current", BindingFlags.NonPublic | BindingFlags.Static);
+            object oldCurrent = currentField.GetValue(null);
+            try
+            {
+                currentField.SetValue(null, overlay);
+                PerformanceOverlayForm.PreviewOpacity(63);
+                Assert(Math.Abs(overlay.Opacity - 0.63) < 0.01 &&
+                    (int)type.GetField("opacityPercent", flags).GetValue(overlay) == 63,
+                    "Overlay previews slider opacity live without persisting the preference");
+                PerformanceOverlayForm.PreviewOpacity(130);
+                Assert((int)type.GetField("opacityPercent", flags).GetValue(overlay) == 100 &&
+                    Math.Abs(overlay.Opacity - 1.0) < 0.01,
+                    "Overlay opacity preview clamps to the supported range");
+            }
+            finally
+            {
+                currentField.SetValue(null, oldCurrent);
+            }
+        }
+    }
+
     private static void SettingsSafetyChecks(string root)
     {
         Directory.CreateDirectory(root);
@@ -1275,15 +1927,44 @@ internal static class RuntimeChecks
             UiTheme.Save(UiThemeMode.Dark);
             UiTheme.Load();
 
+            // Unparented WinForms controls report Visible=true even though
+            // they cannot have shown the initial values to the user yet.
+            const BindingFlags initialFlags = BindingFlags.NonPublic | BindingFlags.Instance;
+            using (var toggle = new MiniToggle("test"))
+            using (var choice = new ChoiceCheck("test"))
+            using (var button = new FlatButton())
+            {
+                toggle.Checked = choice.Checked = button.Selected = true;
+                Assert((float)typeof(MiniToggle).GetField("toggleT", initialFlags).GetValue(toggle) == 1f &&
+                    (float)typeof(ChoiceCheck).GetField("checkT", initialFlags).GetValue(choice) == 1f &&
+                    (float)typeof(FlatButton).GetField("selectT", initialFlags).GetValue(button) == 1f,
+                    "Detached controls restore saved states without queuing entrance animations");
+                float result = 0;
+                UiMotion.Animate(button, "initial", 0f, 1f, 150, v => result = v);
+                Assert(result == 1f, "Initial color tween completes synchronously");
+            }
+            Assert(PerformanceOverlayPreference.Save(false, 80, PerformanceOverlayMode.Compact),
+                "Save a non-default opacity for first-frame checks");
             using (var tri = new CapsuleChoice("System", "Light", "Dark"))
             {
                 tri.SetSelected(2, true);
-                Assert(tri.SelectedIndex == 2, "CapsuleChoice supports 3-option selection");
+                Assert(tri.SelectedIndex == 2 &&
+                    (float)typeof(CapsuleChoice).GetField("slideT", initialFlags).GetValue(tri) == 2f,
+                    "CapsuleChoice restores 3-option selection before parenting");
                 tri.SetSelected(1, true);
                 Assert(tri.SelectedIndex == 1, "CapsuleChoice switches to middle option");
             }
 
             UiZoom.Save(90);
+            using (var promptForm = (System.Windows.Forms.Form)Activator.CreateInstance(
+                typeof(SettingsUnsavedPrompt), true))
+            {
+                var promptProblems = LayoutProblems(promptForm);
+                Assert(promptForm.ClientSize.Width <= 380 && promptForm.ClientSize.Height <= 160 &&
+                    promptProblems.Count == 0,
+                    "Unsaved settings prompt stays compact and unclipped: " +
+                    string.Join("; ", promptProblems.ToArray()));
+            }
             using (var autoStop = new AutoStopForm(0))
             using (var settings = new SettingsForm(false, false, 90, false))
             {
@@ -1293,8 +1974,19 @@ internal static class RuntimeChecks
                 settings.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
                 settings.Location = new System.Drawing.Point(-3200, -3200);
                 settings.ShowInTaskbar = false;
+                var slider = (OpacitySlider)typeof(SettingsForm).GetField("overlayOpacitySlider", initialFlags).GetValue(settings);
+                var visual = typeof(OpacitySlider).GetField("visualValue", initialFlags);
+                Assert(slider.Value == 80 && (float)visual.GetValue(slider) == 80f,
+                    "Saved opacity and thumb agree during settings construction");
+                settings.Load += delegate
+                {
+                    Assert(!UiMotion.CanAnimate(slider) && (float)visual.GetValue(slider) == 80f,
+                        "Loading a settings window never interpolates the saved thumb");
+                };
                 autoStop.Show();
                 settings.Show();
+                Assert((float)visual.GetValue(slider) == 80f,
+                    "Settings first visible frame does not show the default opacity");
 
                 List<string> settingsLayout = LayoutProblems(settings);
                 Assert(settingsLayout.Count == 0,
@@ -1314,7 +2006,13 @@ internal static class RuntimeChecks
                 settings.SettingsSaved += delegate { savedFired = true; };
                 typeof(SettingsForm).GetMethod("SetZoomChoice", instFlags).Invoke(settings, new object[] { 100 });
                 typeof(SettingsForm).GetMethod("SetThemeChoice", instFlags).Invoke(settings, new object[] { UiThemeMode.Light });
+                Assert(UiTheme.Mode == UiThemeMode.Light && UiTheme.IsLight &&
+                    autoStop.EffectiveScale > beforeAuto && settings.EffectiveScale > beforeSettings &&
+                    (bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null),
+                    "Settings choices preview live and mark the dialog dirty before Save");
                 typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null);
+                Assert(!(bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null),
+                    "Saving clears the settings dirty state");
                 Assert(savedFired && settings.HasSaved && !settings.IsDisposed &&
                     settings.DialogResult == System.Windows.Forms.DialogResult.None,
                     "SettingsForm stays open on Save and notifies listener");
@@ -1636,6 +2334,7 @@ internal static class RuntimeChecks
         try
         {
             File.WriteAllBytes(local, new byte[] { 1, 2, 3 });
+            sample.PrimaryLength = 3;
             sample.Length = 3;
             sample.Digest = RuntimeEnvironment.Hash(local);
             Assert(!ModelCatalog.LocalDiffers(sample, folder), "Matching local digest");
@@ -1702,7 +2401,9 @@ internal static class RuntimeChecks
             { "community-qwen38-fn-uncensored-dq8", 262144 },
             { "community-gemma4-26b-heretic", 262144 },
             { "community-inkling2-mini-uncensored", 1048576 },
-            { "community-gemma4-31b-heretic", 262144 }
+            { "community-gemma4-31b-heretic", 262144 },
+            { "deepseek-v4.1-flash-1214-iq1-m", 1048576 },
+            { "deepseek-v4.1-flash-1214-mxfp4", 1048576 }
         };
         int catalogCount = 0;
         foreach (var entry in ModelCatalog.Entries)
@@ -1717,8 +2418,8 @@ internal static class RuntimeChecks
             Assert(entry.Snapshot().ContextLimit == limit,
                 "Snapshot keeps the verified context limit: " + entry.Key);
         }
-        Assert(catalogCount == 19 && expected.Count == 19,
-            "Catalog covers all 19 packages; actual " + catalogCount);
+        Assert(catalogCount == 21 && expected.Count == 21,
+            "Catalog covers all 21 packages; actual " + catalogCount);
         Assert(ModelCatalog.FormatContext(262144) == "256K" &&
             ModelCatalog.FormatContext(1048576) == "1M" &&
             ModelCatalog.FormatContext(200000) == "200K",
@@ -2531,7 +3232,8 @@ internal static class RuntimeChecks
 
     private static string CreateModel(string path, string architecture, long context,
         bool vision, bool experts, bool drafter, string expertFormat = null,
-        bool dmtp = false, int prefixPadding = 0, string packName = null, int blocks = 0)
+        bool dmtp = false, int prefixPadding = 0, string packName = null, int blocks = 0,
+        bool tokenizer = true)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         string meta = "{\"padding\":\"" +
@@ -2555,7 +3257,8 @@ internal static class RuntimeChecks
         }
         meta += "}";
         byte[] metaBytes = Encoding.UTF8.GetBytes(meta);
-        var sections = new List<string> { "meta", "gguf", "tokenizer/tokenizer.json" };
+        var sections = new List<string> { "meta", "gguf" };
+        if (tokenizer) sections.Add("tokenizer/tokenizer.json");
         if (vision) sections.Add("vision/mmproj");
         if (experts) sections.Add("experts");
         if (drafter)
@@ -2596,6 +3299,739 @@ internal static class RuntimeChecks
             stream.SetLength(length);
         }
         return path;
+    }
+
+    private sealed class V3Section
+    {
+        internal string Name;
+        internal long Offset;
+        internal long Size;
+        internal int Part;
+    }
+
+    private static string CreateV3Pack(string folder, string stem, bool split,
+        out string part2Path, out long metaOffset, out int metaPart)
+    {
+        Directory.CreateDirectory(folder);
+        const long GgufSize = 1024 * 1024 + 1;
+        string rootName = split ? stem + "-01.basalt" : stem + ".basalt";
+        string rootPath = Path.Combine(folder, rootName);
+        part2Path = split ? Path.Combine(folder, stem + "-02.basalt") : null;
+        var rootSections = new List<V3Section>();
+        var part2Sections = new List<V3Section>();
+        if (split)
+        {
+            rootSections.Add(new V3Section { Name = "experts", Offset = 65536, Size = 1024 * 1024, Part = 0 });
+            rootSections.Add(new V3Section { Name = "spare/a", Offset = 65536 + 1024 * 1024, Size = 16, Part = 0 });
+            rootSections.Add(new V3Section { Name = "spare/b", Offset = 65536 + 1024 * 1024 + 16, Size = 16, Part = 0 });
+            long offset = 65536;
+            part2Sections.Add(new V3Section { Name = "gguf", Offset = offset, Size = GgufSize, Part = 1 });
+            offset += GgufSize;
+            metaOffset = offset;
+            metaPart = 1;
+            part2Sections.Add(new V3Section { Name = "meta", Offset = offset, Size = 2048, Part = 1 });
+            offset += 2048;
+            foreach (string name in new[] { "tokenizer/tokenizer.json", "dspark/gguf",
+                "vision/mmproj", "engram" })
+            {
+                part2Sections.Add(new V3Section { Name = name, Offset = offset, Size = 16, Part = 1 });
+                offset += 16;
+            }
+        }
+        else
+        {
+            long offset = 65536;
+            rootSections.Add(new V3Section { Name = "gguf", Offset = offset, Size = GgufSize, Part = 0 });
+            offset += GgufSize;
+            metaOffset = offset;
+            metaPart = 0;
+            rootSections.Add(new V3Section { Name = "meta", Offset = offset, Size = 2048, Part = 0 });
+            offset += 2048;
+            foreach (string name in new[] { "tokenizer/tokenizer.json", "dspark/gguf",
+                "vision/mmproj", "experts", "engram" })
+            {
+                rootSections.Add(new V3Section { Name = name, Offset = offset, Size = 16, Part = 0 });
+                offset += 16;
+            }
+        }
+
+        byte[] packId = new byte[32];
+        for (int i = 0; i < packId.Length; i++) packId[i] = (byte)(0x31 + i);
+        long rootDeclared = 2L * 1024 * 1024;
+        long part2Declared = 2L * 1024 * 1024;
+        var rootTable = new List<V3Section>(rootSections);
+        if (split) rootTable.AddRange(part2Sections);
+        WriteV3Header(rootPath, packId, 0, split ? 1 : 0, rootDeclared, rootTable,
+            split ? new[] { part2Declared } : new long[0]);
+        if (split)
+        {
+            WriteV3Header(part2Path, packId, 1, 1, part2Declared, part2Sections, new long[0]);
+        }
+        string meta = "{\"name\":\"DeepSeek-V4.1-Flash-1214\",\"gguf_kv\":{" +
+            "\"general.architecture\":\"deepseek41\"," +
+            "\"deepseek41.context_length\":1048576}," +
+            "\"checkpoint\":{\"experts\":{\"format\":\"mxfp4\"}}}";
+        byte[] metaBytes = new byte[2048];
+        for (int i = 0; i < metaBytes.Length; i++) metaBytes[i] = (byte)' ';
+        byte[] text = Encoding.UTF8.GetBytes(meta);
+        Array.Copy(text, metaBytes, Math.Min(text.Length, metaBytes.Length));
+        string metaPath = metaPart == 0 ? rootPath : part2Path;
+        using (var stream = new FileStream(metaPath, FileMode.Open, FileAccess.ReadWrite))
+        {
+            stream.Position = metaOffset;
+            stream.Write(metaBytes, 0, metaBytes.Length);
+        }
+        return rootPath;
+    }
+
+    private static void WriteV3Header(string path, byte[] packId, int part, int extra,
+        long declared, List<V3Section> sections, long[] laterSizes)
+    {
+        using (var stream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite))
+        {
+            var header = new byte[65536];
+            Encoding.ASCII.GetBytes("BASALTMF").CopyTo(header, 0);
+            BitConverter.GetBytes(3).CopyTo(header, 8);
+            BitConverter.GetBytes(sections.Count).CopyTo(header, 12);
+            BitConverter.GetBytes(declared).CopyTo(header, 16);
+            header[24] = (byte)part;
+            header[25] = (byte)extra;
+            Array.Copy(packId, 0, header, 32, 32);
+            for (int i = 0; i < sections.Count; i++)
+            {
+                int position = 64 + i * 128;
+                byte[] name = Encoding.UTF8.GetBytes(sections[i].Name);
+                Array.Copy(name, 0, header, position, Math.Min(name.Length, 63));
+                BitConverter.GetBytes((ulong)sections[i].Offset).CopyTo(header, position + 64);
+                BitConverter.GetBytes((ulong)sections[i].Size).CopyTo(header, position + 72);
+                header[position + 112] = (byte)sections[i].Part;
+            }
+            int later = 64 + sections.Count * 128;
+            for (int i = 0; i < laterSizes.Length; i++)
+            {
+                int position = later + i * 40;
+                BitConverter.GetBytes((ulong)laterSizes[i]).CopyTo(header, position);
+                Array.Copy(packId, 0, header, position + 8, 32);
+            }
+            stream.Write(header, 0, header.Length);
+            stream.SetLength(declared);
+        }
+    }
+
+    private static void RewriteHeader(string path, Action<byte[]> mutate)
+    {
+        byte[] header = new byte[65536];
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite))
+        {
+            stream.Position = 0;
+            int read = 0;
+            while (read < header.Length)
+            {
+                int got = stream.Read(header, read, header.Length - read);
+                if (got <= 0) break;
+                read += got;
+            }
+            mutate(header);
+            stream.Position = 0;
+            stream.Write(header, 0, header.Length);
+        }
+    }
+
+    private static StartupPreflightResult CancellationPreflight(string modelPath, bool ready, string message)
+    {
+        BasaltModelInfo info = BasaltModelInspector.Inspect(modelPath);
+        return new StartupPreflightResult(info, new List<int> { 0 }, new List<int> { 0 },
+            ready, message, 0);
+    }
+
+    private static int AllocateFreePort(int avoid)
+    {
+        for (int i = 0; i < 20; i++)
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            listener.Stop();
+            if (port != avoid) return port;
+        }
+        throw new Exception("No free ephemeral port for cancellation test");
+    }
+
+    private static void PrepareCancellationFixture(string root, out string appRoot,
+        out string a, out string b, out string prefs)
+    {
+        appRoot = Path.Combine(root, "app");
+        prefs = Path.Combine(root, "control_prefs.ini");
+        Directory.CreateDirectory(appRoot);
+        PrepareStartupRuntimeFixture(appRoot);
+        a = CreateModel(Path.Combine(appRoot, "models", "a.basalt"),
+            "qwen4exp", 131072, true, true, true);
+        b = CreateModel(Path.Combine(appRoot, "models", "b.basalt"),
+            "qwen4exp", 131072, true, true, true);
+        Assert(SetupWizardForm.EnsureConfigs(appRoot, a, "first") == 7,
+            "CANCEL: fixture presets generated for A");
+    }
+
+    private static void PrepareCancellationForm(ControlForm form, string appRoot, string prefs,
+        string a, int port, BindingFlags flags)
+    {
+        var type = typeof(ControlForm);
+        Action<string, object> set = delegate(string name, object value)
+        {
+            type.GetField(name, flags).SetValue(form, value);
+        };
+        var timer = (System.Windows.Forms.Timer)type.GetField("pollTimer", flags).GetValue(form);
+        if (timer != null) timer.Stop();
+        set("prefsPath", prefs);
+        set("root", appRoot);
+        set("selectedModelPath", a);
+        set("selectedModelAlias", "first");
+        set("selectedContext", 0);
+        set("yarnSelection", "");
+        set("running", true);
+        set("loaded", true);
+        set("requestBusy", false);
+        set("busy", false);
+        set("openWebOnStart", false);
+        set("lanShareEnabled", false);
+        set("lanApiKey", "");
+        set("lanCredentialWarning", "");
+        set("unreadableLanKey", false);
+        set("lanKeyFilePath", null);
+        set("serverProcess", null);
+        set("lastStartupFailure", null);
+        set("lastStartupCleanupFailed", false);
+        set("startupDialogOpen", false);
+        set("exitReported", false);
+        set("serviceTrace", null);
+        set("autoStopMinutes", 0);
+        ServerEndpoint.Use(port);
+        type.GetMethod("UpdateContextSelection", flags).Invoke(form, null);
+        Assert((bool)type.GetMethod("SavePreferences", flags).Invoke(form, null),
+            "CANCEL: initial A preferences saved");
+    }
+
+    private static bool ControlOwnVisible(Control control)
+    {
+        if (control == null) return false;
+        var getState = typeof(Control).GetMethod("GetState",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        if (getState == null) return control.Visible;
+        return (bool)getState.Invoke(control, new object[] { 2 });
+    }
+
+    private static void StartupCancellationChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var type = typeof(ControlForm);
+        bool originalEnglish = UiLanguage.English;
+        int originalPort = ServerEndpoint.Port;
+        try
+        {
+            UiLanguage.English = false;
+
+            // A ready -> switch to B -> cancel B -> A restored once with A prefs
+            // still on disk; retry B afterwards succeeds with fresh cancel state.
+            {
+                string folder = Path.Combine(root, "switch-cancel");
+                string appRoot, a, b, prefs;
+                PrepareCancellationFixture(folder, out appRoot, out a, out b, out prefs);
+                int previousPort = ServerEndpoint.FirstFree(ServerEndpoint.DefaultPort);
+                Assert(previousPort > 0, "CANCEL: free pool port available for A");
+                ServerEndpoint.Use(previousPort);
+                using (var form = new ControlForm())
+                {
+                    Action<string, object> set = delegate(string name, object value)
+                    {
+                        type.GetField(name, flags).SetValue(form, value);
+                    };
+                    Func<string, object> get = delegate(string name)
+                    {
+                        return type.GetField(name, flags).GetValue(form);
+                    };
+                    PrepareCancellationForm(form, appRoot, prefs, a, previousPort, flags);
+                    var failures = new List<StartupFailure>();
+                    form.StartupFailureHook = delegate(StartupFailure failure) { failures.Add(failure); };
+                    form.SwitchConfirmOverride = delegate(string message) { return true; };
+                    int restoreStarts = 0, aLaunches = 0, bLaunches = 0, totalLaunches = 0;
+                    int newPort = AllocateFreePort(previousPort);
+                    bool bReady = false;
+                    bool rollbackSawBKeyCleaned = false;
+                    bool cancelControlAbsent = type.GetField("cancelStartupButton", flags) == null;
+                    string bKey = null;
+                    System.Diagnostics.Process bProcess = null;
+                    string outsideKey = Path.Combine(folder, "older-attempt-key.tmp");
+                    File.WriteAllText(outsideKey, "keep");
+                    form.StartupPreflightOverride = delegate(StartupAttempt attempt)
+                    {
+                        string model = (string)get("selectedModelPath");
+                        if (string.Equals(model, a, StringComparison.OrdinalIgnoreCase))
+                        {
+                            restoreStarts++;
+                            return System.Threading.Tasks.Task.FromResult(
+                                CancellationPreflight(model, true, null));
+                        }
+                        return System.Threading.Tasks.Task.FromResult(
+                            CancellationPreflight(model, true, null));
+                    };
+                    form.StartupLaunchOverride = delegate(StartupAttempt attempt,
+                        StartupPreflightResult plan, bool savePreferences, int peerReserve)
+                    {
+                        string model = (string)get("selectedModelPath");
+                        totalLaunches++;
+                        string key = Path.Combine(folder, "attempt-key-" + attempt.Id + ".tmp");
+                        File.WriteAllText(key, "temporary");
+                        set("lanKeyFilePath", key);
+                        if (string.Equals(model, a, StringComparison.OrdinalIgnoreCase))
+                        {
+                            aLaunches++;
+                            rollbackSawBKeyCleaned = bKey == null || !File.Exists(bKey);
+                            set("serverProcess", null);
+                            ServerEndpoint.Use(previousPort);
+                        }
+                        else
+                        {
+                            bLaunches++;
+                            if (bLaunches == 1)
+                            {
+                                bKey = key;
+                                var psi = new System.Diagnostics.ProcessStartInfo(
+                                    Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                                    "/c ping -n 30 127.0.0.1 >nul")
+                                {
+                                    UseShellExecute = false,
+                                    CreateNoWindow = true
+                                };
+                                bProcess = System.Diagnostics.Process.Start(psi);
+                                set("serverProcess", bProcess);
+                            }
+                            else set("serverProcess", null);
+                            ServerEndpoint.Use(newPort);
+                        }
+                        type.GetMethod("UpdateEndpointText", flags).Invoke(form, null);
+                    };
+                    form.StartupFetchStateOverride = delegate(StartupAttempt attempt)
+                    {
+                        string model = (string)get("selectedModelPath");
+                        if (string.Equals(model, b, StringComparison.OrdinalIgnoreCase) && !bReady)
+                        {
+                            return new System.Threading.Tasks.TaskCompletionSource<ControlForm.ServerState>().Task;
+                        }
+                        var state = new ControlForm.ServerState();
+                        state.Status = "loaded";
+                        state.Context = SetupWizardForm.ContextTokens[0];
+                        return System.Threading.Tasks.Task.FromResult(state);
+                    };
+                    var switchMethod = type.GetMethod("SwitchModelAsync", flags);
+                    switchMethod.Invoke(form, new object[] { b, "second" });
+                    bool reachedBLoading = PumpUntil(delegate
+                    {
+                        return bLaunches == 1 && (bool)get("busy");
+                    }, 3000);
+                    Assert(reachedBLoading, "CANCEL: B reaches loading state");
+                    Assert(form.RequestStartupCancel(), "CANCEL: cancel request is accepted");
+                    Assert(PumpUntil(delegate { return !(bool)get("busy"); }, 10000),
+                        "CANCEL: switching returns after cancelling B and restoring A");
+                    Assert(restoreStarts == 1 && aLaunches == 1 && bLaunches == 1 && totalLaunches == 2,
+                        "CANCEL: rollback starts A exactly once (A=" + aLaunches + ", B=" + bLaunches + ")");
+                    Assert(cancelControlAbsent,
+                        "CANCEL: no cancel startup button is created in the window");
+                    Assert(bProcess != null && bProcess.HasExited && get("serverProcess") == null,
+                        "CANCEL: only the cancelled attempt's process is stopped");
+                    Assert(rollbackSawBKeyCleaned && bKey != null && !File.Exists(bKey),
+                        "CANCEL: the cancelled attempt's temporary key is deleted before rollback");
+                    Assert(File.Exists(outsideKey),
+                        "CANCEL: cleanup does not delete unrelated temporary files");
+                    Assert(ServerEndpoint.Port == previousPort,
+                        "CANCEL: endpoint port returns to the pre-start port");
+                    Assert(Equals(get("selectedModelPath"), a) && Equals(get("selectedModelAlias"), "first") &&
+                        (int)get("selectedContext") == 0,
+                        "CANCEL: selection is restored to A");
+                    Assert((bool)type.GetMethod("PreferencesPointTo", flags).Invoke(form, new object[] { a, "first" }),
+                        "CANCEL: preferences still point at A");
+                    Assert((bool)get("running") &&
+                        ((Control)get("startButton")).Text == UiLanguage.T("停止服务", "Stop service"),
+                        "CANCEL: A is running again with its Stop action");
+                    Assert(failures.Count == 0,
+                        "CANCEL: an accepted cancel never shows a startup failure popup");
+                    Assert(((Control)get("detailLabel")).Text.Contains("已取消新模型启动，已恢复原模型"),
+                        "CANCEL: restored status text explains the cancel and A restore");
+
+                    // Retry with the same form and new attempt state.
+                    bReady = true;
+                    switchMethod.Invoke(form, new object[] { b, "second" });
+                    Assert(PumpUntil(delegate
+                    {
+                        return !(bool)get("busy") &&
+                            string.Equals(Convert.ToString(get("selectedModelPath")), b,
+                                StringComparison.OrdinalIgnoreCase);
+                    }, 10000), "RETRY: B starts successfully after a cancelled attempt");
+                    Assert(bLaunches == 2 && restoreStarts == 1 && failures.Count == 0,
+                        "RETRY: new attempt does not inherit cancellation or trigger rollback");
+                    Assert((bool)type.GetMethod("PreferencesPointTo", flags).Invoke(form, new object[] { b, "second" }),
+                        "RETRY: preferences commit to B after it is ready");
+                    Assert((bool)get("running") && ServerEndpoint.Port == newPort,
+                        "RETRY: B is running on its new endpoint");
+                    Assert(cancelControlAbsent,
+                        "RETRY: window still has no cancel startup button after successful commit");
+                    if (bProcess != null && !bProcess.HasExited)
+                    {
+                        try { bProcess.Kill(); } catch { }
+                    }
+                }
+            }
+
+            // Cancel and preflight failure arrive together: cancellation wins,
+            // no failure popup, and A is restored.
+            {
+                string folder = Path.Combine(root, "preflight-cancel");
+                string appRoot, a, b, prefs;
+                PrepareCancellationFixture(folder, out appRoot, out a, out b, out prefs);
+                int previousPort = ServerEndpoint.FirstFree(ServerEndpoint.DefaultPort);
+                Assert(previousPort > 0, "PREFLIGHT-CANCEL: free pool port available");
+                ServerEndpoint.Use(previousPort);
+                using (var form = new ControlForm())
+                {
+                    Action<string, object> set = delegate(string name, object value)
+                    {
+                        type.GetField(name, flags).SetValue(form, value);
+                    };
+                    Func<string, object> get = delegate(string name)
+                    {
+                        return type.GetField(name, flags).GetValue(form);
+                    };
+                    PrepareCancellationForm(form, appRoot, prefs, a, previousPort, flags);
+                    var failures = new List<StartupFailure>();
+                    form.StartupFailureHook = delegate(StartupFailure failure) { failures.Add(failure); };
+                    form.SwitchConfirmOverride = delegate(string message) { return true; };
+                    System.Threading.Tasks.TaskCompletionSource<StartupPreflightResult> bGate = null;
+                    int restoreStarts = 0;
+                    form.StartupPreflightOverride = delegate(StartupAttempt attempt)
+                    {
+                        string model = (string)get("selectedModelPath");
+                        if (string.Equals(model, b, StringComparison.OrdinalIgnoreCase))
+                        {
+                            bGate = new System.Threading.Tasks.TaskCompletionSource<StartupPreflightResult>();
+                            return bGate.Task;
+                        }
+                        restoreStarts++;
+                        return System.Threading.Tasks.Task.FromResult(CancellationPreflight(model, true, null));
+                    };
+                    form.StartupLaunchOverride = delegate(StartupAttempt attempt,
+                        StartupPreflightResult plan, bool savePreferences, int peerReserve)
+                    {
+                        string model = (string)get("selectedModelPath");
+                        set("serverProcess", null);
+                        string key = Path.Combine(folder, "restore-key-" + attempt.Id + ".tmp");
+                        File.WriteAllText(key, "temporary");
+                        set("lanKeyFilePath", key);
+                        ServerEndpoint.Use(previousPort);
+                        type.GetMethod("UpdateEndpointText", flags).Invoke(form, null);
+                    };
+                    form.StartupFetchStateOverride = delegate(StartupAttempt attempt)
+                    {
+                        var state = new ControlForm.ServerState();
+                        state.Status = "loaded";
+                        state.Context = SetupWizardForm.ContextTokens[0];
+                        return System.Threading.Tasks.Task.FromResult(state);
+                    };
+                    type.GetMethod("SwitchModelAsync", flags).Invoke(form, new object[] { b, "second" });
+                    Assert(PumpUntil(delegate
+                    {
+                        return bGate != null && (bool)get("busy");
+                    }, 3000), "PREFLIGHT-CANCEL: B waits in preflight");
+                    Assert(form.RequestStartupCancel(), "PREFLIGHT-CANCEL: cancel is accepted");
+                    bGate.SetResult(CancellationPreflight(b, false, "模拟预检失败"));
+                    Assert(PumpUntil(delegate { return !(bool)get("busy"); }, 10000),
+                        "PREFLIGHT-CANCEL: cancellation finishes after the failure arrives");
+                    Assert(restoreStarts == 1 && failures.Count == 0,
+                        "PREFLIGHT-CANCEL: cancel beats simultaneous preflight failure without a popup");
+                    Assert(Equals(get("selectedModelPath"), a) &&
+                        (bool)type.GetMethod("PreferencesPointTo", flags).Invoke(form, new object[] { a, "first" }) &&
+                        ServerEndpoint.Port == previousPort && (bool)get("running"),
+                        "PREFLIGHT-CANCEL: A selection, preferences, port and service restored");
+                    Assert(((Control)get("detailLabel")).Text.Contains("已取消新模型启动，已恢复原模型"),
+                        "PREFLIGHT-CANCEL: status explains the restored A service");
+                }
+            }
+
+            // Cancel right before the final ready commit.
+            {
+                string folder = Path.Combine(root, "ready-race");
+                string appRoot, a, b, prefs;
+                PrepareCancellationFixture(folder, out appRoot, out a, out b, out prefs);
+                int previousPort = ServerEndpoint.FirstFree(ServerEndpoint.DefaultPort);
+                Assert(previousPort > 0, "READY-RACE: free pool port available");
+                ServerEndpoint.Use(previousPort);
+                using (var form = new ControlForm())
+                {
+                    Action<string, object> set = delegate(string name, object value)
+                    {
+                        type.GetField(name, flags).SetValue(form, value);
+                    };
+                    Func<string, object> get = delegate(string name)
+                    {
+                        return type.GetField(name, flags).GetValue(form);
+                    };
+                    PrepareCancellationForm(form, appRoot, prefs, a, previousPort, flags);
+                    var failures = new List<StartupFailure>();
+                    form.StartupFailureHook = delegate(StartupFailure failure) { failures.Add(failure); };
+                    form.SwitchConfirmOverride = delegate(string message) { return true; };
+                    int newPort = AllocateFreePort(previousPort);
+                    int restoreStarts = 0, bLaunches = 0;
+                    string bKey = null;
+                    bool raceCalled = false;
+                    StartupAttempt racedAttempt = null;
+                    form.StartupPreflightOverride = delegate(StartupAttempt attempt)
+                    {
+                        string model = (string)get("selectedModelPath");
+                        if (string.Equals(model, a, StringComparison.OrdinalIgnoreCase)) restoreStarts++;
+                        return System.Threading.Tasks.Task.FromResult(CancellationPreflight(model, true, null));
+                    };
+                    form.StartupLaunchOverride = delegate(StartupAttempt attempt,
+                        StartupPreflightResult plan, bool savePreferences, int peerReserve)
+                    {
+                        string model = (string)get("selectedModelPath");
+                        string key = Path.Combine(folder, "race-key-" + attempt.Id + ".tmp");
+                        File.WriteAllText(key, "temporary");
+                        set("lanKeyFilePath", key);
+                        set("serverProcess", null);
+                        if (string.Equals(model, b, StringComparison.OrdinalIgnoreCase))
+                        {
+                            bLaunches++;
+                            bKey = key;
+                            ServerEndpoint.Use(newPort);
+                        }
+                        else ServerEndpoint.Use(previousPort);
+                        type.GetMethod("UpdateEndpointText", flags).Invoke(form, null);
+                    };
+                    form.StartupFetchStateOverride = delegate(StartupAttempt attempt)
+                    {
+                        var state = new ControlForm.ServerState();
+                        state.Status = "loaded";
+                        state.Context = SetupWizardForm.ContextTokens[0];
+                        return System.Threading.Tasks.Task.FromResult(state);
+                    };
+                    form.StartupReadyRaceHook = delegate(StartupAttempt attempt)
+                    {
+                        string model = (string)get("selectedModelPath");
+                        if (!string.Equals(model, b, StringComparison.OrdinalIgnoreCase)) return;
+                        raceCalled = true;
+                        racedAttempt = attempt;
+                        Assert(form.RequestStartupCancel(), "READY-RACE: cancel accepted just before commit");
+                    };
+                    type.GetMethod("SwitchModelAsync", flags).Invoke(form, new object[] { b, "second" });
+                    Assert(PumpUntil(delegate { return raceCalled && !(bool)get("busy"); }, 10000),
+                        "READY-RACE: switch finishes after cancelling at ready boundary");
+                    Assert(racedAttempt != null && !racedAttempt.WasCommitted,
+                        "READY-RACE: cancelled attempt never commits ready state");
+                    Assert(restoreStarts == 1 && bLaunches == 1 && failures.Count == 0,
+                        "READY-RACE: B does not commit, A restored once, no failure popup");
+                    Assert(Equals(get("selectedModelPath"), a) &&
+                        (bool)type.GetMethod("PreferencesPointTo", flags).Invoke(form, new object[] { a, "first" }) &&
+                        ServerEndpoint.Port == previousPort && (bool)get("running"),
+                        "READY-RACE: A preferences, port and service restored");
+                    Assert(bKey != null && !File.Exists(bKey),
+                        "READY-RACE: cancelled attempt key removed");
+                    Assert(((Control)get("detailLabel")).Text.Contains("已取消新模型启动，已恢复原模型"),
+                        "READY-RACE: status explains the cancelled commit");
+                }
+            }
+
+            // Cancelled B, but restoring A genuinely fails: exactly one popup,
+            // A preferences and selection restored, service not claimed running.
+            {
+                string folder = Path.Combine(root, "restore-fails");
+                string appRoot, a, b, prefs;
+                PrepareCancellationFixture(folder, out appRoot, out a, out b, out prefs);
+                int previousPort = ServerEndpoint.FirstFree(ServerEndpoint.DefaultPort);
+                Assert(previousPort > 0, "RESTORE-FAIL: free pool port available");
+                ServerEndpoint.Use(previousPort);
+                using (var form = new ControlForm())
+                {
+                    Action<string, object> set = delegate(string name, object value)
+                    {
+                        type.GetField(name, flags).SetValue(form, value);
+                    };
+                    Func<string, object> get = delegate(string name)
+                    {
+                        return type.GetField(name, flags).GetValue(form);
+                    };
+                    PrepareCancellationForm(form, appRoot, prefs, a, previousPort, flags);
+                    var failures = new List<StartupFailure>();
+                    form.StartupFailureHook = delegate(StartupFailure failure) { failures.Add(failure); };
+                    form.SwitchConfirmOverride = delegate(string message) { return true; };
+                    int newPort = AllocateFreePort(previousPort);
+                    int restoreStarts = 0, bLaunches = 0;
+                    string bKey = null;
+                    form.StartupPreflightOverride = delegate(StartupAttempt attempt)
+                    {
+                        string model = (string)get("selectedModelPath");
+                        if (string.Equals(model, a, StringComparison.OrdinalIgnoreCase))
+                        {
+                            restoreStarts++;
+                            return System.Threading.Tasks.Task.FromResult(
+                                CancellationPreflight(model, false, "模拟原服务恢复失败"));
+                        }
+                        return System.Threading.Tasks.Task.FromResult(
+                            CancellationPreflight(model, true, null));
+                    };
+                    form.StartupLaunchOverride = delegate(StartupAttempt attempt,
+                        StartupPreflightResult plan, bool savePreferences, int peerReserve)
+                    {
+                        string key = Path.Combine(folder, "restore-fail-key-" + attempt.Id + ".tmp");
+                        File.WriteAllText(key, "temporary");
+                        set("lanKeyFilePath", key);
+                        set("serverProcess", null);
+                        bLaunches++;
+                        bKey = key;
+                        ServerEndpoint.Use(newPort);
+                        type.GetMethod("UpdateEndpointText", flags).Invoke(form, null);
+                    };
+                    form.StartupFetchStateOverride = delegate(StartupAttempt attempt)
+                    {
+                        string model = (string)get("selectedModelPath");
+                        if (string.Equals(model, b, StringComparison.OrdinalIgnoreCase))
+                            return new System.Threading.Tasks.TaskCompletionSource<ControlForm.ServerState>().Task;
+                        var state = new ControlForm.ServerState();
+                        state.Status = "loaded";
+                        state.Context = SetupWizardForm.ContextTokens[0];
+                        return System.Threading.Tasks.Task.FromResult(state);
+                    };
+                    type.GetMethod("SwitchModelAsync", flags).Invoke(form, new object[] { b, "second" });
+                    Assert(PumpUntil(delegate
+                    {
+                        return bLaunches == 1 && (bool)get("busy");
+                    }, 5000), "RESTORE-FAIL: B loading");
+                    Assert(form.RequestStartupCancel(), "RESTORE-FAIL: cancel accepted");
+                    Assert(PumpUntil(delegate { return !(bool)get("busy"); }, 10000),
+                        "RESTORE-FAIL: cancelled switch finishes with the restore failure");
+                    Assert(restoreStarts == 1 && failures.Count == 1,
+                        "RESTORE-FAIL: rollback attempted once and exactly one startup failure popup");
+                    Assert(failures[0].Cause.Contains("模拟原服务恢复失败"),
+                        "RESTORE-FAIL: popup explains why A could not be restored");
+                    Assert(Equals(get("selectedModelPath"), a) &&
+                        (bool)type.GetMethod("PreferencesPointTo", flags).Invoke(form, new object[] { a, "first" }) &&
+                        ServerEndpoint.Port == previousPort,
+                        "RESTORE-FAIL: A selection, preferences and port restored");
+                    Assert(!(bool)get("running") &&
+                        ((Control)get("detailLabel")).Text.Contains("原服务未恢复运行"),
+                        "RESTORE-FAIL: status does not claim the service is running");
+                    Assert(bKey != null && !File.Exists(bKey),
+                        "RESTORE-FAIL: cancelled attempt key cleaned");
+                }
+            }
+
+            // Cleanup failure: never claim the service stopped; keep survivor
+            // reachable and show English status matching the UI language.
+            {
+                UiLanguage.English = true;
+                string folder = Path.Combine(root, "cleanup-fails");
+                string appRoot, a, b, prefs;
+                PrepareCancellationFixture(folder, out appRoot, out a, out b, out prefs);
+                int previousPort = ServerEndpoint.FirstFree(ServerEndpoint.DefaultPort);
+                Assert(previousPort > 0, "CLEANUP-FAIL: free pool port available");
+                ServerEndpoint.Use(previousPort);
+                var survivor = new TcpListener(IPAddress.Loopback, 0);
+                survivor.Start();
+                int survivorPort = ((IPEndPoint)survivor.LocalEndpoint).Port;
+                try
+                {
+                    using (var form = new ControlForm())
+                    {
+                        UiLanguage.English = true;
+                        Action<string, object> set = delegate(string name, object value)
+                        {
+                            type.GetField(name, flags).SetValue(form, value);
+                        };
+                        Func<string, object> get = delegate(string name)
+                        {
+                            return type.GetField(name, flags).GetValue(form);
+                        };
+                        PrepareCancellationForm(form, appRoot, prefs, a, previousPort, flags);
+                        var failures = new List<StartupFailure>();
+                        form.StartupFailureHook = delegate(StartupFailure failure) { failures.Add(failure); };
+                        form.SwitchConfirmOverride = delegate(string message) { return true; };
+                        int restoreStarts = 0, bLaunches = 0, cleanupCalls = 0;
+                        string bKey = null;
+                        bool keyDeletedAtCleanup = false;
+                        form.StartupPreflightOverride = delegate(StartupAttempt attempt)
+                        {
+                            string model = (string)get("selectedModelPath");
+                            if (string.Equals(model, a, StringComparison.OrdinalIgnoreCase)) restoreStarts++;
+                            return System.Threading.Tasks.Task.FromResult(CancellationPreflight(model, true, null));
+                        };
+                        form.StartupLaunchOverride = delegate(StartupAttempt attempt,
+                            StartupPreflightResult plan, bool savePreferences, int peerReserve)
+                        {
+                            string model = (string)get("selectedModelPath");
+                            string key = Path.Combine(folder, "cleanup-key-" + attempt.Id + ".tmp");
+                            File.WriteAllText(key, "temporary");
+                            set("lanKeyFilePath", key);
+                            set("serverProcess", null);
+                            if (string.Equals(model, b, StringComparison.OrdinalIgnoreCase))
+                            {
+                                bLaunches++;
+                                bKey = key;
+                                ServerEndpoint.Use(survivorPort);
+                            }
+                            else ServerEndpoint.Use(previousPort);
+                            type.GetMethod("UpdateEndpointText", flags).Invoke(form, null);
+                        };
+                        form.StartupFetchStateOverride = delegate(StartupAttempt attempt)
+                        {
+                            string model = (string)get("selectedModelPath");
+                            if (string.Equals(model, b, StringComparison.OrdinalIgnoreCase))
+                                return new System.Threading.Tasks.TaskCompletionSource<ControlForm.ServerState>().Task;
+                            var state = new ControlForm.ServerState();
+                            state.Status = "loaded";
+                            state.Context = SetupWizardForm.ContextTokens[0];
+                            return System.Threading.Tasks.Task.FromResult(state);
+                        };
+                        form.StartupProcessCleanupOverride = delegate(StartupAttempt attempt)
+                        {
+                            cleanupCalls++;
+                            keyDeletedAtCleanup = bKey == null || File.Exists(bKey);
+                            return false;
+                        };
+                        type.GetMethod("SwitchModelAsync", flags).Invoke(form, new object[] { b, "second" });
+                        Assert(PumpUntil(delegate
+                        {
+                            return bLaunches == 1 && (bool)get("busy");
+                        }, 5000), "CLEANUP-FAIL: B loading");
+                        Assert(form.RequestStartupCancel(), "CLEANUP-FAIL: cancel accepted");
+                        Assert(PumpUntil(delegate { return !(bool)get("busy"); }, 10000),
+                            "CLEANUP-FAIL: cancelled switch finishes with cleanup failure");
+                        Assert(cleanupCalls == 1 && restoreStarts == 0 && failures.Count == 0,
+                            "CLEANUP-FAIL: no rollback started over a surviving process and no popup");
+                        string detail = ((Control)get("detailLabel")).Text;
+                        Assert(detail.IndexOf("may still be running", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                            detail.IndexOf("Stop it manually", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                            detail.IndexOf("service is not running", StringComparison.OrdinalIgnoreCase) < 0,
+                            "CLEANUP-FAIL: English status admits the service may still be running: " + detail);
+                        Assert((bool)get("running") && ServerEndpoint.Port == survivorPort &&
+                            ((Control)get("startButton")).Text == UiLanguage.T("停止服务", "Stop service"),
+                            "CLEANUP-FAIL: endpoint stays on the survivor port with Stop action");
+                        Assert(Equals(get("selectedModelPath"), a) &&
+                            (bool)type.GetMethod("PreferencesPointTo", flags).Invoke(form, new object[] { a, "first" }),
+                            "CLEANUP-FAIL: selection and preferences still point at A");
+                        Assert(bKey != null && !File.Exists(bKey) && keyDeletedAtCleanup,
+                            "CLEANUP-FAIL: owned temporary key still cleaned");
+                    }
+                }
+                finally
+                {
+                    try { survivor.Stop(); } catch { }
+                }
+                UiLanguage.English = false;
+            }
+        }
+        finally
+        {
+            UiLanguage.English = originalEnglish;
+            ServerEndpoint.Use(originalPort);
+        }
     }
 
     private static void AutoTuningChecks(string root)
@@ -2761,7 +4197,28 @@ internal static class RuntimeChecks
                                     "Peer-pair KV compatibility on " + info.Name);
                             }
 
-                            var copy = (EngineTuning)applyPlanMethod.Invoke(form, new object[] { baseline, plan });
+                            var manual = baseline.Copy();
+                            manual.ConversationSlots = 0;
+                            manual.ConversationMinFreeMib = 8192;
+                            var copy = (EngineTuning)applyPlanMethod.Invoke(form, new object[] { manual, plan });
+                            var used = Array.ConvertAll(cards, sampleCard => sampleCard.MemoryUsedMib);
+                            try
+                            {
+                                foreach (var sampleCard in cards)
+                                    sampleCard.MemoryUsedMib = sampleCard.MemoryTotalMib * 0.98;
+                                var busy = AutoTuning.Recommend(baseline, cards, ramMib, profile,
+                                    null, 512, ramMib + 8192, 256);
+                                var busyCopy = (EngineTuning)applyPlanMethod.Invoke(form, new object[] { manual, busy });
+                                Assert(busy.CanApply == plan.CanApply && copy.SameSettings(busyCopy),
+                                    "Live usage cannot change preset values: " + info.Name + " / " + profile);
+                            }
+                            finally
+                            {
+                                for (int i = 0; i < cards.Length; i++) cards[i].MemoryUsedMib = used[i];
+                            }
+                            Assert(copy.ConversationSlots == -1 && copy.ConversationMinFreeMib == -1 &&
+                                manual.ConversationSlots == 0 && manual.ConversationMinFreeMib == 8192,
+                                "Explicit profile selection clears manual parking overrides on the copy");
                             applyControlsMethod.Invoke(form, new object[] { copy, plan.KvResidentTokens });
                             var roundTrip = (EngineTuning)readValuesMethod.Invoke(form,
                                 new object[] { copy.VramReserveMib, copy.RamReserveMib, copy.MaxRunning, copy.PrefillCpuSharePercent });
@@ -2780,6 +4237,7 @@ internal static class RuntimeChecks
                                 roundTrip.MtpMaxT == copy.MtpMaxT &&
                                 roundTrip.MtpWindow == copy.MtpWindow &&
                                 roundTrip.PoolWorkers == copy.PoolWorkers &&
+                                roundTrip.ConversationSlots == -1 && roundTrip.ConversationMinFreeMib == -1 &&
                                 roundTrip.ConversationCacheMib == copy.ConversationCacheMib &&
                                 roundTrip.ConversationCacheDiskMib == copy.ConversationCacheDiskMib,
                                 "Form retains automatic advanced settings on " + info.Name +
@@ -2814,6 +4272,22 @@ internal static class RuntimeChecks
         };
 
         var ablated = q4Base.Copy();
+        var unsafeWindow = q4Base.Copy();
+        unsafeWindow.Spec = 12;
+        unsafeWindow.MtpMaxT = 16;
+        EngineTuning safeWindow;
+        int windowChanges;
+        string windowError;
+        Assert(EngineTuning.ImportJson(unsafeWindow.ExportJson(), q4Base, out safeWindow,
+                out windowChanges, out windowError) && safeWindow.Spec == 8 &&
+                safeWindow.MtpMaxT == 8 && windowChanges >= 2,
+            "Qwen4 NVFP4 block drafter rejects unsafe verify and MTP window sizes");
+        var safeOptions = new List<int>();
+        EngineTuningForm.BuildSpecOptions(safeWindow, qwen4Info, safeOptions,
+            new List<int>(), new List<string>());
+        Assert(safeOptions.Contains(8) && !safeOptions.Exists(n => n > 8) &&
+            BasaltModelInspector.MaxSpec(qwen38Info) == 16,
+            "No unsafe aggressive window on Qwen4 NVFP4; other drafters retain their limits");
         ablated.ModelInfo = makeModel("Qwen4-35B-A3B", 32, 1048576, "qwen4exp", true, true, true, true, 10, 0, "nvfp4");
         ablated.ModelInfo.ExpertBytes = 18119557120L;
         ablated.ModelInfo.GgufBytes = 12060602368L;
@@ -3182,7 +4656,7 @@ internal static class RuntimeChecks
             else if (File.Exists(realPrefsPath)) File.Delete(realPrefsPath);
         }
 
-        // 10. 5070 Ti 16G + 48GB RAM Qwen4 3-tier convergence (Spec 4/6/8, Prefill capped at auto:16384, cpu-share 15/20/20 on a 14-core AVX2 CPU)
+        // 10. 5070 Ti 16G + 48GB RAM Qwen4 with a 14-core AVX2 CPU.
         var strongCpu = new AutoTuning.CpuProfile
         {
             PhysicalCores = 14,
@@ -3192,13 +4666,13 @@ internal static class RuntimeChecks
         AutoTuningPlan p5070TiQ = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Quality, null, -1, -1, -1, strongCpu);
         AutoTuningPlan p5070TiB = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Balanced, null, -1, -1, -1, strongCpu);
         AutoTuningPlan p5070TiS = AutoTuning.Recommend(q4Base, gpuConfigs[4], 49152, AutoTuningProfile.Speed, null, -1, -1, -1, strongCpu);
-        Assert(p5070TiQ.Spec == 4 && p5070TiQ.Prefill == "auto:16384" &&
+        Assert(p5070TiQ.Spec == 6 && p5070TiQ.Prefill == "auto:16384" &&
             p5070TiQ.PrefillCpuSharePercent == 15 && p5070TiQ.PleIo == "direct",
             "5070 Ti 16G Quality keeps the quality tier with a 16K prefill chunk");
         Assert(p5070TiQ.Kv == "fp16" && p5070TiB.Kv == "int8" && p5070TiS.Kv == "nvfp4" &&
-            p5070TiQ.KvResidentTokens == 262144 && p5070TiB.KvResidentTokens == 131072 &&
+            p5070TiQ.KvResidentTokens == 65536 && p5070TiB.KvResidentTokens == 131072 &&
             p5070TiS.KvResidentTokens == 65536,
-            "5070 Ti 16G + 48GB uses fp16/int8/nvfp4 KV with a 256K / 128K / 64K KV residency ladder");
+            "5070 Ti 16G + 48GB retains FP16 while reserving more space for hot experts");
         AutoTuningPlan p5090Q = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Quality);
         AutoTuningPlan p5090B = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Balanced);
         AutoTuningPlan p5090S = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Speed);
@@ -3265,7 +4739,7 @@ internal static class RuntimeChecks
         // 10c. Automatic profiles also drive the advanced settings dialog.
         Assert(p5070TiQ.Drafter == "" && p5070TiB.Drafter == "" &&
             p5070TiS.Drafter == "" &&
-            p5070TiQ.MtpMaxT == 4 && p5070TiB.MtpMaxT == 6 && p5070TiS.MtpMaxT == 8 &&
+            p5070TiQ.MtpMaxT == 6 && p5070TiB.MtpMaxT == 6 && p5070TiS.MtpMaxT == 8 &&
             p5070TiQ.MtpWindow == 32768 && p5070TiB.MtpWindow == 32768 &&
             p5070TiS.MtpWindow == 32768,
             "Automatic profiles keep the engine drafter choice and compact MTP windows");
@@ -3426,6 +4900,565 @@ internal static class RuntimeChecks
         int laptop5080Bw = (int)bwMethod.Invoke(null, new object[] { gpuConfigs[8][0] });
         Assert(laptop5080Bw < desktop5080Bw,
             "RTX 5080 Laptop scales bandwidth below desktop RTX 5080");
+
+        // 12. Expert pool workers: only matched runtime-observed auto=13 evidence
+        // on the same hardness/model/engine/profile/config lowers to 12.
+        var measuredHybrid = new AutoTuning.CpuProfile
+        {
+            ProcessorName = "Test Hybrid 6P+8E",
+            PhysicalCores = 14,
+            LogicalCores = 20,
+            HasAvx2 = true,
+            Detected = true,
+            PerformanceCores = 6,
+            EfficiencyCores = 8
+        };
+        var homogeneous16 = new AutoTuning.CpuProfile
+        {
+            ProcessorName = "Test Homogeneous 16C",
+            PhysicalCores = 16,
+            LogicalCores = 32,
+            HasAvx2 = true,
+            Detected = true,
+            PerformanceCores = 16,
+            EfficiencyCores = 0
+        };
+        var lowCores = new AutoTuning.CpuProfile
+        {
+            ProcessorName = "Test Low Core 8C",
+            PhysicalCores = 8,
+            LogicalCores = 16,
+            HasAvx2 = true,
+            Detected = true,
+            PerformanceCores = 8,
+            EfficiencyCores = 0
+        };
+        var otherHybrid = new AutoTuning.CpuProfile
+        {
+            ProcessorName = "Test Hybrid 8P+4E",
+            PhysicalCores = 12,
+            LogicalCores = 16,
+            HasAvx2 = true,
+            Detected = true,
+            PerformanceCores = 8,
+            EfficiencyCores = 4
+        };
+        var unknownTopology = new AutoTuning.CpuProfile
+        {
+            ProcessorName = "Test Unknown Topology",
+            PhysicalCores = 14,
+            LogicalCores = 20,
+            HasAvx2 = true,
+            Detected = false
+        };
+        var arm64Hybrid = measuredHybrid;
+        arm64Hybrid.IsArm64 = true;
+        AutoTuningEnvironment poolEnv = MakePoolEnvironment(gpuConfigs[4], 49152, measuredHybrid);
+
+        string poolRoot = Path.Combine(root, "pool-workers");
+        Directory.CreateDirectory(Path.Combine(poolRoot, "bin"));
+        string poolEngine = Path.Combine(poolRoot, "bin", "basalt.exe");
+        File.Copy(typeof(RuntimeChecks).Assembly.Location, poolEngine);
+        string poolModel = CreateModel(Path.Combine(poolRoot, "models", "q4pool.basalt"),
+            "qwen4exp", 262144, false, true, true, "nvfp4");
+        WidenModelSection(poolModel, "experts", 4L * 1024 * 1024,
+            30L * 1024 * 1024 * 1024);
+        ExtendSparseFile(poolModel, 32L * 1024 * 1024 * 1024);
+        Assert(new FileInfo(poolModel).Length == 32L * 1024 * 1024 * 1024,
+            "Pool-worker fixture model reports 32 GiB weight size without allocating disk data");
+        Assert(SetupWizardForm.EnsureConfigs(poolRoot, poolModel, "q4pool") == 7,
+            "Pool-worker fixture generates all presets");
+        BasaltModelInfo poolInfo = BasaltModelInspector.Inspect(poolModel);
+        Assert(EngineTuning.SupportsPoolWorkers(poolInfo, poolRoot),
+            "Fixture engine advertises pool-workers support");
+        string evidenceFile = PoolWorkerEvidence.FilePath(poolRoot);
+        Action clearEvidence = delegate { if (File.Exists(evidenceFile)) File.Delete(evidenceFile); };
+        clearEvidence();
+
+        // No evidence, formula, topology or defaults: keep engine automatic on all profiles.
+        foreach (AutoTuningProfile profile in new[] { AutoTuningProfile.Quality,
+            AutoTuningProfile.Balanced, AutoTuningProfile.Speed })
+        {
+            Assert(AutoTuning.Recommend(q4Base, profile, poolRoot, poolModel, poolEnv).PoolWorkers == -1,
+                "No runtime auto evidence keeps " + profile + " on engine automatic pool");
+            Assert(AutoTuning.Recommend(q4Base, profile, null, null, poolEnv)
+                    .PoolWorkers == -1,
+                "Topology alone never produces pool-workers evidence for " + profile);
+        }
+
+        // An observed auto=13 on the same host enables 12 for that exact profile.
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, poolEnv, 13, DateTime.UtcNow), "Store observed auto 13 evidence");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                poolEnv).PoolWorkers == 12,
+            "Matched observed auto 13 lowers Balanced pool workers to 12");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Quality, poolRoot, poolModel,
+                poolEnv).PoolWorkers == -1 &&
+            AutoTuning.Recommend(q4Base, AutoTuningProfile.Speed, poolRoot, poolModel,
+                poolEnv).PoolWorkers == -1,
+            "Evidence is scoped to the observed automatic profile");
+        var lowFreeEnv = MakePoolEnvironment(gpuConfigs[4], 49152, measuredHybrid);
+        lowFreeEnv.FreeRamMib = 256;
+        lowFreeEnv.AvailableCommitMib = 512;
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                lowFreeEnv).PoolWorkers == 12,
+            "Evidence match uses total RAM and ignores live free/available memory");
+
+        // Observed auto 9 must never be rounded or raised to 12.
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, poolEnv, 9, DateTime.UtcNow), "Store observed auto 9 evidence");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                poolEnv).PoolWorkers == -1,
+            "Observed auto 9 keeps engine auto instead of raising or rounding");
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, poolEnv, 13, DateTime.UtcNow), "Restore observed auto 13 evidence");
+
+        // Expiry, engine update, model change and hardware/profile mismatch invalidate evidence.
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, poolEnv, 13, DateTime.UtcNow.AddDays(-31)), "Store expired evidence");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                poolEnv).PoolWorkers == -1,
+            "Evidence older than 30 days is ignored");
+        DateTime oldEngineTime = File.GetLastWriteTimeUtc(poolEngine);
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, poolEnv, 13, DateTime.UtcNow), "Store current evidence before engine update");
+        File.SetLastWriteTimeUtc(poolEngine, oldEngineTime.AddSeconds(10));
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                poolEnv).PoolWorkers == -1,
+            "Engine binary update invalidates older pool-worker evidence");
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, poolEnv, 13, DateTime.UtcNow), "Record fresh evidence on updated engine");
+        DateTime oldModelTime = File.GetLastWriteTimeUtc(poolModel);
+        File.SetLastWriteTimeUtc(poolModel, oldModelTime.AddSeconds(10));
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                poolEnv).PoolWorkers == -1,
+            "Model file update invalidates older pool-worker evidence");
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, poolEnv, 13, DateTime.UtcNow), "Record fresh evidence for updated model");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot,
+                Path.Combine(poolRoot, "models", "other.basalt"), poolEnv).PoolWorkers == -1,
+            "Evidence is scoped to the exact model path/file");
+
+        // Hardware gates and CPU layouts stay conservative even with valid auto-13 evidence.
+        AutoTuningEnvironment env5080 = MakePoolEnvironment(gpuConfigs[5], 49152, measuredHybrid);
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                env5080).PoolWorkers == -1,
+            "A different GPU has no reusable evidence");
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, env5080, 13, DateTime.UtcNow), "Record 5080 observed evidence");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                env5080).PoolWorkers == 12,
+            "A second 16GB fast single card with its own observed 13 lowers to 12");
+
+        AutoTuningEnvironment envLowGpu = MakePoolEnvironment(gpuConfigs[0], 49152, measuredHybrid);
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, envLowGpu, 13, DateTime.UtcNow), "Record low-VRAM GPU evidence");
+        AutoTuningEnvironment envRamLow = MakePoolEnvironment(gpuConfigs[4], 32768, measuredHybrid);
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, envRamLow, 13, DateTime.UtcNow), "Record low-RAM evidence");
+        AutoTuningEnvironment envHomogeneous = MakePoolEnvironment(gpuConfigs[4], 49152, homogeneous16);
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, envHomogeneous, 13, DateTime.UtcNow), "Record homogeneous CPU evidence");
+        AutoTuningEnvironment envOtherHybrid = MakePoolEnvironment(gpuConfigs[4], 49152, otherHybrid);
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, envOtherHybrid, 13, DateTime.UtcNow), "Record 8P+4E evidence");
+        AutoTuningEnvironment envUnknown = MakePoolEnvironment(gpuConfigs[4], 49152, unknownTopology);
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, envUnknown, 13, DateTime.UtcNow), "Record unknown-topology evidence");
+        AutoTuningEnvironment envArm64 = MakePoolEnvironment(gpuConfigs[4], 49152, arm64Hybrid);
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, envArm64, 13, DateTime.UtcNow), "Record ARM64 evidence");
+        AutoTuningEnvironment envLowCores = MakePoolEnvironment(gpuConfigs[4], 49152, lowCores);
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            q4Base, envLowCores, 13, DateTime.UtcNow), "Record low-core CPU evidence");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                envLowGpu).PoolWorkers == -1,
+            "Evidence on an 8GB GPU still fails the original 14-20 GiB VRAM gate");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                envRamLow).PoolWorkers == -1,
+            "Evidence on 32GB RAM still fails the original 47 GiB total RAM gate");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                envHomogeneous).PoolWorkers == -1,
+            "Homogeneous 16-core/32-thread CPU stays automatic even with 13 evidence");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                envOtherHybrid).PoolWorkers == -1,
+            "An 8P+4E layout stays automatic even with its own 13 evidence");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                envUnknown).PoolWorkers == -1 &&
+            AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                envArm64).PoolWorkers == -1 &&
+            AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                envLowCores).PoolWorkers == -1,
+            "Unknown CPU topology, ARM64 and low-core CPUs omit the pool-workers override");
+        foreach (int gpuIndex in new[] { 1, 2, 3, 6, 7, 10, 11 })
+        {
+            AutoTuningEnvironment envUnmeasured = MakePoolEnvironment(gpuConfigs[gpuIndex], 49152,
+                measuredHybrid);
+            Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                    envUnmeasured).PoolWorkers == -1,
+                "Unmeasured GPU VRAM/compute or peer layout keeps automatic pool: " + gpuIndex);
+        }
+        var densePool = q4Base.Copy();
+        densePool.ModelInfo = models[0];
+        Assert(AutoTuning.Recommend(densePool, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                poolEnv).PoolWorkers == -1,
+            "Dense and unknown models never receive a pool-workers switch");
+        Assert(AutoTuning.Recommend(q4Base, AutoTuningProfile.Balanced, poolRoot, poolModel,
+                poolEnv).PoolWorkers == 12,
+            "Valid matched evidence remains effective after negative checks");
+
+        // Actual UI AutoTune entry: the same 6P+8E host with different evidence.
+        EngineTuning poolTuning = EngineTuning.Load(poolRoot, poolModel, "q4pool");
+        poolTuning.TuningContext = 262144;
+        var autoTuneMethod = typeof(EngineTuningForm).GetMethod("AutoTune", flags);
+        var readPoolValuesMethod = typeof(EngineTuningForm).GetMethod("ReadValues", flags);
+        clearEvidence();
+        using (var form = new EngineTuningForm(poolRoot, poolModel, poolTuning, "q4pool"))
+        {
+            form.TuningEnvironmentForTests = poolEnv;
+            autoTuneMethod.Invoke(form, new object[] { AutoTuningProfile.Balanced });
+            EngineTuning read = (EngineTuning)readPoolValuesMethod.Invoke(form,
+                new object[] { 512, 1024, 1, 60 });
+            Assert(read.PoolWorkers == -1,
+                "Actual EngineTuningForm.AutoTune keeps engine auto without evidence");
+        }
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            poolTuning, poolEnv, 13, DateTime.UtcNow), "Store evidence for UI entry");
+        Assert(AutoTuning.Recommend(poolTuning, AutoTuningProfile.Balanced,
+            poolRoot, poolModel, poolEnv).PoolWorkers == 12,
+            "Loaded fixture preset planning uses matched auto-13 evidence");
+        using (var form = new EngineTuningForm(poolRoot, poolModel, poolTuning, "q4pool"))
+        {
+            form.TuningEnvironmentForTests = poolEnv;
+            autoTuneMethod.Invoke(form, new object[] { AutoTuningProfile.Balanced });
+            EngineTuning read = (EngineTuning)readPoolValuesMethod.Invoke(form,
+                new object[] { 512, 1024, 1, 60 });
+            Assert(read.PoolWorkers == 12,
+                "Actual EngineTuningForm.AutoTune applies matched observed 13 evidence");
+        }
+
+        // Save a new-style auto preset (12 stored) and verify launch behavior.
+        EngineTuning appliedAuto = poolTuning.Copy();
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            poolTuning, poolEnv, 13, DateTime.UtcNow), "Ensure balanced evidence before save");
+        using (var form = new EngineTuningForm(poolRoot, poolModel, poolTuning, "q4pool"))
+        {
+            form.TuningEnvironmentForTests = poolEnv;
+            autoTuneMethod.Invoke(form, new object[] { AutoTuningProfile.Balanced });
+            appliedAuto = (EngineTuning)readPoolValuesMethod.Invoke(form,
+                new object[] { 512, 1024, 1, 60 });
+        }
+        Assert(appliedAuto.PoolWorkers == 12 &&
+            appliedAuto.Save(poolRoot, poolModel, "q4pool") == 7,
+            "New auto preset saves observed pool-workers 12");
+        EngineTuning reopened = EngineTuning.Load(poolRoot, poolModel, "q4pool");
+        reopened.TuningContext = 262144;
+        EngineTuning.SaveAutoProfileSelection(poolRoot, poolInfo, "q4pool", "balanced", reopened);
+        Assert(reopened.PoolWorkers == 12 &&
+            EngineTuning.ReadSavedAutoProfile(poolRoot, poolInfo, "q4pool", reopened) == "balanced",
+            "New auto preset with 12 workers keeps its profile label");
+        byte[] balancedBytes = File.ReadAllBytes(Path.Combine(poolRoot, "basalt_config.json"));
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            reopened, poolEnv, 13, DateTime.UtcNow), "Store evidence matching the saved auto preset");
+        var launchWithEvidence = LauncherConfig.DocumentForLaunch(poolRoot, "basalt_config.json",
+            poolModel, "q4pool", 18081, false, new List<int> { 0 }, false, 0, poolEnv);
+        Assert(LaunchValueText(launchWithEvidence, "pool-workers") == "12",
+            "Launch writes pool-workers=12 only while matched evidence is valid");
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            reopened, poolEnv, 9, DateTime.UtcNow), "Store auto 9 evidence for launch entry");
+        var launchAuto9 = LauncherConfig.DocumentForLaunch(poolRoot, "basalt_config.json",
+            poolModel, "q4pool", 18081, false, new List<int> { 0 }, false, 0, poolEnv);
+        Assert(!LaunchHasKey(launchAuto9, "pool-workers"),
+            "Launch keeps engine auto when observed automatic workers is 9");
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            reopened, poolEnv, 13, DateTime.UtcNow), "Restore 13 evidence before update check");
+        DateTime launchEngineTime = File.GetLastWriteTimeUtc(poolEngine);
+        File.SetLastWriteTimeUtc(poolEngine, launchEngineTime.AddSeconds(10));
+        var launchEngineUpdated = LauncherConfig.DocumentForLaunch(poolRoot, "basalt_config.json",
+            poolModel, "q4pool", 18081, false, new List<int> { 0 }, false, 0, poolEnv);
+        Assert(!LaunchHasKey(launchEngineUpdated, "pool-workers"),
+            "Launch ignores evidence after the engine binary is updated");
+        Assert(SameBytes(balancedBytes, File.ReadAllBytes(Path.Combine(poolRoot, "basalt_config.json"))),
+            "Launch recompute leaves stored automatic preset bytes untouched");
+        clearEvidence();
+        var launchWithoutEvidence = LauncherConfig.DocumentForLaunch(poolRoot, "basalt_config.json",
+            poolModel, "q4pool", 18081, false, new List<int> { 0 }, false, 0, poolEnv);
+        Assert(!LaunchHasKey(launchWithoutEvidence, "pool-workers"),
+            "Launch omits pool-workers when evidence is absent/expired");
+
+        // Old auto preset (omitted pool-workers) is still automatic and can use evidence.
+        EngineTuning oldAuto = reopened.Copy();
+        oldAuto.PoolWorkers = -1;
+        Assert(oldAuto.Save(poolRoot, poolModel, "q4pool") == 7,
+            "Old-style auto preset omitting pool-workers saves");
+        oldAuto = EngineTuning.Load(poolRoot, poolModel, "q4pool");
+        oldAuto.TuningContext = 262144;
+        EngineTuning.SaveAutoProfileSelection(poolRoot, poolInfo, "q4pool", "balanced", oldAuto);
+        Assert(oldAuto.PoolWorkers == -1 &&
+            EngineTuning.ReadSavedAutoProfile(poolRoot, poolInfo, "q4pool", oldAuto) == "balanced",
+            "Old omitted-parameter auto preset is recognized as automatic, not manual");
+        byte[] oldPresetBytes = File.ReadAllBytes(Path.Combine(poolRoot, "basalt_config.json"));
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            oldAuto, poolEnv, 13, DateTime.UtcNow), "Store evidence for old auto preset");
+        var oldAutoLaunch = LauncherConfig.DocumentForLaunch(poolRoot, "basalt_config.json",
+            poolModel, "q4pool", 18081, false, new List<int> { 0 }, false, 0, poolEnv);
+        Assert(LaunchValueText(oldAutoLaunch, "pool-workers") == "12",
+            "Old auto preset uses matched evidence at launch without rewriting preset");
+        Assert(SameBytes(oldPresetBytes, File.ReadAllBytes(Path.Combine(poolRoot, "basalt_config.json"))),
+            "Launch recompute of an old auto preset leaves stored bytes untouched");
+
+        // Explicit manual 13 and old manual values survive with and without evidence.
+        EngineTuning manualSaved = reopened.Copy();
+        manualSaved.PoolWorkers = 13;
+        Assert(manualSaved.Save(poolRoot, poolModel, "q4pool") == 7,
+            "Explicit manual pool-workers 13 saves");
+        EngineTuning.SaveAutoProfileSelection(poolRoot, poolInfo, "q4pool", "custom",
+            EngineTuning.Load(poolRoot, poolModel, "q4pool"));
+        var manualLaunch = LauncherConfig.DocumentForLaunch(poolRoot, "basalt_config.json",
+            poolModel, "q4pool", 18081, false, new List<int> { 0 }, false, 0, poolEnv);
+        Assert(LaunchValueText(manualLaunch, "pool-workers") == "13",
+            "Explicit manual 13 is preserved even when evidence exists");
+        clearEvidence();
+        var manualLaunchNoEvidence = LauncherConfig.DocumentForLaunch(poolRoot,
+            "basalt_config.json", poolModel, "q4pool", 18081, false, new List<int> { 0 }, false, 0,
+            poolEnv);
+        Assert(LaunchValueText(manualLaunchNoEvidence, "pool-workers") == "13",
+            "Explicit manual 13 is preserved without evidence");
+
+        EngineTuning oldManual = reopened.Copy();
+        oldManual.PoolWorkers = 7;
+        Assert(oldManual.Save(poolRoot, poolModel, "q4pool") == 7,
+            "Explicit old manual pool-workers value saves");
+        EngineTuning.SaveAutoProfileSelection(poolRoot, poolInfo, "q4pool", "custom",
+            EngineTuning.Load(poolRoot, poolModel, "q4pool"));
+        Assert(StorePoolEvidence(poolRoot, poolModel, AutoTuningProfile.Balanced,
+            oldManual, poolEnv, 13, DateTime.UtcNow), "Store evidence beside manual preset");
+        var oldManualLaunch = LauncherConfig.DocumentForLaunch(poolRoot, "basalt_config.json",
+            poolModel, "q4pool", 18081, false, new List<int> { 0 }, false, 0, poolEnv);
+        Assert(LaunchValueText(oldManualLaunch, "pool-workers") == "7",
+            "Original manual value is preserved regardless of evidence");
+
+        // Hand-editing pool-workers after an automatic save must win over recompute.
+        Assert(reopened.Save(poolRoot, poolModel, "q4pool") == 7,
+            "Restore automatic values before editing the preset");
+        EngineTuning.SaveAutoProfileSelection(poolRoot, poolInfo, "q4pool", "balanced", reopened);
+        var editPoolDoc = LauncherConfig.Read(Path.Combine(poolRoot, "basalt_config.json"));
+        var editPoolEngine = LauncherConfig.Section(editPoolDoc, "engine");
+        editPoolEngine["pool-workers"] = 13;
+        File.WriteAllText(Path.Combine(poolRoot, "basalt_config.json"),
+            LauncherConfig.Serialize(editPoolDoc), new UTF8Encoding(false));
+        var editedPoolLaunch = LauncherConfig.DocumentForLaunch(poolRoot, "basalt_config.json",
+            poolModel, "q4pool", 18081, false, new List<int> { 0 }, false, 0, poolEnv);
+        Assert(LaunchValueText(editedPoolLaunch, "pool-workers") == "13",
+            "Manual 13 edit inside an auto preset is preserved at launch");
+
+        // Runtime capture: only a loaded request-completed observation from
+        // the same server instance is persisted, using the reported final count.
+        clearEvidence();
+        var captureFlags = System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Instance;
+
+        using (var captureForm = new ControlForm())
+        {
+            typeof(ControlForm).GetField("root", captureFlags).SetValue(captureForm, poolRoot);
+            // Reopen an actual auto launch document and feed the production metrics parser.
+            Assert(oldAuto.Save(poolRoot, poolModel, "q4pool") == 7, "Reset auto preset");
+            EngineTuning.SaveAutoProfileSelection(poolRoot, poolInfo, "q4pool", "balanced", oldAuto);
+            Func<Dictionary<string, object>> launch = () => LauncherConfig.DocumentForLaunch(
+                poolRoot, "basalt_config.json", poolModel, "q4pool", 18081, false,
+                new List<int> { 0 }, false, 0, poolEnv);
+            string tempLaunch = Path.Combine(poolRoot, "capture.json");
+            File.WriteAllText(tempLaunch, LauncherConfig.Serialize(launch()));
+            EngineTuning effective = EngineTuning.LoadForLaunchEvidence(poolRoot, poolModel,
+                "q4pool", tempLaunch);
+            effective.TuningContext = 262144;
+            typeof(ControlForm).GetField("selectedModelPath", captureFlags).SetValue(captureForm, poolModel);
+            typeof(ControlForm).GetField("selectedModelAlias", captureFlags).SetValue(captureForm, "q4pool");
+            typeof(ControlForm).GetField("pendingRunMeta", captureFlags).SetValue(captureForm,
+                new RunHardwareSnapshot { Profile = "balanced" });
+            var physical = new List<int> { poolEnv.Gpus[0].Index };
+            captureForm.PreparePoolWorkerObservation(tempLaunch, physical, poolEnv);
+            Action<int,int,int,string,int> poll = (start, count, workers, finish, tokens) =>
+            {
+                var state = new ControlForm.ServerState { ModelId = "q4pool", Status = "loaded" };
+                var codec = new System.Web.Script.Serialization.JavaScriptSerializer();
+                var payload = new { started = start, totals = new { requests = count },
+                    engine = new { pool_workers = workers },
+                    requests = new[] { new { id = "r_" + count, time = start + count,
+                        finish = finish, output_tokens = tokens, decode_tok_s = 280 } } };
+                ControlForm.ReadRequestMetrics(state, codec.DeserializeObject(codec.Serialize(payload)));
+                captureForm.TryCapturePoolWorkerEvidence(state);
+            };
+            poll(321, 4, 13, "stop", 500);
+            poll(321, 5, 13, "error", 0);
+            poll(321, 6, 13, "cancelled", 500);
+            poll(321, 7, 13, "stop", 1);
+            poll(321, 8, 13, "stop", 500);
+            poll(321, 8, 13, "stop", 500);
+            Assert(!File.Exists(evidenceFile), "Old, cancelled, short and duplicate samples cannot confirm 13");
+            poll(321, 9, 13, "stop", 500);
+            Assert(File.Exists(evidenceFile) && LaunchValueText(launch(), "pool-workers") == "12",
+                "Two stable natural decodes enable 12 on next matching launch");
+            var smaller = LauncherConfig.DocumentForLaunch(poolRoot, "basalt_config_128k.json",
+                poolModel, "q4pool", 18082, false, new List<int> { 0 }, false, 0, poolEnv);
+            Assert(!LaunchHasKey(smaller, "pool-workers"), "128K launch cannot reuse 256K evidence");
+            var different = effective.Copy();
+            different.TuningContext = 131072;
+            Assert(PoolWorkerEvidence.BuildSettingsKey(effective) != PoolWorkerEvidence.BuildSettingsKey(different),
+                "Context separates pool evidence");
+            different = effective.Copy();
+            different.Spec = effective.Spec == 0 ? 8 : 0;
+            Assert(PoolWorkerEvidence.BuildSettingsKey(effective) != PoolWorkerEvidence.BuildSettingsKey(different),
+                "Spec separates pool evidence");
+            different = effective.Copy();
+            different.Kv = "different";
+            Assert(PoolWorkerEvidence.BuildSettingsKey(effective) != PoolWorkerEvidence.BuildSettingsKey(different),
+                "KV separates pool evidence");
+            var pair = new List<GpuReading> { poolEnv.Gpus[0], new GpuReading { Index = 77, Name = "Other" } };
+            Assert(PoolWorkerEvidence.BuildHardwareKey(pair, 49152, pair[0].Index) !=
+                PoolWorkerEvidence.BuildHardwareKey(pair, 49152, 77), "Primary card matters");
+            Assert(LaunchValueText(LauncherConfig.DocumentForLaunch(poolRoot, "basalt_config.json",
+                poolModel, "q4pool", 18082, false, new List<int> { 0 }, false, 0, poolEnv),
+                "pool-workers") == "12", "Changing only the endpoint does not change evidence");
+            poll(321, 10, 9, "stop", 500);
+            Assert(!LaunchHasKey(launch(), "pool-workers"), "Contradictory worker count revokes 13");
+            poll(321, 11, 9, "stop", 500);
+            poll(999, 12, 13, "stop", 500);
+            poll(999, 13, 13, "stop", 500);
+            var stored = PoolWorkerEvidence.Find(poolRoot, poolModel, AutoTuningProfile.Balanced,
+                effective, poolEnv.Gpus, poolEnv.TotalRamMib, poolEnv.Cpu);
+            Assert(stored != null && stored.AutoWorkers == 9 && !LaunchHasKey(launch(), "pool-workers"),
+                "Stable 9 survives service replacement");
+            clearEvidence();
+            captureForm.PreparePoolWorkerObservation(tempLaunch, physical, poolEnv);
+            poll(555, 0, 9, "stop", 0);
+            poll(555, 1, 9, "stop", 256);
+            poll(555, 2, 9, "stop", 256);
+            Assert(File.Exists(evidenceFile) && !LaunchHasKey(launch(), "pool-workers"),
+                "Automatic 9 from the first sample never increases the worker count");
+            clearEvidence();
+            captureForm.PreparePoolWorkerObservation(tempLaunch, physical, poolEnv);
+            poll(555, 5, 13, "stop", 500);
+            poll(555, 6, 13, "stop", 500);
+            poll(555, 0, 13, "stop", 500);
+            poll(555, 1, 13, "stop", 500);
+            poll(555, 2, 13, "stop", 500);
+            Assert(!File.Exists(evidenceFile), "Counter rollback invalidates pending observations");
+            foreach (string flag in new[] { "pool-workers", "pool-affinity" })
+            {
+                var manualDoc = launch();
+                ((Dictionary<string, object>)manualDoc["engine"])[flag] =
+                    flag == "pool-workers" ? (object)13 : "auto";
+                File.WriteAllText(tempLaunch, LauncherConfig.Serialize(manualDoc));
+                captureForm.PreparePoolWorkerObservation(tempLaunch, physical, poolEnv);
+                poll(777, 0, 13, "stop", 0);
+                poll(777, 1, 13, "stop", 500);
+                poll(777, 2, 13, "stop", 500);
+                Assert(!File.Exists(evidenceFile) && !LaunchHasKey(launch(), "pool-workers"), "Manual flag cannot seed evidence: " + flag);
+            }
+        }
+        clearEvidence();
+
+        string legacyRoot = Path.Combine(root, "pool-legacy");
+        Directory.CreateDirectory(Path.Combine(legacyRoot, "bin"));
+        string legacyEngine = Path.Combine(legacyRoot, "bin", "basalt.exe");
+        File.Copy(typeof(RuntimeChecks).Assembly.Location, legacyEngine);
+        File.WriteAllText(legacyEngine + ".legacy", "");
+        Assert(SetupWizardForm.EnsureConfigs(legacyRoot, poolModel, "q4pool") == 7,
+            "Legacy fixture generates presets");
+        BasaltModelInfo legacyInfo = BasaltModelInspector.Inspect(poolModel);
+        Assert(!EngineTuning.SupportsPoolWorkers(legacyInfo, legacyRoot),
+            "Legacy fixture engine lacks pool-workers support");
+        EngineTuning legacyTuning = EngineTuning.Load(legacyRoot, poolModel, "q4pool");
+        legacyTuning.PoolWorkers = 12;
+        Assert(legacyTuning.Save(legacyRoot, poolModel, "q4pool") == 7,
+            "Unsupported engine save completes without pool-workers");
+        var legacyDoc = LauncherConfig.Read(Path.Combine(legacyRoot, "basalt_config.json"));
+        Assert(!LaunchHasKey(legacyDoc, "pool-workers"),
+            "Unsupported engine omits the pool-workers switch on save/launch");
+    }
+
+    private static AutoTuningEnvironment MakePoolEnvironment(GpuReading[] gpus, double totalRamMib,
+        AutoTuning.CpuProfile cpu)
+    {
+        var env = new AutoTuningEnvironment();
+        env.Gpus = gpus;
+        env.TotalRamMib = totalRamMib;
+        env.FreeRamMib = 2048;
+        env.TotalCommitMib = totalRamMib;
+        env.AvailableCommitMib = 8192;
+        env.PreferredCards = null;
+        env.Cpu = cpu;
+        return env;
+    }
+
+    private static bool StorePoolEvidence(string root, string modelPath,
+        AutoTuningProfile profile, EngineTuning tuning, AutoTuningEnvironment env,
+        int autoWorkers, DateTime observedUtc)
+    {
+        var plan = AutoTuning.Recommend(tuning, profile, null, null, env);
+        tuning = AutoTuning.EffectivePoolSettings(tuning, plan);
+        PoolWorkerEvidenceRecord snapshot = PoolWorkerEvidence.CreateSnapshot(root, modelPath,
+            profile, tuning, env.Gpus, env.TotalRamMib, env.Cpu);
+        return snapshot != null && PoolWorkerEvidence.Store(root, snapshot, autoWorkers, observedUtc);
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(IntPtr device, uint controlCode,
+        IntPtr inBuffer, uint inBufferSize, IntPtr outBuffer, uint outBufferSize,
+        out uint bytesReturned, IntPtr overlapped);
+
+    private static void ExtendSparseFile(string path, long length)
+    {
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write,
+            FileShare.ReadWrite))
+        {
+            uint returned;
+            if (!DeviceIoControl(stream.SafeFileHandle.DangerousGetHandle(), 0x000900C4,
+                    IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero))
+            {
+                throw new InvalidOperationException("FSCTL_SET_SPARSE failed: " +
+                    System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+            }
+            stream.SetLength(length);
+        }
+    }
+
+    private static void WidenModelSection(string path, string sectionName, long offset, long size)
+    {
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite,
+            FileShare.ReadWrite))
+        {
+            byte[] header = new byte[65536];
+            int read = stream.Read(header, 0, header.Length);
+            if (read < header.Length) throw new InvalidOperationException("short model header");
+            int count = BitConverter.ToInt32(header, 12);
+            for (int i = 0; i < count; i++)
+            {
+                int position = 64 + i * 128;
+                string name = Encoding.ASCII.GetString(header, position, 64).TrimEnd('\0');
+                if (!string.Equals(name, sectionName, StringComparison.OrdinalIgnoreCase)) continue;
+                stream.Position = position + 64;
+                byte[] offsetValue = BitConverter.GetBytes(offset);
+                stream.Write(offsetValue, 0, offsetValue.Length);
+                byte[] sizeValue = BitConverter.GetBytes(size);
+                stream.Write(sizeValue, 0, sizeValue.Length);
+                return;
+            }
+            throw new InvalidOperationException("section not found: " + sectionName);
+        }
+    }
+
+    private static bool LaunchHasKey(Dictionary<string, object> doc, string key)
+    {
+        var models = doc.ContainsKey("models") ? doc["models"] as IList : null;
+        if (models != null)
+        {
+            foreach (Dictionary<string, object> entry in models)
+                if (entry != null && entry.ContainsKey(key)) return true;
+        }
+        var engine = doc.ContainsKey("engine") ? doc["engine"] as Dictionary<string, object> : null;
+        return engine != null && engine.ContainsKey(key);
     }
 
     private static void NetworkFailures()
@@ -3619,7 +5652,8 @@ internal static class RuntimeChecks
         File.WriteAllText(sentinel, "keep");
         string selection = Path.Combine(root, RuntimeEnvironment.Selector);
         File.WriteAllText(selection, "original");
-        var update = new BasaltPreparedUpdate { RuntimeSelection = ".venv", PackageDirectory = pkg, Tag = "fixture", Sha256 = "fixture" };
+        File.WriteAllBytes(Path.Combine(pkg, "bin", "basalt.exe"), MakeNativePe(CurrentPeMachine()));
+        var update = new BasaltPreparedUpdate { RuntimeSelection = ".venv", PackageDirectory = pkg, Tag = "fixture", Sha256 = "fixture", Architecture = WindowsArchitecture.CurrentOs };
         bool failed = false;
         try
         {
@@ -3846,6 +5880,1302 @@ internal static class RuntimeChecks
             Assert(!preparedInvalid.SaveEnabled,
                 "Invalid custom API key cannot be saved while sharing is off");
         }
+    }
+
+    private static string LauncherReleaseJson(string tag, params string[] triples)
+    {
+        var text = new StringBuilder();
+        text.Append("{\"tag_name\":\"").Append(tag)
+            .Append("\",\"html_url\":\"https://github.com/Autoramurp/basalt-control-panel/releases/tag/")
+            .Append(tag).Append("\",\"assets\":[");
+        for (int i = 0; i + 2 < triples.Length; i += 3)
+        {
+            if (i > 0) text.Append(",");
+            text.Append("{\"name\":\"").Append(triples[i])
+                .Append("\",\"browser_download_url\":\"").Append(triples[i + 1])
+                .Append("\",\"size\":").Append(triples[i + 2]).Append("}");
+        }
+        text.Append("]}");
+        return text.ToString();
+    }
+
+    private static string LauncherAssetUrl(string tag, string fileName)
+    {
+        return "https://github.com/Autoramurp/basalt-control-panel/releases/download/" +
+            tag + "/" + fileName;
+    }
+
+    // Replays the historical 3.1.17 asset-selection logic against a new release
+    // asset list: first/last asset containing Setup wins, architecture ignored.
+    private static string OldClientSetupUrl(string releaseJson)
+    {
+        LauncherReleaseInfo release = LauncherUpdateChecker.ParseRelease(releaseJson);
+        string setup = "";
+        foreach (LauncherReleaseAsset asset in release.Assets)
+        {
+            if (asset.Name.IndexOf("Setup", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                asset.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                setup = asset.Url;
+            }
+        }
+        if (setup.Length == 0)
+        {
+            string version = release.Tag.TrimStart('v', 'V');
+            setup = LauncherAssetUrl(release.Tag, "BasaltControlPanel-Setup-" + version + ".exe");
+        }
+        return setup;
+    }
+
+    private static WindowsArchitectureSnapshot SnapshotFor(
+        WindowsArchitectureKind os, WindowsArchitectureKind process,
+        WindowsArchitectureKind package)
+    {
+        return new WindowsArchitectureSnapshot
+        {
+            Os = os, Process = process, Package = package, Source = "fixture"
+        };
+    }
+
+    private static LauncherInstallRegistryEntry RegistrationFor(string installDir,
+        string view = "Registry64")
+    {
+        return new LauncherInstallRegistryEntry
+        {
+            View = view,
+            KeyName = LauncherInstallClassifier.UninstallKeyName,
+            InstallLocation = installDir,
+            AppPath = installDir,
+            UninstallString = "\"" + Path.Combine(installDir, "unins000.exe") + "\""
+        };
+    }
+
+    private static LauncherInstallEvidence EvidenceFor(string exeDir,
+        WindowsArchitectureKind os, WindowsArchitectureKind process,
+        WindowsArchitectureKind package, LauncherPackageMarkerState marker,
+        bool installed, bool uninsExe, bool uninsData)
+    {
+        var evidence = new LauncherInstallEvidence
+        {
+            ExecutablePath = Path.Combine(exeDir, "Basalt控制台.exe"),
+            ExecutableDirectory = exeDir,
+            Snapshot = SnapshotFor(os, process, package),
+            RegistryReadSucceeded = true,
+            RegistryReadDetail = "views=2",
+            PackageMarkerState = marker,
+            UninstallerExecutableExists = uninsExe,
+            UninstallerDataExists = uninsData
+        };
+        if (installed)
+        {
+            evidence.Registrations.Add(RegistrationFor(exeDir));
+        }
+        return evidence;
+    }
+
+    private static LauncherInstallEvidence InstallEvidence(string exeDir,
+        WindowsArchitectureKind os, WindowsArchitectureKind process,
+        WindowsArchitectureKind package, LauncherPackageMarkerState marker)
+    {
+        return EvidenceFor(exeDir, os, process, package, marker, true, true, true);
+    }
+
+    private static LauncherInstallEvidence PortableEvidence(string exeDir,
+        WindowsArchitectureKind os, WindowsArchitectureKind process,
+        WindowsArchitectureKind package, LauncherPackageMarkerState marker)
+    {
+        return EvidenceFor(exeDir, os, process, package, marker, false, false, false);
+    }
+
+    private static LauncherUpdateTarget TargetFor(LauncherInstallEvidence evidence)
+    {
+        return LauncherUpdateTarget.ResolveFromEvidence(evidence);
+    }
+
+    private sealed class UnifiedBudgetSnapshot
+    {
+        internal double PoolGib;
+        internal int VramReserveMib;
+        internal int RamReserveMib;
+        internal int ResidentTokens;
+        internal long KvBytes;
+        internal string PlanKv = "";
+        internal double PinnedGib;
+        internal double ComputeSpillGib;
+        internal double SpillGib;
+        internal double EffRamGib;
+        internal double BaseVramGib;
+        internal double ExpertGib;
+        internal bool R4Mmap;
+        internal string Line = "";
+    }
+
+    private static UnifiedBudgetSnapshot MeasureUnifiedQwenBudget(double poolGib)
+    {
+        var model = new BasaltModelInfo
+        {
+            Valid = true, Name = "Qwen4-35B-A3B-NVFP4",
+            Path = "Qwen4.basalt", Architecture = "qwen4exp",
+            ContextLength = 1048576, HasExperts = true, HasDrafter = true,
+            HasMtp = true, HasDflash2 = true, DrafterBlockCount = 8,
+            BlockCount = 40, KvAttentionLayers = 10, ExpertFormat = "nvfp4",
+            ExpertBytes = 18119557120L, Length = (long)(32.0 * 1073741824.0)
+        };
+        var baseline = new EngineTuning
+        {
+            ModelInfo = model, ModelAlias = model.Name,
+            Kv = BasaltModelInspector.DefaultKv(model) ?? "int8",
+            MaxRunningLimit = 1,
+            DefaultSpecValue = BasaltModelInspector.DefaultSpec(model),
+            DefaultSuffixValue = BasaltModelInspector.DefaultSuffix(model),
+            DefaultVramReserveMib = 512,
+            MinKvResidentTokens = BasaltModelInspector.MinKvResident(model),
+            SupportsPrefillCpuShare = true, SupportsDrafterChoice = true,
+            SupportsDraftExperts = true,
+            DefaultDraftExperts = BasaltModelInspector.DefaultDraftExperts(model),
+            SupportsMtpMaxT = true, SupportsMtpWindow = true,
+            SupportsExpertCache = true, SupportsPleIo = true,
+            SupportsPleInflight = true, SupportsConversationCache = true,
+            TuningContext = 131072
+        };
+        var cpu = new AutoTuning.CpuProfile
+        {
+            PhysicalCores = 12, LogicalCores = 12, HasAvx2 = false,
+            IsArm64 = true, Detected = true
+        };
+        var gpu = new GpuReading
+        {
+            Index = 0, Uuid = "GPU-UNIFIED-QWEN4",
+            Name = "NVIDIA GeForce RTX Spark N1X",
+            MemoryTotalMib = poolGib * 1024, ComputeCapability = 12.1,
+            UnifiedMemory = true
+        };
+        Type at = typeof(AutoTuning);
+        BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+        MethodInfo probeHw = at.GetMethod("ProbeHardware", flags);
+        MethodInfo compute = at.GetMethod("ComputeBudget", flags);
+        MethodInfo chooseKv = at.GetMethod("ChooseKv", flags);
+        MethodInfo fitKv = at.GetMethod("FitQwenKv", flags);
+        MethodInfo chooseTokens = at.GetMethod("ChooseResidentTokens", flags);
+        MethodInfo fitCache = at.GetMethod("FitQwenCache", flags);
+        object hw = probeHw.Invoke(null, new object[]
+        {
+            model, new List<GpuReading> { gpu }, null, null
+        });
+        hw.GetType().GetField("Cpu",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).SetValue(hw, cpu);
+        hw.GetType().GetField("TotalVramGib",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).SetValue(hw, poolGib);
+        hw.GetType().GetField("PrimaryVramGib",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).SetValue(hw, poolGib);
+        int vramReserve = (int)at.GetMethod("VramReserve", flags).Invoke(null,
+            new object[] { model, poolGib, true, AutoTuningProfile.Balanced });
+        int ramReserve = (int)at.GetMethod("RamReserve", flags).Invoke(null,
+            new object[] { model, poolGib * 1024.0, true, AutoTuningProfile.Balanced });
+        var plan = new AutoTuningPlan
+        {
+            Profile = AutoTuningProfile.Balanced,
+            VramReserveMib = vramReserve,
+            RamReserveMib = ramReserve,
+            Kv = BasaltModelInspector.DefaultKv(model) ?? "int8"
+        };
+        object budget = compute.Invoke(null,
+            new object[] { model, hw, poolGib, vramReserve, ramReserve, true });
+        double computeSpill = FieldDouble(budget, "SpillGib");
+        plan.Kv = (string)chooseKv.Invoke(null,
+            new object[] { model, plan.Kv, hw, budget, vramReserve, AutoTuningProfile.Balanced });
+        fitKv.Invoke(null, new object[] { plan, model, hw, budget, baseline.TuningContext, poolGib });
+        plan.KvResidentTokens = (int)chooseTokens.Invoke(null,
+            new object[] { model, hw, budget, plan.Kv, vramReserve, AutoTuningProfile.Balanced, poolGib });
+        object[] fitArgs = new object[] { plan, baseline, hw, budget, poolGib, vramReserve };
+        fitCache.Invoke(null, fitArgs);
+        budget = fitArgs[3];
+        long kvBytes = GpuMemory.KvBytesPerPosition(model, plan.Kv);
+        long pinnedBytes = kvBytes;
+        if (plan.Kv == "nvfp4")
+        {
+            pinnedBytes = Math.Max(pinnedBytes, 576L * model.KvAttentionLayers);
+        }
+        double pinned = pinnedBytes * (double)Math.Min(model.ContextLength, baseline.TuningContext) /
+            1073741824.0;
+        var result = new UnifiedBudgetSnapshot
+        {
+            PoolGib = poolGib,
+            VramReserveMib = vramReserve,
+            RamReserveMib = ramReserve,
+            ResidentTokens = plan.KvResidentTokens,
+            KvBytes = kvBytes,
+            PlanKv = plan.Kv,
+            PinnedGib = pinned,
+            ComputeSpillGib = computeSpill,
+            SpillGib = FieldDouble(budget, "SpillGib"),
+            EffRamGib = FieldDouble(budget, "EffRamGib"),
+            BaseVramGib = FieldDouble(budget, "BaseVramGib"),
+            ExpertGib = FieldDouble(budget, "ExpertGib"),
+            R4Mmap = (bool)budget.GetType().GetField("R4Mmap",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).GetValue(budget)
+        };
+        result.Line = string.Format(CultureInfo.InvariantCulture,
+            "unified Qwen4 pool={0:F1}GiB vramReserve={1}MiB ramReserve={2}MiB kv={3} resident={4} " +
+            "base={5:F3} expert={6:F3} pinned={7:F3} computeSpill={8:F3} spill={9:F3} effRam={10:F3} r4mmap={11}",
+            poolGib, vramReserve, ramReserve, plan.Kv, plan.KvResidentTokens,
+            result.BaseVramGib, result.ExpertGib, pinned, computeSpill,
+            result.SpillGib, result.EffRamGib, result.R4Mmap);
+        return result;
+    }
+
+    private static double FieldDouble(object target, string name)
+    {
+        FieldInfo field = target.GetType().GetField(name,
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        if (field == null) throw new Exception("missing field " + name);
+        return Convert.ToDouble(field.GetValue(target), CultureInfo.InvariantCulture);
+    }
+
+    private static void WriteImportZip(string zipPath, string prefix, ushort machine)
+    {
+        using (var archive = System.IO.Compression.ZipFile.Open(zipPath,
+            System.IO.Compression.ZipArchiveMode.Create))
+        {
+            if (machine != 0)
+                AddZipFile(archive, prefix + "bin/basalt.exe", MakeNativePe(machine));
+            else
+                AddZipText(archive, prefix + "bin/basalt.exe", "not-a-pe");
+            AddZipText(archive, prefix + "serve/server.py", "fixture");
+            AddZipText(archive, prefix + "requirements.txt", "fixture");
+        }
+    }
+
+    private const string UpstreamV080ManifestBase64 =
+        "ewogICJzY2hlbWEiOiAxLAogICJ2ZXJzaW9uIjogIjAuOC4wIiwKICAidGFnIjogInYwLjguMCIsCiAgImNvbW1pdCI6ICJiYjcwZWJlY2Q0ZmEwYTA0MTNhY2VhYTQyOTIyZjM2YjNmZTgxMGI3IiwKICAibWluX2RyaXZlciI6IDU4MCwKICAiYXNzZXRzIjogWwogICAgewogICAgICAibmFtZSI6ICJiYXNhbHQtdjAuOC4wLWxpbnV4LWFybTY0LnRhci5neiIsCiAgICAgICJwbGF0Zm9ybSI6ICJsaW51eC1hcm02NCIsCiAgICAgICJzaXplIjogOTM0MjMzNDcsCiAgICAgICJzaGEyNTYiOiAiYzYzOTc0NTZmMTI3MDA4ZWUxMDFlNmJiYmNjYzQ4ZjFjZjhkZmU3YzE1YTJiZmM4OTEyNDMyZTIxNDgwMTkyNyIsCiAgICAgICJjdWRhX3ZlcnNpb24iOiAiMTMuMC4yIgogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAiYmFzYWx0LXYwLjguMC1saW51eC14NjQudGFyLmd6IiwKICAgICAgInBsYXRmb3JtIjogImxpbnV4LXg2NCIsCiAgICAgICJzaXplIjogOTU3NTk1OTIsCiAgICAgICJzaGEyNTYiOiAiZjM5OGZjOTk4YjFkNTQxMzZjNDAwNjg0NjA3YzZlMGVlMmJiMmM0MTY5ZjE3OWM3MDA5NzZjN2RhMGRhODViZCIsCiAgICAgICJjdWRhX3ZlcnNpb24iOiAiMTMuMC4yIgogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAiYmFzYWx0LXYwLjguMC13aW5kb3dzLWFybTY0LnppcCIsCiAgICAgICJwbGF0Zm9ybSI6ICJ3aW5kb3dzLWFybTY0IiwKICAgICAgInNpemUiOiA5MDg5NjA4OSwKICAgICAgInNoYTI1NiI6ICI2MGY4YTI5MDcwMTE5MzAwMmY3ODgwNTA3Y2RmMTA5MjJhY2ZlMDE5MWFlZTEyYjNmOTlmOTgzMjJjZGE4ZTU2IiwKICAgICAgImN1ZGFfdmVyc2lvbiI6ICIxMy41LjAiCiAgICB9LAogICAgewogICAgICAibmFtZSI6ICJiYXNhbHQtdjAuOC4wLXdpbmRvd3MteDY0LnppcCIsCiAgICAgICJwbGF0Zm9ybSI6ICJ3aW5kb3dzLXg2NCIsCiAgICAgICJzaXplIjogOTE1MTcxODUsCiAgICAgICJzaGEyNTYiOiAiMmZkY2M2YjJhMDY0NDE1MmIwNzU1MzlmYmFiYjExNjcxMzk4YWZiMjBhNDUxNjMyODMwMjRlZWQ4YjVhMjZiZCIsCiAgICAgICJjdWRhX3ZlcnNpb24iOiAiMTMuMC4yIgogICAgfQogIF0KfQo=";
+    private const string UpstreamV080Signature =
+        "untrusted comment: signature from minisign secret key\n" +
+        "RURhA2IaIZdjqpBB6EAhEwAB9RwT+2GZYBlh3wLZK6dt31OmLsTkJFXk3h5204J3uphotr/pQLq2tyl2kFsZruixNUr5mJi3GQo=\n" +
+        "trusted comment: basalt v0.8.0\n" +
+        "8cM+jnL2pbLPX/qO8DWUrKjnldCwdzPIH1uiNdUreEk8uAJPDKKpk4IgstF50D9k1AB6PiiitfyXr/hjDb4pAQ==";
+
+    private static void WindowsArchitectureChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+
+        // ---- Native architecture detection and PE headers ----
+        Assert(WindowsArchitecture.MapImageMachine(WindowsArchitecture.ImageFileMachineAmd64) ==
+            WindowsArchitectureKind.X64 &&
+            WindowsArchitecture.MapImageMachine(WindowsArchitecture.ImageFileMachineArm64) ==
+            WindowsArchitectureKind.Arm64 &&
+            WindowsArchitecture.MapImageMachine(WindowsArchitecture.ImageFileMachineI386) ==
+            WindowsArchitectureKind.X86 &&
+            WindowsArchitecture.MapImageMachine(0x9999) == WindowsArchitectureKind.Unknown,
+            "Map PE machine values without bitness guessing");
+        Assert(WindowsArchitecture.ResolveNativeArchitecture(true, 0xaa64, true, 9) ==
+            WindowsArchitectureKind.Arm64 &&
+            WindowsArchitecture.ResolveNativeArchitecture(true, 0x8664, true, 12) ==
+            WindowsArchitectureKind.X64 &&
+            WindowsArchitecture.ResolveNativeArchitecture(false, 0, true, 12) ==
+            WindowsArchitectureKind.Arm64 &&
+            WindowsArchitecture.ResolveNativeArchitecture(true, 0x9999, true, 9) ==
+            WindowsArchitectureKind.Unknown &&
+            WindowsArchitecture.ResolveNativeArchitecture(true, 0, true, 9) ==
+            WindowsArchitectureKind.X64 &&
+            WindowsArchitecture.ResolveNativeArchitecture(false, 0, false, 0) ==
+            WindowsArchitectureKind.Unknown,
+            "IsWow64Process2 nativeMachine wins; fallback only when unavailable or zero");
+        Assert(WindowsArchitecture.ResolveProcessArchitecture(true, 0x8664, 0xaa64, true, 12, true) ==
+            WindowsArchitectureKind.X64 &&
+            WindowsArchitecture.ResolveProcessArchitecture(true, 0, 0xaa64, true, 12, true) ==
+            WindowsArchitectureKind.Arm64 &&
+            WindowsArchitecture.ResolveProcessArchitecture(true, 0, 0x8664, true, 9, true) ==
+            WindowsArchitectureKind.X64 &&
+            WindowsArchitecture.ResolveProcessArchitecture(true, 0x014c, 0x8664, true, 9, false) ==
+            WindowsArchitectureKind.X86,
+            "Distinguish emulated x64 process on ARM64 from native ARM64");
+        Assert(WindowsArchitecture.ResolveProcessArchitecture(false, 0, 0, true, 12, true) ==
+            WindowsArchitectureKind.Unknown &&
+            WindowsArchitecture.ResolveProcessArchitecture(false, 0, 0, true, 9, true) ==
+            WindowsArchitectureKind.X64 &&
+            WindowsArchitecture.ResolveProcessArchitecture(false, 0, 0, true, 9, false) ==
+            WindowsArchitectureKind.X86,
+            "ARM64 without IsWow64Process2 never reports AMD64");
+        byte[] peX64 = MakeNativePe(PeX64Machine);
+        byte[] peArm = MakeNativePe(PeArm64Machine);
+        Assert(WindowsArchitecture.PeArchitecture(peX64) == WindowsArchitectureKind.X64 &&
+            WindowsArchitecture.PeArchitecture(peArm) == WindowsArchitectureKind.Arm64 &&
+            WindowsArchitecture.PeArchitecture(new byte[] { 1, 2, 3 }) ==
+                WindowsArchitectureKind.Unknown,
+            "Parse PE machine independent of installer shell type");
+        string peFile = Path.Combine(root, "arm64-engine.exe");
+        File.WriteAllBytes(peFile, peArm);
+        Assert(WindowsArchitecture.IsExpectedPe(peFile, WindowsArchitectureKind.Arm64) &&
+            !WindowsArchitecture.IsExpectedPe(peFile, WindowsArchitectureKind.X64) &&
+            !WindowsArchitecture.IsExpectedPe(peFile, WindowsArchitectureKind.Unknown),
+            "PE architecture expectations reject cross-architecture files");
+
+        string markerDir = Path.Combine(root, "marker");
+        Directory.CreateDirectory(markerDir);
+        string marker = Path.Combine(markerDir, WindowsArchitecture.PackageMarkerFile);
+        File.WriteAllText(marker, "ARM64\r\n");
+        Assert(WindowsArchitecture.ReadPackageArchitecture(markerDir,
+                WindowsArchitectureKind.X64) == WindowsArchitectureKind.Arm64,
+            "install-arch.txt overrides process fallback for package architecture");
+        File.WriteAllText(marker, "x64");
+        Assert(WindowsArchitecture.ReadPackageArchitecture(markerDir,
+                WindowsArchitectureKind.Arm64) == WindowsArchitectureKind.X64,
+            "x64 marker preserved");
+        File.Delete(marker);
+        Assert(WindowsArchitecture.ReadPackageArchitecture(markerDir,
+                WindowsArchitectureKind.X64) == WindowsArchitectureKind.X64 &&
+            WindowsArchitecture.ReadPackageArchitecture(markerDir,
+                WindowsArchitectureKind.Arm64) == WindowsArchitectureKind.Arm64 &&
+            WindowsArchitecture.ReadPackageArchitecture(markerDir,
+                WindowsArchitectureKind.X86) == WindowsArchitectureKind.Unknown,
+            "Old installations without marker fall back to process architecture");
+        WindowsArchitectureSnapshot current = WindowsArchitecture.Current;
+        Assert((current.Os == WindowsArchitectureKind.X64 || current.Os == WindowsArchitectureKind.Arm64) &&
+            current.Process != WindowsArchitectureKind.Unknown && current.Source.Length > 0,
+            "Live architecture snapshot separates OS, process and package");
+
+        // ---- Launcher update target and asset contract ----
+        var x64InstalledEvidence = InstallEvidence(@"C:\BasaltTest\InstalledX64",
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        var x64PortableEvidence = PortableEvidence(@"C:\BasaltTest\PortableX64",
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        var armInstalledEvidence = InstallEvidence(@"C:\BasaltTest\InstalledArm64",
+            WindowsArchitectureKind.Arm64, WindowsArchitectureKind.Arm64,
+            WindowsArchitectureKind.Arm64, LauncherPackageMarkerState.ValidArm64);
+        var armOldX64Evidence = InstallEvidence(@"C:\BasaltTest\OldX64OnArm64",
+            WindowsArchitectureKind.Arm64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.Missing);
+        var armPortableEvidence = PortableEvidence(@"C:\BasaltTest\PortableArm64",
+            WindowsArchitectureKind.Arm64, WindowsArchitectureKind.Arm64,
+            WindowsArchitectureKind.Arm64, LauncherPackageMarkerState.ValidArm64);
+        var x86Evidence = InstallEvidence(@"C:\BasaltTest\X86",
+            WindowsArchitectureKind.X86, WindowsArchitectureKind.X86,
+            WindowsArchitectureKind.X86, LauncherPackageMarkerState.Missing);
+        var unknownEvidence = InstallEvidence(@"C:\BasaltTest\Unknown",
+            WindowsArchitectureKind.Unknown, WindowsArchitectureKind.Unknown,
+            WindowsArchitectureKind.Unknown, LauncherPackageMarkerState.Missing);
+        var x64WithArmPackageEvidence = InstallEvidence(@"C:\BasaltTest\X64WithArmMarker",
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.Arm64, LauncherPackageMarkerState.ValidArm64);
+        LauncherUpdateTarget x64Installed = TargetFor(x64InstalledEvidence);
+        LauncherUpdateTarget x64Portable = TargetFor(x64PortableEvidence);
+        LauncherUpdateTarget armInstalled = TargetFor(armInstalledEvidence);
+        LauncherUpdateTarget armOldX64 = TargetFor(armOldX64Evidence);
+        LauncherUpdateTarget armPortable = TargetFor(armPortableEvidence);
+        LauncherUpdateTarget x86Target = TargetFor(x86Evidence);
+        LauncherUpdateTarget unknownTarget = TargetFor(unknownEvidence);
+        LauncherUpdateTarget x64WithArmPackage = TargetFor(x64WithArmPackageEvidence);
+        Assert(string.IsNullOrEmpty(x64Installed.Error) && x64Installed.Kind == LauncherInstallKind.Installer &&
+            armInstalled.Error == "" && armInstalled.Kind == LauncherInstallKind.Installer &&
+            x64Portable.Kind == LauncherInstallKind.Portable &&
+            x64Portable.ManualMigrationRequired && x64Portable.ManualInstallRequired &&
+            x64Portable.Error.Contains("便携版") && x64Portable.Error.Contains("安装包") &&
+            x64Portable.Error.Contains("配置") && x64Portable.Error.Contains("运行目录"),
+            "Resolve valid installers; both portable targets require manual migration and never download an installer");
+        Assert(LauncherInstallClassifier.Classify(armOldX64Evidence).State ==
+                LauncherInstallationState.Installed &&
+            armOldX64.ManualMigrationRequired && armOldX64.Error.Contains("手动") &&
+            armOldX64.Error.Contains("配置") && armOldX64.Error.Contains("Install"),
+            "ARM64 emulated old x64 install requires explicit one-time manual migration");
+        Assert(LauncherInstallClassifier.Classify(armPortableEvidence).State ==
+                LauncherInstallationState.Portable &&
+            armPortable.ManualMigrationRequired && armPortable.Error.Contains("便携版"),
+            "ARM64 portable launcher does not auto-update into an installer");
+        Assert(!string.IsNullOrEmpty(x86Target.Error) && !string.IsNullOrEmpty(unknownTarget.Error) &&
+            !string.IsNullOrEmpty(x64WithArmPackage.Error),
+            "Unsupported or mismatched architecture targets are rejected");
+
+        string expectedName, expectedError;
+        Assert(LauncherUpdateChecker.TryExpectedFileName(x64Installed, "3.2.0", out expectedName,
+                out expectedError) && expectedName == "BasaltControlPanel-Setup-3.2.0.exe",
+            "Keep historical x64 Setup filename");
+        Assert(LauncherUpdateChecker.TryExpectedFileName(armInstalled, "3.2.0", out expectedName,
+                out expectedError) && expectedName == "BasaltControlPanel-Install-3.2.0-arm64.exe",
+            "ARM64 installer uses Install name without Setup/portable");
+        Assert(expectedName.IndexOf("Setup", StringComparison.OrdinalIgnoreCase) < 0 &&
+            expectedName.IndexOf("portable", StringComparison.OrdinalIgnoreCase) < 0,
+            "ARM64 filename can never match legacy fuzzy Setup/portable checks");
+        Assert(!LauncherUpdateChecker.TryExpectedFileName(x64Portable, "3.2.0", out expectedName,
+                out expectedError) && expectedError.Contains("安装包") &&
+            !LauncherUpdateChecker.TryExpectedFileName(armPortable, "3.2.0", out expectedName,
+                out expectedError) && !LauncherUpdateChecker.TryExpectedFileName(armInstalled, "3.2",
+                    out expectedName, out expectedError),
+            "Reject both portable targets (manual migration only) and malformed versions");
+
+        string tag = "v3.2.0";
+        string x64Name = "BasaltControlPanel-Setup-3.2.0.exe";
+        string armName = "BasaltControlPanel-Install-3.2.0-arm64.exe";
+        string checksumName = "SHA256SUMS.txt";
+        string x64Url = LauncherAssetUrl(tag, x64Name);
+        string armUrl = LauncherAssetUrl(tag, armName);
+        string checksumUrl = LauncherAssetUrl(tag, checksumName);
+        string bothOrder1 = LauncherReleaseJson(tag,
+            x64Name, x64Url, "1000",
+            armName, armUrl, "2000",
+            checksumName, checksumUrl, "120");
+        string bothOrder2 = LauncherReleaseJson(tag,
+            checksumName, checksumUrl, "120",
+            armName, armUrl, "2000",
+            x64Name, x64Url, "1000");
+        foreach (string json in new[] { bothOrder1, bothOrder2 })
+        {
+            LauncherReleaseInfo release = LauncherUpdateChecker.ParseRelease(json);
+            Assert(release.HasAssetList && release.Assets.Count == 3, "Parse release assets exactly");
+            LauncherAssetSelection x64 = LauncherUpdateChecker.SelectAsset(release, x64Installed);
+            LauncherAssetSelection arm = LauncherUpdateChecker.SelectAsset(release, armInstalled);
+            Assert(x64.Success && x64.Url == x64Url && x64.FileName == x64Name &&
+                x64.ExpectedSize == 1000 && x64.SizeKnown && x64.Architecture == WindowsArchitectureKind.X64 &&
+                x64.Kind == LauncherInstallKind.Installer && x64.ChecksumsUrl == checksumUrl,
+                "x64 update selects only its Setup URL, size and checksum regardless of asset order");
+            Assert(arm.Success && arm.Url == armUrl && arm.FileName == armName &&
+                arm.ExpectedSize == 2000 && arm.SizeKnown && arm.Architecture == WindowsArchitectureKind.Arm64 &&
+                arm.Kind == LauncherInstallKind.Installer && arm.ChecksumsUrl == checksumUrl,
+                "ARM64 update selects only its Install URL, size and checksum regardless of asset order");
+            Assert(x64.Url != arm.Url && arm.Url != x64Url, "Architectures never share a download URL");
+            string oldSetup = OldClientSetupUrl(json);
+            Assert(oldSetup == x64Url && oldSetup != armUrl,
+                "Replayed old 3.1.17 client still selects the x64 Setup asset");
+        }
+
+        // ---- Custom install directory / registration classification matrix ----
+        LauncherReleaseInfo formalRelease = LauncherUpdateChecker.ParseRelease(bothOrder1);
+        bool registryComplete;
+        string registryDetail;
+        LauncherInstallDetector.ReadCurrentUserRegistrations(out registryComplete, out registryDetail);
+        Assert(registryComplete && registryDetail.Contains("views=2"),
+            "Read current-user Inno registration from both registry views without writing: " + registryDetail);
+
+        string defaultInstallDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Programs", "BasaltControlPanel");
+        var defaultEvidence = InstallEvidence(defaultInstallDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        var defaultInspection = LauncherInstallClassifier.Classify(defaultEvidence);
+        LauncherUpdateTarget defaultTarget = TargetFor(defaultEvidence);
+        LauncherAssetSelection defaultSelection = LauncherUpdateChecker.SelectAsset(
+            formalRelease, defaultTarget);
+        Assert(defaultInspection.State == LauncherInstallationState.Installed &&
+            string.IsNullOrEmpty(defaultTarget.Error) &&
+            defaultTarget.Kind == LauncherInstallKind.Installer &&
+            LauncherInstallClassifier.SameDirectory(defaultInstallDir, defaultTarget.InstallDirectory) &&
+            defaultSelection.Success && defaultSelection.FileName == x64Name,
+            "Default-directory x64 install classifies installed and selects Setup through SelectAsset");
+
+        string customInstallDir = @"D:\Agent\BasaltControlPanel";
+        var customEvidence = InstallEvidence(customInstallDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        var customInspection = LauncherInstallClassifier.Classify(customEvidence);
+        LauncherUpdateTarget customTarget = TargetFor(customEvidence);
+        LauncherAssetSelection customSelection = LauncherUpdateChecker.SelectAsset(
+            formalRelease, customTarget);
+        Assert(customInspection.State == LauncherInstallationState.Installed &&
+            string.IsNullOrEmpty(customTarget.Error) &&
+            customTarget.Kind == LauncherInstallKind.Installer &&
+            LauncherInstallClassifier.SameDirectory(customInstallDir, customTarget.InstallDirectory) &&
+            customSelection.Success && customSelection.FileName == x64Name,
+            "Custom-drive x64 install no longer falls into portable selection");
+
+        string chineseDir = @"D:\应用 目录\Basalt 控制台";
+        var chineseEvidence = InstallEvidence(chineseDir + "\\",
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        chineseEvidence.Registrations[0].InstallLocation =
+            "\"" + chineseDir + "\\\"";
+        chineseEvidence.Registrations[0].AppPath = "\"" + chineseDir + "\"";
+        var chineseInspection = LauncherInstallClassifier.Classify(chineseEvidence);
+        LauncherUpdateTarget chineseTarget = TargetFor(chineseEvidence);
+        Assert(chineseInspection.State == LauncherInstallationState.Installed &&
+            string.IsNullOrEmpty(chineseTarget.Error) &&
+            LauncherInstallClassifier.SameDirectory(chineseDir, chineseTarget.InstallDirectory) &&
+            LauncherUpdateChecker.SelectAsset(formalRelease, chineseTarget).Success,
+            "Spaces, Chinese characters, quotes and trailing separators normalize to one directory");
+
+        string mixedDir = @"C:\Basalt Apps\Panel";
+        var mixedEvidence = InstallEvidence(mixedDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        mixedEvidence.ExecutableDirectory = "c:\\basalt apps\\panel";
+        mixedEvidence.Registrations[0].InstallLocation = @"C:\BASALT APPS\PANEL\";
+        mixedEvidence.Registrations[0].AppPath = "  \"C:\\Basalt Apps\\Panel\"  ";
+        Assert(LauncherInstallClassifier.Classify(mixedEvidence).State ==
+                LauncherInstallationState.Installed,
+            "Directory equality is case-insensitive and normalizes surrounding whitespace");
+
+        var siblingEvidence = InstallEvidence(@"C:\Basalt",
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        siblingEvidence.ExecutableDirectory = @"C:\Basalt2";
+        var siblingInspection = LauncherInstallClassifier.Classify(siblingEvidence);
+        LauncherUpdateTarget siblingTarget = TargetFor(siblingEvidence);
+        Assert(siblingInspection.State == LauncherInstallationState.Conflict &&
+            siblingTarget.ManualInstallRequired && !string.IsNullOrEmpty(siblingTarget.Error) &&
+            !LauncherUpdateChecker.SelectAsset(formalRelease, siblingTarget).Success,
+            "Nearby sibling path is not matched by prefix");
+
+        var nestedParentEvidence = InstallEvidence(defaultInstallDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        nestedParentEvidence.ExecutableDirectory = Path.Combine(defaultInstallDir, "portable");
+        var nestedParentInspection = LauncherInstallClassifier.Classify(nestedParentEvidence);
+        LauncherUpdateTarget nestedParentTarget = TargetFor(nestedParentEvidence);
+        Assert(nestedParentInspection.State == LauncherInstallationState.Conflict &&
+            nestedParentTarget.ManualInstallRequired &&
+            !LauncherUpdateChecker.SelectAsset(formalRelease, nestedParentTarget).Success,
+            "Nested portable copy under the default directory is not treated as the install");
+
+        var nestedCleanEvidence = PortableEvidence(
+            Path.Combine(defaultInstallDir, "portable"),
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        LauncherUpdateTarget nestedCleanTarget = TargetFor(nestedCleanEvidence);
+        Assert(LauncherInstallClassifier.Classify(nestedCleanEvidence).State ==
+                LauncherInstallationState.Portable &&
+            nestedCleanTarget.Kind == LauncherInstallKind.Portable &&
+            !LauncherUpdateChecker.SelectAsset(formalRelease, nestedCleanTarget).Success,
+            "Clean portable copy keeps portable protection and never falls back to Setup");
+
+        var otherInstallEvidence = InstallEvidence(customInstallDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        otherInstallEvidence.ExecutableDirectory = @"C:\Tools\Basalt";
+        var otherInstallInspection = LauncherInstallClassifier.Classify(otherInstallEvidence);
+        LauncherUpdateTarget otherInstallTarget = TargetFor(otherInstallEvidence);
+        Assert(otherInstallInspection.State == LauncherInstallationState.Conflict &&
+            otherInstallInspection.Message.Contains(customInstallDir) &&
+            otherInstallInspection.Message.Contains(@"C:\Tools\Basalt") &&
+            otherInstallTarget.ManualInstallRequired &&
+            !LauncherUpdateChecker.SelectAsset(formalRelease, otherInstallTarget).Success,
+            "Copy beside another registered installation requires manual install and never overwrites it");
+
+        var mismatchEvidence = InstallEvidence(chineseDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        mismatchEvidence.Registrations[0].AppPath = @"D:\OtherBasalt";
+        Assert(LauncherInstallClassifier.Classify(mismatchEvidence).State ==
+                LauncherInstallationState.Damaged &&
+            TargetFor(mismatchEvidence).ManualInstallRequired,
+            "Registration whose InstallLocation and App Path disagree is manual-only");
+
+        var missingLocationEvidence = InstallEvidence(chineseDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        missingLocationEvidence.Registrations[0].InstallLocation = "";
+        Assert(LauncherInstallClassifier.Classify(missingLocationEvidence).State ==
+                LauncherInstallationState.Damaged &&
+            TargetFor(missingLocationEvidence).ManualInstallRequired,
+            "Incomplete registration values are manual-only");
+
+        var noUninstallerExeEvidence = InstallEvidence(chineseDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        noUninstallerExeEvidence.UninstallerExecutableExists = false;
+        var noUninstallerExeInspection =
+            LauncherInstallClassifier.Classify(noUninstallerExeEvidence);
+        Assert(noUninstallerExeInspection.State == LauncherInstallationState.Damaged &&
+            noUninstallerExeInspection.Message.Contains("unins000") &&
+            TargetFor(noUninstallerExeEvidence).ManualInstallRequired,
+            "Missing unins000.exe is damaged and manual-only");
+
+        var noUninstallerDataEvidence = InstallEvidence(chineseDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        noUninstallerDataEvidence.UninstallerDataExists = false;
+        Assert(LauncherInstallClassifier.Classify(noUninstallerDataEvidence).State ==
+                LauncherInstallationState.Damaged &&
+            TargetFor(noUninstallerDataEvidence).ManualInstallRequired,
+            "Missing unins000.dat is damaged and manual-only");
+
+        var ambiguousEvidence = InstallEvidence(@"D:\InstallA",
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        ambiguousEvidence.Registrations.Add(RegistrationFor(@"D:\InstallB", "Registry32"));
+        var ambiguousInspection = LauncherInstallClassifier.Classify(ambiguousEvidence);
+        Assert(ambiguousInspection.State == LauncherInstallationState.Ambiguous &&
+            ambiguousInspection.Message.Contains(@"D:\InstallA") &&
+            ambiguousInspection.Message.Contains(@"D:\InstallB") &&
+            TargetFor(ambiguousEvidence).ManualInstallRequired,
+            "Multiple distinct registrations are ambiguous and require manual selection");
+
+        var duplicateViewEvidence = InstallEvidence(@"D:\Dedupe",
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        LauncherInstallRegistryEntry firstRegistration = duplicateViewEvidence.Registrations[0];
+        duplicateViewEvidence.Registrations.Add(new LauncherInstallRegistryEntry
+        {
+            View = "Registry32",
+            KeyName = firstRegistration.KeyName,
+            InstallLocation = firstRegistration.InstallLocation,
+            AppPath = firstRegistration.AppPath,
+            UninstallString = firstRegistration.UninstallString,
+            DisplayIcon = firstRegistration.DisplayIcon
+        });
+        Assert(LauncherInstallClassifier.Classify(duplicateViewEvidence).State ==
+                LauncherInstallationState.Installed,
+            "Same registration seen in both registry views is deduplicated, not ambiguous");
+
+        var foreignAppEvidence = PortableEvidence(@"C:\Tools\Basalt",
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        foreignAppEvidence.Registrations.Add(new LauncherInstallRegistryEntry
+        {
+            View = "Registry64",
+            KeyName = "{11111111-1111-1111-1111-111111111111}_is1",
+            InstallLocation = @"C:\Tools\Basalt",
+            AppPath = @"C:\Tools\Basalt"
+        });
+        Assert(LauncherInstallClassifier.Classify(foreignAppEvidence).State ==
+                LauncherInstallationState.Portable,
+            "A same-directory registration for another AppId is not install proof");
+
+        var markerOnlyEvidence = PortableEvidence(chineseDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        LauncherUpdateTarget markerOnlyTarget = TargetFor(markerOnlyEvidence);
+        Assert(LauncherInstallClassifier.Classify(markerOnlyEvidence).State ==
+                LauncherInstallationState.Portable &&
+            markerOnlyTarget.Kind == LauncherInstallKind.Portable &&
+            !LauncherUpdateChecker.SelectAsset(formalRelease, markerOnlyTarget).Success,
+            "Architecture marker copied beside a portable EXE never proves installed");
+
+        var invalidMarkerEvidence = InstallEvidence(chineseDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.Invalid);
+        var invalidMarkerInspection = LauncherInstallClassifier.Classify(invalidMarkerEvidence);
+        Assert(invalidMarkerInspection.State == LauncherInstallationState.Damaged &&
+            invalidMarkerInspection.Message.Contains("install-arch") &&
+            TargetFor(invalidMarkerEvidence).ManualInstallRequired,
+            "Invalid architecture marker in an installed directory is manual-only");
+
+        var registryFailEvidence = InstallEvidence(chineseDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64);
+        registryFailEvidence.RegistryReadSucceeded = false;
+        registryFailEvidence.RegistryReadDetail = "access denied";
+        Assert(LauncherInstallClassifier.Classify(registryFailEvidence).State ==
+                LauncherInstallationState.Unconfirmed &&
+            TargetFor(registryFailEvidence).ManualInstallRequired,
+            "Unreadable registry is unconfirmed, never treated as clean portable");
+
+        var unconfirmedFilesEvidence = EvidenceFor(chineseDir,
+            WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+            WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64,
+            false, true, true);
+        Assert(LauncherInstallClassifier.Classify(unconfirmedFilesEvidence).State ==
+                LauncherInstallationState.Unconfirmed &&
+            TargetFor(unconfirmedFilesEvidence).ManualInstallRequired,
+            "Uninstall files without registration are unconfirmed and manual-only");
+
+        var armCustomEvidence = InstallEvidence(chineseDir,
+            WindowsArchitectureKind.Arm64, WindowsArchitectureKind.Arm64,
+            WindowsArchitectureKind.Arm64, LauncherPackageMarkerState.ValidArm64);
+        LauncherUpdateTarget armCustomTarget = TargetFor(armCustomEvidence);
+        LauncherAssetSelection armCustomSelection = LauncherUpdateChecker.SelectAsset(
+            formalRelease, armCustomTarget);
+        Assert(LauncherInstallClassifier.Classify(armCustomEvidence).State ==
+                LauncherInstallationState.Installed &&
+            string.IsNullOrEmpty(armCustomTarget.Error) &&
+            armCustomTarget.Kind == LauncherInstallKind.Installer &&
+            armCustomSelection.Success && armCustomSelection.FileName == armName,
+            "Custom-directory ARM64 install selects only the ARM64 Install package");
+
+        Assert(!LauncherUpdateChecker.SelectAsset(formalRelease, armOldX64).Success &&
+            !LauncherUpdateChecker.SelectAsset(formalRelease, armPortable).Success,
+            "Old x64-on-ARM64 install and ARM64 portable both stop at manual migration");
+
+        string installArgs = LauncherUpdater.BuildInstallerArguments(
+            "\"" + chineseDir + "\\\"");
+        Assert(installArgs == "/SILENT /NORESTART /CLOSEAPPLICATIONS /DIR=\"" +
+            chineseDir + "\"", "Silent installer arguments quote the verified custom directory");
+        bool rejectedRelative = false;
+        try { LauncherUpdater.BuildInstallerArguments("relative\\Basalt"); }
+        catch (LauncherManualUpdateException) { rejectedRelative = true; }
+        bool rejectedRoot = false;
+        try { LauncherUpdater.BuildInstallerArguments("D:\\"); }
+        catch (LauncherManualUpdateException) { rejectedRoot = true; }
+        bool rejectedQuote = false;
+        try { LauncherUpdater.BuildInstallerArguments("D:\\bad\"dir"); }
+        catch (LauncherManualUpdateException) { rejectedQuote = true; }
+        Assert(rejectedRelative && rejectedRoot && rejectedQuote,
+            "Installer arguments reject unverified, root or malformed directories");
+
+        var preparedForReverify = new LauncherPreparedUpdate
+        {
+            IsInstaller = true,
+            Kind = LauncherInstallKind.Installer,
+            Architecture = WindowsArchitectureKind.X64,
+            ExpectedInstallDirectory = chineseDir,
+            ExecutablePath = chineseEvidence.ExecutablePath
+        };
+        LauncherUpdateTarget reverified = LauncherUpdater.VerifyStartTarget(
+            preparedForReverify, LauncherInstallClassifier.Classify(chineseEvidence));
+        Assert(LauncherInstallClassifier.SameDirectory(chineseDir, reverified.InstallDirectory),
+            "Pre-install re-verification accepts the same classified install directory");
+        bool reverifyMovedRejected = false;
+        try
+        {
+            LauncherUpdater.VerifyStartTarget(preparedForReverify,
+                LauncherInstallClassifier.Classify(InstallEvidence(@"D:\MovedElsewhere",
+                    WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+                    WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64)));
+        }
+        catch (LauncherManualUpdateException ex)
+        {
+            reverifyMovedRejected = ex.Message.Contains("复验");
+        }
+        bool reverifyPortableRejected = false;
+        try
+        {
+            LauncherUpdater.VerifyStartTarget(preparedForReverify,
+                LauncherInstallClassifier.Classify(PortableEvidence(chineseDir,
+                    WindowsArchitectureKind.X64, WindowsArchitectureKind.X64,
+                    WindowsArchitectureKind.X64, LauncherPackageMarkerState.ValidX64)));
+        }
+        catch (LauncherManualUpdateException ex)
+        {
+            reverifyPortableRejected = ex.Message.Contains("复验");
+        }
+        bool reverifyArchRejected = false;
+        try
+        {
+            LauncherUpdater.VerifyStartTarget(preparedForReverify,
+                LauncherInstallClassifier.Classify(armInstalledEvidence));
+        }
+        catch (LauncherManualUpdateException ex)
+        {
+            reverifyArchRejected = ex.Message.Contains("架构");
+        }
+        Assert(reverifyMovedRejected && reverifyPortableRejected && reverifyArchRejected,
+            "Pre-install re-verification rejects moved, portable or wrong-architecture states");
+
+        string misclassifiedName, misclassifiedError;
+        Assert(!LauncherUpdateChecker.TryExpectedFileName(x64Portable, "3.2.0",
+                out misclassifiedName, out misclassifiedError) &&
+            misclassifiedError.Contains("安装包") &&
+            !LauncherUpdateChecker.SelectAsset(formalRelease, x64Portable).Success &&
+            LauncherUpdateChecker.SelectAsset(formalRelease, x64Portable).Error.Contains("便携版"),
+            "A portable target never requests or falls back to an installer asset; manual migration is required");
+
+        string onlyX64 = LauncherReleaseJson(tag, x64Name, x64Url, "1000",
+            checksumName, checksumUrl, "120");
+        LauncherReleaseInfo x64Release = LauncherUpdateChecker.ParseRelease(onlyX64);
+        Assert(LauncherUpdateChecker.SelectAsset(x64Release, x64Installed).Success &&
+            !LauncherUpdateChecker.SelectAsset(x64Release, armInstalled).Success &&
+            LauncherUpdateChecker.SelectAsset(x64Release, armInstalled).Error.Contains("ARM64"),
+            "Release with only x64 asset never falls back for ARM64");
+        string onlyArm = LauncherReleaseJson(tag, armName, armUrl, "2000",
+            checksumName, checksumUrl, "120");
+        LauncherReleaseInfo armRelease = LauncherUpdateChecker.ParseRelease(onlyArm);
+        Assert(LauncherUpdateChecker.SelectAsset(armRelease, armInstalled).Success &&
+            !LauncherUpdateChecker.SelectAsset(armRelease, x64Installed).Success &&
+            LauncherUpdateChecker.SelectAsset(armRelease, x64Installed).Error.Contains("Windows x64") &&
+            LauncherUpdateChecker.SelectAsset(armRelease, x64Installed).Error.Contains("3.2.0") &&
+            LauncherUpdateChecker.SelectAsset(armRelease, x64Installed).Error.Contains("保留当前版本") &&
+            !LauncherUpdateChecker.SelectAsset(armRelease, x64Portable).Success,
+            "Release with only ARM64 asset never serves x64 installers or portables");
+        Assert(OldClientSetupUrl(onlyArm).StartsWith(
+            "https://github.com/Autoramurp/basalt-control-panel/releases/download/" + tag +
+            "/BasaltControlPanel-Setup-3.2.0.exe", StringComparison.Ordinal) &&
+            OldClientSetupUrl(onlyArm) != armUrl,
+            "Old x64 client synthesizes its own x64 URL rather than picking the ARM64 asset");
+
+        string misleadingArmName = "BasaltControlPanel-Setup-3.2.0-arm64.exe";
+        string misleading = LauncherReleaseJson(tag,
+            misleadingArmName, LauncherAssetUrl(tag, misleadingArmName), "2000",
+            "BasaltControlPanel-3.2.0-portable-arm64.exe",
+            LauncherAssetUrl(tag, "BasaltControlPanel-3.2.0-portable-arm64.exe"), "2000",
+            checksumName, checksumUrl, "120");
+        LauncherReleaseInfo misleadingRelease = LauncherUpdateChecker.ParseRelease(misleading);
+        Assert(!LauncherUpdateChecker.SelectAsset(misleadingRelease, armInstalled).Success &&
+            !LauncherUpdateChecker.SelectAsset(misleadingRelease, x64Installed).Success,
+            "Misleading ARM64 Setup/portable names are never selected");
+        Assert(OldClientSetupUrl(misleading) == LauncherAssetUrl(tag, misleadingArmName),
+            "Replay shows why ARM64 assets must not contain Setup");
+
+        string missingSums = LauncherReleaseJson(tag, x64Name, x64Url, "1000",
+            armName, armUrl, "2000");
+        LauncherAssetSelection noSums = LauncherUpdateChecker.SelectAsset(
+            LauncherUpdateChecker.ParseRelease(missingSums), x64Installed);
+        Assert(!noSums.Success && noSums.Error.Contains("SHA256SUMS.txt"),
+            "API release without checksum manifest is rejected");
+
+        string zeroSize = LauncherReleaseJson(tag, x64Name, x64Url, "0",
+            checksumName, checksumUrl, "120");
+        Assert(!LauncherUpdateChecker.SelectAsset(LauncherUpdateChecker.ParseRelease(zeroSize),
+            x64Installed).Success, "Zero-sized API asset is rejected");
+        string badUrlName = LauncherReleaseJson(tag, x64Name,
+            LauncherAssetUrl(tag, "other.exe"), "1000", checksumName, checksumUrl, "120");
+        Assert(!LauncherUpdateChecker.SelectAsset(LauncherUpdateChecker.ParseRelease(badUrlName),
+            x64Installed).Success, "URL filename mismatch is rejected");
+        string httpUrl = LauncherReleaseJson(tag, x64Name,
+            "http://github.com/Autoramurp/basalt-control-panel/releases/download/" + tag + "/" + x64Name,
+            "1000", checksumName, checksumUrl, "120");
+        Assert(!LauncherUpdateChecker.SelectAsset(LauncherUpdateChecker.ParseRelease(httpUrl),
+            x64Installed).Success, "Non-HTTPS asset downloads are rejected");
+        string wrongTagUrl = LauncherReleaseJson(tag, x64Name,
+            LauncherAssetUrl("v3.1.9", x64Name), "1000", checksumName, checksumUrl, "120");
+        Assert(!LauncherUpdateChecker.SelectAsset(LauncherUpdateChecker.ParseRelease(wrongTagUrl),
+            x64Installed).Success, "URL tag path mismatch is rejected");
+        string duplicate = LauncherReleaseJson(tag, x64Name, x64Url, "1000",
+            x64Name, x64Url, "1000", checksumName, checksumUrl, "120");
+        Assert(!LauncherUpdateChecker.SelectAsset(LauncherUpdateChecker.ParseRelease(duplicate),
+            x64Installed).Success, "Duplicate target assets are rejected");
+
+        // Legacy unsuffixed installer: only x64 may accept it.
+        string legacyName = "BasaltControlPanel-Setup-3.1.0.exe";
+        LauncherReleaseInfo legacy = LauncherUpdateChecker.ParseRelease(
+            LauncherReleaseJson("v3.1.0", legacyName, LauncherAssetUrl("v3.1.0", legacyName), "900",
+                checksumName, LauncherAssetUrl("v3.1.0", checksumName), "100"));
+        Assert(LauncherUpdateChecker.SelectAsset(legacy, x64Installed).Success &&
+            !LauncherUpdateChecker.SelectAsset(legacy, armInstalled).Success,
+            "Unsuffixed legacy installer is accepted only for x64");
+
+        // Page fallback (API unavailable): exact synthesized URL per target.
+        var pageRelease = new LauncherReleaseInfo
+        {
+            Tag = "v9.9.9",
+            Url = LauncherUpdateChecker.RepositoryUrl + "/releases/tag/v9.9.9"
+        };
+        pageRelease.FillAssetUrls(armInstalled);
+        LauncherAssetSelection pageArm = LauncherUpdateChecker.SelectAsset(pageRelease, armInstalled);
+        Assert(pageArm.Success && pageArm.Url == LauncherAssetUrl("v9.9.9",
+                "BasaltControlPanel-Install-9.9.9-arm64.exe") && !pageArm.SizeKnown &&
+            pageRelease.Assets.Count == 1 && pageRelease.Assets[0].Synthesized,
+            "Page fallback synthesizes only the exact ARM64 Install URL for jump versions");
+        LauncherReleaseInfo pageX64 = new LauncherReleaseInfo { Tag = "v9.9.9" };
+        pageX64.FillAssetUrls(x64Installed);
+        LauncherAssetSelection pageX64Selection = LauncherUpdateChecker.SelectAsset(pageX64, x64Installed);
+        Assert(pageX64Selection.Success && pageX64Selection.Url == LauncherAssetUrl("v9.9.9",
+                "BasaltControlPanel-Setup-9.9.9.exe"),
+            "Page fallback keeps exact x64 Setup URL");
+        var pagePortable = new LauncherReleaseInfo { Tag = "v9.9.9" };
+        pagePortable.FillAssetUrls(x64Portable);
+        Assert(pagePortable.Assets.Count == 0 &&
+            !LauncherUpdateChecker.SelectAsset(pagePortable, x64Portable).Success,
+            "Page fallback must not synthesize a portable or installer URL for portable clients");
+        LauncherReleaseInfo parsedNoAssets = LauncherUpdateChecker.ParseRelease(
+            "{\"tag_name\":\"v3.4.0\",\"assets\":[]}");
+        Assert(parsedNoAssets.HasAssetList && !LauncherUpdateChecker.SelectAsset(parsedNoAssets,
+            x64Installed).Success, "API with empty asset list is not treated as page fallback");
+
+        // Checksum parsing and download verification.
+        string fileContent = Path.Combine(root, "payload.exe");
+        File.WriteAllBytes(fileContent, new byte[] { 1, 2, 3, 4, 5 });
+        string actualHash;
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        using (var stream = File.OpenRead(fileContent))
+        {
+            byte[] h = sha.ComputeHash(stream);
+            var hex = new StringBuilder();
+            foreach (byte b in h) hex.Append(b.ToString("x2"));
+            actualHash = hex.ToString();
+        }
+        var selection = new LauncherAssetSelection
+        {
+            Success = true, FileName = x64Name, ExpectedSize = 5, SizeKnown = true
+        };
+        string checksums = actualHash + "  " + x64Name + "\r\n" +
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  " + armName + "\r\n";
+        LauncherUpdater.VerifyDownloadedFile(selection, checksums, fileContent);
+        Assert(LauncherUpdateChecker.FindChecksum(checksums, x64Name) == actualHash &&
+            LauncherUpdateChecker.FindChecksum(checksums, x64Name.ToUpperInvariant()) == "" &&
+            LauncherUpdateChecker.FindChecksum(actualHash.ToUpperInvariant() + " *" + x64Name, x64Name) ==
+                actualHash,
+            "Checksum lookup is exact, case-sensitive in filename and normalizes hex");
+        string conflictingHash = actualHash == new string('c', 64)
+            ? new string('d', 64) : new string('c', 64);
+        string conflicting = checksums + conflictingHash + "  " + x64Name + "\r\n";
+        Assert(LauncherUpdateChecker.FindChecksum(conflicting, x64Name) == "",
+            "Conflicting duplicate checksum lines are rejected");
+        string wrongChecksum = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  " + x64Name;
+        bool rejectedHash = false;
+        try { LauncherUpdater.VerifyDownloadedFile(selection, wrongChecksum, fileContent); }
+        catch (InvalidOperationException ex) { rejectedHash = ex.Message.Contains("SHA-256"); }
+        Assert(rejectedHash, "Wrong release checksum rejects the downloaded launcher");
+        bool rejectedSize = false;
+        var wrongSelection = new LauncherAssetSelection
+        {
+            Success = true, FileName = x64Name, ExpectedSize = 6, SizeKnown = true
+        };
+        try { LauncherUpdater.VerifyDownloadedFile(wrongSelection, checksums, fileContent); }
+        catch (InvalidOperationException ex) { rejectedSize = ex.Message.Contains("大小"); }
+        Assert(rejectedSize, "Asset size mismatch rejects the downloaded launcher");
+
+        // ---- Local engine ZIP architecture validation ----
+        string wrongZip = Path.Combine(root, "basalt-v0.8.0-windows-wrong.zip");
+        ushort wrongMachine = WindowsArchitecture.CurrentOs == WindowsArchitectureKind.Arm64
+            ? PeX64Machine : PeArm64Machine;
+        WriteImportZip(wrongZip, "basalt-v0.8.0/", wrongMachine);
+        Assert(LocalBasaltPackage.Find(wrongZip) == null &&
+            LocalBasaltPackage.LastRejectReason.Contains("架构") &&
+            LocalBasaltPackage.LastRejectReason.Contains("不匹配"),
+            "Local engine ZIP of the other architecture is rejected before extraction");
+        string badPeZip = Path.Combine(root, "basalt-v0.8.0-windows-bad.zip");
+        WriteImportZip(badPeZip, "", 0);
+        Assert(LocalBasaltPackage.Find(badPeZip) == null &&
+            LocalBasaltPackage.LastRejectReason.Contains("不是有效的 Windows 可执行文件"),
+            "Local ZIP without a valid native PE is rejected");
+
+        // ---- Runtime dependencies, hashes, prefixes and CUDA folders ----
+        Assert(RuntimeEnvironment.UvFileNameFor(WindowsArchitectureKind.X64) ==
+                "uv-0.9.18-py3-none-win_amd64.whl" &&
+            RuntimeEnvironment.UvFileNameFor(WindowsArchitectureKind.Arm64) ==
+                "uv-0.9.18-py3-none-win_arm64.whl" &&
+            RuntimeEnvironment.UvWheelHashFor(WindowsArchitectureKind.Arm64) ==
+                "4c4ce0ed080440bbda2377488575d426867f94f5922323af6d4728a1cd4d091d" &&
+            RuntimeEnvironment.UvExeHashFor(WindowsArchitectureKind.Arm64) ==
+                "b438f0135f19b8011e7c303c1a241ad3df66906eab60470f2ba40057d381db35" &&
+            RuntimeEnvironment.UvCacheFolderName(WindowsArchitectureKind.X64) == "uv-0.9.18" &&
+            RuntimeEnvironment.UvCacheFolderName(WindowsArchitectureKind.Arm64) == "uv-0.9.18-arm64",
+            "uv wheel, exe hash and cache directories are isolated by architecture");
+        Assert(RuntimeEnvironment.ActiveCudaRuntimeVersion ==
+                (WindowsArchitecture.CurrentOs == WindowsArchitectureKind.Arm64 ? "13.5.76" : "13.0.96") &&
+            RuntimeEnvironment.ActiveCublasVersion ==
+                (WindowsArchitecture.CurrentOs == WindowsArchitectureKind.Arm64 ? "13.7.0.27" : "13.0.2.14"),
+            "CUDA pins follow the target architecture without touching x64");
+
+        string reqDir = Path.Combine(root, "prefix");
+        Directory.CreateDirectory(reqDir);
+        string reqFile = Path.Combine(reqDir, "requirements.txt");
+        File.WriteAllText(reqFile, "demo==1\n");
+        string prefixX64 = RuntimeEnvironment.ManagedPrefix(reqFile, WindowsArchitectureKind.X64);
+        string prefixArm = RuntimeEnvironment.ManagedPrefix(reqFile, WindowsArchitectureKind.Arm64);
+        Assert(prefixX64 == "v1-" + RuntimeEnvironment.Hash(reqFile).Substring(0, 16),
+            "x64 managed runtime prefix hash stays byte-for-byte unchanged");
+        Assert(prefixArm != prefixX64 && prefixArm.StartsWith("v1-"),
+            "ARM64 managed runtime prefix is isolated from x64");
+
+        Assert(RuntimeEnvironment.CompatiblePython(3, 12, 64, WindowsArchitectureKind.X64) &&
+            RuntimeEnvironment.CompatiblePython(3, 13, 64, WindowsArchitectureKind.Arm64) &&
+            !RuntimeEnvironment.CompatiblePython(3, 11, 64, WindowsArchitectureKind.Arm64) &&
+            !RuntimeEnvironment.CompatiblePython(3, 12, 32, WindowsArchitectureKind.Arm64) &&
+            RuntimeEnvironment.CompatiblePython(3, 12, 64, "win-arm64", "ARM64",
+                WindowsArchitectureKind.Arm64) &&
+            !RuntimeEnvironment.CompatiblePython(3, 12, 64, "win-amd64", "AMD64",
+                WindowsArchitectureKind.Arm64) &&
+            !RuntimeEnvironment.CompatiblePython(3, 12, 64, "win-arm64", "ARM64",
+                WindowsArchitectureKind.X64) &&
+            !RuntimeEnvironment.PythonPlatformMatches("", "", WindowsArchitectureKind.Arm64),
+            "Python compatibility requires version, 64-bit and matching target architecture");
+
+        List<DownloadEndpoint> vcX64 = DownloadMirrors.VcRedist(WindowsArchitectureKind.X64);
+        List<DownloadEndpoint> vcArm = DownloadMirrors.VcRedist(WindowsArchitectureKind.Arm64);
+        Assert(vcX64.Count == 2 && vcArm.Count == 2 &&
+            vcX64[0].Url.EndsWith("vc_redist.x64.exe", StringComparison.Ordinal) &&
+            vcArm[0].Url.EndsWith("vc_redist.arm64.exe", StringComparison.Ordinal) &&
+            vcArm[1].Url.EndsWith("vc_redist.arm64.exe", StringComparison.Ordinal) &&
+            vcArm[0].Url.StartsWith("https://aka.ms/", StringComparison.Ordinal) &&
+            vcArm[1].Url.StartsWith("https://aka.ms/", StringComparison.Ordinal),
+            "VC++ redistributable endpoints are Microsoft-owned and architecture-specific");
+
+        string previousCuda = Environment.GetEnvironmentVariable("CUDA_PATH");
+        try
+        {
+            string cudaRoot = Path.Combine(root, "cuda-wrong-arch");
+            string cudaBin = Path.Combine(cudaRoot, "bin", "x86_64");
+            Directory.CreateDirectory(cudaBin);
+            File.WriteAllBytes(Path.Combine(cudaBin, "cudart64_13.dll"), MakeNativePe(PeX64Machine));
+            File.WriteAllBytes(Path.Combine(cudaBin, "cublasLt64_13.dll"), MakeNativePe(PeX64Machine));
+            File.WriteAllBytes(Path.Combine(cudaBin, "cublas64_13.dll"), MakeNativePe(PeArm64Machine));
+            Environment.SetEnvironmentVariable("CUDA_PATH", cudaRoot);
+            CudaLoadResult cudaCheck = RuntimeEnvironment.CheckCuda(
+                Path.Combine(cudaRoot, ".venv", "Scripts", "python.exe"), cudaRoot);
+            Assert(!cudaCheck.Ready && cudaCheck.Detail.Contains("架构不匹配") &&
+                cudaCheck.Detail.Contains("cublas64_13.dll") &&
+                cudaCheck.Detail.Contains("ARM64"),
+                "Wrong-architecture CUDA DLL is reported and rejected");
+        }
+        finally { Environment.SetEnvironmentVariable("CUDA_PATH", previousCuda); }
+
+        // ---- GpuInfo and AutoTuning unified-memory behavior ----
+        Assert(GpuInfo.IsUnifiedMemoryDevice("NVIDIA GeForce RTX Spark N1X", 12.1,
+                WindowsArchitectureKind.Arm64) &&
+            !GpuInfo.IsUnifiedMemoryDevice("NVIDIA GeForce RTX Spark N1X", 12.1,
+                WindowsArchitectureKind.X64) &&
+            !GpuInfo.IsUnifiedMemoryDevice("Qualcomm Adreno X2-90", -1,
+                WindowsArchitectureKind.Arm64),
+            "Detect unified memory only for Windows ARM64 RTX Spark, not Snapdragon graphics");
+        var unifiedReading = new GpuReading
+        {
+            Index = 0, Name = "NVIDIA GeForce RTX Spark N1X", MemoryTotalMib = 128 * 1024,
+            ComputeCapability = 12.1
+        };
+        var rows = new List<GpuReading> { unifiedReading };
+        GpuInfo.ApplyUnifiedMemoryFlag(rows, WindowsArchitectureKind.Arm64);
+        Assert(rows[0].UnifiedMemory && GpuInfo.TierOf(rows[0]) == GpuInfo.GpuTier.Supported &&
+            GpuInfo.TierOf(new GpuReading { ComputeCapability = 12.0, UnifiedMemory = true }) ==
+                GpuInfo.GpuTier.Unsupported,
+            "ARM64 auto tuning accepts sm_121 and rejects other compute capabilities");
+        var armCpu = new AutoTuning.CpuProfile
+        {
+            PhysicalCores = 12, LogicalCores = 12, HasAvx2 = false, Detected = true, IsArm64 = true
+        };
+        var x86Cpu = new AutoTuning.CpuProfile
+        {
+            PhysicalCores = 12, LogicalCores = 12, HasAvx2 = false, Detected = true, IsArm64 = false
+        };
+        Assert(AutoTuning.CapPrefillShareForCpu(40, armCpu) == 40 &&
+            AutoTuning.CapPrefillShareForCpu(40, x86Cpu) == 15,
+            "ARM64 NEON CPU is not penalized as a missing-AVX2 x86 CPU");
+
+        var bigInfo = new BasaltModelInfo
+        {
+            Valid = true, Name = "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
+            Path = Path.Combine(root, "deepseek.basalt"), Architecture = "deepseek41",
+            ContextLength = 1048576, HasExperts = true, HasDrafter = true,
+            BlockCount = 40, KvAttentionLayers = 40, Length = (long)(242.1 * 1073741824.0)
+        };
+        var bigBaseline = new EngineTuning
+        {
+            ModelInfo = bigInfo, ModelAlias = bigInfo.Name, Kv = "int8",
+            MaxRunningLimit = 1, DefaultSpecValue = 0, DefaultSuffixValue = 0,
+            DefaultVramReserveMib = 512, MinKvResidentTokens = 2048,
+            SupportsPrefillCpuShare = true, SupportsDrafterChoice = true,
+            SupportsExpertCache = false, SupportsPleIo = true, SupportsPleInflight = true,
+            SupportsConversationCache = true
+        };
+        var twinUnified = new GpuReading
+        {
+            Index = 0, Uuid = "GPU-00000000-0000-0000-0000-000000000000",
+            Name = "NVIDIA GeForce RTX Spark N1X", MemoryTotalMib = 128 * 1024,
+            ComputeCapability = 12.1, UnifiedMemory = true
+        };
+        var twinDiscrete = new GpuReading
+        {
+            Index = 0, Uuid = "GPU-00000000-0000-0000-0000-000000000001",
+            Name = "NVIDIA GeForce RTX 5090", MemoryTotalMib = 128 * 1024,
+            ComputeCapability = 12.0, UnifiedMemory = false
+        };
+        var neutralCpu = new AutoTuning.CpuProfile
+        {
+            PhysicalCores = 12, LogicalCores = 12, HasAvx2 = true, Detected = true
+        };
+        AutoTuningPlan unifiedPlan = AutoTuning.Recommend(bigBaseline,
+            new[] { twinUnified }, 128 * 1024, AutoTuningProfile.Balanced,
+            null, -1, -1, -1, neutralCpu);
+        AutoTuningPlan discretePlan = AutoTuning.Recommend(bigBaseline,
+            new[] { twinDiscrete }, 128 * 1024, AutoTuningProfile.Balanced,
+            null, -1, -1, -1, neutralCpu);
+        Assert(unifiedPlan.CanApply && unifiedPlan.Summary.Contains("统一内存 128GB") &&
+            !unifiedPlan.Summary.Contains("128GB + 128GB") &&
+            unifiedPlan.Warning.Contains("统一内存小于模型文件"),
+            "Unified memory counts the shared pool once instead of VRAM + RAM twice");
+        Assert(discretePlan.CanApply && discretePlan.Summary.Contains("128GB + 128GB") &&
+            !discretePlan.Warning.Contains("统一内存小于模型文件"),
+            "Discrete x64 VRAM + RAM budgeting remains unchanged");
+        Assert(!GpuInfo.CanBePeer(twinUnified, bigInfo),
+            "Unified-memory GPU is never treated as a multi-GPU peer");
+
+        // ---- Unified Qwen4 shared-pool budget (FitQwenCache accounting) ----
+        UnifiedBudgetSnapshot tightQwen = MeasureUnifiedQwenBudget(24.0);
+        UnifiedBudgetSnapshot tightQwen26 = MeasureUnifiedQwenBudget(26.0);
+        UnifiedBudgetSnapshot tightQwen28 = MeasureUnifiedQwenBudget(28.0);
+        UnifiedBudgetSnapshot boundedQwen30 = MeasureUnifiedQwenBudget(30.0);
+        UnifiedBudgetSnapshot boundedQwen32 = MeasureUnifiedQwenBudget(32.0);
+        Console.WriteLine(tightQwen.Line);
+        Console.WriteLine(tightQwen26.Line);
+        Console.WriteLine(tightQwen28.Line);
+        Console.WriteLine(boundedQwen30.Line);
+        Console.WriteLine(boundedQwen32.Line);
+        Assert(tightQwen.ComputeSpillGib > 0.1 && tightQwen.SpillGib > tightQwen.ComputeSpillGib &&
+            tightQwen.R4Mmap && tightQwen.EffRamGib == 0,
+            "24GiB unified Qwen4 keeps its spilled state instead of restoring it with reserved capacity");
+        Assert(tightQwen26.ComputeSpillGib <= 0.1 && tightQwen26.SpillGib > 0.1 &&
+            tightQwen26.R4Mmap && tightQwen26.EffRamGib == 0,
+            "26GiB unified Qwen4 now charges shared KV and staging, so experts spill instead of overlapping");
+        Assert(tightQwen28.SpillGib > 0.1 && tightQwen28.R4Mmap && tightQwen28.EffRamGib == 0,
+            "28GiB unified Qwen4 still spills after reserving host copy and shared margin once");
+        Assert(boundedQwen30.SpillGib <= 0.1 && !boundedQwen30.R4Mmap &&
+            boundedQwen30.EffRamGib > 0 && boundedQwen30.ResidentTokens > 0 &&
+            boundedQwen30.ResidentTokens < 131072,
+            "30GiB unified Qwen4 fits with a smaller resident KV window and real leftover capacity");
+        Assert(boundedQwen32.SpillGib <= 0.1 && !boundedQwen32.R4Mmap &&
+            boundedQwen32.ResidentTokens > 0 && boundedQwen32.EffRamGib > 0 &&
+            boundedQwen32.EffRamGib < 1.0,
+            "32GiB unified Qwen4 subtracts GPU KV copy from leftover instead of double-counting it");
+        foreach (UnifiedBudgetSnapshot snapshot in new[]
+        {
+            tightQwen, tightQwen26, tightQwen28, boundedQwen30, boundedQwen32
+        })
+        {
+            double resident = Math.Min(snapshot.ResidentTokens, 131072);
+            double gpuKv = resident > 0
+                ? resident * (double)snapshot.KvBytes / 1073741824.0
+                : snapshot.PinnedGib;
+            double hostKv = snapshot.ResidentTokens > 0 ? snapshot.PinnedGib : 0;
+            double reserve = (snapshot.VramReserveMib + snapshot.RamReserveMib) / 1024.0;
+            double allocatedExperts = snapshot.ExpertGib - snapshot.SpillGib;
+            double footprint = snapshot.BaseVramGib + gpuKv + hostKv + 3.5 + reserve +
+                allocatedExperts + (snapshot.SpillGib > 0.1 ? 0 : snapshot.EffRamGib);
+            Assert(footprint <= snapshot.PoolGib + 0.02,
+                "Unified Qwen4 total base+GPU KV+host KV+margin+reserves+experts+free stays inside one pool: " +
+                snapshot.Line + " footprint=" + footprint.ToString("F3", CultureInfo.InvariantCulture));
+            if (snapshot.ResidentTokens > 0)
+            {
+                Assert(hostKv > 0, "Resident KV window counts the pinned host copy once: " + snapshot.Line);
+            }
+        }
+        var qwen24Baseline = new EngineTuning
+        {
+            ModelInfo = new BasaltModelInfo
+            {
+                Valid = true, Name = "Qwen4-35B-A3B-NVFP4", Path = "Qwen4.basalt",
+                Architecture = "qwen4exp", ContextLength = 1048576, HasExperts = true,
+                HasDrafter = true, HasMtp = true, HasDflash2 = true,
+                DrafterBlockCount = 8, BlockCount = 40, KvAttentionLayers = 10,
+                ExpertFormat = "nvfp4", ExpertBytes = 18119557120L,
+                Length = (long)(32.0 * 1073741824.0)
+            },
+            ModelAlias = "Qwen4-35B-A3B-NVFP4", Kv = "int8", MaxRunningLimit = 1,
+            DefaultVramReserveMib = 512, MinKvResidentTokens = 20480,
+            SupportsPrefillCpuShare = true, SupportsDrafterChoice = true,
+            SupportsDraftExperts = true, SupportsMtpMaxT = true, SupportsMtpWindow = true,
+            SupportsExpertCache = true, SupportsPleIo = true, SupportsPleInflight = true,
+            SupportsConversationCache = true, TuningContext = 131072
+        };
+        var qwen24Gpu = new GpuReading
+        {
+            Index = 0, Uuid = "GPU-UNIFIED-QWEN4-24",
+            Name = "NVIDIA GeForce RTX Spark N1X", MemoryTotalMib = 24 * 1024,
+            ComputeCapability = 12.1, UnifiedMemory = true
+        };
+        AutoTuningPlan qwenFreeHigh = AutoTuning.Recommend(qwen24Baseline,
+            new[] { qwen24Gpu }, 24 * 1024, AutoTuningProfile.Balanced,
+            null, 23 * 1024, -1, -1, armCpu);
+        AutoTuningPlan qwenFreeLow = AutoTuning.Recommend(qwen24Baseline,
+            new[] { qwen24Gpu }, 24 * 1024, AutoTuningProfile.Balanced,
+            null, 2 * 1024, 24000, 1000, armCpu);
+        Assert(qwenFreeHigh.Kv == qwenFreeLow.Kv &&
+            qwenFreeHigh.Spec == qwenFreeLow.Spec &&
+            qwenFreeHigh.MaxRunning == qwenFreeLow.MaxRunning &&
+            qwenFreeHigh.ResidentExperts == qwenFreeLow.ResidentExperts &&
+            qwenFreeHigh.KvResidentTokens == qwenFreeLow.KvResidentTokens &&
+            qwenFreeHigh.ConversationCacheMib == qwenFreeLow.ConversationCacheMib,
+            "Unified Qwen4 tuning ignores live free RAM deltas instead of choosing by realtime headroom");
+
+        // ---- Diagnostic report separates OS/process/package architecture ----
+        DriverRequirementCheck arm616 = WindowsDriverRequirements.Evaluate(
+            WindowsArchitectureKind.Arm64, "616.41");
+        DriverRequirementCheck armBelow = WindowsDriverRequirements.Evaluate(
+            WindowsArchitectureKind.Arm64, "580.99");
+        DriverRequirementCheck armUnknown = WindowsDriverRequirements.Evaluate(
+            WindowsArchitectureKind.Arm64, "");
+        DriverRequirementCheck armWindowsFormat = WindowsDriverRequirements.Evaluate(
+            WindowsArchitectureKind.Arm64, "32.0.15.6141");
+        DriverRequirementCheck x64Supported = WindowsDriverRequirements.Evaluate(
+            WindowsArchitectureKind.X64, "R580.95");
+        DriverRequirementCheck x64Below = WindowsDriverRequirements.Evaluate(
+            WindowsArchitectureKind.X64, "579.99");
+        DriverRequirementCheck x64Unknown = WindowsDriverRequirements.Evaluate(
+            WindowsArchitectureKind.X64, "not-a-version");
+        Assert(arm616.Status == DriverRequirementStatus.Supported &&
+            arm616.Summary.Contains("R616") && arm616.Summary.Contains("616.41") &&
+            arm616.Summary.Contains("满足"),
+            "ARM64 R616 driver branch (616.41) is recognized as supported");
+        Assert(armBelow.Status == DriverRequirementStatus.BelowMinimum &&
+            armBelow.Summary.Contains("低于要求") &&
+            WindowsDriverRequirements.Evaluate(WindowsArchitectureKind.Arm64, "615.99").Status ==
+                DriverRequirementStatus.BelowMinimum &&
+            WindowsDriverRequirements.Evaluate(WindowsArchitectureKind.Arm64, "617.1").Status ==
+                DriverRequirementStatus.Supported,
+            "ARM64 rejects branches below R616 and accepts newer branches");
+        Assert(armUnknown.Status == DriverRequirementStatus.Unverified &&
+            armUnknown.Summary.Contains("未验证") && !armUnknown.Summary.Contains("，满足要求") &&
+            armWindowsFormat.Status == DriverRequirementStatus.Unverified &&
+            x64Unknown.Status == DriverRequirementStatus.Unverified &&
+            x64Unknown.Summary.Contains("未验证") && !x64Unknown.Summary.Contains("，满足要求"),
+            "Missing or unrecognized driver versions are explicitly unverified, never supported");
+        Assert(x64Supported.Status == DriverRequirementStatus.Supported &&
+            x64Below.Status == DriverRequirementStatus.BelowMinimum &&
+            WindowsDriverRequirements.X64MinimumMajor == 580 &&
+            WindowsDriverRequirements.Arm64MinimumMajor == 616,
+            "x64 keeps its R580 threshold while ARM64 requires R616");
+
+        string report = DiagnosticsLog.BuildReport("", "");
+        Assert(report.Contains("进程架构") && report.Contains("安装包架构") && report.Contains("识别来源"),
+            "Diagnostics report lists OS, process and package architecture sources");
+        Assert(report.Contains("驱动要求") &&
+            (report.Contains("R580") || report.Contains("R616")) &&
+            (report.Contains("当前检测到") || report.Contains("未验证")),
+            "Diagnostics report states the platform driver requirement and detected/unverified status");
+
+        // ---- Upstream signed release manifest (real v0.8.0 fixture) ----
+        byte[] manifestBytes = Convert.FromBase64String(UpstreamV080ManifestBase64);
+        BasaltReleaseManifest manifest;
+        string manifestError;
+        Assert(BasaltReleaseManifestVerifier.TryVerifyAndParse(manifestBytes, UpstreamV080Signature,
+                out manifest, out manifestError) && manifest.Schema == 1 && manifest.Version == "0.8.0" &&
+            manifest.Tag == "v0.8.0" && manifest.MinDriver == 580 && manifest.Assets.Count == 4,
+            "Real upstream v0.8.0 manifest verifies with embedded minisign public key: " + manifestError);
+        byte[] tampered = (byte[])manifestBytes.Clone();
+        tampered[10] = (byte)(tampered[10] == ' ' ? '!' : ' ');
+        Assert(!BasaltReleaseManifestVerifier.TryVerifyAndParse(tampered, UpstreamV080Signature,
+                out manifest, out manifestError) && manifestError.Contains("签名"),
+            "Tampered manifest fails signature verification");
+        string tamperedSignature = UpstreamV080Signature.Replace("trusted comment: basalt v0.8.0",
+            "trusted comment: basalt v0.8.1");
+        Assert(!BasaltReleaseManifestVerifier.TryVerifyAndParse(manifestBytes, tamperedSignature,
+                out manifest, out manifestError),
+            "Tampered trusted comment fails global signature verification");
+        Assert(!MiniSign.Verify(manifestBytes, UpstreamV080Signature,
+                MiniSign.BasaltReleasePublicKey.Replace('A', 'B'), out manifestError),
+            "Wrong minisign key is rejected");
+
+        Assert(BasaltReleaseManifestVerifier.TryVerifyAndParse(manifestBytes, UpstreamV080Signature,
+                out manifest, out manifestError), "Re-parse verified manifest");
+        BasaltReleaseManifestAsset selectedAsset;
+        string selectError;
+        Assert(BasaltReleaseManifestVerifier.TrySelectAsset(manifest, "v0.8.0",
+                WindowsArchitectureKind.X64, out selectedAsset, out selectError) &&
+            selectedAsset.Name == "basalt-v0.8.0-windows-x64.zip" &&
+            selectedAsset.Size == 91517185 &&
+            selectedAsset.Sha256 == "2fdcc6b2a0644152b075539fbabb11671398afb20a45163283024eed8b5a26bd" &&
+            selectedAsset.CudaVersion == "13.0.2" &&
+            BasaltReleaseManifestVerifier.AssetUrl("v0.8.0", selectedAsset.Name) ==
+                "https://github.com/jesdga95/basalt/releases/download/v0.8.0/basalt-v0.8.0-windows-x64.zip",
+            "Signed manifest selects windows-x64 asset with exact size/hash");
+        Assert(BasaltReleaseManifestVerifier.TrySelectAsset(manifest, "v0.8.0",
+                WindowsArchitectureKind.Arm64, out selectedAsset, out selectError) &&
+            selectedAsset.Name == "basalt-v0.8.0-windows-arm64.zip" &&
+            selectedAsset.Size == 90896089 &&
+            selectedAsset.Sha256 == "60f8a290701193002f7880507cdf10922acfe0191aee12b3f99f98322cda8e56" &&
+            selectedAsset.CudaVersion == "13.5.0",
+            "Signed manifest selects windows-arm64 asset with exact size/hash and CUDA 13.5");
+        Assert(!BasaltReleaseManifestVerifier.TrySelectAsset(manifest, "v0.8.1",
+                WindowsArchitectureKind.X64, out selectedAsset, out selectError) &&
+            !BasaltReleaseManifestVerifier.TrySelectAsset(manifest, "v0.8.0",
+                WindowsArchitectureKind.X86, out selectedAsset, out selectError),
+            "Manifest selection rejects tag mismatch and unknown architecture");
+        var manual = new BasaltReleaseManifest
+        {
+            Schema = 1, Version = "0.8.0", Tag = "v0.8.0", MinDriver = 580
+        };
+        manual.Assets.Add(new BasaltReleaseManifestAsset
+        {
+            Platform = "windows-arm64", Name = "basalt-v0.8.0-windows-arm64.zip",
+            Size = 100, Sha256 = new string('a', 64), CudaVersion = "13.3.0"
+        });
+        Assert(!BasaltReleaseManifestVerifier.TrySelectAsset(manual, "v0.8.0",
+                WindowsArchitectureKind.Arm64, out selectedAsset, out selectError) &&
+            selectError.Contains("13.4"),
+            "ARM64 manifest asset requires CUDA 13.4 or newer");
+        manual.Assets[0].CudaVersion = "13.5.0";
+        manual.Assets.Add(new BasaltReleaseManifestAsset
+        {
+            Platform = "windows-arm64", Name = "basalt-v0.8.0-windows-arm64.zip",
+            Size = 100, Sha256 = new string('b', 64), CudaVersion = "13.5.0"
+        });
+        Assert(!BasaltReleaseManifestVerifier.TrySelectAsset(manual, "v0.8.0",
+                WindowsArchitectureKind.Arm64, out selectedAsset, out selectError),
+            "Duplicate platform entries in signed manifest are rejected");
+        Version cudaVer;
+        Assert(BasaltReleaseManifestVerifier.TryParseCudaVersion("13.5.0", out cudaVer) &&
+            cudaVer.Major == 13 && cudaVer.Minor == 5 &&
+            !BasaltReleaseManifestVerifier.TryParseCudaVersion("bad", out cudaVer),
+            "CUDA version parser accepts dotted versions only");
     }
 
     private static void GpuChecks(string root)
@@ -4201,10 +7531,34 @@ internal static class RuntimeChecks
             {
                 var sources = DownloadMirrors.Model(model);
                 string path = model.Repository + "/resolve/" + model.Revision + "/" + model.FileName;
-                Assert(sources.Count == 2 && sources[0].Mirror && !sources[1].Mirror &&
-                    sources[0].Url == DownloadMirrors.HfMirror + path &&
-                    sources[1].Url == DownloadMirrors.HfOfficial + path,
-                    "Both sources pin the same model, mirror first: " + model.Key);
+                if (model.ModelScopeMaster)
+                {
+                    Assert(sources.Count == 3 && sources[0].Mirror && sources[1].Mirror &&
+                        !sources[2].Mirror &&
+                        sources[0].Url == DownloadMirrors.ModelScope + model.Repository +
+                            "/resolve/master/" + model.FileName &&
+                        sources[1].Url == DownloadMirrors.HfMirror + path &&
+                        sources[2].Url == DownloadMirrors.HfOfficial + path,
+                        "1214 uses ModelScope, hf-mirror and official HF pinned to the same revision");
+                }
+                else
+                {
+                    Assert(sources.Count == 2 && sources[0].Mirror && !sources[1].Mirror &&
+                        sources[0].Url == DownloadMirrors.HfMirror + path &&
+                        sources[1].Url == DownloadMirrors.HfOfficial + path,
+                        "Both sources pin the same model, mirror first: " + model.Key);
+                }
+            }
+            foreach (var model in ModelCatalog.All)
+            {
+                bool expectModelScope = model.Key != "ernie-5.5-flash";
+                Assert(model.ModelScopeMaster == expectModelScope,
+                    "Official model with a verified ModelScope LFS mirror prefers ModelScope first: " + model.Key);
+            }
+            foreach (var model in ModelCatalog.Community)
+            {
+                Assert(!model.ModelScopeMaster,
+                    "Community model without a verified ModelScope mirror keeps hf-mirror first: " + model.Key);
             }
             var auto = DownloadMirrors.PypiIndexes();
             Assert(auto.Count == 3 && auto[0].Mirror && auto[1].Mirror &&
@@ -4238,6 +7592,13 @@ internal static class RuntimeChecks
             Assert(official.Count == 1 && !official[0].Mirror &&
                 DownloadMirrors.UvWheel("packages/x", "https://example/uv.whl").Count == 1,
                 "Official-only mode never uses a mirror");
+            var model1214 = ModelCatalog.Find("deepseek-v4.1-flash-1214-mxfp4");
+            var officialModel = DownloadMirrors.Model(model1214, model1214.FileNameAt(1));
+            string officialPath = model1214.Repository + "/resolve/" + model1214.Revision +
+                "/" + model1214.FileNameAt(1);
+            Assert(officialModel.Count == 1 && !officialModel[0].Mirror &&
+                officialModel[0].Url == DownloadMirrors.HfOfficial + officialPath,
+                "Official-only 1214 mode skips ModelScope and the domestic mirror");
             var officialCuda = DownloadMirrors.CudaPypiIndexes();
             Assert(officialCuda.Count == 1 && !officialCuda[0].Mirror &&
                 officialCuda[0].Url == DownloadMirrors.OfficialPypiIndex,
@@ -4342,14 +7703,16 @@ internal static class RuntimeChecks
         string staged = target + "." + pack.Revision + ".download";
         var progress = new Progress<ModelDownloadProgress>();
         CreateModel(staged, "gemma4", 131072, true, false, false);
-        pack.Length = new FileInfo(staged).Length;
+        pack.PrimaryLength = new FileInfo(staged).Length;
+        pack.Length = pack.PrimaryLength;
         pack.Digest = RuntimeEnvironment.Hash(staged);
         ModelDownload.Fetch(pack, folder, CancellationToken.None, progress, false);
         Assert(SetupWizardForm.ScanModels(root).Exists(m => m.Path == target),
             "A newly installed pack appears in the setup wizard");
         string previous = pack.Digest;
         File.WriteAllText(staged, "Not a model");
-        pack.Length = new FileInfo(staged).Length;
+        pack.PrimaryLength = new FileInfo(staged).Length;
+        pack.Length = pack.PrimaryLength;
         pack.Digest = RuntimeEnvironment.Hash(staged);
         bool rejected = false;
         try { ModelDownload.Fetch(pack, folder, CancellationToken.None, progress, true); }
@@ -4357,7 +7720,8 @@ internal static class RuntimeChecks
         Assert(rejected && RuntimeEnvironment.Hash(target) == previous,
             "Even a matching digest must not install an invalid pack over a working one");
         CreateModel(staged, "gemma4", 262144, true, false, false);
-        pack.Length = new FileInfo(staged).Length;
+        pack.PrimaryLength = new FileInfo(staged).Length;
+        pack.Length = pack.PrimaryLength;
         pack.Digest = RuntimeEnvironment.Hash(staged);
         ModelDownload.Fetch(pack, folder, CancellationToken.None, progress, true);
         string[] backups = Directory.GetFiles(folder, pack.FileName + ".previous-*");
@@ -4382,6 +7746,8 @@ internal static class RuntimeChecks
         int port = ((IPEndPoint)probe.LocalEndpoint).Port;
         probe.Stop();
 
+        int slowHits = 0;
+        int goodHits = 0;
         var listener = new HttpListener();
         listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
         listener.Start();
@@ -4395,7 +7761,19 @@ internal static class RuntimeChecks
                 catch { return; }
                 try
                 {
-                    if (context.Request.Url.AbsolutePath == "/redirect")
+                    if (context.Request.Url.AbsolutePath == "/slow")
+                    {
+                        Interlocked.Increment(ref slowHits);
+                        context.Response.StatusCode = 200;
+                        context.Response.ContentLength64 = payload.Length;
+                        for (int i = 0; i < payload.Length; i++)
+                        {
+                            context.Response.OutputStream.WriteByte(payload[i]);
+                            context.Response.OutputStream.Flush();
+                            Thread.Sleep(12);
+                        }
+                    }
+                    else if (context.Request.Url.AbsolutePath == "/redirect")
                     {
                         context.Response.StatusCode = 308;
                         context.Response.RedirectLocation = "/cdn";
@@ -4411,6 +7789,7 @@ internal static class RuntimeChecks
                     }
                     else if (context.Request.Url.AbsolutePath == "/good")
                     {
+                        Interlocked.Increment(ref goodHits);
                         context.Response.StatusCode = 200;
                         context.Response.ContentLength64 = payload.Length;
                         context.Response.OutputStream.Write(payload, 0, payload.Length);
@@ -4456,6 +7835,18 @@ internal static class RuntimeChecks
                 outcome.Attempts[0].IndexOf("404", StringComparison.Ordinal) >= 0,
                 "Fallback records why the mirror failed: " +
                 string.Join("; ", outcome.Attempts.ToArray()));
+
+            goodHits = 0;
+            slowHits = 0;
+            string slowTarget = Path.Combine(root, "slow-mirror.bin");
+            DownloadOutcome slow = FileDownloader.Download(new[] {
+                new DownloadEndpoint("国内镜像", "http://127.0.0.1:" + port + "/slow", true),
+                new DownloadEndpoint("官方源", "http://127.0.0.1:" + port + "/good", false)
+            }, slowTarget, hash, payload.Length, CancellationToken.None, null);
+            Assert(slow.Mirror && slow.SourceName == "国内镜像" &&
+                slow.Attempts.Count == 0 && slowHits == 1 && goodHits == 0 &&
+                RuntimeEnvironment.Hash(slowTarget) == hash,
+                "A slow but working domestic mirror stays selected without switching to backup");
 
             int validated = 0;
             var verifiedEndpoints = new List<DownloadEndpoint>
@@ -4711,6 +8102,18 @@ internal static class RuntimeChecks
                 "Failure dialog stays a fixed dialog without a tray/taskbar duplicate");
         }
 
+        using (var prompt = new UiPrompt(new string('X', 1300), "测试确认",
+            MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2))
+        {
+            Assert(prompt.AcceptButton.DialogResult == DialogResult.No &&
+                prompt.CancelButton.DialogResult == DialogResult.Cancel && !prompt.AllowCloseToTray,
+                "Prompt preserves the safe default, cancellation and modal close behavior");
+            Assert(LayoutProblems(prompt).Count == 0 && prompt.ClientSize.Height <= 390,
+                "Long prompt keeps its action row within the window");
+        }
+        Assert(ControlForm.StartupStageLabel("engine weights 4/12 • 33%", 4) ==
+            UiLanguage.T("加载权重", "Loading weights"), "Startup label omits raw engine percentages");
+
         using (var compact = new NoticeDialog(470, 204, "测试报错", "子标题", "",
             new string('A', 260) + "\n" + string.Concat(System.Linq.Enumerable.Repeat("详细排错建议内容。", 15)), null))
         {
@@ -4895,8 +8298,8 @@ internal static class RuntimeChecks
             string bin = Path.Combine(root, "bin", "x86_64");
             Directory.CreateDirectory(bin);
             string python = Path.Combine(root, ".venv", "Scripts", "python.exe");
-            File.WriteAllText(Path.Combine(bin, "cudart64_13.dll"), "");
-            File.WriteAllText(Path.Combine(bin, "cublas64_12.dll"), "");
+            File.WriteAllBytes(Path.Combine(bin, "cudart64_13.dll"), MakeNativePe(PeX64Machine));
+            File.WriteAllBytes(Path.Combine(bin, "cublas64_12.dll"), MakeNativePe(PeX64Machine));
             var check = RuntimeEnvironment.CheckCuda(python, root);
             Assert(!check.Ready && check.Detail.Contains("cublas64_13.dll") &&
                 check.Detail.Contains("cublasLt64_13.dll") && !check.Detail.Contains("cudart64_13.dll"),
@@ -4978,6 +8381,9 @@ internal static class RuntimeChecks
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
         bool prevSuppress = TrayHost.SuppressNotifications;
         bool prevCloseToTray = TrayHost.CloseToTray;
+        PropertyInfo knownPreference = typeof(TrayHost).GetProperty("ClosePreferenceKnown",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        bool prevKnownPreference = knownPreference != null && (bool)knownPreference.GetValue(null, null);
         TrayHost.SuppressNotifications = true;
         try
         {
@@ -4990,12 +8396,12 @@ internal static class RuntimeChecks
             using (var notice = new StartupFailureDialog(new StartupFailure { Title = "测试失败", Cause = "test" }))
             {
                 TrayHost.CloseToTray = true;
+                if (knownPreference != null) knownPreference.SetValue(null, true, null);
                 var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
                 var download = library.GetType().GetField("download", flags);
                 library.GetType().GetField("busy", flags).SetValue(library, true);
                 download.SetValue(library, cancel);
                 int step = 0;
-                System.Threading.Tasks.Task transfer = null;
                 timer.Tick += delegate
                 {
                     switch (step++)
@@ -5003,52 +8409,77 @@ internal static class RuntimeChecks
                         case 0: wizard.ShowDialog(main); break;
                         case 1: library.ShowDialog(wizard); break;
                         case 2:
-                            Assert(library.MinimizeBox && wizard.MinimizeBox && notice.MinimizeBox, "Minimize buttons on child windows");
+                            Assert(library.MinimizeBox && library.ShowInTaskbar &&
+                                !wizard.MinimizeBox && !wizard.ShowInTaskbar &&
+                                !notice.MinimizeBox,
+                                "Model library minimizes to taskbar; wizard and compact error notice cannot minimize");
                             SendMessage(library.Handle, 0x112, (IntPtr)0xf020, IntPtr.Zero);
                             break;
                         case 3:
-                            Assert(!TrayHost.Background && library.Modal && wizard.Modal,
+                            Assert(!TrayHost.Background && library.Modal && wizard.Modal &&
+                                library.WindowState == FormWindowState.Minimized,
                                 "Minimize button goes to taskbar, not tray");
-                            ShowWindow(main.Handle, 9);
-                            SendMessage(library.Handle, 0x112, (IntPtr)0xf060, IntPtr.Zero);
-                            transfer = System.Threading.Tasks.Task.Run(() => DownloadFallback(folder));
+                            ShowWindow(library.Handle, 9);
                             break;
                         case 4:
-                            Assert(TrayHost.Background && library.Modal && wizard.Modal &&
-                                !IsWindowVisible(main.Handle) && !IsWindowVisible(wizard.Handle) &&
-                                !IsWindowVisible(library.Handle) && !cancel.IsCancellationRequested,
-                                "Closing downloading library hides to tray and keeps modal state and download");
-                            if (!transfer.IsCompleted) { step--; return; }
-                            transfer.GetAwaiter().GetResult();
-                            notice.ShowDialog(library);
+                            Assert(library.Visible && library.WindowState != FormWindowState.Minimized &&
+                                library.Modal && wizard.Modal && !TrayHost.Background,
+                                "Minimized model library restores from the taskbar");
+                            SendMessage(library.Handle, 0x112, (IntPtr)0xf060, IntPtr.Zero);
                             break;
                         case 5:
+                            Assert(library.Modal && wizard.Modal && !TrayHost.Background &&
+                                library.WindowState == FormWindowState.Minimized &&
+                                IsWindowVisible(main.Handle) && !cancel.IsCancellationRequested,
+                                "Closing downloading library minimizes it, keeps modal state and keeps download alive without hiding the app");
+                            ShowWindow(library.Handle, 9);
+                            break;
+                        case 6:
+                            Assert(library.Visible && library.WindowState != FormWindowState.Minimized &&
+                                !cancel.IsCancellationRequested,
+                                "Model library restores from the taskbar with its download active");
+                            Assert(TrayHost.HideToTray(null), "Hide visible stack to tray");
+                            break;
+                        case 7:
+                            Assert(TrayHost.Background && !IsWindowVisible(main.Handle) &&
+                                !IsWindowVisible(wizard.Handle) && !IsWindowVisible(library.Handle) &&
+                                library.Modal && wizard.Modal && !cancel.IsCancellationRequested,
+                                "Hiding to tray keeps modal state and download");
+                            notice.ShowDialog(library);
+                            break;
+                        case 8:
                             Assert(notice.Modal && !IsWindowVisible(notice.Handle), "New notices stay in background");
                             SendMessage(main.Handle, TrayHost.RestoreMessage, IntPtr.Zero, IntPtr.Zero);
                             break;
-                        case 6:
+                        case 9:
                             Assert(IsWindowVisible(notice.Handle) && IsWindowVisible(library.Handle) &&
                                 IsWindowVisible(wizard.Handle) && IsWindowVisible(main.Handle) &&
-                                IsWindowEnabled(notice.Handle) && !IsWindowEnabled(library.Handle) && !cancel.IsCancellationRequested,
-                                "Restore through existing-instance signal");
+                                IsWindowEnabled(notice.Handle) && IsWindowEnabled(library.Handle) &&
+                                !IsWindowEnabled(wizard.Handle) && !cancel.IsCancellationRequested,
+                                "Restore through existing-instance signal; notice enabled, model library stays a modeless enabled tool window, wizard remains blocked");
                             notice.Close();
                             break;
-                        case 7:
-                            Assert(IsWindowEnabled(library.Handle) && !IsWindowEnabled(wizard.Handle) && library.Modal, "Back to the same library");
+                        case 10:
+                            Assert(IsWindowEnabled(library.Handle) && !IsWindowEnabled(wizard.Handle) && library.Modal,
+                                "Back to the same library");
+                            typeof(ModelLibraryForm).GetMethod("CancelActiveDownload", flags)
+                                .Invoke(library, new object[] { false });
+                            Assert(cancel.IsCancellationRequested,
+                                "Cancelling an active download cancels its token");
                             download.SetValue(library, null);
                             library.Close();
                             break;
-                        case 8: wizard.Close(); break;
-                        case 9:
+                        case 11: wizard.Close(); break;
+                        case 12:
                             Assert(IsWindowEnabled(main.Handle) && !TrayHost.Background, "Modal loop ended normally");
                             SendMessage(main.Handle, 0x112, (IntPtr)0xf020, IntPtr.Zero);
                             break;
-                        case 10:
+                        case 13:
                             Assert(!TrayHost.Background, "Main window minimize goes to taskbar, not tray");
                             ShowWindow(main.Handle, 9);
                             SendMessage(main.Handle, 0x112, (IntPtr)0xf060, IntPtr.Zero);
                             break;
-                        case 11:
+                        case 14:
                             Assert(TrayHost.Background && !IsWindowVisible(main.Handle), "Close main window hides to tray");
                             TrayHost.Update(main, "Basalt · 错误");
                             var trayIcon = (NotifyIcon)typeof(TrayHost).GetField("icon", flags).GetValue(tray);
@@ -5062,13 +8493,14 @@ internal static class RuntimeChecks
                 };
                 timer.Start();
                 Application.Run(main);
-                Assert(step == 12, "All tray stages ran");
+                Assert(step == 15, "All tray stages ran");
             }
         }
         finally
         {
             TrayHost.SuppressNotifications = prevSuppress;
             TrayHost.CloseToTray = prevCloseToTray;
+            if (knownPreference != null) knownPreference.SetValue(null, prevKnownPreference, null);
         }
     }
 
@@ -5189,11 +8621,10 @@ internal static class RuntimeChecks
         {
             foreach (string name in new[] { "bin/basalt.exe", "serve/server.py", "requirements.txt" })
             {
-                using (var writer = new StreamWriter(
-                    archive.CreateEntry("basalt-v0.7.3-windows-x64/" + name).Open()))
-                {
-                    writer.Write("fixture");
-                }
+                if (name == "bin/basalt.exe")
+                    AddZipFile(archive, "basalt-v0.7.3-windows-x64/" + name, MakeNativePe(CurrentPeMachine()));
+                else
+                    AddZipText(archive, "basalt-v0.7.3-windows-x64/" + name, "fixture");
             }
         }
 
@@ -5228,19 +8659,8709 @@ internal static class RuntimeChecks
     }
 
     [STAThread]
+    private static void NewFeatureChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string realPrefsWrite = LauncherStorage.PrefsWritePath;
+        string realPrefsRead = LauncherStorage.PrefsReadPath;
+        string realHistoryPath = LauncherStorage.HistoryPath;
+        bool hadWrite = File.Exists(realPrefsWrite);
+        bool hadRead = File.Exists(realPrefsRead) && !string.Equals(realPrefsRead, realPrefsWrite, StringComparison.OrdinalIgnoreCase);
+        bool hadHistory = File.Exists(realHistoryPath);
+        byte[] writeBackup = hadWrite ? File.ReadAllBytes(realPrefsWrite) : null;
+        byte[] readBackup = hadRead ? File.ReadAllBytes(realPrefsRead) : null;
+        byte[] historyBackup = hadHistory ? File.ReadAllBytes(realHistoryPath) : null;
+        try
+        {
+            // ---------- D: run history store ----------
+            string historyPath = Path.Combine(root, "history", "run_history.json");
+            var store = new RunHistoryStore(historyPath);
+            var meta = new RunHardwareSnapshot();
+            meta.ModelAlias = "SyntheticModel";
+            meta.Profile = "speed";
+            meta.ContextTokens = 131072;
+            meta.ContextLabel = "128K";
+            meta.Effective["kv"] = "nvfp4";
+            meta.Effective["kv-resident"] = "65536";
+            meta.Hardware["cpu"] = "synthetic; physical=14; logical=20; avx2=yes; avx512=no";
+            meta.Hardware["gpus"] = "Synthetic GPU 16.0 GiB";
+            meta.Gpus.Add(new RunGpuSnapshot { Name = "Synthetic GPU", MemoryTotalMiB = 16303 });
+            DateTime t0 = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+            for (int i = 0; i < 35; i++)
+            {
+                var rec = new RunHistoryRecorder(store, meta, t0.AddMinutes(i), 1000 + i, "launch" + i, false, "");
+                rec.AddSample(new RunSample
+                {
+                    Phase = "idle",
+                    TimeUtc = t0.AddMinutes(i).AddSeconds(1),
+                    Values = new Dictionary<string, double> { { "cpuPct", 12.5 + i }, { "gpuPct", 0 } }
+                });
+                Assert(rec.Close("manual_stop", 0) && rec.ManualStopSaved, "D: first manual stop saves a record");
+                Assert(!rec.Close("external_stop", -1), "D: second Close is ignored");
+            }
+            RunHistoryFile file = store.Load();
+            Assert(file.Runs.Count == 30, "D: history keeps at most 30 runs");
+            Assert(file.Runs[0].Pid == 1034 && file.Runs[29].Pid == 1005,
+                "D: history keeps the newest 30 and sorts newest first");
+            Assert(file.Runs[0].Status == "manual_stop" && file.Runs[0].EndedAt.Length > 0,
+                "D: first Close wins and duplicate stop does not overwrite status");
+            Assert(store.LastError == "", "D: valid history loads without error");
+
+            // Corrupt file is quarantined, not fatal.
+            string corruptPath = Path.Combine(root, "history", "corrupt.json");
+            File.WriteAllText(corruptPath, "{ not json");
+            var corruptStore = new RunHistoryStore(corruptPath);
+            RunHistoryFile recovered = corruptStore.Load();
+            Assert(recovered.Runs.Count == 0 && corruptStore.LastError.Length > 0,
+                "D: corrupt history file is reported");
+            Assert(Directory.GetFiles(Path.GetDirectoryName(corruptPath), "corrupt.json.corrupt-*.json").Length == 1,
+                "D: corrupt history file is quarantined");
+
+            // Multi-request aggregation, dedup, categories, combined rates,
+            // reuse, first token, concurrency and wall throughput.
+            string aggPath = Path.Combine(root, "history", "agg.json");
+            var aggStore = new RunHistoryStore(aggPath);
+            var agg = new RunHistoryRecorder(aggStore, meta, t0, 4321, "agglaunch", false, "");
+            agg.AddSample(new RunSample
+            {
+                Phase = "load", TimeUtc = t0.AddSeconds(1),
+                Values = new Dictionary<string, double> { { "gpuTempC", 41 }, { "systemRamUsedMiB", 12000 } }
+            });
+            agg.AddSample(new RunSample
+            {
+                Phase = "decode", TimeUtc = t0.AddSeconds(4),
+                Values = new Dictionary<string, double>
+                {
+                    { "gpuPct", 88 }, { "processTreeRssMiB", 2048 }, { "vramUsedMiB", 15000 },
+                    { "diskReadKiBps", 512 }, { "procWriteKiBps", 64 }
+                }
+            });
+            var rows = new List<RunRequestRow>
+            {
+                new RunRequestRow { Key = "r_0001|100|0", Sequence = 1, Slot = "0", Finish = "stop",
+                    PromptTokens = 1000, Reused = 200, PromptMs = 500, OutputTokens = 200,
+                    DecodeTokS = 200, DecodeMs = 1000, TtftS = 0.4, StartTimeSec = 100, DurationS = 2 },
+                new RunRequestRow { Key = "r_0001|100|0", Sequence = 1, Slot = "0", Finish = "stop",
+                    PromptTokens = 1000, Reused = 200, PromptMs = 500, OutputTokens = 200,
+                    DecodeTokS = 200, DecodeMs = 1000, TtftS = 0.4, StartTimeSec = 100, DurationS = 2 },
+                new RunRequestRow { Key = "r_0002|102|0", Sequence = 2, Slot = "0", Finish = "stop",
+                    PromptTokens = 400, Reused = 0, PromptMs = 200, OutputTokens = 300,
+                    DecodeTokS = 200, DecodeMs = 1500, TtftS = 0.6, StartTimeSec = 102, DurationS = 3 },
+                new RunRequestRow { Key = "r_0003|104|0", Sequence = 3, Slot = "0", Finish = "length",
+                    PromptTokens = 10, Reused = 0, PromptMs = 10, OutputTokens = 5,
+                    DecodeTokS = 100, DecodeMs = 50, TtftS = 0.1, StartTimeSec = 104, DurationS = 0.2 },
+                new RunRequestRow { Key = "r_0004|105|0", Sequence = 4, Slot = "0", Finish = "cancelled",
+                    PromptTokens = 20, Reused = 0, PromptMs = 20, OutputTokens = 0,
+                    DecodeTokS = 0, DecodeMs = 0, TtftS = 0.05, StartTimeSec = 105, DurationS = 0.1 },
+                new RunRequestRow { Key = "r_0005|106|0", Sequence = 5, Slot = "0", Finish = "error",
+                    PromptTokens = 5, Reused = 0, PromptMs = 0, OutputTokens = 0,
+                    DecodeTokS = 0, DecodeMs = 0, TtftS = 0, StartTimeSec = 106, DurationS = 0.01 }
+            };
+            agg.ObserveRequests(rows);
+            Assert(agg.Close("manual_stop", 0), "D: aggregation run settles");
+            RunRecord aggRec = aggStore.Load().Runs.Find(delegate(RunRecord r) { return r.Id == agg.Id; });
+            Assert(aggRec != null, "D: aggregation run saved");
+            Assert(aggRec.Requests.TotalRequests == 5 && aggRec.Requests.CompletedCount == 2 &&
+                aggRec.Requests.LengthCount == 1 && aggRec.Requests.CancelledCount == 1 &&
+                aggRec.Requests.ErrorCount == 1 && aggRec.Requests.OtherCount == 0,
+                "D: request dedup and finish categories are separated");
+            Assert(Math.Abs(aggRec.Requests.DecodeTokS - 200.0) < 0.01 &&
+                Math.Abs(aggRec.Requests.PrefillTokS - (1200.0 / 0.7)) < 0.5 &&
+                aggRec.Requests.ReusedTokens == 200 && aggRec.Requests.PromptTokens == 1435 &&
+                aggRec.Requests.OutputTokens == 505,
+                "D: combined decode/prefill rates and reused tokens are computed separately [" +
+                aggRec.Requests.DecodeTokS + "," + aggRec.Requests.PrefillTokS + "," +
+                aggRec.Requests.ReusedTokens + "," + aggRec.Requests.PromptTokens + "," +
+                aggRec.Requests.OutputTokens + "," + aggRec.Requests.DecodeSeconds + "," +
+                aggRec.Requests.PrefillSeconds + "]");
+            Assert(Math.Abs(aggRec.Requests.FirstTokenMeanS - 0.5) < 0.001 &&
+                Math.Abs(aggRec.Requests.FirstTokenMinS - 0.4) < 0.001 &&
+                Math.Abs(aggRec.Requests.FirstTokenMaxS - 0.6) < 0.001 &&
+                aggRec.Requests.FirstTokenNote.Contains("ttft_s") &&
+                aggRec.Requests.FirstTokenNote.Contains("排队"),
+                "D: first-token mean/min/max and its measurement note are stored");
+            Assert(Math.Abs(aggRec.Requests.DecodeMinTokS - 200.0) < 0.01 &&
+                Math.Abs(aggRec.Requests.DecodeMaxTokS - 200.0) < 0.01 &&
+                Math.Abs(aggRec.Requests.PrefillMinTokS - 1600.0) < 0.01 &&
+                Math.Abs(aggRec.Requests.PrefillMaxTokS - 2000.0) < 0.01,
+                "D: per-request decode/prefill min/max are stored [" +
+                aggRec.Requests.DecodeMinTokS + "," + aggRec.Requests.DecodeMaxTokS + "," +
+                aggRec.Requests.PrefillMinTokS + "," + aggRec.Requests.PrefillMaxTokS + "]");
+            Assert(aggRec.Requests.MaxConcurrentAvailable && aggRec.Requests.MaxConcurrent == 1 &&
+                aggRec.Requests.WallThroughputAvailable &&
+                Math.Abs(aggRec.Requests.WallThroughputTokS - 100.0) < 0.01,
+                "D: concurrency and wall-clock throughput use start time and same-slot serialization [" +
+                aggRec.Requests.MaxConcurrent + "," + aggRec.Requests.WallThroughputAvailable + "," +
+                aggRec.Requests.WallThroughputTokS + "]");
+            RunPhaseStats loadPhase, decodePhase;
+            Assert(aggRec.Phases.TryGetValue("load", out loadPhase) &&
+                aggRec.Phases.TryGetValue("decode", out decodePhase) &&
+                loadPhase.Seconds >= 0 && decodePhase.Values.ContainsKey("gpuPct") &&
+                decodePhase.Values["gpuPct"].P95 == 88 && decodePhase.Values["gpuPct"].Count == 1,
+                "D: per-phase samples store mean/P95/peak/count");
+            Assert(aggRec.Phases.ContainsKey("decode") && !aggRec.Phases.ContainsKey("prefill"),
+                "D: phases are recorded separately");
+
+            // Empty session.
+            var empty = new RunHistoryRecorder(aggStore, meta, t0.AddHours(1), 55, "empty", false, "");
+            empty.Close("manual_stop", 0);
+            RunRecord emptyRec = aggStore.Load().Runs.Find(delegate(RunRecord r) { return r.Id == empty.Id; });
+            Assert(emptyRec.Requests.TotalRequests == 0 && emptyRec.Requests.DecodeTokS == 0 &&
+                emptyRec.Requests.PrefillTokS == 0 && emptyRec.Requests.FirstTokenSamples == 0,
+                "D: empty/idle session stores zero requests without failing");
+
+            // Unfinished session + console exit does not invent an end time.
+            var live = new RunHistoryRecorder(aggStore, meta, t0.AddHours(2), 77, "live", false, "");
+            live.AddSample(new RunSample { Phase = "idle", TimeUtc = t0.AddHours(2).AddSeconds(1),
+                Values = new Dictionary<string, double> { { "cpuPct", 5 } } });
+            live.MarkConsoleExit();
+            RunRecord liveRec = aggStore.Load().Runs.Find(delegate(RunRecord r) { return r.Id == live.Id; });
+            Assert(liveRec != null && liveRec.EndedAt == "" && liveRec.ConsoleExitWhileRunning &&
+                liveRec.Partial && liveRec.Status == "console_exit",
+                "D: console exit while service runs keeps end time empty, marks partial and not running");
+            Assert(!live.Close("manual_stop", 0) && aggStore.Load().Runs.Find(
+                delegate(RunRecord r) { return r.Id == live.Id; }).EndedAt == "",
+                "D: a run suspended by console exit cannot later forge an end time");
+            Assert(RunHistoryContent.StatusShortLabel("console_exit") !=
+                RunHistoryContent.StatusShortLabel("running") &&
+                RunHistoryContent.StatusLabel("console_exit") != RunHistoryContent.StatusLabel("running"),
+                "D: console-exited run displays a distinct non-running status");
+            string legacyPath = Path.Combine(root, "history", "legacy-console-exit.json");
+            File.WriteAllText(legacyPath,
+                "{\"Schema\":2,\"Runs\":[{\"Id\":\"legacy-exit\",\"StartedAt\":\"2026-12-17T18:09:20\"," +
+                "\"EndedAt\":\"\",\"Status\":\"running\",\"ConsoleExitWhileRunning\":true,\"Partial\":true}," +
+                "{\"Id\":\"live-now\",\"StartedAt\":\"2026-12-17T18:12:00\",\"EndedAt\":\"\"," +
+                "\"Status\":\"running\",\"ConsoleExitWhileRunning\":false}]}", new UTF8Encoding(false));
+            RunHistoryFile legacyFile = new RunHistoryStore(legacyPath).Load();
+            RunRecord healed = legacyFile.Runs.Find(delegate(RunRecord r) { return r.Id == "legacy-exit"; });
+            RunRecord stillLive = legacyFile.Runs.Find(delegate(RunRecord r) { return r.Id == "live-now"; });
+            Assert(healed != null && healed.Status == "console_exit" && healed.EndedAt == "" &&
+                healed.Partial && stillLive != null && stillLive.Status == "running",
+                "D: legacy console-exited records normalize away from running without altering live records");
+
+            // Adopted/partial record and window overflow.
+            var partial = new RunHistoryRecorder(aggStore, meta, t0.AddHours(3), 0, "", true, "adopted");
+            var agg2 = new RunAggregator();
+            agg2.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "q1", Sequence = 1, Slot = "0", Finish = "stop", OutputTokens = 10, DecodeMs = 100, StartTimeSec = 10, DurationS = 0.2 },
+                new RunRequestRow { Key = "q4", Sequence = 4, Slot = "0", Finish = "stop", OutputTokens = 10, DecodeMs = 100, StartTimeSec = 11, DurationS = 0.2 }
+            });
+            RunRecord overflow = agg2.Build(new RunRecord());
+            Assert(overflow.Requests.RequestsWindowOverflow,
+                "D: skipped /metrics request sequence is flagged as window overflow");
+            partial.Close("external_stop", 3);
+            RunRecord partialRec = aggStore.Load().Runs.Find(delegate(RunRecord r) { return r.Id == partial.Id; });
+            Assert(partialRec.Partial && partialRec.Status == "external_stop" && partialRec.ExitCode == 3,
+                "D: adopted service records are marked partial");
+
+            // Missing timing stays missing instead of being folded into a rate.
+            var missAgg = new RunAggregator();
+            missAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "m1", Sequence = 1, Slot = "0", Finish = "stop",
+                    PromptTokens = 1000, Reused = 0, PromptMs = 250, OutputTokens = 100,
+                    DecodeTokS = 10, DecodeMs = 0, StartTimeSec = 100, DurationS = 2 },
+                new RunRequestRow { Key = "m2", Sequence = 2, Slot = "0", Finish = "stop",
+                    PromptTokens = 1000, Reused = 0, PromptMs = 0, OutputTokens = 100,
+                    DecodeTokS = 0, DecodeMs = 0, StartTimeSec = 0, DurationS = 0 }
+            });
+            RunRequestSummary miss = missAgg.Build(new RunRecord()).Requests;
+            Assert(miss.OutputTokens == 200 && Math.Abs(miss.DecodeTokS - 10.0) < 0.001 &&
+                Math.Abs(miss.DecodeMinTokS - 10.0) < 0.001 &&
+                Math.Abs(miss.DecodeMaxTokS - 10.0) < 0.001 &&
+                miss.DecodeSamples == 1 && miss.DecodeMissingCount == 1 &&
+                Math.Abs(miss.PrefillTokS - 4000.0) < 0.01 &&
+                Math.Abs(miss.PrefillMinTokS - 4000.0) < 0.01 &&
+                Math.Abs(miss.PrefillMaxTokS - 4000.0) < 0.01 &&
+                miss.PrefillSamples == 1 &&
+                miss.PrefillMissingCount == 1 && miss.PromptTokens == 2000,
+                "D: decode/prefill rates pair only tokens with valid timing [" +
+                miss.OutputTokens + "," + miss.DecodeTokS + "," + miss.DecodeMissingCount + "," +
+                miss.PrefillTokS + "," + miss.PrefillMissingCount + "]");
+            Assert(miss.WallThroughputAvailable && miss.WallTimingSamples == 1 &&
+                miss.WallTimingMissingCount == 1 &&
+                Math.Abs(miss.WallThroughputTokS - 50.0) < 0.01,
+                "D: wall throughput numerator includes only requests with valid start/end [" +
+                miss.WallThroughputTokS + "," + miss.WallTimingMissingCount + "]");
+
+            var noneAgg = new RunAggregator();
+            noneAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "n1", Sequence = 1, Slot = "0", Finish = "stop",
+                    PromptTokens = 100, PromptMs = 0, OutputTokens = 50, DecodeTokS = 0,
+                    DecodeMs = 0, StartTimeSec = 0, DurationS = 0 }
+            });
+            RunRequestSummary none = noneAgg.Build(new RunRecord()).Requests;
+            Assert(none.OutputTokens == 50 && !none.WallThroughputAvailable &&
+                !none.MaxConcurrentAvailable && none.MaxConcurrent == 0 &&
+                none.DecodeMissingCount == 1 && none.PrefillMissingCount == 1 &&
+                none.DecodeMinTokS == 0 && none.DecodeMaxTokS == 0 &&
+                none.PrefillMinTokS == 0 && none.PrefillMaxTokS == 0 &&
+                none.FirstTokenMinS == 0 && none.FirstTokenMaxS == 0 &&
+                none.WallTimingMissingCount == 1,
+                "D: all-missing timing marks rate/concurrency unavailable instead of zero");
+
+            // Concurrency: per-slot rounding clamp, observed limit and unknown limit.
+            var concAgg = new RunAggregator();
+            concAgg.SetConcurrencyLimit(2);
+            concAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "c1", Sequence = 1, Slot = "0", Finish = "stop",
+                    OutputTokens = 100, DecodeMs = 1000, StartTimeSec = 100, DurationS = 4 },
+                new RunRequestRow { Key = "c2", Sequence = 2, Slot = "1", Finish = "stop",
+                    OutputTokens = 100, DecodeMs = 1000, StartTimeSec = 101, DurationS = 3 }
+            });
+            RunRequestSummary conc = concAgg.Build(new RunRecord()).Requests;
+            Assert(conc.MaxConcurrentAvailable && conc.MaxConcurrent == 2 &&
+                conc.WallThroughputAvailable && Math.Abs(conc.WallThroughputTokS - 50.0) < 0.01,
+                "D: two overlapping slots reach concurrency 2 and wall span uses start times [" +
+                conc.MaxConcurrent + "," + conc.WallThroughputTokS + "]");
+
+            var roundAgg = new RunAggregator();
+            roundAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "rd1", Sequence = 1, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 10, DurationS = 2.4 },
+                new RunRequestRow { Key = "rd2", Sequence = 2, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 12.36, DurationS = 1 }
+            });
+            RunRequestSummary rounded = roundAgg.Build(new RunRecord()).Requests;
+            Assert(rounded.MaxConcurrentAvailable && rounded.MaxConcurrent == 1,
+                "D: rounded adjacent requests on one slot do not create phantom concurrency [" +
+                rounded.MaxConcurrent + "]");
+
+            var cappedAgg = new RunAggregator();
+            cappedAgg.SetConcurrencyLimit(1);
+            cappedAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "cap1", Sequence = 1, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 100, DurationS = 4 },
+                new RunRequestRow { Key = "cap2", Sequence = 2, Slot = "1", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 101, DurationS = 3 }
+            });
+            Assert(cappedAgg.Build(new RunRecord()).Requests.MaxConcurrent == 1,
+                "D: observed server concurrency limit caps overlapping intervals");
+
+            var uncappedAgg = new RunAggregator();
+            uncappedAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "unc1", Sequence = 1, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 100, DurationS = 4 },
+                new RunRequestRow { Key = "unc2", Sequence = 2, Slot = "1", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 101, DurationS = 3 }
+            });
+            Assert(uncappedAgg.Build(new RunRecord()).Requests.MaxConcurrent == 2,
+                "D: unknown concurrency limit is not hard-coded to one slot");
+
+            var unknownSlotAgg = new RunAggregator();
+            unknownSlotAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "us1", Sequence = 1, Slot = "", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 10, DurationS = 1 }
+            });
+            RunRequestSummary unknownSlot = unknownSlotAgg.Build(new RunRecord()).Requests;
+            Assert(!unknownSlot.MaxConcurrentAvailable && unknownSlot.MaxConcurrent == 0,
+                "D: missing slot information marks concurrency unavailable");
+
+            // Sequence window: unsorted batches are checked by sequence order,
+            // retain the high-water mark across polls and stay idempotent.
+            var orderAgg = new RunAggregator();
+            orderAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "s1", Sequence = 1, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 10, DurationS = 1 }
+            });
+            orderAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "s4", Sequence = 4, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 13, DurationS = 1 },
+                new RunRequestRow { Key = "s3", Sequence = 3, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 12, DurationS = 1 },
+                new RunRequestRow { Key = "s2", Sequence = 2, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 11, DurationS = 1 },
+                new RunRequestRow { Key = "s1", Sequence = 1, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 10, DurationS = 1 }
+            });
+            RunRequestSummary ordered = orderAgg.Build(new RunRecord()).Requests;
+            Assert(ordered.TotalRequests == 4 && !ordered.RequestsWindowOverflow,
+                "D: 1 then unsorted 4,3,2,1 is complete without overflow [" +
+                ordered.TotalRequests + "," + ordered.RequestsWindowOverflow + "]");
+            orderAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "s4", Sequence = 4, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 13, DurationS = 1 },
+                new RunRequestRow { Key = "s3", Sequence = 3, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 12, DurationS = 1 },
+                new RunRequestRow { Key = "s2", Sequence = 2, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 11, DurationS = 1 },
+                new RunRequestRow { Key = "s1", Sequence = 1, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 10, DurationS = 1 }
+            });
+            RunRequestSummary orderedAgain = orderAgg.Build(new RunRecord()).Requests;
+            Assert(orderedAgain.TotalRequests == 4 && !orderedAgain.RequestsWindowOverflow,
+                "D: repeated poll does not double-count or raise overflow");
+
+            var gapAgg = new RunAggregator();
+            gapAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "g1", Sequence = 1, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 10, DurationS = 1 }
+            });
+            gapAgg.ObserveRequests(new[]
+            {
+                new RunRequestRow { Key = "g4", Sequence = 4, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 13, DurationS = 1 },
+                new RunRequestRow { Key = "g3", Sequence = 3, Slot = "0", Finish = "stop",
+                    OutputTokens = 10, DecodeMs = 100, StartTimeSec = 12, DurationS = 1 }
+            });
+            RunRequestSummary gap = gapAgg.Build(new RunRecord()).Requests;
+            Assert(gap.TotalRequests == 3 && gap.RequestsWindowOverflow,
+                "D: 1 then 4,3 missing sequence 2 is still flagged as overflow");
+
+            // Privacy: stored JSON has no prompt/reply/path/IP/UUID/secret markers.
+            string rawJson = File.ReadAllText(aggPath);
+            Assert(rawJson.IndexOf("SyntheticModel", StringComparison.Ordinal) >= 0 &&
+                rawJson.IndexOf("127.0.0.1", StringComparison.Ordinal) < 0 &&
+                rawJson.IndexOf("sk-", StringComparison.Ordinal) < 0 &&
+                rawJson.IndexOf("C:\\\\", StringComparison.Ordinal) < 0 &&
+                rawJson.IndexOf("GPU-0000", StringComparison.Ordinal) < 0,
+                "D: run history JSON stores summaries only (no prompts, keys, paths, IPs, UUIDs)");
+
+            string wanToken = RunHistoryContent.FormatTokenCount(304087);
+            string yiToken = RunHistoryContent.FormatTokenCount(250000000);
+            Assert(RunHistoryContent.FormatTokenCount(444) == "444 token" &&
+                wanToken.EndsWith("token", StringComparison.Ordinal) &&
+                yiToken.EndsWith("token", StringComparison.Ordinal) &&
+                (UiLanguage.English
+                    ? wanToken.IndexOf("K token", StringComparison.Ordinal) >= 0 &&
+                      yiToken.IndexOf("M token", StringComparison.Ordinal) >= 0
+                    : wanToken.IndexOf("万 token", StringComparison.Ordinal) >= 0 &&
+                      yiToken.IndexOf("亿 token", StringComparison.Ordinal) >= 0),
+                "D: token counts always carry units and scale to 万/亿 when large [" +
+                wanToken + "," + yiToken + "]");
+
+            // Export CSV / delete / clear.
+            using (var historyDialog = new RunHistoryDialog(aggStore))
+            {
+                string defaultDetails = historyDialog.DetailsText;
+                Assert(historyDialog.RecordCount >= 2 && defaultDetails.Length > 0 &&
+                    defaultDetails.IndexOf("速度", StringComparison.Ordinal) >= 0 &&
+                    defaultDetails.IndexOf("全程平均", StringComparison.Ordinal) >= 0 &&
+                    defaultDetails.IndexOf("采样最低", StringComparison.Ordinal) >= 0 &&
+                    defaultDetails.IndexOf("采样最高", StringComparison.Ordinal) >= 0 &&
+                    defaultDetails.IndexOf("用量", StringComparison.Ordinal) >= 0 &&
+                    defaultDetails.IndexOf("硬件", StringComparison.Ordinal) >= 0 &&
+                    defaultDetails.IndexOf("更多详情", StringComparison.Ordinal) >= 0 &&
+                    defaultDetails.IndexOf("请求与 Token", StringComparison.Ordinal) < 0 &&
+                    defaultDetails.IndexOf("仅保存摘要", StringComparison.Ordinal) < 0,
+                    "D: history dialog shows compact speed/usage/hardware tables by default without old footer");
+            }
+            string csvPath = Path.Combine(root, "history", "export.csv");
+            Assert(RunHistoryStore.ExportCsv(csvPath, aggStore.Load().Runs) &&
+                File.ReadAllText(csvPath).StartsWith("id,started_at,ended_at,status", StringComparison.Ordinal) &&
+                File.ReadAllText(csvPath).Contains("decode_min_tok_s,decode_max_tok_s") &&
+                File.ReadAllText(csvPath).Contains(agg.Id),
+                "D: CSV export includes header, rate ranges and rows");
+            Assert(aggStore.Delete(agg.Id) &&
+                aggStore.Load().Runs.Find(delegate(RunRecord r) { return r.Id == agg.Id; }) == null,
+                "D: single run delete works");
+            Assert(aggStore.Clear() && aggStore.Load().Runs.Count == 0,
+                "D: clear all works");
+
+            RunRateScopeChecks(Path.Combine(root, "rate-scope"));
+
+            // Native/system sampler smoke: CPU, process tree RSS, process I/O and
+            // disk counters must not throw or return sentinel zeros for the live process.
+            using (var sampler = new RunSystemSampler(System.Diagnostics.Process.GetCurrentProcess().Id))
+            {
+                double cpu1 = sampler.SampleCpuPercent();
+                var sampleValues = new Dictionary<string, double>();
+                DateTime firstSampleTime = DateTime.UtcNow;
+                sampler.SampleProcess(sampleValues, firstSampleTime);
+                sampler.SampleDisk(sampleValues);
+                System.Threading.Thread.Sleep(60);
+                double cpu2 = sampler.SampleCpuPercent();
+                sampler.SampleProcess(sampleValues, DateTime.UtcNow);
+                sampler.SampleDisk(sampleValues);
+                Assert(cpu2 >= 0 && cpu2 <= 100 && sampleValues.ContainsKey("processTreeRssMiB") &&
+                    sampleValues["processTreeRssMiB"] > 0,
+                    "D: system sampler returns valid CPU and process-tree RSS [" + cpu1 + "," + cpu2 + "," +
+                    (sampleValues.ContainsKey("processTreeRssMiB") ? sampleValues["processTreeRssMiB"].ToString() : "missing") +
+                    "," + sampleValues.Count + "]");
+                Assert(sampleValues.ContainsKey("procReadKiBps") && sampleValues.ContainsKey("procWriteKiBps") &&
+                    (!sampleValues.ContainsKey("diskReadKiBps") || sampleValues["diskReadKiBps"] >= 0) &&
+                    (!sampleValues.ContainsKey("diskWriteKiBps") || sampleValues["diskWriteKiBps"] >= 0),
+                    "D: process I/O and optional disk counters stay numeric");
+            }
+
+            // ---------- C1: nominal VRAM tiers tolerate driver-reserved MiB ----------
+            Assert(GpuMemory.NominalVramGiB(16303) == 16 && GpuMemory.NominalVramGiB(12227) == 12 &&
+                GpuMemory.NominalVramGiB(24455) == 24 && GpuMemory.NominalVramGiB(32607) == 32 &&
+                GpuMemory.NominalVramGiB(8151) == 8 && GpuMemory.NominalVramGiB(98304) == 80,
+                "C1: reported VRAM maps to the expected nominal tier");
+
+            // ---------- C4: VerifyAndGuard invariants and plan determinism ----------
+            var q4 = new BasaltModelInfo
+            {
+                Valid = true, Name = "Qwen4-test", Path = Path.Combine(root, "q4.basalt"),
+                Architecture = "qwen4exp", ContextLength = 1048576, HasExperts = true,
+                HasDrafter = true, HasMtp = true, HasDflash2 = true, DrafterBlockCount = 8,
+                BlockCount = 40, KvAttentionLayers = 10, ExpertFormat = "nvfp4",
+                Length = 34359738368L, ExpertBytes = 15032385536L
+            };
+            var stq = new BasaltModelInfo
+            {
+                Valid = true, Name = "STQ-test", Path = Path.Combine(root, "stq.basalt"),
+                Architecture = "qwen4exp", ContextLength = 1048576, HasExperts = true,
+                HasDrafter = true, HasMtp = true, HasDflash2 = true, DrafterBlockCount = 8,
+                BlockCount = 40, KvAttentionLayers = 10, ExpertFormat = "stq",
+                Length = 26500000000L
+            };
+            var invariantCards = new List<GpuReading>
+            {
+                new GpuReading { Index = 0, Uuid = "GPU-1", Name = "RTX 5070 Ti",
+                    MemoryTotalMib = 16303, ComputeCapability = 12.0 },
+                new GpuReading { Index = 1, Uuid = "GPU-2", Name = "RTX 5060 Ti",
+                    MemoryTotalMib = 8151, ComputeCapability = 12.0 }
+            };
+            var invariantCpu = new AutoTuning.CpuProfile { PhysicalCores = 14, LogicalCores = 20, HasAvx2 = true };
+            foreach (BasaltModelInfo im in new[] { q4, stq })
+            {
+                var baseline = new EngineTuning
+                {
+                    ModelInfo = im, ModelAlias = im.Name, Kv = BasaltModelInspector.DefaultKv(im) ?? "int8",
+                    MaxRunningLimit = BasaltModelInspector.MaxRunning(im),
+                    DefaultSpecValue = BasaltModelInspector.DefaultSpec(im),
+                    DefaultSuffixValue = BasaltModelInspector.DefaultSuffix(im),
+                    DefaultVramReserveMib = 512, MinKvResidentTokens = BasaltModelInspector.MinKvResident(im),
+                    SupportsPrefillCpuShare = BasaltModelInspector.SupportsPrefillCpuShare(im),
+                    SupportsDrafterChoice = BasaltModelInspector.SupportsDrafterChoice(im),
+                    SupportsDraftExperts = BasaltModelInspector.SupportsDraftExperts(im),
+                    DefaultDraftExperts = BasaltModelInspector.DefaultDraftExperts(im),
+                    SupportsMtpMaxT = BasaltModelInspector.SupportsMtpMaxT(im),
+                    SupportsMtpWindow = BasaltModelInspector.SupportsMtpWindow(im),
+                    SupportsExpertCache = BasaltModelInspector.SupportsExpertResidency(im),
+                    SupportsPleIo = BasaltModelInspector.SupportsPleIo(im),
+                    SupportsPleInflight = BasaltModelInspector.SupportsPleInflight(im),
+                    SupportsConversationCache = true
+                };
+                foreach (double ramMib in new[] { 16384.0, 32768.0, 49152.0, 131072.0 })
+                {
+                    foreach (AutoTuningProfile profile in new[]
+                    {
+                        AutoTuningProfile.Quality, AutoTuningProfile.Balanced, AutoTuningProfile.Speed
+                    })
+                    {
+                        AutoTuningPlan plan = AutoTuning.Recommend(baseline, invariantCards, ramMib,
+                            profile, new List<int> { 0, 1 }, -1, -1, -1, invariantCpu);
+                        Assert(plan.CanApply, "C4: matrix plan applies");
+                        if (!BasaltModelInspector.CanUseKvResident(im, plan.Kv) || !plan.ResidentExperts)
+                        {
+                            Assert(plan.KvResidentTokens == 0 || im.ExpertFormat == "stq",
+                                "C4: KV residency guard keeps a legal layout");
+                        }
+                        if (plan.KvResidentTokens > 0)
+                            Assert(BasaltModelInspector.CanUseKvResident(im, plan.Kv),
+                                "C4: final KV layout always supports the chosen residency");
+                        if (plan.Spec <= 0)
+                            Assert(plan.SuffixDraft == 0 && plan.Drafter == "" &&
+                                plan.DraftExperts == 0 && plan.MtpMaxT == 0,
+                                "C4: spec=0 clears suffix/drafter/draft-experts/mtp-max-t");
+                        if (!plan.ResidentExperts)
+                            Assert(plan.AdaptSwaps == 0 && plan.ResidentBudgetGib == 0 &&
+                                plan.ConversationCacheMib == 0 && plan.ConversationCacheDiskMib == 0 &&
+                                plan.Spec == 0,
+                                "C4: file-mapping guards clear expert and conversation cache budgets");
+                    }
+                }
+            }
+            // Perturb live RAM/commit across the matrix: the plan fields must not move.
+            var q4Base = new EngineTuning
+            {
+                ModelInfo = q4, ModelAlias = q4.Name, Kv = "int8",
+                MaxRunningLimit = BasaltModelInspector.MaxRunning(q4),
+                DefaultSpecValue = BasaltModelInspector.DefaultSpec(q4),
+                DefaultSuffixValue = BasaltModelInspector.DefaultSuffix(q4),
+                DefaultVramReserveMib = 512,
+                MinKvResidentTokens = BasaltModelInspector.MinKvResident(q4),
+                SupportsPrefillCpuShare = true, SupportsDrafterChoice = true,
+                SupportsDraftExperts = true, DefaultDraftExperts = BasaltModelInspector.DefaultDraftExperts(q4),
+                SupportsMtpMaxT = true, SupportsMtpWindow = true, SupportsExpertCache = true,
+                SupportsPleIo = true, SupportsPleInflight = true, SupportsConversationCache = true
+            };
+            // Context participates in the recommendation whenever host KV or cache
+            // pressure crosses a boundary (simulated low-RAM floor case).
+            var lowRamBase = q4Base.Copy();
+            lowRamBase.Kv = "nvfp4";
+            lowRamBase.TuningContext = 131072;
+            AutoTuningPlan smallCtx = AutoTuning.Recommend(lowRamBase,
+                new List<GpuReading> { new GpuReading { Index = 0, Uuid = "GPU-low", Name = "NVIDIA GeForce RTX 5060", MemoryTotalMib = 8151, PowerLimit = 145, ComputeCapability = 12.0 } },
+                24576, AutoTuningProfile.Quality, new List<int> { 0 }, -1, -1, -1, invariantCpu);
+            lowRamBase.TuningContext = 1048576;
+            AutoTuningPlan bigCtx = AutoTuning.Recommend(lowRamBase,
+                new List<GpuReading> { new GpuReading { Index = 0, Uuid = "GPU-low", Name = "NVIDIA GeForce RTX 5060", MemoryTotalMib = 8151, PowerLimit = 145, ComputeCapability = 12.0 } },
+                24576, AutoTuningProfile.Quality, new List<int> { 0 }, -1, -1, -1, invariantCpu);
+            Assert(smallCtx.ResidentExperts != bigCtx.ResidentExperts ||
+                smallCtx.Spec != bigCtx.Spec || smallCtx.ConversationCacheDiskMib != bigCtx.ConversationCacheDiskMib,
+                "C2: context change recomputes cache/residency when the plan crosses a RAM boundary");
+
+            // Live usage perturbation must not change any plan field.
+            AutoTuningPlan steady = AutoTuning.Recommend(q4Base, invariantCards, 49152,
+                AutoTuningProfile.Quality, new List<int> { 0, 1 }, -1, 65536, 131072, invariantCpu);
+            AutoTuningPlan perturbed = AutoTuning.Recommend(q4Base, invariantCards, 49152,
+                AutoTuningProfile.Quality, new List<int> { 0, 1 }, 2048, 50000, 8000, invariantCpu);
+            Assert(steady.Kv == perturbed.Kv && steady.KvResidentTokens == perturbed.KvResidentTokens &&
+                steady.Spec == perturbed.Spec && steady.SuffixDraft == perturbed.SuffixDraft &&
+                steady.Prefill == perturbed.Prefill &&
+                steady.PrefillCpuSharePercent == perturbed.PrefillCpuSharePercent &&
+                steady.VramReserveMib == perturbed.VramReserveMib &&
+                steady.RamReserveMib == perturbed.RamReserveMib &&
+                steady.PleInflight == perturbed.PleInflight &&
+                steady.AdaptSwaps == perturbed.AdaptSwaps &&
+                steady.ResidentExperts == perturbed.ResidentExperts &&
+                steady.ConversationCacheMib == perturbed.ConversationCacheMib &&
+                steady.ConversationCacheDiskMib == perturbed.ConversationCacheDiskMib,
+                "C4: perturbing live free RAM/commit does not change the plan");
+            // Preferred-card order changes the main card used for budgeting.
+            var mixedCards = new List<GpuReading>
+            {
+                new GpuReading { Index = 0, Uuid = "GPU-A", Name = "RTX 5090",
+                    MemoryTotalMib = 32607, ComputeCapability = 12.0 },
+                new GpuReading { Index = 1, Uuid = "GPU-B", Name = "RTX 5070 Ti",
+                    MemoryTotalMib = 16303, ComputeCapability = 12.0 }
+            };
+            AutoTuningPlan forward = AutoTuning.Recommend(q4Base, mixedCards, 49152,
+                AutoTuningProfile.Quality, new List<int> { 0, 1 }, -1, -1, -1, invariantCpu);
+            AutoTuningPlan reverse = AutoTuning.Recommend(q4Base, mixedCards, 49152,
+                AutoTuningProfile.Quality, new List<int> { 1, 0 }, -1, -1, -1, invariantCpu);
+            Assert(forward.CanApply && reverse.CanApply &&
+                (forward.KvResidentTokens != reverse.KvResidentTokens ||
+                 forward.VramReserveMib != reverse.VramReserveMib ||
+                 forward.Spec != reverse.Spec),
+                "C4: reversing the dual-card preference changes the main-card budget");
+
+            // ---------- C3: EngineTuningForm stages the profile; only commit writes prefs ----------
+            string featRoot = Path.Combine(root, "features");
+            string featModel = CreateModel(Path.Combine(featRoot, "models", "feat.basalt"), "qwen4exp", 1048576, true, true, true);
+            SetupWizardForm.EnsureConfigs(featRoot, featModel, "feat");
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            byte[] prefsBefore = File.Exists(realPrefsWrite) ? File.ReadAllBytes(realPrefsWrite) : null;
+            string stagedProfile;
+            EngineTuning stagedTuning;
+            EngineTuning editedTuning;
+            using (var form = new EngineTuningForm(featRoot, featModel, null, "feat"))
+            {
+                typeof(EngineTuningForm).GetMethod("AutoTune", flags).Invoke(form, new object[] { AutoTuningProfile.Quality });
+                typeof(EngineTuningForm).GetMethod("SaveAndClose", flags).Invoke(form, null);
+                stagedProfile = form.StagedAutoProfile;
+                stagedTuning = form.StagedAutoProfileTuning;
+                editedTuning = form.EditedValues;
+            }
+            byte[] prefsAfter = File.Exists(realPrefsWrite) ? File.ReadAllBytes(realPrefsWrite) : null;
+            Assert(stagedProfile == "quality" && stagedTuning != null && editedTuning != null,
+                "C3: child dialog stages profile label and tuning snapshot");
+            Assert((prefsBefore == null && prefsAfter == null) ||
+                (prefsBefore != null && prefsAfter != null && Convert.ToBase64String(prefsBefore) == Convert.ToBase64String(prefsAfter)),
+                "C3: closing the child dialog alone does not modify control_prefs.ini");
+            Assert(editedTuning.Save(featRoot, featModel, "feat") == 7 &&
+                EngineTuning.ReadSavedAutoProfile(featRoot, BasaltModelInspector.Inspect(featModel),
+                    "feat", EngineTuning.Load(featRoot, featModel, "feat")) == "",
+                "C3: saving preset values before commit leaves the profile label uncommitted");
+            EngineTuning.SaveAutoProfileSelection(featRoot, BasaltModelInspector.Inspect(featModel),
+                "feat", stagedProfile, stagedTuning);
+            Assert(EngineTuning.ReadSavedAutoProfile(featRoot, BasaltModelInspector.Inspect(featModel),
+                    "feat", EngineTuning.Load(featRoot, featModel, "feat")) == "quality",
+                "C3: committing after Save writes the matching profile label");
+
+            // ---------- C2: launch document recomputes auto profile per context ----------
+            string[] presetFiles = SetupWizardForm.ContextConfigs;
+            string[] presetPaths = new string[presetFiles.Length];
+            byte[][] presetOriginal = new byte[presetFiles.Length][];
+            for (int i = 0; i < presetFiles.Length; i++)
+            {
+                presetPaths[i] = Path.Combine(featRoot, presetFiles[i]);
+                presetOriginal[i] = File.ReadAllBytes(presetPaths[i]);
+            }
+            string p128 = presetPaths[0];
+            string p512 = presetPaths[4];
+            string p1m = presetPaths[6];
+            var cards = new List<int> { 0 };
+            var doc128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[0], featModel, "feat", 18081, false, cards, false, 0);
+            var doc512 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[4], featModel, "feat", 18081, false, cards, false, 0);
+            var doc1m = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[6], featModel, "feat", 18081, false, cards, false, 0);
+            var doc128Again = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[0], featModel, "feat", 18081, false, cards, false, 0);
+            string s128 = LauncherConfig.Serialize(doc128);
+            string s512 = LauncherConfig.Serialize(doc512);
+            string s1m = LauncherConfig.Serialize(doc1m);
+            string s128Again = LauncherConfig.Serialize(doc128Again);
+            Assert(s128 != s1m, "C2: 128K and 1M launch documents use different auto-derived tuning");
+            Assert(s128.IndexOf("\"resident-budget-gib\":0", StringComparison.Ordinal) < 0,
+                "C2: zero resident-budget-gib is omitted instead of emitting an invalid engine flag");
+            Assert(s128 == s128Again, "C2: 128K -> 1M -> 128K returns the same tuning (no path dependence)");
+            for (int i = 0; i < presetPaths.Length; i++)
+            {
+                Assert(SameBytes(presetOriginal[i], File.ReadAllBytes(presetPaths[i])),
+                    "C2: auto recompute launch copies leave stored preset untouched: " + presetFiles[i]);
+            }
+
+            BasaltModelInfo c2Info = BasaltModelInspector.Inspect(featModel);
+            Assert(EngineTuning.ReadSavedAutoProfile(featRoot, c2Info, "feat-alt",
+                    EngineTuning.Load(featRoot, featModel, "feat-alt")) == "",
+                "C2: saved auto profile label is scoped to the selected alias");
+            EngineTuning.SaveAutoProfileSelection(featRoot, c2Info, "feat-alt", "quality", stagedTuning);
+            Assert(EngineTuning.ReadSavedAutoProfile(featRoot, c2Info, "feat",
+                    EngineTuning.Load(featRoot, featModel, "feat")) == "quality",
+                "C2: saving a profile for another alias leaves the original alias label intact");
+
+            // Hand-edited 128K preset must be preserved while 512K still auto-recomputes.
+            var editDoc = LauncherConfig.Read(p128);
+            var editModels = editDoc.ContainsKey("models") ? editDoc["models"] as IList : null;
+            Assert(editModels != null && editModels.Count > 0, "C2: 128K preset has a model entry");
+            var editEntry = editModels[0] as Dictionary<string, object>;
+            int parsedOrigSpec, parsedOrigRam;
+            int origSpec = int.TryParse(LaunchValueText(editDoc, "spec"), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out parsedOrigSpec) ? parsedOrigSpec : 0;
+            int origRam = int.TryParse(LaunchValueText(editDoc, "ram-reserve-mib"), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out parsedOrigRam) ? parsedOrigRam : 2048;
+            int manualSpec = origSpec + 2;
+            int manualRam = origRam + 512;
+            editEntry["spec"] = manualSpec;
+            editEntry["ram-reserve-mib"] = manualRam;
+            File.WriteAllText(p128, LauncherConfig.Serialize(editDoc), new UTF8Encoding(false));
+            var manualLaunch128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[0], featModel, "feat", 18081, false, cards, false, 0);
+            var manualLaunch512 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[4], featModel, "feat", 18081, false, cards, false, 0);
+            Assert(LaunchValueText(manualLaunch128, "spec") == manualSpec.ToString(CultureInfo.InvariantCulture) &&
+                LaunchValueText(manualLaunch128, "ram-reserve-mib") == manualRam.ToString(CultureInfo.InvariantCulture),
+                "C2: launch preserves a manually edited target preset [" +
+                LaunchValueText(manualLaunch128, "spec") + "," +
+                LaunchValueText(manualLaunch128, "ram-reserve-mib") + "]");
+            Assert(LauncherConfig.Serialize(manualLaunch512) == s512,
+                "C2: 512K target preset still receives its normal auto-derived tuning");
+            EngineTuning c2Baseline = EngineTuning.Load(featRoot, featModel, "feat");
+            Assert(!EngineTuning.PresetMatchesAutoProfile(featRoot, presetFiles[0], featModel,
+                    "feat", c2Info, c2Baseline, 131072),
+                "C2: manual 128K preset edit is detected against the target context");
+            Assert(EngineTuning.PresetMatchesAutoProfile(featRoot, presetFiles[4], featModel,
+                    "feat", c2Info, c2Baseline, 524288),
+                "C2: unmodified 512K target preset matches the auto profile");
+            for (int i = 1; i < presetPaths.Length; i++)
+            {
+                Assert(SameBytes(presetOriginal[i], File.ReadAllBytes(presetPaths[i])),
+                    "C2: preserving 128K manual values does not touch another preset: " + presetFiles[i]);
+            }
+            File.WriteAllBytes(p128, presetOriginal[0]);
+            var rollbackLaunch128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[0], featModel, "feat", 18081, false, cards, false, 0);
+            Assert(LauncherConfig.Serialize(rollbackLaunch128) == s128,
+                "C2: restoring 128K preset bytes returns the original auto-derived launch tuning");
+            for (int i = 0; i < presetPaths.Length; i++)
+            {
+                Assert(SameBytes(presetOriginal[i], File.ReadAllBytes(presetPaths[i])),
+                    "C2: rollback leaves stored presets byte-identical: " + presetFiles[i]);
+            }
+
+            // Normal context clipping (kv-resident capped by preset context) is not a manual edit.
+            string capRoot = Path.Combine(root, "features-cap");
+            Directory.CreateDirectory(capRoot);
+            SetupWizardForm.EnsureConfigs(capRoot, featModel, "feat");
+            EngineTuning capTuning = EngineTuning.Load(capRoot, featModel, "feat");
+            capTuning.KvResidentAuto = false;
+            capTuning.KvResidentTokens = 200000;
+            EngineTuning capExpected = capTuning.Copy();
+            byte[] prefsBeforeCap = File.Exists(realPrefsWrite) ? File.ReadAllBytes(realPrefsWrite) : null;
+            Assert(capTuning.Save(capRoot, featModel, "feat") == presetFiles.Length,
+                "C2: fixed KV-resident test tuning saves all context presets");
+            string cap128 = Path.Combine(capRoot, presetFiles[0]);
+            var capDoc = LauncherConfig.Read(cap128);
+            IList capModels = capDoc.ContainsKey("models") ? capDoc["models"] as IList : null;
+            var capEntry = capModels[0] as Dictionary<string, object>;
+            Assert(LaunchValueText(capDoc, "kv-resident") == "131072",
+                "C2: preset save clips kv-resident to the preset context cap [" +
+                LaunchValueText(capDoc, "kv-resident") + "]");
+            Assert(EngineTuning.PresetMatchesAutoProfile(capRoot, presetFiles[0], featModel,
+                    "feat", c2Info, capExpected, 131072),
+                "C2: context-cap truncation of kv-resident is accepted as normal auto tuning");
+            var capEngine = LauncherConfig.Section(capDoc, "engine");
+            if (capEntry != null) capEntry.Remove("kv-resident");
+            capEngine["kv-resident"] = 131073;
+            File.WriteAllText(cap128, LauncherConfig.Serialize(capDoc), new UTF8Encoding(false));
+            Assert(!EngineTuning.PresetMatchesAutoProfile(capRoot, presetFiles[0], featModel,
+                    "feat", c2Info, capExpected, 131072),
+                "C2: a manual change to kv-resident inside the context cap is rejected");
+            if (prefsBeforeCap != null) File.WriteAllBytes(realPrefsWrite, prefsBeforeCap);
+            else if (File.Exists(realPrefsWrite)) File.Delete(realPrefsWrite);
+
+            // Custom profile must stop auto recompute and preserve hand edits.
+            var customDoc = LauncherConfig.Read(p128);
+            IList customModels = customDoc["models"] as IList;
+            var customEntry = customModels[0] as Dictionary<string, object>;
+            customEntry["spec"] = manualSpec;
+            customEntry["ram-reserve-mib"] = manualRam;
+            File.WriteAllText(p128, LauncherConfig.Serialize(customDoc), new UTF8Encoding(false));
+            EngineTuning.SaveAutoProfileSelection(featRoot, c2Info, "feat", "custom", stagedTuning);
+            var customLaunch128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[0], featModel, "feat", 18081, false, cards, false, 0);
+            var customLaunch512 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[4], featModel, "feat", 18081, false, cards, false, 0);
+            Assert(LaunchValueText(customLaunch128, "spec") == manualSpec.ToString(CultureInfo.InvariantCulture) &&
+                LaunchValueText(customLaunch128, "ram-reserve-mib") == manualRam.ToString(CultureInfo.InvariantCulture),
+                "C2: custom profile keeps manual 128K values without auto overwrite");
+            var raw512Doc = LauncherConfig.Read(p512);
+            int parsedRawSpec, parsedRawRam;
+            int raw512Spec = int.TryParse(LaunchValueText(raw512Doc, "spec"), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out parsedRawSpec) ? parsedRawSpec : 0;
+            int raw512Ram = int.TryParse(LaunchValueText(raw512Doc, "ram-reserve-mib"), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out parsedRawRam) ? parsedRawRam : 2048;
+            Assert(LaunchValueText(customLaunch512, "spec") == raw512Spec.ToString(CultureInfo.InvariantCulture) &&
+                LaunchValueText(customLaunch512, "ram-reserve-mib") == raw512Ram.ToString(CultureInfo.InvariantCulture),
+                "C2: custom profile skips auto recompute for 512K and keeps stored values");
+            for (int i = 1; i < presetPaths.Length; i++)
+            {
+                Assert(SameBytes(presetOriginal[i], File.ReadAllBytes(presetPaths[i])),
+                    "C2: custom profile launch does not rewrite preset: " + presetFiles[i]);
+            }
+            File.WriteAllBytes(p128, presetOriginal[0]);
+            for (int i = 0; i < presetPaths.Length; i++)
+            {
+                Assert(SameBytes(presetOriginal[i], File.ReadAllBytes(presetPaths[i])),
+                    "C2: final preset bytes are byte-identical: " + presetFiles[i]);
+            }
+
+            // Header layout: the history icon follows the rendered title and leaves a
+            // gap before the right-side context chip.
+            using (var panelForm = new ControlForm())
+            {
+                var cfFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", cfFlags)
+                    .GetValue(panelForm)).Stop();
+                var layoutMethod = typeof(ControlForm).GetMethod("ApplyResponsiveLayout", cfFlags);
+                layoutMethod.Invoke(panelForm, null);
+                var hist = (Control)typeof(ControlForm).GetField("historyButton", cfFlags).GetValue(panelForm);
+                var title = (Control)typeof(ControlForm).GetField("titleLabel", cfFlags).GetValue(panelForm);
+                var chip = (Control)typeof(ControlForm).GetField("contextChip", cfFlags).GetValue(panelForm);
+                int measured = TextRenderer.MeasureText(title.Text, title.Font).Width;
+                Assert(hist.Width >= 28 && hist.Height >= 28 &&
+                    hist.Left >= title.Left + measured &&
+                    hist.Right + 8 <= chip.Left,
+                    "D: history icon sits after the rendered title without overlapping the context chip");
+            }
+
+            // Startup progress intentionally has no cancel-start button and keeps the
+            // footer status area visible throughout startup.
+            using (var startupForm = new ControlForm())
+            {
+                var cfFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", cfFlags)
+                    .GetValue(startupForm)).Stop();
+                Assert(typeof(ControlForm).GetField("cancelStartupButton", cfFlags) == null,
+                    "D: startup window has no cancel startup button");
+                var footer = (Control)typeof(ControlForm).GetField("footerLabel", cfFlags)
+                    .GetValue(startupForm);
+                var attempt = new StartupAttempt(true);
+                typeof(ControlForm).GetField("busy", cfFlags).SetValue(startupForm, true);
+                typeof(ControlForm).GetField("activeStartupAttempt", cfFlags).SetValue(startupForm, attempt);
+                typeof(ControlForm).GetMethod("ShowStartupProgress", cfFlags)
+                    .Invoke(startupForm, new object[] { 42.0, "正在加载模型" });
+                var trend = (Control)typeof(ControlForm).GetField("speedTrend", cfFlags).GetValue(startupForm);
+                var bar = (StartupProgressBar)typeof(ControlForm).GetField("startupProgress", cfFlags).GetValue(startupForm);
+                var percent = (Label)typeof(ControlForm).GetField("startupPercent", cfFlags).GetValue(startupForm);
+                Assert(!ControlOwnVisible(trend) && ControlOwnVisible(bar) && ControlOwnVisible(percent) &&
+                    bar.Value == 42 && percent.Text == "42%", "Startup replaces idle chart with one progress value");
+                Assert(ControlOwnVisible(footer),
+                    "D: footer status area stays visible while startup progress is shown");
+                bool hasCancelButton = false;
+                foreach (Control child in Descendants(startupForm))
+                {
+                    if (child is FlatButton && (child.Text.Contains("取消启动") ||
+                        child.Text.IndexOf("Cancel start", StringComparison.OrdinalIgnoreCase) >= 0))
+                        hasCancelButton = true;
+                }
+                Assert(!hasCancelButton, "D: no startup cancel action is exposed in the UI");
+                typeof(ControlForm).GetMethod("HideStartupProgress", cfFlags)
+                    .Invoke(startupForm, null);
+                Assert(ControlOwnVisible(trend) && !ControlOwnVisible(bar) && !ControlOwnVisible(percent) &&
+                    bar.Value == 0, "Leaving startup restores the speed chart and resets the bar");
+                typeof(ControlForm).GetField("busy", cfFlags).SetValue(startupForm, false);
+                typeof(ControlForm).GetField("activeStartupAttempt", cfFlags).SetValue(startupForm, null);
+            }
+
+            // ---------- D: adopted polling -> replacement -> persisted history -> dialog ----------
+            int oldEndpointPort = ServerEndpoint.Port;
+            string panelRoot = Path.Combine(root, "mock-panel");
+            Directory.CreateDirectory(panelRoot);
+            try
+            {
+                if (File.Exists(realHistoryPath)) File.Delete(realHistoryPath);
+                using (var mock = new MockBasaltService())
+                {
+                    using (var panel = new ControlForm())
+                    {
+                        var mf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                        ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", mf)
+                            .GetValue(panel)).Stop();
+                        // ControlForm's constructor restores the remembered endpoint
+                        // from prefs, so point it at the mock after construction.
+                        ServerEndpoint.Use(mock.Port);
+                        typeof(ControlForm).GetField("prefsPath", mf).SetValue(
+                            panel, Path.Combine(panelRoot, "control-prefs.ini"));
+                        typeof(ControlForm).GetField("root", mf).SetValue(panel, panelRoot);
+                        var refreshMethod = typeof(ControlForm).GetMethod("RefreshAsync", mf);
+                        var completeMethod = typeof(ControlForm).GetMethod("CompleteRunHistory", mf);
+                        Action refresh = delegate
+                        {
+                            var task = (System.Threading.Tasks.Task)refreshMethod.Invoke(
+                                panel, new object[] { false, true, false });
+                            while (!task.IsCompleted)
+                            {
+                                Application.DoEvents();
+                                Thread.Sleep(2);
+                            }
+                            task.GetAwaiter().GetResult();
+                        };
+                        try
+                        {
+                            string old5 = MockBasaltService.RequestsJson(5, 1, 50);
+                            // S1: take over a running service; old rows are history, not new work.
+                            mock.SetScenario("mock-a", 100, 5, old5);
+                            refresh();
+                            string s1Next = "[" + MockBasaltService.RequestJson(6, 100, 107.5, 1.2, 0) +
+                                "," + old5.Substring(1);
+                            mock.SetScenario("mock-a", 100, 6, s1Next);
+                            refresh();
+
+                            // S2: same port, new service start time; replacement must not concatenate.
+                            // Keep generation timestamps in distinct seconds because
+                            // summary timestamps are second-resolution.
+                            Thread.Sleep(1100);
+                            mock.SetScenario("mock-a", 200, 5, old5);
+                            refresh();
+                            string s2Next = "[" + MockBasaltService.RequestJson(6, 222, 207.5, 1.2, 0) +
+                                "," + old5.Substring(1);
+                            mock.SetScenario("mock-a", 200, 6, s2Next);
+                            refresh();
+
+                            // S3: model switch on the same service generation.
+                            Thread.Sleep(1100);
+                            mock.SetScenario("mock-b", 200, 6, s2Next);
+                            refresh();
+                            string s3Next = "[" + MockBasaltService.RequestJson(7, 333, 208.5, 1.2, 0) +
+                                "," + s2Next.Substring(1);
+                            mock.SetScenario("mock-b", 200, 7, s3Next);
+                            refresh();
+
+                            // S4: totals reset to zero for a fresh service generation.
+                            Thread.Sleep(1100);
+                            mock.SetScenario("mock-b", 200, 0, "[]");
+                            refresh();
+                            string s4Next = "[" + MockBasaltService.RequestJson(1, 444, 300.5, 1.2, 0) + "]";
+                            mock.SetScenario("mock-b", 200, 1, s4Next);
+                            refresh();
+                            // Runtime samples reuse successful /metrics polls: the
+                            // same numeric value on two polls must not dedupe.
+                            mock.SetLive("generating", 200, 0, 0.6, 50, 100, 1, 0);
+                            refresh();
+                            Thread.Sleep(45);
+                            mock.SetLive("generating", 200, 0, 0.7, 60, 100, 1, 0);
+                            refresh();
+                            mock.SetLive("reading", 0, 500, 0.8, 0, 100, 1, 0);
+                            refresh();
+
+                            completeMethod.Invoke(panel, new object[] { "manual_stop", 0 });
+                        }
+                        finally
+                        {
+                            try { completeMethod.Invoke(panel, new object[] { "manual_stop", 0 }); }
+                            catch { }
+                        }
+                    }
+                }
+                var checkStore = new RunHistoryStore(realHistoryPath);
+                RunHistoryFile cloudFile = checkStore.Load();
+                Assert(cloudFile.Runs.Count == 4,
+                    "D mock: replacement creates one record per service generation [" + cloudFile.Runs.Count + "]");
+                long[] expectedOutputs = { 444, 333, 222, 100 };
+                for (int i = 0; i < 4; i++)
+                {
+                    RunRecord run = cloudFile.Runs[i];
+                    Assert(run.Partial && run.Requests.TotalRequests == 1 &&
+                        run.Requests.OutputTokens == expectedOutputs[i],
+                        "D mock: adopted window counts only new requests after takeover/replacement [" +
+                        i + "," + run.Partial + "," + run.Requests.TotalRequests + "," +
+                        run.Requests.OutputTokens + "]");
+                    if (i > 0)
+                    {
+                        Assert(run.StopReason == "service_replaced",
+                            "D mock: service replacement closes the prior observation record [" +
+                            i + "," + run.StopReason + "]");
+                    }
+                }
+                Assert(cloudFile.Runs[0].StopReason == "manual_stop",
+                    "D mock: final active record closes with the requested reason");
+                RunRequestSummary mockRuntime = cloudFile.Runs[0].Requests;
+                Assert(mockRuntime.ScopeVersion == 2 && mockRuntime.RuntimeRates != null &&
+                    mockRuntime.RuntimeRates.Decode.Samples == 2 &&
+                    Math.Abs(mockRuntime.RuntimeRates.Decode.MinTokS - 200) < 0.01 &&
+                    Math.Abs(mockRuntime.RuntimeRates.Decode.MaxTokS - 200) < 0.01 &&
+                    Math.Abs(mockRuntime.RuntimeRates.Decode.MeanTokS - 200) < 0.01 &&
+                    mockRuntime.RuntimeRates.Decode.MeanTimeWeighted &&
+                    mockRuntime.RuntimeRates.Decode.CoveredSeconds > 0 &&
+                    mockRuntime.RuntimeRates.Prefill.Samples == 1 &&
+                    Math.Abs(mockRuntime.RuntimeRates.Prefill.MeanTokS - 500) < 0.01 &&
+                    mockRuntime.ActualDecodeSamples == 1 && mockRuntime.ActualOutputTokens == 444,
+                    "D mock: real ControlForm polling records runtime samples without value-dedupe [" +
+                    (mockRuntime.RuntimeRates == null ? "null" :
+                        mockRuntime.RuntimeRates.Decode.Samples + "," +
+                        mockRuntime.RuntimeRates.Decode.MeanTokS + "," +
+                        mockRuntime.RuntimeRates.Decode.CoveredSeconds + "," +
+                        mockRuntime.RuntimeRates.Prefill.Samples) + "]");
+                using (var runDialog = new RunHistoryDialog(checkStore))
+                {
+                    string defaultText = runDialog.DetailsText;
+                    Assert(defaultText.IndexOf("用量（Token）", StringComparison.Ordinal) >= 0 &&
+                        defaultText.IndexOf("输入\t输出\t总量", StringComparison.Ordinal) >= 0 &&
+                        defaultText.IndexOf("444", StringComparison.Ordinal) >= 0 &&
+                        defaultText.IndexOf("全程平均", StringComparison.Ordinal) >= 0 &&
+                        defaultText.IndexOf("更多详情", StringComparison.Ordinal) >= 0 &&
+                        defaultText.IndexOf("解码运行采样", StringComparison.Ordinal) < 0 &&
+                        defaultText.IndexOf("仅保存摘要", StringComparison.Ordinal) < 0,
+                        "D mock: reopened history dialog shows compact token grid/speed tables by default");
+                    runDialog.SetDetailsExpanded(true);
+                    string expandedText = runDialog.DetailsText;
+                    Assert(expandedText.IndexOf("解码运行采样", StringComparison.Ordinal) >= 0 &&
+                        expandedText.IndexOf("均值 200.00 tok/s · 点数 2", StringComparison.Ordinal) >= 0 &&
+                        expandedText.IndexOf("均值 500.00 tok/s · 点数 1", StringComparison.Ordinal) >= 0 &&
+                        expandedText.IndexOf("仅采到 1 点", StringComparison.Ordinal) >= 0,
+                        "D mock: expanded details show runtime samples read back from saved history");
+                    Assert(LayoutProblems(runDialog).Count == 0,
+                        "D mock: history dialog has no overlapping or clipped controls: " +
+                        string.Join("; ", LayoutProblems(runDialog).ToArray()));
+                }
+                string mockCsv = Path.Combine(panelRoot, "mock-export.csv");
+                Assert(RunHistoryStore.ExportCsv(mockCsv, checkStore.Load().Runs) &&
+                    File.ReadAllText(mockCsv).Contains("runtime_decode_mean_tok_s") &&
+                    File.ReadAllText(mockCsv).Contains("time_weighted") &&
+                    File.ReadAllText(mockCsv).Contains("actual_wall_tok_s"),
+                    "D mock: exported CSV contains actual-request and runtime-sample columns");
+            }
+            finally
+            {
+                ServerEndpoint.Use(oldEndpointPort);
+                if (hadHistory) File.WriteAllBytes(realHistoryPath, historyBackup);
+                else if (File.Exists(realHistoryPath)) File.Delete(realHistoryPath);
+            }
+
+            // ---------- C5: advanced dependency rows ----------
+            BasaltModelInfo featInfo = BasaltModelInspector.Inspect(featModel);
+            using (var mapped = new AdvancedTuningForm(featInfo, "", 0, 0, 32768,
+                       false, 96, 0, "direct", 256, 512, 4096, true, null, -1, -1, -1, 6))
+            {
+                Assert(!mapped.AdaptSwapsRowEnabled && !mapped.ResidentBudgetRowEnabled,
+                    "C5: file mapping disables adapt-swaps and resident cap rows");
+                Assert(LayoutProblems(mapped).Count == 0,
+                    "C5: file-mapping hints keep the advanced page unclipped: " +
+                    string.Join("; ", LayoutProblems(mapped).ToArray()));
+            }
+            using (var resident = new AdvancedTuningForm(featInfo, "", 0, 0, 32768,
+                       true, 96, 4, "direct", 256, 512, 4096, true, null, -1, -1, -1, 6))
+            {
+                Assert(resident.AdaptSwapsRowEnabled && resident.ResidentBudgetRowEnabled,
+                    "C5: resident expert cache keeps adapt-swaps and resident cap rows enabled");
+            }
+        }
+        finally
+        {
+            if (hadWrite) File.WriteAllBytes(realPrefsWrite, writeBackup);
+            else if (File.Exists(realPrefsWrite)) File.Delete(realPrefsWrite);
+            if (hadRead) File.WriteAllBytes(realPrefsRead, readBackup);
+            else if (!string.Equals(realPrefsRead, realPrefsWrite, StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(realPrefsRead)) File.Delete(realPrefsRead);
+            if (hadHistory) File.WriteAllBytes(realHistoryPath, historyBackup);
+            else if (File.Exists(realHistoryPath)) File.Delete(realHistoryPath);
+        }
+    }
+
+    private static RunRequestRow RateRow(string key, long seq, string finish, int prompt, int reused,
+        double promptMs, int output, double decodeTokS, double decodeMs, double ttft,
+        double start, double duration, string slot = "0")
+    {
+        return new RunRequestRow
+        {
+            Key = key,
+            Sequence = seq,
+            Slot = slot,
+            Finish = finish,
+            PromptTokens = prompt,
+            Reused = reused,
+            PromptMs = promptMs,
+            OutputTokens = output,
+            DecodeTokS = decodeTokS,
+            DecodeMs = decodeMs,
+            TtftS = ttft,
+            StartTimeSec = start,
+            DurationS = duration
+        };
+    }
+
+    private static RunRuntimeRateSample RateObs(string phase, double rate, double time,
+        string instance, string request, long pollId = 0, bool mixed = false,
+        double elapsed = 0, long generated = 0)
+    {
+        return new RunRuntimeRateSample
+        {
+            Phase = phase,
+            Rate = rate,
+            MonotonicSeconds = time,
+            InstanceKey = instance,
+            RequestKey = request,
+            PollId = pollId,
+            MixedConcurrency = mixed,
+            ElapsedSeconds = elapsed,
+            GeneratedTokens = generated
+        };
+    }
+
+    private static Dictionary<string, string> ReadCsvRowMap(string path, int dataRow)
+    {
+        string[] lines = File.ReadAllLines(path);
+        Assert(lines.Length > dataRow, "CSV has header and requested data row");
+        string[] header = lines[0].Split(',');
+        string[] cells = lines[dataRow].Split(',');
+        Assert(header.Length == cells.Length, "CSV header/row column counts match [" +
+            header.Length + "," + cells.Length + "]");
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int i = 0; i < header.Length; i++) map[header[i]] = cells[i];
+        return map;
+    }
+
+    private static string CsvCell(Dictionary<string, string> row, string key)
+    {
+        string value;
+        return row.TryGetValue(key, out value) ? value : "<missing-column:" + key + ">";
+    }
+
+    private static int CountOccurrences(string text, string needle)
+    {
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(needle)) return 0;
+        int count = 0;
+        int index = 0;
+        while ((index = text.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += needle.Length;
+        }
+        return count;
+    }
+
+private static string[] BenchFixtureLines(string profile)
+    {
+        // Sanitized 4-request bench fixture embedded in tests so a copy without
+        // docs/ can still run the same replay assertions.
+        const string header = "id,time,slot,finish,duration_s,ttft_s,prompt_tokens,reused,prompt_ms,output_tokens,decode_tok_s,hit_rate,pcie_share,ssd_share,drafts_offered,drafts_accepted,draft_len,prefill_new_tok_s";
+        if (profile == "Quality")
+        {
+            return new[]
+            {
+                header,
+                "r_0001,1797436013.4501061,0,stop,8.4,0.2,39,0,168.8,2551,309.9,0.918,0.0,,2603,1875,3.77,231.04",
+                "r_0002,1797436021.9068894,0,stop,9.2,1.05,40,0,1039.4,2443,298.8,0.913,0.0,,2415,1832,4.0,38.48",
+                "r_0003,1797436031.1416724,0,stop,28.3,0.22,45,0,201.7,8104,288.7,0.922,0.0,,7984,5724,3.4,223.1",
+                "r_0004,1797436059.4499502,0,stop,34.9,1.15,11954,0,1135.0,9102,269.7,0.926,0.0,,8998,6261,3.2,10532.16"
+            };
+        }
+        if (profile == "Balanced")
+        {
+            return new[]
+            {
+                header,
+                "r_0001,1797435880.821244,0,stop,8.4,0.19,39,0,152.8,2609,314.8,0.921,0.0,,2730,1905,3.7,255.24",
+                "r_0002,1797435889.274063,0,stop,9.6,0.92,40,0,873.9,2629,302.2,0.916,0.0,,2676,1952,3.88,45.77",
+                "r_0003,1797435898.858773,0,stop,31.6,0.19,45,0,161.1,9183,291.9,0.922,0.0,,9096,6357,3.25,279.33",
+                "r_0004,1797435930.4859042,0,stop,38.2,0.96,11954,0,893.5,10689,286.7,0.936,0.0,,10504,7187,3.05,13378.85"
+            };
+        }
+        return new[]
+        {
+            header,
+            "r_0001,1797435772.2192569,0,stop,7.5,0.17,39,0,132.4,2698,368.1,0.942,0.0,,3016,2089,4.42,294.56",
+            "r_0002,1797435779.7121665,0,stop,10.8,0.8,40,0,771.3,3302,329.2,0.945,0.0,,3576,2479,4.0,51.86",
+            "r_0003,1797435790.5240786,0,stop,26.7,0.17,45,0,140.3,8489,319.2,0.946,0.0,,8900,6061,3.49,320.74",
+            "r_0004,1797435817.2892177,0,stop,19.5,0.9,11954,0,839.1,5896,316.6,0.952,0.0,,6356,4164,3.4,14246.22"
+        };
+    }
+
+    private static RunRequestSummary ReplayBenchRequests(string profile)
+    {
+        string[] lines = BenchFixtureLines(profile);
+        string[] header = lines[0].Split(',');
+        var rows = new List<RunRequestRow>();
+        for (int i = 1; i < lines.Length; i++)
+        {
+            if (string.IsNullOrWhiteSpace(lines[i])) continue;
+            string[] cells = lines[i].Split(',');
+            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (int c = 0; c < header.Length && c < cells.Length; c++) map[header[c]] = cells[c];
+            Func<string, double> D = delegate(string key)
+            {
+                string raw;
+                double parsed;
+                return map.TryGetValue(key, out raw) && double.TryParse(raw,
+                    NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) ? parsed : 0;
+            };
+            Func<string, long> L = delegate(string key)
+            {
+                string raw;
+                long parsed;
+                return map.TryGetValue(key, out raw) && long.TryParse(raw,
+                    NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) ? parsed : 0;
+            };
+            string id = map.ContainsKey("id") ? map["id"] : "";
+            double time = D("time");
+            string slot = map.ContainsKey("slot") ? map["slot"] : "";
+            long seq;
+            string digits = "";
+            for (int d = id.Length - 1; d >= 0 && char.IsDigit(id[d]); d--)
+                digits = id[d] + digits;
+            rows.Add(new RunRequestRow
+            {
+                Key = id + "|" + time.ToString("R", CultureInfo.InvariantCulture) + "|" + slot,
+                Sequence = long.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out seq) ? seq : 0,
+                Slot = slot,
+                Finish = map.ContainsKey("finish") ? map["finish"] : "",
+                PromptTokens = L("prompt_tokens"),
+                Reused = L("reused"),
+                PromptMs = D("prompt_ms"),
+                OutputTokens = L("output_tokens"),
+                DecodeTokS = D("decode_tok_s"),
+                DecodeMs = D("decode_ms"),
+                TtftS = D("ttft_s"),
+                StartTimeSec = time,
+                DurationS = D("duration_s"),
+                DurationExactMs = D("duration_ms")
+            });
+        }
+        var agg = new RunAggregator();
+        agg.SetConcurrencyLimit(1);
+        agg.ObserveRequests(new[] { rows[0] });
+        var reverse = new List<RunRequestRow>(rows);
+        reverse.Reverse();
+        agg.ObserveRequests(reverse);
+        RunRequestSummary once = agg.Build(new RunRecord()).Requests;
+        agg.ObserveRequests(reverse);
+        RunRequestSummary twice = agg.Build(new RunRecord()).Requests;
+        Assert(once.TotalRequests == rows.Count && twice.TotalRequests == rows.Count &&
+            once.TotalRequests == twice.TotalRequests,
+            "D rate replay: repeated/reversed polling does not double count [" + profile + "]");
+        return once;
+    }
+
+    private static MetricStats MetricStat(int count, double mean, double min, double max, double p95)
+    {
+        return new MetricStats { Count = count, Mean = mean, Min = min, Max = max, P95 = p95 };
+    }
+
+    private static RunRecord MakeHistorical1104Record()
+    {
+        var decode = new RunPhaseStats { Samples = 120, Seconds = 304.0 };
+        decode.Values["cpuPct"] = MetricStat(120, 35.0, 20.0, 50.0, 45.0);
+        decode.Values["gpuPct"] = MetricStat(120, 97.0, 80.0, 100.0, 99.0);
+        decode.Values["gpuTempC"] = MetricStat(120, 70.0, 55.0, 76.0, 74.0);
+        decode.Values["gpuPowerW"] = MetricStat(120, 280.0, 180.0, 310.0, 300.0);
+        decode.Values["systemRamUsedMiB"] = MetricStat(120, 28000.0, 25000.0, 30000.0, 29500.0);
+        decode.Values["vramGpu0MiB"] = MetricStat(120, 14000.0, 12000.0, 14740.0, 14650.0);
+        var load = new RunPhaseStats { Samples = 5, Seconds = 2.0 };
+        load.Values["gpuPowerW"] = MetricStat(5, 240.0, 200.0, 250.0, 248.0);
+        load.Values["gpuTempC"] = MetricStat(5, 60.0, 55.0, 65.0, 64.0);
+        var phases = new Dictionary<string, RunPhaseStats>(StringComparer.Ordinal);
+        phases["load"] = load;
+        phases["decode"] = decode;
+        var effective = new Dictionary<string, string>(StringComparer.Ordinal);
+        effective["k_cache"] = "q8_0";
+        effective["v_cache"] = "q8_0";
+        effective["flash_attn"] = "on";
+        var hardware = new Dictionary<string, string>(StringComparer.Ordinal);
+        hardware["os"] = "Windows 11";
+        var gpus = new List<RunGpuSnapshot>();
+        gpus.Add(new RunGpuSnapshot { Name = "RTX 5070 Ti", MemoryTotalMiB = 16384 });
+        var q = new RunRequestSummary
+        {
+            ScopeVersion = 2,
+            CompletedCount = 10,
+            LengthCount = 0,
+            CancelledCount = 2,
+            ErrorCount = 0,
+            OtherCount = 0,
+            TotalRequests = 12,
+            PromptTokens = 828504,
+            ReusedTokens = 766841,
+            OutputTokens = 76024,
+            DecodeSeconds = 281.934262,
+            DecodeTokS = 280.07,
+            DecodeMinTokS = 98.10,
+            DecodeMaxTokS = 288.10,
+            DecodeSamples = 10,
+            DecodeMissingCount = 0,
+            PrefillTokS = 8434.37,
+            PrefillSamples = 10,
+            PrefillMissingCount = 0,
+            FirstTokenSamples = 10,
+            FirstTokenMeanS = 1.30,
+            FirstTokenMinS = 0.9,
+            FirstTokenMaxS = 2.0,
+            ActualRequestCount = 12,
+            ActualValidRequests = 12,
+            ActualOutputTokens = 76024,
+            ActualNewReadTokens = 61663,
+            ActualDecodeSeconds = 281.934262,
+            ActualDecodeTokS = 76024.0 / 281.934262,
+            ActualDecodeSamples = 12,
+            ActualDecodeMissingCount = 0,
+            ActualPrefillSeconds = 7.3207,
+            ActualPrefillTokS = 61663.0 / 7.3207,
+            ActualPrefillSamples = 12,
+            ActualPrefillMissingCount = 0,
+            ActualFirstTokenMeanS = 0.726,
+            ActualFirstTokenMinS = 0.9,
+            ActualFirstTokenMaxS = 2.1,
+            ActualFirstTokenSamples = 12,
+            ActualWallThroughputAvailable = true,
+            ActualWallOutputTokens = 76024,
+            ActualWallSeconds = 306.705,
+            ActualWallThroughputTokS = 76024.0 / 306.705,
+            ActualWallTimingSamples = 12,
+            ActualWallTimingMissingCount = 0,
+            ActualMaxConcurrentAvailable = true,
+            ActualMaxConcurrent = 1,
+            RuntimeRates = new RunRuntimeSamplingSummary
+            {
+                Decode = new RunRuntimeRateStats
+                {
+                    Samples = 281,
+                    MeanTokS = 268.40,
+                    MinTokS = 4.0,
+                    MaxTokS = 516.0,
+                    CoveredSeconds = 271.03,
+                    MeanTimeWeighted = false,
+                    MixedConcurrencySkipped = 0
+                },
+                Prefill = new RunRuntimeRateStats
+                {
+                    Samples = 11,
+                    MeanTokS = 4777.60,
+                    MinTokS = 232.0,
+                    MaxTokS = 16520.4,
+                    CoveredSeconds = 2.03,
+                    MeanTimeWeighted = false,
+                    MixedConcurrencySkipped = 0
+                }
+            }
+        };
+        return new RunRecord
+        {
+            Id = "run-20261217-1104",
+            StartedAt = "2026-12-17T11:04:00",
+            EndedAt = "2026-12-17T11:09:07",
+            Status = "manual_stop",
+            StopReason = "manual_stop",
+            Partial = false,
+            Pid = 21504,
+            ExitCode = -1,
+            Profile = "balanced",
+            ModelAlias = "Qwen4-35B-A3B-NVFP4",
+            ContextLabel = "512K",
+            ContextTokens = 524288,
+            Requests = q,
+            Phases = phases,
+            Effective = effective,
+            Hardware = hardware,
+            Gpus = gpus
+        };
+    }
+
+    private static void RunHistoryCompactChecks(string root)
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        Directory.CreateDirectory(root);
+
+        // 1) Embedded 11:04 historical summary: compact first screen must match exact values.
+        string historyPath = Path.Combine(root, "history-1104.json");
+        var store = new RunHistoryStore(historyPath);
+        RunRecord historical = MakeHistorical1104Record();
+        Assert(store.Save(historical), "D compact: embedded 11:04 history saves");
+        using (var dlg = new RunHistoryDialog(store))
+        {
+            string text = dlg.DetailsText;
+            Assert(text.IndexOf("解码 tok/s\t269.7\t4.0\t516.0", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("预填充 tok/s\t8423.1\t232.0\t16520.4", StringComparison.Ordinal) >= 0,
+                "D compact: 11:04 homepage speed rows show average=269.7/8423.1 and sample extrema=4.0..516.0 / 232.0..16520.4 [\n" +
+                text + "]");
+            Assert(text.IndexOf("用量（Token）", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("输入\t输出\t总量", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("828,504\t76,024\t904,528", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("缓存命中\t新读\t缓存命中率", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("766,841\t61,663\t92.6%", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("请求 12 · 完成 10 · 取消 2　　平均首 token 0.726 s", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("12 · 完成 10 · 取消 2", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("系统内存峰值\t29.3 GiB", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("GPU 1 显存峰值\t14.4 GiB", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("解码 CPU / GPU 均值\t35.0% / 97.0%", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("GPU 峰值功耗 / 温度\t310.0 W / 76.0 °C", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("更多详情", StringComparison.Ordinal) >= 0,
+                "D compact: homepage shows token grid, compact hardware peaks and more-details toggle [\n" + text + "]");
+            Assert(CountOccurrences(text, "Qwen4-35B-A3B-NVFP4") == 1 &&
+                CountOccurrences(text, "11:04") == 1 &&
+                CountOccurrences(text, "平衡") == 1 &&
+                CountOccurrences(text, "512K") == 1 &&
+                CountOccurrences(text, "时长 5 分 7 秒") == 1 &&
+                text.IndexOf("PID", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("退出码", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("280.07", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("288.10", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("281", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("271.03", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("247.87", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("4777.60", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("采样点数", StringComparison.Ordinal) < 0,
+                "D compact: title appears once; default view omits PID/exit code, natural stop comparison, sampling counts and long notes [\n" + text + "]");
+            Assert(!dlg.DetailsNeedScroll,
+                "D compact: key data fits on initial 900x600 view without scrolling");
+            RunHistorySection speed = RunHistoryContent.Build(historical, false)[0];
+            Assert(speed.Rows[0].Tooltip.IndexOf("采样点数 281", StringComparison.Ordinal) >= 0 &&
+                speed.Rows[0].Tooltip.IndexOf("覆盖 271.03 s", StringComparison.Ordinal) >= 0 &&
+                speed.Rows[0].Tooltip.IndexOf("样本算术平均", StringComparison.Ordinal) >= 0 &&
+                speed.Rows[1].Tooltip.IndexOf("采样点数 11", StringComparison.Ordinal) >= 0 &&
+                speed.Rows[1].Tooltip.IndexOf("覆盖 2.03 s", StringComparison.Ordinal) >= 0,
+                "D compact: hover tooltips carry sampling points and coverage time");
+
+            dlg.SetDetailsExpanded(true);
+            string expanded = dlg.DetailsText;
+            Assert(dlg.DetailsExpanded &&
+                expanded.IndexOf("自然完成对照（仅 stop）", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("不是全程采样峰谷", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("解码请求均速 (tok/s)\t280.07\t98.10\t288.10\t10", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("预填充请求均速 (tok/s)\t8434.37", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("实际墙钟吞吐\t247.87 tok/s", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("点数 281 · 覆盖 271.03 s · 样本算术平均", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("均值 4777.60 tok/s · 点数 11 · 覆盖 2.03 s · 样本算术平均", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("硬件分阶段 · 解码", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("生效参数", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("退出码\t—", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("收起详情", StringComparison.Ordinal) >= 0,
+                "D compact: expanded details hold natural comparison, wall throughput, sample counts/coverage, phase hardware, tuning and diagnostics [\n" +
+                expanded + "]");
+            Assert(CountOccurrences(expanded, "Qwen4-35B-A3B-NVFP4") == 1,
+                "D compact: expanding does not repeat title model");
+            Assert(LayoutProblems(dlg).Count == 0,
+                "D compact: 11:04 default/expanded layout has no overlapping or clipped controls: " +
+                string.Join("; ", LayoutProblems(dlg).ToArray()));
+        }
+
+        // 2) CSV keeps request-mean vs sampled-extrema columns distinct and blanks missing values.
+        string historicalCsv = Path.Combine(root, "history-1104.csv");
+        Assert(RunHistoryStore.ExportCsv(historicalCsv, new List<RunRecord> { historical }),
+            "D compact: 11:04 CSV export succeeds");
+        Dictionary<string, string> map = ReadCsvRowMap(historicalCsv, 1);
+        Assert(CsvCell(map, "actual_decode_tok_s") == "269.65" &&
+            CsvCell(map, "actual_prefill_tok_s") == "8423.10" &&
+            CsvCell(map, "decode_min_tok_s") == "98.10" &&
+            CsvCell(map, "decode_max_tok_s") == "288.10" &&
+            CsvCell(map, "runtime_decode_mean_tok_s") == "268.40" &&
+            CsvCell(map, "runtime_decode_min_tok_s") == "4.00" &&
+            CsvCell(map, "runtime_decode_max_tok_s") == "516.00" &&
+            CsvCell(map, "runtime_decode_samples") == "281" &&
+            CsvCell(map, "runtime_decode_covered_s") == "271.03" &&
+            CsvCell(map, "runtime_decode_mean_method") == "arithmetic" &&
+            CsvCell(map, "runtime_prefill_mean_tok_s") == "4777.60" &&
+            CsvCell(map, "runtime_prefill_min_tok_s") == "232.00" &&
+            CsvCell(map, "runtime_prefill_max_tok_s") == "16520.40" &&
+            CsvCell(map, "runtime_prefill_samples") == "11" &&
+            CsvCell(map, "runtime_prefill_covered_s") == "2.03",
+            "D compact: CSV distinguishes request averages from runtime sample extrema [" +
+            CsvCell(map, "actual_decode_tok_s") + "," + CsvCell(map, "runtime_decode_min_tok_s") + "," +
+            CsvCell(map, "runtime_decode_max_tok_s") + "]");
+
+        // 3) One request with multiple runtime samples: extrema come only from runtime samples.
+        var longAgg = new RunAggregator();
+        double[] longSamples = { 180, 220, 516, 4, 210 };
+        for (int i = 0; i < longSamples.Length; i++)
+            longAgg.ObserveRuntimeRate(RateObs("decode", longSamples[i], 100 + i, "svc-long", "req-long", 2000 + i));
+        RunRequestSummary longQ = longAgg.Build(new RunRecord()).Requests;
+        longQ.ScopeVersion = 2;
+        longQ.TotalRequests = 1;
+        longQ.CompletedCount = 1;
+        longQ.DecodeSamples = 1;
+        longQ.DecodeTokS = 500;
+        longQ.ActualRequestCount = 1;
+        longQ.ActualValidRequests = 1;
+        longQ.ActualDecodeSamples = 1;
+        longQ.ActualDecodeTokS = 500;
+        longQ.ActualOutputTokens = 1000;
+        RunRecord longRec = new RunRecord
+        {
+            Id = "long-single-request",
+            StartedAt = "2026-12-17T12:00:00",
+            EndedAt = "2026-12-17T12:01:00",
+            Status = "manual_stop",
+            ExitCode = -1,
+            Requests = longQ
+        };
+        string longText = RunHistoryContent.FullText(longRec, false);
+        RunHistorySection longSpeed = RunHistoryContent.Build(longRec, false)[0];
+        Assert(longText.IndexOf("解码 tok/s\t500.0\t4.0\t516.0", StringComparison.Ordinal) >= 0 &&
+            longSpeed.Rows[0].Tooltip.IndexOf("采样点数 5", StringComparison.Ordinal) >= 0,
+            "D compact: single request with multiple samples keeps average independent from sample min/max [4.0..516.0]");
+
+        // 4) Switching records collapses more-details and resets scroll to the top.
+        string switchPath = Path.Combine(root, "history-switch.json");
+        var switchStore = new RunHistoryStore(switchPath);
+        Assert(switchStore.Save(MakeHistorical1104Record()), "D compact: switch fixture first saves");
+        RunRecord second = MakeHistorical1104Record();
+        second.Id = "run-20261217-1104-second";
+        second.StartedAt = "2026-12-17T10:00:00";
+        second.EndedAt = "2026-12-17T10:01:00";
+        second.ModelAlias = "SecondModel";
+        Assert(switchStore.Save(second), "D compact: switch fixture second saves");
+        using (var switchDlg = new RunHistoryDialog(switchStore))
+        {
+            Assert(switchDlg.RecordCount == 2, "D compact: switch fixture has two records");
+            switchDlg.SetDetailsExpanded(true);
+            switchDlg.ScrollDetails(5000);
+            Assert(switchDlg.DetailsScrollOffset > 0, "D compact: expanded details can scroll");
+            switchDlg.SelectRecordAt(1);
+            Assert(!switchDlg.DetailsExpanded && switchDlg.DetailsScrollOffset == 0,
+                "D compact: switching records collapses more-details and resets scroll position");
+        }
+
+        // 5) Compact layout on a 125% scaled dialog (reflection sets zoom only in memory, no prefs write).
+        System.Reflection.FieldInfo zoomField = typeof(UiZoom).GetField("percent",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        int oldPercent = UiZoom.Percent;
+        try
+        {
+            zoomField.SetValue(null, 125);
+            using (var scaled = new RunHistoryDialog(store))
+            {
+                scaled.ShowInTaskbar = false;
+                scaled.StartPosition = FormStartPosition.Manual;
+                scaled.Location = new Point(-3200, -3200);
+                scaled.Show();
+                Application.DoEvents();
+                string scaledText = scaled.DetailsText;
+                Assert(scaled.EffectiveScale > 1.2f &&
+                    scaledText.IndexOf("解码 tok/s\t269.7\t4.0\t516.0", StringComparison.Ordinal) >= 0 &&
+                    scaledText.IndexOf("更多详情", StringComparison.Ordinal) >= 0 &&
+                    LayoutProblems(scaled).Count == 0,
+                    "D compact: 125% scaling keeps key values and has no clipped/overlapping controls: " +
+                    string.Join("; ", LayoutProblems(scaled).ToArray()));
+                scaled.Close();
+            }
+        }
+        finally
+        {
+            zoomField.SetValue(null, oldPercent);
+        }
+    }
+
+    private static void RunRateScopeChecks(string root)
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        Directory.CreateDirectory(root);
+
+        // 1) Replay the documented real-run table (cancelled + short stop).
+        double cancelPromptMs = 7411.0 / 6186.0 * 1000.0;
+        double stopPromptMs = 179.0 / 517.04 * 1000.0;
+        var replayAgg = new RunAggregator();
+        replayAgg.ObserveRequests(new[]
+        {
+            RateRow("replay-cancel", 1, "cancelled", 27264, 19853, cancelPromptMs, 13654, 239.9, 0, 1.3, 0, 0),
+            RateRow("replay-stop", 2, "stop", 179, 0, stopPromptMs, 55, 157.2, 0, 58.57, 0, 0)
+        });
+        replayAgg.ObserveRequests(new[]
+        {
+            RateRow("replay-stop", 2, "stop", 179, 0, stopPromptMs, 55, 157.2, 0, 58.57, 0, 0),
+            RateRow("replay-cancel", 1, "cancelled", 27264, 19853, cancelPromptMs, 13654, 239.9, 0, 1.3, 0, 0)
+        });
+        // Five-point equally spaced generating-phase sample series (same request).
+        double[] series = { 180, 220, 260, 220, 180 };
+        for (int i = 0; i < series.Length; i++)
+        {
+            replayAgg.ObserveRuntimeRate(RateObs("decode", series[i], 100 + i, "svc-a", "req-long", 1000 + i));
+        }
+        RunRequestSummary replay = replayAgg.Build(new RunRecord()).Requests;
+        Assert(Math.Abs(replay.DecodeTokS - 157.2) < 0.01 &&
+            Math.Abs(replay.PrefillTokS - 517.04) < 0.1 &&
+            Math.Abs(replay.FirstTokenMeanS - 58.57) < 0.001 &&
+            replay.DecodeSamples == 1 && replay.PrefillSamples == 1 && replay.FirstTokenSamples == 1,
+            "D rate replay: legacy natural-complete fields stay stop-only [" +
+            replay.DecodeTokS + "," + replay.PrefillTokS + "," + replay.FirstTokenMeanS + "]");
+        double expectedActualDecode = 13709.0 / (13654.0 / 239.9 + 55.0 / 157.2);
+        double expectedActualPrefill = 7590.0 / (7411.0 / 6186.0 + stopPromptMs / 1000.0);
+        Assert(replay.ScopeVersion == 2 && replay.ActualDecodeSamples == 2 &&
+            replay.ActualDecodeMissingCount == 0 && replay.ActualOutputTokens == 13709 &&
+            Math.Abs(replay.ActualDecodeSeconds - (13654.0 / 239.9 + 55.0 / 157.2)) < 0.01 &&
+            Math.Abs(replay.ActualDecodeTokS - expectedActualDecode) < 0.02 &&
+            Math.Abs(replay.ActualDecodeTokS - 239.39) < 0.03 &&
+            replay.ActualPrefillSamples == 2 && replay.ActualNewReadTokens == 7590 &&
+            Math.Abs(replay.ActualPrefillTokS - expectedActualPrefill) < 0.5 &&
+            Math.Abs(replay.ActualPrefillTokS - 4915.0) < 1.0 &&
+            replay.ActualFirstTokenSamples == 2 &&
+            Math.Abs(replay.ActualFirstTokenMeanS - 29.935) < 0.001 &&
+            Math.Abs(replay.ActualFirstTokenMinS - 1.3) < 0.001 &&
+            Math.Abs(replay.ActualFirstTokenMaxS - 58.57) < 0.001 &&
+            !replay.ActualWallThroughputAvailable && replay.ActualWallTimingMissingCount == 2,
+            "D rate replay: actual combined rates use output/time ratios, include cancelled output, no invented wall [" +
+            replay.ActualDecodeTokS + "," + replay.ActualPrefillTokS + "," +
+            replay.ActualOutputTokens + "," + replay.ActualNewReadTokens + "]");
+        Assert(replay.RuntimeRates != null && replay.RuntimeRates.Decode.Samples == 5 &&
+            Math.Abs(replay.RuntimeRates.Decode.MinTokS - 180) < 0.001 &&
+            Math.Abs(replay.RuntimeRates.Decode.MaxTokS - 260) < 0.001 &&
+            Math.Abs(replay.RuntimeRates.Decode.MeanTokS - 220) < 0.001 &&
+            replay.RuntimeRates.Decode.MeanTimeWeighted &&
+            Math.Abs(replay.RuntimeRates.Decode.CoveredSeconds - 4.0) < 0.001 &&
+            replay.RuntimeRates.Prefill.Samples == 0,
+            "D rate replay: equal-interval five points use trapezoid weighted mean 220, coverage 4 s [" +
+            (replay.RuntimeRates == null ? "null" :
+                replay.RuntimeRates.Decode.MeanTokS + "," + replay.RuntimeRates.Decode.CoveredSeconds) + "]");
+
+        Assert(RunHistoryContent.LeftRateText(new RunRecord { Requests = replay }) ==
+            expectedActualDecode.ToString("F1", CultureInfo.InvariantCulture) + " tok/s",
+            "D rate replay: left list shows actual combined decode rate with unit");
+
+        string ledgerPath = Path.Combine(root, "replay.json");
+        var ledger = new RunHistoryStore(ledgerPath);
+        var replayRec = new RunRecord();
+        replayRec.Id = "replay-record";
+        replayRec.StartedAt = "2026-12-17T01:14:13";
+        replayRec.EndedAt = "2026-12-17T01:15:41";
+        replayRec.Status = "manual_stop";
+        replayRec.Profile = "balanced";
+        replayRec.ModelAlias = "ReplayModel";
+        replayRec.Requests = replay;
+        Assert(ledger.Save(replayRec), "D rate replay: current record saves");
+        using (var dlg = new RunHistoryDialog(ledger))
+        {
+            string text = dlg.DetailsText;
+            Assert(text.IndexOf("ReplayModel", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("全程平均", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("采样最低", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("采样最高", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("解码 tok/s\t239.4\t180.0\t260.0", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("预填充 tok/s\t4915.1\t未采到\t未采到", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("用量（Token）", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("输入\t输出\t总量", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("27,443\t13,709\t41,152", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("缓存命中\t新读\t缓存命中率", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("19,853\t7,590\t72.3%", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("请求 2 · 完成 1 · 取消 1 · 缺失 2　　平均首 token 29.935 s", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("更多详情", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("实际请求汇总", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("自然完成对照", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("解码运行采样", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("采样点数", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("仅保存摘要", StringComparison.Ordinal) < 0,
+                "D compact: default dialog shows only speed/usage/hardware, no sampling counts or long notes");
+            Assert(CountOccurrences(text, "ReplayModel") == 1,
+                "D compact: title displays model once");
+            RunHistorySection replaySpeed = RunHistoryContent.Build(replayRec, false)[0];
+            Assert(replaySpeed.Rows.Count == 2 &&
+                replaySpeed.Rows[0].Tooltip.IndexOf("采样点数 5", StringComparison.Ordinal) >= 0 &&
+                replaySpeed.Rows[0].Tooltip.IndexOf("覆盖 4.00 s", StringComparison.Ordinal) >= 0 &&
+                replaySpeed.Rows[0].Tooltip.IndexOf("时间加权", StringComparison.Ordinal) >= 0 &&
+                replaySpeed.Rows[1].Tooltip.IndexOf("未采到有效采样点", StringComparison.Ordinal) >= 0,
+                "D compact: sampling point count lives in hover tooltip [" +
+                replaySpeed.Rows[0].Tooltip + "]");
+            dlg.SetDetailsExpanded(true);
+            string expanded = dlg.DetailsText;
+            Assert(dlg.DetailsExpanded && expanded.IndexOf("自然完成对照（仅 stop）", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("解码请求均速 (tok/s)\t157.20\t—\t—\t1", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("实际墙钟吞吐", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("解码运行采样", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("点数 5 · 覆盖 4.00 s · 时间加权", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("预填充运行采样", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("未采到有效采样点", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("诊断", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("收起详情", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("仅保存摘要", StringComparison.Ordinal) < 0,
+                "D compact: expanded details expose natural comparison, wall throughput, sampling counts/coverage and diagnostics");
+            Assert(LayoutProblems(dlg).Count == 0,
+                "D compact: dialog layout has no overlapping/clipped controls: " +
+                string.Join("; ", LayoutProblems(dlg).ToArray()));
+        }
+        string replayCsv = Path.Combine(root, "replay.csv");
+        Assert(RunHistoryStore.ExportCsv(replayCsv, new List<RunRecord> { replayRec }),
+            "D rate replay: CSV export succeeds");
+        Dictionary<string, string> replayMap = ReadCsvRowMap(replayCsv, 1);
+        Assert(CsvCell(replayMap, "stats_version") == "2" &&
+            CsvCell(replayMap, "actual_valid_output_tokens") == "13709" &&
+            CsvCell(replayMap, "actual_new_read_tokens") == "7590" &&
+            CsvCell(replayMap, "actual_decode_samples") == "2" &&
+            CsvCell(replayMap, "actual_prefill_samples") == "2" &&
+            CsvCell(replayMap, "actual_first_token_samples") == "2" &&
+            CsvCell(replayMap, "actual_decode_tok_s") ==
+                expectedActualDecode.ToString("F2", CultureInfo.InvariantCulture) &&
+            CsvCell(replayMap, "actual_prefill_tok_s") ==
+                expectedActualPrefill.ToString("F2", CultureInfo.InvariantCulture) &&
+            CsvCell(replayMap, "actual_first_token_min_s") == "1.300" &&
+            CsvCell(replayMap, "actual_first_token_max_s") == "58.570" &&
+            CsvCell(replayMap, "actual_wall_tok_s") == "" &&
+            CsvCell(replayMap, "runtime_recorded") == "1" &&
+            CsvCell(replayMap, "runtime_decode_mean_tok_s") == "220.00" &&
+            CsvCell(replayMap, "runtime_decode_min_tok_s") == "180.00" &&
+            CsvCell(replayMap, "runtime_decode_max_tok_s") == "260.00" &&
+            CsvCell(replayMap, "runtime_decode_samples") == "5" &&
+            CsvCell(replayMap, "runtime_decode_covered_s") == "4.00" &&
+            CsvCell(replayMap, "runtime_decode_mean_method") == "time_weighted" &&
+            CsvCell(replayMap, "runtime_prefill_mean_tok_s") == "" &&
+            CsvCell(replayMap, "runtime_prefill_samples") == "0",
+            "D rate replay: CSV keeps old columns and adds scoped actual/runtime columns with blanks for missing [" +
+            CsvCell(replayMap, "actual_decode_tok_s") + "," +
+            CsvCell(replayMap, "runtime_decode_mean_tok_s") + "," +
+            CsvCell(replayMap, "runtime_prefill_mean_tok_s") + "]");
+
+        // 2) Additional scope edge cases.
+        var cancelAgg = new RunAggregator();
+        cancelAgg.ObserveRequests(new[]
+        {
+            RateRow("c1", 1, "cancelled", 100, 0, 100, 50, 0, 100, 0.2, 10, 1)
+        });
+        RunRequestSummary cancelOnly = cancelAgg.Build(new RunRecord()).Requests;
+        Assert(cancelOnly.CompletedCount == 0 && cancelOnly.CancelledCount == 1 &&
+            cancelOnly.ActualRequestCount == 1 && cancelOnly.ActualDecodeSamples == 1 &&
+            Math.Abs(cancelOnly.ActualDecodeTokS - 500) < 0.01 &&
+            cancelOnly.ActualPrefillSamples == 1 &&
+            Math.Abs(cancelOnly.ActualPrefillTokS - 1000) < 0.01 &&
+            cancelOnly.DecodeSamples == 0,
+            "D scope: all-cancelled run with output is visible in actual rates only");
+
+        var lengthAgg = new RunAggregator();
+        lengthAgg.ObserveRequests(new[]
+        {
+            RateRow("l1", 1, "length", 200, 100, 50, 20, 0, 100, 0.1, 20, 0.2)
+        });
+        RunRequestSummary lengthOnly = lengthAgg.Build(new RunRecord()).Requests;
+        Assert(lengthOnly.LengthCount == 1 && lengthOnly.DecodeSamples == 0 &&
+            lengthOnly.ActualDecodeSamples == 1 && Math.Abs(lengthOnly.ActualDecodeTokS - 200) < 0.01 &&
+            lengthOnly.ActualNewReadTokens == 100 && Math.Abs(lengthOnly.ActualPrefillTokS - 2000) < 0.01,
+            "D scope: length-truncated request is included in actual rates, not stop-only rates");
+
+        var zeroAgg = new RunAggregator();
+        zeroAgg.ObserveRequests(new[]
+        {
+            RateRow("z1", 1, "cancelled", 100, 100, 50, 0, 0, 0, 0, 30, 0.1)
+        });
+        RunRequestSummary zero = zeroAgg.Build(new RunRecord()).Requests;
+        Assert(zero.ActualRequestCount == 1 && zero.ActualDecodeSamples == 0 &&
+            zero.ActualDecodeMissingCount == 0 && zero.ActualPrefillSamples == 0 &&
+            zero.ActualPrefillMissingCount == 0 && zero.ActualOutputTokens == 0 &&
+            zero.ActualNewReadTokens == 0 && zero.ActualDecodeTokS == 0,
+            "D scope: output-less all-cached request does not enter decode/prefill rates or missing counts");
+
+        var missAgg2 = new RunAggregator();
+        missAgg2.ObserveRequests(new[]
+        {
+            RateRow("t1", 1, "stop", 100, 0, 0, 50, 0, 0, 0.5, 0, 0)
+        });
+        RunRequestSummary miss2 = missAgg2.Build(new RunRecord()).Requests;
+        Assert(miss2.ActualDecodeSamples == 0 && miss2.ActualDecodeMissingCount == 1 &&
+            miss2.ActualPrefillSamples == 0 && miss2.ActualPrefillMissingCount == 1 &&
+            miss2.ActualDecodeTokS == 0 && miss2.ActualPrefillTokS == 0 &&
+            miss2.ActualWallThroughputAvailable == false && miss2.ActualWallTimingMissingCount == 1 &&
+            miss2.ActualFirstTokenSamples == 1,
+            "D scope: missing decode/prefill timing stays in missing counts and never folds into rate");
+
+        var reusedAgg = new RunAggregator();
+        reusedAgg.ObserveRequests(new[]
+        {
+            RateRow("a1", 1, "stop", 1000, 1000, 100, 50, 0, 100, 0.2, 50, 0.3)
+        });
+        RunRequestSummary allReused = reusedAgg.Build(new RunRecord()).Requests;
+        Assert(allReused.ActualNewReadTokens == 0 && allReused.ActualPrefillSamples == 0 &&
+            allReused.ActualPrefillMissingCount == 0 && allReused.ActualPrefillTokS == 0 &&
+            allReused.ActualDecodeSamples == 1 && Math.Abs(allReused.ActualDecodeTokS - 500) < 0.01,
+            "D scope: all-reused prompt has no prefill new-read sample and is not counted missing");
+
+        var errorAgg = new RunAggregator();
+        errorAgg.ObserveRequests(new[]
+        {
+            RateRow("e1", 1, "error", 1000, 0, 100, 999, 0, 100, 0.1, 60, 0.2)
+        });
+        RunRequestSummary err = errorAgg.Build(new RunRecord()).Requests;
+        Assert(err.TotalRequests == 1 && err.ErrorCount == 1 && err.ActualRequestCount == 0 &&
+            err.ActualDecodeSamples == 0 && err.ActualPrefillSamples == 0 &&
+            err.ActualOutputTokens == 0 && err.ActualNewReadTokens == 0 &&
+            err.OutputTokens == 999 && err.PromptTokens == 1000,
+            "D scope: error request stays in all-request totals but is excluded from actual rates");
+
+        var skewAgg = new RunAggregator();
+        skewAgg.ObserveRequests(new[]
+        {
+            RateRow("k1", 1, "stop", 100, 0, 100, 100, 0, 1000, 0.2, 100, 1),
+            RateRow("k2", 2, "stop", 100, 0, 100, 100, 0, 10000, 0.2, 110, 10)
+        });
+        RunRequestSummary skew = skewAgg.Build(new RunRecord()).Requests;
+        Assert(skew.ActualDecodeSamples == 2 && skew.ActualOutputTokens == 200 &&
+            Math.Abs(skew.ActualDecodeSeconds - 11) < 0.001 &&
+            Math.Abs(skew.ActualDecodeTokS - (200.0 / 11.0)) < 0.01 &&
+            Math.Abs(skew.ActualDecodeTokS - 55.0) > 30,
+            "D scope: highly skewed request timings use merged output/time, not average of per-request rates [" +
+            skew.ActualDecodeTokS + "]");
+
+        var wallAgg = new RunAggregator();
+        wallAgg.SetConcurrencyLimit(2);
+        wallAgg.ObserveRequests(new[]
+        {
+            RateRow("w1", 1, "stop", 100, 0, 100, 100, 0, 1000, 0.2, 100, 3, "0"),
+            RateRow("w2", 2, "cancelled", 100, 0, 100, 300, 0, 1000, 0.2, 101, 4, "1")
+        });
+        RunRequestSummary wall = wallAgg.Build(new RunRecord()).Requests;
+        Assert(wall.ActualWallThroughputAvailable &&
+            Math.Abs(wall.ActualWallSeconds - 5) < 0.001 &&
+            Math.Abs(wall.ActualWallThroughputTokS - 80) < 0.01 &&
+            wall.ActualWallOutputTokens == 400 &&
+            wall.ActualMaxConcurrentAvailable && Math.Abs(wall.ActualMaxConcurrent - 2) < 0.001 &&
+            wall.WallThroughputAvailable && Math.Abs(wall.WallThroughputTokS - (100.0 / 3.0)) < 0.01,
+            "D scope: actual wall throughput uses latest end - earliest start (includes overlap), stop-only value stays separate");
+
+        // 3) Runtime sampler invariants.
+        var rtAgg = new RunAggregator();
+        rtAgg.ObserveRuntimeRate(RateObs("other", 0, 90, "svc", "r0"));
+        rtAgg.ObserveRuntimeRate(RateObs("decode", 0, 91, "svc", "r0"));
+        rtAgg.ObserveRuntimeRate(RateObs("decode", -5, 92, "svc", "r0"));
+        rtAgg.ObserveRuntimeRate(RateObs("decode", double.NaN, 93, "svc", "r0"));
+        rtAgg.ObserveRuntimeRate(RateObs("decode", double.PositiveInfinity, 94, "svc", "r0"));
+        rtAgg.ObserveRuntimeRate(RateObs("other", 0, 95, "svc", "r0"));
+        for (int i = 0; i < series.Length; i++)
+            rtAgg.ObserveRuntimeRate(RateObs("decode", series[i], 100 + i, "svc", "req1"));
+        rtAgg.ObserveRuntimeRate(RateObs("other", 0, 105, "svc", "req1"));
+        rtAgg.ObserveRuntimeRate(RateObs("decode", 0, 106, "svc", "req1"));
+        rtAgg.ObserveRuntimeRate(RateObs("decode", double.NaN, 107, "svc", "req1"));
+        RunRuntimeRateStats rtDecode = rtAgg.Build(new RunRecord()).Requests.RuntimeRates.Decode;
+        Assert(rtDecode.Samples == 5 && Math.Abs(rtDecode.MinTokS - 180) < 0.001 &&
+            Math.Abs(rtDecode.MaxTokS - 260) < 0.001 &&
+            Math.Abs(rtDecode.MeanTokS - 220) < 0.001 &&
+            rtDecode.MeanTimeWeighted && Math.Abs(rtDecode.CoveredSeconds - 4) < 0.001,
+            "D runtime: invalid/idle/queued surrounding points do not pollute five-point extremes/mean [" +
+            rtDecode.Samples + "," + rtDecode.MinTokS + "," + rtDecode.MaxTokS + "," + rtDecode.MeanTokS + "]");
+
+        var constAgg = new RunAggregator();
+        for (int i = 0; i < 5; i++)
+            constAgg.ObserveRuntimeRate(RateObs("decode", 200, 200 + i, "svc", "req-c"));
+        RunRuntimeRateStats constant = constAgg.Build(new RunRecord()).Requests.RuntimeRates.Decode;
+        Assert(constant.Samples == 5 && Math.Abs(constant.MinTokS - 200) < 0.001 &&
+            Math.Abs(constant.MaxTokS - 200) < 0.001 &&
+            Math.Abs(constant.MeanTokS - 200) < 0.001 && constant.MeanTimeWeighted &&
+            Math.Abs(constant.CoveredSeconds - 4) < 0.001,
+            "D runtime: constant speed keeps equal min/max/mean with sufficient samples");
+
+        var fallbackAgg = new RunAggregator();
+        fallbackAgg.ObserveRuntimeRate(RateObs("decode", 100, 300, "svc", "req-f"));
+        fallbackAgg.ObserveRuntimeRate(RateObs("other", 0, 300.5, "svc", "req-f"));
+        fallbackAgg.ObserveRuntimeRate(RateObs("decode", 300, 301, "svc", "req-f"));
+        fallbackAgg.ObserveRuntimeRate(RateObs("decode", 300, 302, "svc", "req-f"));
+        RunRuntimeRateStats fallback = fallbackAgg.Build(new RunRecord()).Requests.RuntimeRates.Decode;
+        Assert(fallback.Samples == 3 && !fallback.MeanTimeWeighted &&
+            Math.Abs(fallback.CoveredSeconds - 1) < 0.001 &&
+            Math.Abs(fallback.MeanTokS - (700.0 / 3.0)) < 0.01 &&
+            Math.Abs(fallback.MinTokS - 100) < 0.001 && Math.Abs(fallback.MaxTokS - 300) < 0.001,
+            "D runtime: an isolated valid point makes weighting unreliable and switches to arithmetic mean");
+
+        var crossAgg = new RunAggregator();
+        crossAgg.ObserveRuntimeRate(RateObs("decode", 100, 400, "svc", "req-1"));
+        crossAgg.ObserveRuntimeRate(RateObs("decode", 200, 401, "svc", "req-2"));
+        RunRuntimeRateStats cross = crossAgg.Build(new RunRecord()).Requests.RuntimeRates.Decode;
+        Assert(cross.Samples == 2 && !cross.MeanTimeWeighted &&
+            cross.CoveredSeconds == 0 && Math.Abs(cross.MeanTokS - 150) < 0.001,
+            "D runtime: cross-request boundary truncates the interval");
+
+        var gapRtAgg = new RunAggregator();
+        gapRtAgg.ObserveRuntimeRate(RateObs("decode", 100, 500, "svc", "req-1"));
+        gapRtAgg.ObserveRuntimeRate(RateObs("decode", 200, 510, "svc", "req-1"));
+        RunRuntimeRateStats gapRt = gapRtAgg.Build(new RunRecord()).Requests.RuntimeRates.Decode;
+        Assert(gapRt.Samples == 2 && gapRt.CoveredSeconds == 0 && !gapRt.MeanTimeWeighted &&
+            Math.Abs(gapRt.MeanTokS - 150) < 0.001,
+            "D runtime: abnormal long gap truncates the interval");
+
+        var restartAgg = new RunAggregator();
+        restartAgg.ObserveRuntimeRate(RateObs("decode", 100, 600, "svc-old", "req-1"));
+        restartAgg.ObserveRuntimeRate(RateObs("decode", 200, 601, "svc-new", "req-1"));
+        RunRuntimeRateStats restartRt = restartAgg.Build(new RunRecord()).Requests.RuntimeRates.Decode;
+        Assert(restartRt.Samples == 2 && restartRt.CoveredSeconds == 0 && !restartRt.MeanTimeWeighted,
+            "D runtime: service replacement truncates the interval");
+
+        var disconnectAgg = new RunAggregator();
+        disconnectAgg.ObserveRuntimeRate(RateObs("decode", 100, 700, "svc", "req-1"));
+        disconnectAgg.ObserveRuntimeDisconnect();
+        disconnectAgg.ObserveRuntimeRate(RateObs("decode", 200, 701, "svc", "req-1"));
+        RunRuntimeRateStats disconnectRt = disconnectAgg.Build(new RunRecord()).Requests.RuntimeRates.Decode;
+        Assert(disconnectRt.Samples == 2 && disconnectRt.CoveredSeconds == 0 && !disconnectRt.MeanTimeWeighted,
+            "D runtime: disconnect truncates the interval");
+
+        var phaseAgg = new RunAggregator();
+        phaseAgg.ObserveRuntimeRate(RateObs("decode", 100, 900, "svc", "req-p"));
+        phaseAgg.ObserveRuntimeRate(RateObs("decode", 100, 901, "svc", "req-p"));
+        phaseAgg.ObserveRuntimeRate(RateObs("prefill", 500, 902, "svc", "req-p"));
+        phaseAgg.ObserveRuntimeRate(RateObs("prefill", 600, 903, "svc", "req-p"));
+        phaseAgg.ObserveRuntimeRate(RateObs("decode", 300, 904, "svc", "req-p"));
+        phaseAgg.ObserveRuntimeRate(RateObs("decode", 300, 905, "svc", "req-p"));
+        RunRuntimeSamplingSummary phaseRt = phaseAgg.Build(new RunRecord()).Requests.RuntimeRates;
+        Assert(phaseRt.Decode.Samples == 4 && phaseRt.Decode.MeanTimeWeighted &&
+            Math.Abs(phaseRt.Decode.CoveredSeconds - 2) < 0.001 &&
+            Math.Abs(phaseRt.Decode.MeanTokS - 200) < 0.001 &&
+            phaseRt.Prefill.Samples == 2 && phaseRt.Prefill.MeanTimeWeighted &&
+            Math.Abs(phaseRt.Prefill.CoveredSeconds - 1) < 0.001 &&
+            Math.Abs(phaseRt.Prefill.MeanTokS - 550) < 0.001,
+            "D runtime: phase switches truncate intervals and keep per-phase weighted means separate");
+
+        var mixedAgg = new RunAggregator();
+        mixedAgg.ObserveRuntimeRate(RateObs("decode", 250, 800, "svc", "req-m", 0, true));
+        mixedAgg.ObserveRuntimeRate(RateObs("decode", 260, 801, "svc", "req-m", 0, true));
+        mixedAgg.ObserveRuntimeRate(RateObs("prefill", 500, 802, "svc", "req-m", 0, true));
+        RunRuntimeSamplingSummary mixedRt = mixedAgg.Build(new RunRecord()).Requests.RuntimeRates;
+        Assert(mixedRt.Decode.Samples == 0 && mixedRt.Decode.MixedConcurrencySkipped == 2 &&
+            mixedRt.Prefill.Samples == 0 && mixedRt.Prefill.MixedConcurrencySkipped == 1,
+            "D runtime: multi-slot/mixed concurrency polls are marked skipped/missing, never guessed");
+
+        var pollAgg = new RunAggregator();
+        pollAgg.ObserveRuntimeRate(RateObs("decode", 100, 800, "svc", "req-poll", 900));
+        pollAgg.ObserveRuntimeRate(RateObs("decode", 999, 801, "svc", "req-poll", 900));
+        pollAgg.ObserveRuntimeRate(RateObs("decode", 100, 801, "svc", "req-poll", 901));
+        RunRuntimeRateStats pollRt = pollAgg.Build(new RunRecord()).Requests.RuntimeRates.Decode;
+        Assert(pollRt.Samples == 2 && Math.Abs(pollRt.MeanTokS - 100) < 0.001 &&
+            Math.Abs(pollRt.CoveredSeconds - 1) < 0.001 && pollRt.MeanTimeWeighted,
+            "D runtime: same poll id records once, later poll with equal rate still counts [" +
+            pollRt.Samples + "," + pollRt.MeanTokS + "]");
+
+        // Single valid runtime point is shown as both sample min and max; zero-point prefill shows 未采到.
+        var singleAgg = new RunAggregator();
+        singleAgg.ObserveRuntimeRate(RateObs("decode", 200, 850, "svc", "req-s"));
+        RunRequestSummary singleRtSummary = singleAgg.Build(new RunRecord()).Requests;
+        RunRecord singleRtRec = new RunRecord { Id = "single-rt", StartedAt = "2026-12-17T02:00:00", EndedAt = "2026-12-17T02:00:30", Status = "manual_stop", Requests = singleRtSummary };
+        string singleText = RunHistoryContent.FullText(singleRtRec, false);
+        RunHistorySection singleSpeed = RunHistoryContent.Build(singleRtRec, false)[0];
+        Assert(singleText.IndexOf("解码 tok/s\t—\t200.0\t200.0", StringComparison.Ordinal) >= 0 &&
+            singleText.IndexOf("预填充 tok/s\t—\t未采到\t未采到", StringComparison.Ordinal) >= 0 &&
+            singleSpeed.Rows[0].Tooltip.IndexOf("仅采到 1 点", StringComparison.Ordinal) >= 0 &&
+            singleSpeed.Rows[0].Tooltip.IndexOf("采样点数 1", StringComparison.Ordinal) >= 0,
+            "D runtime: one valid sample displays the same value as sample min/max with tooltip hint");
+        string singleExpanded = RunHistoryContent.FullText(singleRtRec, true);
+        Assert(singleExpanded.IndexOf("解码运行采样", StringComparison.Ordinal) >= 0 &&
+            singleExpanded.IndexOf("均值 200.00 tok/s · 点数 1 · 覆盖 0.00 s · 仅采到 1 点", StringComparison.Ordinal) >= 0 &&
+            singleExpanded.IndexOf("自然完成对照", StringComparison.Ordinal) < 0,
+            "D runtime: expanded details mark 1 point; identical natural-complete table is omitted");
+
+        string singleCsv = Path.Combine(root, "single-runtime.csv");
+        Assert(RunHistoryStore.ExportCsv(singleCsv, new List<RunRecord> { singleRtRec }),
+            "D runtime: single-sample CSV export succeeds");
+        Dictionary<string, string> singleMap = ReadCsvRowMap(singleCsv, 1);
+        Assert(CsvCell(singleMap, "runtime_decode_mean_tok_s") == "200.00" &&
+            CsvCell(singleMap, "runtime_decode_min_tok_s") == "200.00" &&
+            CsvCell(singleMap, "runtime_decode_max_tok_s") == "200.00" &&
+            CsvCell(singleMap, "runtime_decode_samples") == "1" &&
+            CsvCell(singleMap, "runtime_decode_mean_method") == "arithmetic" &&
+            CsvCell(singleMap, "runtime_prefill_mean_tok_s") == "" &&
+            CsvCell(singleMap, "runtime_prefill_min_tok_s") == "" &&
+            CsvCell(singleMap, "runtime_prefill_max_tok_s") == "",
+            "D runtime: CSV writes the single valid runtime sample as min=max and blanks unsampled prefill");
+
+        // 4) Legacy schema=1 JSON compatibility: no fabricated actual scope/samples.
+        string legacyPath = Path.Combine(root, "legacy.json");
+        string legacyJson = "{\"Schema\":1,\"Runs\":[{\"Id\":\"legacy-1\",\"StartedAt\":\"2026-12-17T01:14:13\"," +
+            "\"EndedAt\":\"2026-12-17T01:15:41\",\"Status\":\"manual_stop\",\"Profile\":\"balanced\"," +
+            "\"ModelAlias\":\"LegacyModel\",\"Partial\":false,\"Requests\":{" +
+            "\"CompletedCount\":1,\"CancelledCount\":1,\"TotalRequests\":2,\"PromptTokens\":27443," +
+            "\"ReusedTokens\":19853,\"OutputTokens\":13709,\"DecodeSeconds\":0.34987277,\"PrefillSeconds\":0.3462," +
+            "\"DecodeTokS\":157.2,\"DecodeMinTokS\":157.2,\"DecodeMaxTokS\":157.2," +
+            "\"PrefillTokS\":517.04,\"PrefillMinTokS\":517.04,\"PrefillMaxTokS\":517.04," +
+            "\"DecodeSamples\":1,\"DecodeMissingCount\":0,\"PrefillSamples\":1,\"PrefillMissingCount\":0," +
+            "\"FirstTokenMeanS\":58.57,\"FirstTokenMinS\":58.57,\"FirstTokenMaxS\":58.57,\"FirstTokenSamples\":1," +
+            "\"MaxConcurrent\":1,\"MaxConcurrentAvailable\":true,\"WallThroughputTokS\":0.93," +
+            "\"WallThroughputAvailable\":true,\"WallTimingSamples\":1,\"WallTimingMissingCount\":0}}]}";
+        File.WriteAllText(legacyPath, legacyJson, new UTF8Encoding(false));
+        var legacyStore = new RunHistoryStore(legacyPath);
+        RunHistoryFile legacyFile = legacyStore.Load();
+        Assert(legacyStore.LastError == "" && legacyFile.Schema == 1 && legacyFile.Runs.Count == 1 &&
+            legacyFile.Runs[0].Requests.ScopeVersion == 0 &&
+            legacyFile.Runs[0].Requests.RuntimeRates == null,
+            "D legacy: schema=1 loads with scope version 0 and no runtime sample object");
+        RunRecord legacyRec = legacyFile.Runs[0];
+        Assert(RunHistoryContent.LeftRateText(legacyRec) == "157.2 tok/s†",
+            "D legacy: list falls back to old stop-only value with unit and legacy marker");
+        using (var legacyDialog = new RunHistoryDialog(legacyStore))
+        {
+            string legacyText = legacyDialog.DetailsText;
+            Assert(legacyText.IndexOf("LegacyModel", StringComparison.Ordinal) >= 0 &&
+                legacyText.IndexOf("旧记录：均值仅自然完成(stop)，运行采样未采集", StringComparison.Ordinal) >= 0 &&
+                legacyText.IndexOf("27,443\t13,709\t41,152", StringComparison.Ordinal) >= 0 &&
+                legacyText.IndexOf("19,853\t7,590\t72.3%", StringComparison.Ordinal) >= 0 &&
+                legacyText.IndexOf("请求 2 · 完成 1 · 取消 1　　平均首 token 58.570 s", StringComparison.Ordinal) >= 0 &&
+                legacyText.IndexOf("解码 tok/s\t157.2\t未采到\t未采到", StringComparison.Ordinal) >= 0 &&
+                legacyText.IndexOf("预填充 tok/s\t517.0\t未采到\t未采到", StringComparison.Ordinal) >= 0 &&
+                legacyText.IndexOf("旧记录未采集", StringComparison.Ordinal) < 0 &&
+                legacyText.IndexOf("自然完成对照", StringComparison.Ordinal) < 0,
+                "D legacy: default compact view marks stop-only averages and not-collected runtime extrema");
+            legacyDialog.SetDetailsExpanded(true);
+            string legacyExpanded = legacyDialog.DetailsText;
+            Assert(legacyExpanded.IndexOf("自然完成对照（仅 stop）", StringComparison.Ordinal) >= 0 &&
+                legacyExpanded.IndexOf("解码请求均速 (tok/s)\t157.20\t—\t—\t1", StringComparison.Ordinal) >= 0 &&
+                legacyExpanded.IndexOf("自然完成墙钟吞吐（仅 stop）", StringComparison.Ordinal) >= 0 &&
+                legacyExpanded.IndexOf("旧记录未采集", StringComparison.Ordinal) >= 0 &&
+                legacyExpanded.IndexOf("旧记录（schema 1）", StringComparison.Ordinal) >= 0 &&
+                CountOccurrences(legacyExpanded, "LegacyModel") == 1,
+                "D legacy: expanded details keep natural comparison, old wall throughput and diagnostics");
+        }
+        string legacyCsv = Path.Combine(root, "legacy.csv");
+        Assert(RunHistoryStore.ExportCsv(legacyCsv, new List<RunRecord> { legacyRec }),
+            "D legacy: CSV export succeeds");
+        Dictionary<string, string> legacyMap = ReadCsvRowMap(legacyCsv, 1);
+        Assert(CsvCell(legacyMap, "stats_version") == "0" &&
+            CsvCell(legacyMap, "decode_tok_s").Length > 0 &&
+            CsvCell(legacyMap, "actual_decode_tok_s") == "" &&
+            CsvCell(legacyMap, "actual_valid_output_tokens") == "" &&
+            CsvCell(legacyMap, "runtime_recorded") == "0" &&
+            CsvCell(legacyMap, "runtime_decode_mean_tok_s") == "" &&
+            CsvCell(legacyMap, "runtime_decode_samples") == "" &&
+            CsvCell(legacyMap, "runtime_prefill_samples") == "",
+            "D legacy: CSV keeps old columns and leaves new scoped/runtime fields empty (no fake 0 speed)");
+
+        // 5) Replay embedded sanitized bench fixtures (no docs/ dependency): stop-only wall throughput preserved.
+        string[] profiles = { "Quality", "Balanced", "Speed" };
+        double[] expectedWall = { 274.41, 285.78, 315.70 };
+        for (int i = 0; i < profiles.Length; i++)
+        {
+            RunRequestSummary b = ReplayBenchRequests(profiles[i]);
+            Assert(Math.Abs(b.WallThroughputTokS - expectedWall[i]) < 0.05 &&
+                Math.Abs(b.ActualWallThroughputTokS - b.WallThroughputTokS) < 0.01 &&
+                b.MaxConcurrentAvailable && Math.Abs(b.MaxConcurrent - 1) < 0.001 &&
+                b.ActualMaxConcurrentAvailable && Math.Abs(b.ActualMaxConcurrent - 1) < 0.001 &&
+                !b.RequestsWindowOverflow && b.DecodeMissingCount == 0 && b.PrefillMissingCount == 0 &&
+                b.WallTimingMissingCount == 0 && b.ActualDecodeMissingCount == 0 &&
+                b.ActualPrefillMissingCount == 0 && b.ActualWallTimingMissingCount == 0 &&
+                b.DecodeSamples == b.CompletedCount && b.ActualDecodeSamples == b.CompletedCount,
+                "D replay: embedded final-" + profiles[i] + " keeps wall " + expectedWall[i] +
+                " tok/s, max concurrency 1, no false overflow/missing [" +
+                b.WallThroughputTokS + "," + b.ActualWallThroughputTokS + "," +
+                b.MaxConcurrent + "," + b.DecodeSamples + "/" + b.CompletedCount + "]");
+        }
+
+        // English headings/labels for the compact view, tooltip, and expanded details.
+        var englishPhase = new RunPhaseStats { Samples = 2, Seconds = 1.0 };
+        englishPhase.Values["cpuPct"] = MetricStat(2, 10.0, 8.0, 12.0, 11.0);
+        replayRec.Phases = new Dictionary<string, RunPhaseStats>(StringComparer.Ordinal);
+        replayRec.Phases["decode"] = englishPhase;
+        bool oldEnglish = UiLanguage.English;
+        try
+        {
+            UiLanguage.English = true;
+            string englishDefault = RunHistoryContent.FullText(replayRec, false);
+            string englishExpanded = RunHistoryContent.FullText(replayRec, true);
+            RunHistorySection englishSpeed = RunHistoryContent.Build(replayRec, false)[0];
+            RunHistorySection englishUsage = RunHistoryContent.Build(replayRec, false)[1];
+            Assert(englishDefault.IndexOf("Speed", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Average", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Sample min", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Sample max", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Usage (Token)", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Input\tOutput\tTotal", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Cache hit\tNew read\tCache hit rate", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("27,443\t13,709\t41,152", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("19,853\t7,590\t72.3%", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Requests 2 · stop 1 · cancelled 1 · missing timing 2  Avg first token 29.935 s", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Hardware", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("More details", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Natural-complete", StringComparison.Ordinal) < 0 &&
+                englishSpeed.Rows[0].Tooltip.IndexOf("5 sample points", StringComparison.Ordinal) >= 0 &&
+                englishUsage.Rows[0].Tooltip.IndexOf("Cumulative across all requests", StringComparison.Ordinal) >= 0 &&
+                RunHistoryContent.LeftRateText(replayRec).EndsWith(" tok/s", StringComparison.Ordinal) &&
+                englishExpanded.IndexOf("Natural-complete comparison (stop only)", StringComparison.Ordinal) >= 0 &&
+                englishExpanded.IndexOf("Additional stats", StringComparison.Ordinal) >= 0 &&
+                englishExpanded.IndexOf("Decode runtime sampling", StringComparison.Ordinal) >= 0 &&
+                englishExpanded.IndexOf("Hardware by phase", StringComparison.Ordinal) >= 0 &&
+                englishExpanded.IndexOf("Effective tuning", StringComparison.Ordinal) >= 0 &&
+                englishExpanded.IndexOf("Diagnostics", StringComparison.Ordinal) >= 0 &&
+                englishExpanded.IndexOf("Less details", StringComparison.Ordinal) >= 0,
+                "D bilingual: English UI covers compact speed/usage/hardware, hover tooltip and expanded details");
+        }
+        finally
+        {
+            UiLanguage.English = oldEnglish;
+        }
+
+        RunHistoryReminderChecks(Path.Combine(root, "reminder"));
+        RunHistoryCompactChecks(Path.Combine(root, "compact-display"));
+        RunUsageScopeChecks(Path.Combine(root, "usage-scope"));
+    }
+
+    private static void RunHistoryReminderChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        var store = new RunHistoryStore(Path.Combine(root, "reminder.json"));
+        foreach (string reason in new[] { "auto_stop", "external_stop", "restart", "rollback" })
+        {
+            var rec = new RunHistoryRecorder(store, null, DateTime.UtcNow, 0, "", false, "");
+            Assert(rec.Close(reason, 0) && !rec.ManualStopSaved,
+                "Background stops do not trigger the history reminder: " + reason);
+        }
+        string blocked = Path.Combine(root, "blocked");
+        File.WriteAllText(blocked, "file");
+        var failed = new RunHistoryRecorder(new RunHistoryStore(Path.Combine(blocked, "run.json")),
+            null, DateTime.UtcNow, 0, "", false, "");
+        Assert(!failed.Close("manual_stop", 0) && !failed.ManualStopSaved,
+            "A failed save must not offer a missing record");
+        using (var prompt = new RunHistoryReminder())
+        {
+            Assert(!prompt.DoNotRemind && !prompt.AllowCloseToTray &&
+                prompt.StartPosition == FormStartPosition.CenterParent &&
+                prompt.AcceptButton != null && prompt.CancelButton != null,
+                "Centered reminder defaults to showing again and supports both actions");
+            foreach (Control child in prompt.Controls)
+                if (child is ChoiceCheck) ((ChoiceCheck)child).Checked = true;
+            Assert(prompt.DoNotRemind, "Reminder checkbox retains the choice");
+        }
+        string fallback = root + "-fallback";
+        try
+        {
+            LauncherStorage.ConfigureForTests(root, fallback, LauncherInstallationState.Portable, null, null);
+            Assert(LauncherStorage.WriteValue(LauncherStorage.PrefsWritePath, "other", "keep") &&
+                !RunHistoryReminder.Suppressed && RunHistoryReminder.Suppress(), "Opt out of reminders");
+            LauncherStorage.ConfigureForTests(root, fallback, LauncherInstallationState.Portable, null, null);
+            Assert(RunHistoryReminder.Suppressed &&
+                LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "other") == "keep",
+                "Opt-out survives reopen and preserves other settings");
+        }
+        finally { LauncherStorage.ResetForTests(); }
+    }
+
+    private static void RunUsageScopeChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string input, output, total, cached, newRead, hit;
+
+        // Aggregated all-request usage: cancelled + stop requests of very different
+        // lengths. The hit rate is token-weighted (19,853 / 27,443 = 72.3%),
+        // not the arithmetic mean of per-request ratios (about 36.4%).
+        var usageAgg = new RunAggregator();
+        usageAgg.ObserveRequests(new[]
+        {
+            RateRow("u-cancel", 1, "cancelled", 27264, 19853, 100, 13654, 239.9, 56.9, 1.3, 0, 60),
+            RateRow("u-stop", 2, "stop", 179, 0, 20, 55, 157.2, 0.35, 58.57, 61, 60)
+        });
+        RunRequestSummary replay = usageAgg.Build(new RunRecord()).Requests;
+        RunHistoryContent.UsageTokenValues(replay, out input, out output, out total,
+            out cached, out newRead, out hit);
+        Assert(input == "27,443" && output == "13,709" && total == "41,152" &&
+            cached == "19,853" && newRead == "7,590" && hit == "72.3%",
+            "U usage: cancelled + stop different-length requests use token-weighted cumulative totals [" +
+            input + "," + output + "," + total + "," + cached + "," + newRead + "," + hit + "]");
+
+        // Zero input: hit rate unavailable, never NaN/Infinity/100%.
+        var zeroInput = new RunRequestSummary
+        {
+            ScopeVersion = 2, TotalRequests = 1, CompletedCount = 1,
+            PromptTokens = 0, ReusedTokens = 0, OutputTokens = 123
+        };
+        RunHistoryContent.UsageTokenValues(zeroInput, out input, out output, out total,
+            out cached, out newRead, out hit);
+        Assert(input == "0" && output == "123" && total == "123" &&
+            cached == "0" && newRead == "0" && hit == "—",
+            "U usage: zero input keeps counts but hit rate is a dash");
+
+        var zeroHit = new RunRequestSummary
+        {
+            ScopeVersion = 2, TotalRequests = 1, CompletedCount = 1,
+            PromptTokens = 1000, ReusedTokens = 0, OutputTokens = 100
+        };
+        RunHistoryContent.UsageTokenValues(zeroHit, out input, out output, out total,
+            out cached, out newRead, out hit);
+        Assert(input == "1,000" && output == "100" && total == "1,100" &&
+            cached == "0" && newRead == "1,000" && hit == "0.0%",
+            "U usage: valid input with explicit zero cache hit shows 0.0%");
+
+        var allHit = new RunRequestSummary
+        {
+            ScopeVersion = 2, TotalRequests = 1, CompletedCount = 1,
+            PromptTokens = 1000, ReusedTokens = 1000, OutputTokens = 50
+        };
+        RunHistoryContent.UsageTokenValues(allHit, out input, out output, out total,
+            out cached, out newRead, out hit);
+        Assert(cached == "1,000" && newRead == "0" && hit == "100.0%",
+            "U usage: all-cached input yields zero new-read and 100.0%");
+
+        // Reuse > input and negative counters never produce negative new-read or >100%.
+        var anomalyReuse = new RunRequestSummary
+        {
+            ScopeVersion = 2, TotalRequests = 1, CompletedCount = 1,
+            PromptTokens = 100, ReusedTokens = 150, OutputTokens = 20
+        };
+        RunHistoryContent.UsageTokenValues(anomalyReuse, out input, out output, out total,
+            out cached, out newRead, out hit);
+        Assert(input == "100" && output == "20" && total == "120" &&
+            cached == "—" && newRead == "—" && hit == "—" &&
+            newRead.IndexOf("-", StringComparison.Ordinal) < 0 &&
+            !(hit.EndsWith("%", StringComparison.Ordinal) &&
+              double.Parse(hit.TrimEnd('%'), CultureInfo.InvariantCulture) > 100.0),
+            "U usage: reuse greater than input is marked unavailable, never negative/over 100%");
+
+        var negative = new RunRequestSummary
+        {
+            ScopeVersion = 2, TotalRequests = 1, CompletedCount = 1,
+            PromptTokens = -5, ReusedTokens = 1, OutputTokens = 10
+        };
+        RunHistoryContent.UsageTokenValues(negative, out input, out output, out total,
+            out cached, out newRead, out hit);
+        Assert(input == "—" && output == "—" && total == "—" &&
+            cached == "—" && newRead == "—" && hit == "—",
+            "U usage: negative counters display dashes");
+
+        // Legacy records: valid cumulative fields remain visible; missing payload is a dash.
+        var legacyMissing = new RunRequestSummary
+        {
+            ScopeVersion = 0, TotalRequests = 2, CompletedCount = 1, CancelledCount = 1,
+            PromptTokens = 0, ReusedTokens = 0, OutputTokens = 0
+        };
+        RunHistoryContent.UsageTokenValues(legacyMissing, out input, out output, out total,
+            out cached, out newRead, out hit);
+        Assert(input == "—" && output == "—" && total == "—" &&
+            cached == "—" && newRead == "—" && hit == "—",
+            "U usage: legacy record without token data shows dashes");
+
+        var legacyValid = new RunRequestSummary
+        {
+            ScopeVersion = 0, TotalRequests = 2, CompletedCount = 1, CancelledCount = 1,
+            PromptTokens = 27443, ReusedTokens = 19853, OutputTokens = 13709
+        };
+        RunHistoryContent.UsageTokenValues(legacyValid, out input, out output, out total,
+            out cached, out newRead, out hit);
+        Assert(input == "27,443" && output == "13,709" && total == "41,152" &&
+            cached == "19,853" && newRead == "7,590" && hit == "72.3%",
+            "U usage: legacy record with cumulative fields keeps token grid");
+
+        // Large numbers must not overflow long integer addition (max + max).
+        var huge = new RunRequestSummary
+        {
+            ScopeVersion = 2, TotalRequests = 1, CompletedCount = 1,
+            PromptTokens = long.MaxValue, ReusedTokens = 0, OutputTokens = long.MaxValue
+        };
+        RunHistoryContent.UsageTokenValues(huge, out input, out output, out total,
+            out cached, out newRead, out hit);
+        string expectedHugeTotal = ((decimal)long.MaxValue * 2m).ToString("N0", CultureInfo.InvariantCulture);
+        Assert(input == long.MaxValue.ToString("N0", CultureInfo.InvariantCulture) &&
+            output == input && total == expectedHugeTotal &&
+            newRead == input && hit == "0.0%",
+            "U usage: long.MaxValue input + output formats total without overflow [" + total + "]");
+
+        // Section structure and tooltip/plain-text contract.
+        var gridRec = new RunRecord();
+        gridRec.Id = "usage-grid";
+        gridRec.StartedAt = "2026-12-17T01:04:00";
+        gridRec.EndedAt = "2026-12-17T01:09:07";
+        gridRec.Status = "manual_stop";
+        gridRec.Profile = "balanced";
+        gridRec.ModelAlias = "UsageModel";
+        gridRec.Requests = MakeUsageSummary();
+        List<RunHistorySection> compact = RunHistoryContent.Build(gridRec, false);
+        Assert(compact.Count == 3 &&
+            compact[1].Title == "用量（Token）" &&
+            compact[1].Columns.Count == 3 &&
+            compact[1].Rows.Count == 2 &&
+            compact[1].Rows[0].Labels != null && compact[1].Rows[0].Labels.Length == 3 &&
+            compact[1].Rows[1].Labels != null && compact[1].Rows[1].Labels.Length == 3 &&
+            compact[1].Rows[0].Tooltip.IndexOf("按所有请求累计", StringComparison.Ordinal) >= 0 &&
+            compact[1].Rows[0].Tooltip.IndexOf("不代表单次上下文占用", StringComparison.Ordinal) >= 0 &&
+            compact[1].Footer.IndexOf("请求 12 · 完成 10 · 取消 2", StringComparison.Ordinal) >= 0 &&
+            compact[1].Footer.IndexOf("平均首 token 0.726 s", StringComparison.Ordinal) >= 0,
+            "U usage: compact layout is one 3-column x 2-row grid with explanation tooltip and status footer");
+        string plain = RunHistoryContent.FullText(gridRec, false);
+        Assert(plain.IndexOf("输入\t输出\t总量", StringComparison.Ordinal) >= 0 &&
+            plain.IndexOf("828,504\t76,024\t904,528", StringComparison.Ordinal) >= 0 &&
+            plain.IndexOf("缓存命中\t新读\t缓存命中率", StringComparison.Ordinal) >= 0 &&
+            plain.IndexOf("766,841\t61,663\t92.6%", StringComparison.Ordinal) >= 0 &&
+            plain.IndexOf("请求 12 · 完成 10 · 取消 2　　平均首 token 0.726 s", StringComparison.Ordinal) >= 0,
+            "U usage: plain-text export reflects the centered token grid");
+
+        var unavailableRun = new RunRecord { Requests = new RunRequestSummary { ScopeVersion = 2 } };
+        Assert(RunHistoryContent.LeftRateText(unavailableRun) == "—" &&
+            RunHistoryContent.LeftRateTooltip(unavailableRun).IndexOf("不可用", StringComparison.Ordinal) >= 0,
+            "U left rate: unavailable rate shows a dash without duplicated units");
+        string legacyTip = RunHistoryContent.LeftRateTooltip(new RunRecord
+        {
+            Requests = new RunRequestSummary { ScopeVersion = 0, DecodeSamples = 1, DecodeTokS = 157.2 }
+        });
+        Assert(legacyTip.IndexOf("旧记录", StringComparison.Ordinal) >= 0 &&
+            legacyTip.IndexOf("157.2 tok/s", StringComparison.Ordinal) >= 0 &&
+            legacyTip.IndexOf("tok/s tok/s", StringComparison.Ordinal) < 0,
+            "U left rate: legacy tooltip keeps one unit and explains stop-only source [" + legacyTip + "]");
+        Assert((RunHistoryPaint.CenterSingleFlags & TextFormatFlags.HorizontalCenter) != 0 &&
+            (RunHistoryPaint.CenterSingleFlags & TextFormatFlags.VerticalCenter) != 0 &&
+            (RunHistoryPaint.CenterSingleFlags & TextFormatFlags.SingleLine) != 0 &&
+            (RunHistoryPaint.CenterWrapFlags & TextFormatFlags.HorizontalCenter) != 0 &&
+            (RunHistoryPaint.CenterWrapFlags & TextFormatFlags.WordBreak) != 0,
+            "U centering: shared single-line and wrapped cell flags center both axes");
+
+        // Panel geometry: wide/125% and narrow forms must not truncate the rate column.
+        foreach (float zoom in new[] { 1f, 1.25f, 1.5f, 2f })
+        {
+            string zoomRoot = Path.Combine(root, "zoom-" + zoom.ToString("0.00", CultureInfo.InvariantCulture));
+            Directory.CreateDirectory(zoomRoot);
+            var store = new RunHistoryStore(Path.Combine(zoomRoot, "history.json"));
+            store.Save(new RunRecord
+            {
+                Id = "zoom-usage", StartedAt = gridRec.StartedAt, EndedAt = gridRec.EndedAt,
+                Status = "manual_stop", Profile = "balanced",
+                ModelAlias = "VeryLongModelName-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                Requests = MakeUsageSummary()
+            });
+            int oldValue = UiZoom.Percent;
+            try
+            {
+                SetUiZoom(zoom);
+                using (var dlg = new RunHistoryDialog(store))
+                {
+                    Assert(LayoutProblems(dlg).Count == 0,
+                        "U layout: dialog has no clipped/overlapping controls at " + zoom + "x");
+                    string text = dlg.DetailsText;
+                    Assert(text.IndexOf("904,528", StringComparison.Ordinal) >= 0 &&
+                        text.IndexOf("92.6%", StringComparison.Ordinal) >= 0,
+                        "U layout: token grid remains readable at " + zoom + "x");
+                    if (Math.Abs(zoom - 1f) < 0.001f)
+                    {
+                        dlg.ClientSize = new Size(780, 500);
+                        Application.DoEvents();
+                        Assert(LayoutProblems(dlg).Count == 0,
+                            "U layout: narrow minimum-size dialog keeps controls unclipped");
+                        Assert(dlg.DetailsText.IndexOf("828,504", StringComparison.Ordinal) >= 0 &&
+                            dlg.DetailsText.IndexOf("92.6%", StringComparison.Ordinal) >= 0,
+                            "U layout: narrow dialog still renders token grid and two-line-capable footer");
+                    }
+                }
+            }
+            finally
+            {
+                SetUiZoom(oldValue);
+            }
+        }
+    }
+
+    private static RunRequestSummary MakeUsageSummary()
+    {
+        return new RunRequestSummary
+        {
+            ScopeVersion = 2,
+            TotalRequests = 12,
+            CompletedCount = 10,
+            CancelledCount = 2,
+            ActualRequestCount = 12,
+            ActualValidRequests = 12,
+            ActualDecodeSamples = 12,
+            ActualDecodeTokS = 269.6515,
+            ActualPrefillSamples = 12,
+            ActualPrefillTokS = 8423.1016,
+            ActualFirstTokenSamples = 12,
+            ActualFirstTokenMeanS = 0.726,
+            PromptTokens = 828504,
+            ReusedTokens = 766841,
+            OutputTokens = 76024,
+            ActualOutputTokens = 76024,
+            ActualNewReadTokens = 61663,
+            DecodeSamples = 10,
+            DecodeTokS = 280.07,
+            PrefillSamples = 10,
+            PrefillTokS = 8434.37
+        };
+    }
+
+    private static void SetUiZoom(float zoom)
+    {
+        System.Reflection.FieldInfo field = typeof(UiScale).GetField("percent",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        if (field != null)
+            field.SetValue(null, (int)Math.Round(zoom * 100f));
+    }
+
+    internal sealed class MockBasaltService : IDisposable
+    {
+        private readonly TcpListener listener;
+        private readonly Thread thread;
+        private readonly object gate = new object();
+        private volatile bool stopping;
+        private string modelsJson = "{}";
+        private string metricsJson = "{}";
+        private string slotsJson = "[]";
+        private string mockModel = "";
+        private long mockStarted;
+        private long mockTotals;
+        private string mockRequestsJson = "[]";
+        private string mockLiveState = "idle";
+        private int mockLiveQueued;
+        private double mockLiveTokS;
+        private double mockLivePrefillMean;
+        private double mockLiveElapsed;
+        private long mockLiveGenerated;
+        private long mockLivePromptTokens;
+        private int mockLiveActive;
+
+        internal int Port { get { return ((IPEndPoint)listener.LocalEndpoint).Port; } }
+
+        internal MockBasaltService()
+        {
+            listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            thread = new Thread(Loop);
+            thread.IsBackground = true;
+            thread.Start();
+        }
+
+        internal void SetScenario(string model, long started, long totals, string requestsJson)
+        {
+            lock (gate)
+            {
+                mockModel = model ?? "";
+                mockStarted = started;
+                mockTotals = totals;
+                mockRequestsJson = requestsJson ?? "[]";
+                mockLiveState = "idle";
+                mockLiveQueued = 0;
+                mockLiveTokS = 0;
+                mockLivePrefillMean = 0;
+                mockLiveElapsed = 0;
+                mockLiveGenerated = 0;
+                mockLivePromptTokens = 0;
+                mockLiveActive = 0;
+                RebuildMetricsLocked();
+            }
+        }
+
+        internal void SetLive(string state, double tokS, double prefillMean, double elapsed,
+            long generated, long promptTokens, int active, int queued)
+        {
+            lock (gate)
+            {
+                mockLiveState = state ?? "idle";
+                mockLiveTokS = tokS;
+                mockLivePrefillMean = prefillMean;
+                mockLiveElapsed = elapsed;
+                mockLiveGenerated = generated;
+                mockLivePromptTokens = promptTokens;
+                mockLiveActive = active;
+                mockLiveQueued = queued;
+                RebuildMetricsLocked();
+            }
+        }
+
+        private void RebuildMetricsLocked()
+        {
+            string escaped = (mockModel ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
+            modelsJson = "{\"object\":\"list\",\"data\":[{\"id\":\"" + escaped +
+                "\",\"status\":{\"value\":\"loaded\"},\"meta\":{\"n_ctx\":131072}}]}";
+            metricsJson = "{\"started\":" + mockStarted.ToString(CultureInfo.InvariantCulture) +
+                ",\"totals\":{\"requests\":" + mockTotals.ToString(CultureInfo.InvariantCulture) +
+                "},\"live\":{\"state\":\"" + mockLiveState +
+                "\",\"queued\":" + mockLiveQueued.ToString(CultureInfo.InvariantCulture) +
+                ",\"tok_s\":" + mockLiveTokS.ToString("R", CultureInfo.InvariantCulture) +
+                ",\"prefill_tok_s_mean\":" + mockLivePrefillMean.ToString("R", CultureInfo.InvariantCulture) +
+                ",\"elapsed_s\":" + mockLiveElapsed.ToString("R", CultureInfo.InvariantCulture) +
+                ",\"generated\":" + mockLiveGenerated.ToString(CultureInfo.InvariantCulture) +
+                ",\"prompt_tokens\":" + mockLivePromptTokens.ToString(CultureInfo.InvariantCulture) +
+                ",\"slots\":{\"total\":1,\"active\":" + mockLiveActive.ToString(CultureInfo.InvariantCulture) + "}}," +
+                "\"engine\":{\"model\":\"" + escaped + "\"},\"requests\":" + mockRequestsJson + "}";
+            slotsJson = "[{\"id\":0,\"ctx_used\":0}]";
+        }
+
+        internal static string RequestJson(int seq, long output, double start, double duration, int slot)
+        {
+            string id = "r_" + seq.ToString("D4", CultureInfo.InvariantCulture);
+            double rate = output > 0 ? output / Math.Max(0.1, duration) : 0;
+            return "{\"id\":\"" + id + "\",\"time\":" +
+                start.ToString("R", CultureInfo.InvariantCulture) +
+                ",\"slot\":" + slot.ToString(CultureInfo.InvariantCulture) +
+                ",\"finish\":\"stop\",\"duration_s\":" +
+                duration.ToString("R", CultureInfo.InvariantCulture) +
+                ",\"ttft_s\":0.1,\"prompt_tokens\":100,\"reused\":0,\"prompt_ms\":25," +
+                "\"output_tokens\":" + output.ToString(CultureInfo.InvariantCulture) +
+                ",\"decode_tok_s\":" + rate.ToString("R", CultureInfo.InvariantCulture) + "}";
+        }
+
+        internal static string RequestsJson(int highest, int lowest, long output)
+        {
+            var sb = new StringBuilder();
+            sb.Append("[");
+            bool first = true;
+            for (int seq = highest; seq >= lowest; seq--)
+            {
+                if (!first) sb.Append(",");
+                first = false;
+                sb.Append(RequestJson(seq, output, 100 + seq, 1, 0));
+            }
+            sb.Append("]");
+            return sb.ToString();
+        }
+
+        private void Loop()
+        {
+            while (!stopping)
+            {
+                TcpClient client = null;
+                try
+                {
+                    client = listener.AcceptTcpClient();
+                }
+                catch
+                {
+                    break;
+                }
+                try
+                {
+                    Handle(client);
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    try { client.Close(); } catch { }
+                }
+            }
+        }
+
+        private void Handle(TcpClient client)
+        {
+            client.ReceiveTimeout = 1500;
+            client.SendTimeout = 1500;
+            NetworkStream stream = client.GetStream();
+            var sb = new StringBuilder();
+            byte[] buffer = new byte[2048];
+            while (sb.Length < 16384 && sb.ToString().IndexOf("\r\n\r\n", StringComparison.Ordinal) < 0)
+            {
+                int read = stream.Read(buffer, 0, buffer.Length);
+                if (read <= 0) break;
+                sb.Append(Encoding.ASCII.GetString(buffer, 0, read));
+            }
+            string request = sb.ToString();
+            if (request.Length == 0) return;
+            int lineEnd = request.IndexOf("\r\n", StringComparison.Ordinal);
+            string firstLine = lineEnd >= 0 ? request.Substring(0, lineEnd) : request;
+            string[] parts = firstLine.Split(' ');
+            string path = parts.Length > 1 ? parts[1] : "/";
+            int query = path.IndexOf('?');
+            if (query >= 0) path = path.Substring(0, query);
+            string body;
+            lock (gate)
+            {
+                if (path.StartsWith("/v1/models", StringComparison.Ordinal)) body = modelsJson;
+                else if (path.StartsWith("/metrics", StringComparison.Ordinal)) body = metricsJson;
+                else if (path.StartsWith("/slots", StringComparison.Ordinal)) body = slotsJson;
+                else body = "{}";
+            }
+            byte[] payload = Encoding.UTF8.GetBytes(body);
+            string headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n" +
+                "Content-Length: " + payload.Length.ToString(CultureInfo.InvariantCulture) +
+                "\r\nConnection: close\r\n\r\n";
+            byte[] headerBytes = Encoding.ASCII.GetBytes(headers);
+            stream.Write(headerBytes, 0, headerBytes.Length);
+            stream.Write(payload, 0, payload.Length);
+            stream.Flush();
+        }
+
+        public void Dispose()
+        {
+            stopping = true;
+            try { listener.Stop(); } catch { }
+            try { if (thread != null && thread.IsAlive) thread.Join(2000); } catch { }
+        }
+    }
+
+    private sealed class SyncProgress<T> : IProgress<T>
+    {
+        private readonly Action<T> report;
+        internal SyncProgress(Action<T> report) { this.report = report; }
+        public void Report(T value) { if (report != null) report(value); }
+    }
+
+    private sealed class FixtureHttpServer : IDisposable
+    {
+        private readonly HttpListener listener = new HttpListener();
+        private readonly Thread worker;
+        private readonly object gate = new object();
+        private readonly Dictionary<string, byte[]> routes = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        private readonly Dictionary<string, int> counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        private readonly HashSet<string> ignoreRange = new HashSet<string>(StringComparer.Ordinal);
+        private readonly HashSet<string> badRange = new HashSet<string>(StringComparer.Ordinal);
+        private readonly HashSet<string> missing = new HashSet<string>(StringComparer.Ordinal);
+        private volatile bool stop;
+
+        internal string BaseUrl { get; private set; }
+        internal volatile bool SawRange;
+
+        internal FixtureHttpServer()
+        {
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            BaseUrl = "http://127.0.0.1:" + port;
+            listener.Prefixes.Add(BaseUrl + "/");
+            listener.Start();
+            worker = new Thread(Serve);
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
+        internal void Add(string path, byte[] data) { lock (gate) { routes[path] = data; missing.Remove(path); } }
+        internal void AddIgnoringRange(string path, byte[] data)
+        {
+            lock (gate) { routes[path] = data; ignoreRange.Add(path); missing.Remove(path); }
+        }
+        internal void AddBadRange(string path, byte[] data)
+        {
+            lock (gate) { routes[path] = data; badRange.Add(path); missing.Remove(path); }
+        }
+        internal void AddMissing(string path) { lock (gate) { missing.Add(path); routes.Remove(path); } }
+        internal int Requests(string path)
+        {
+            lock (gate)
+            {
+                int value;
+                return counts.TryGetValue(path, out value) ? value : 0;
+            }
+        }
+        internal void ResetCounts() { lock (gate) { counts.Clear(); } }
+
+        private void Serve()
+        {
+            while (!stop)
+            {
+                HttpListenerContext context;
+                try { context = listener.GetContext(); }
+                catch { return; }
+                try
+                {
+                    string path = Uri.UnescapeDataString(context.Request.Url.AbsolutePath);
+                    byte[] data;
+                    bool ignore, bad, absent;
+                    lock (gate)
+                    {
+                        int count;
+                        counts.TryGetValue(path, out count);
+                        counts[path] = count + 1;
+                        routes.TryGetValue(path, out data);
+                        ignore = ignoreRange.Contains(path);
+                        bad = badRange.Contains(path);
+                        absent = missing.Contains(path);
+                    }
+                    if (absent || data == null)
+                    {
+                        context.Response.StatusCode = 404;
+                        context.Response.Close();
+                        continue;
+                    }
+                    string range = context.Request.Headers["Range"] ?? "";
+                    long offset = 0;
+                    if (!ignore && range.StartsWith("bytes=", StringComparison.Ordinal) &&
+                        range.EndsWith("-", StringComparison.Ordinal))
+                    {
+                        long.TryParse(range.Substring(6, range.Length - 7), out offset);
+                    }
+                    if (!ignore && offset > 0 && offset < data.Length)
+                    {
+                        SawRange = true;
+                        context.Response.StatusCode = 206;
+                        long advertised = bad ? offset + 1 : offset;
+                        context.Response.AddHeader("Content-Range",
+                            "bytes " + advertised + "-" + (data.Length - 1) + "/" + data.Length);
+                        context.Response.ContentLength64 = data.Length - offset;
+                        context.Response.OutputStream.Write(data, (int)offset, data.Length - (int)offset);
+                    }
+                    else
+                    {
+                        context.Response.StatusCode = 200;
+                        context.Response.ContentLength64 = data.Length;
+                        context.Response.OutputStream.Write(data, 0, data.Length);
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    try { context.Response.Close(); } catch { }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            stop = true;
+            try { listener.Stop(); } catch { }
+            try { listener.Close(); } catch { }
+            try { worker.Join(2000); } catch { }
+        }
+    }
+
+    private static ModelCatalogEntry MakeSplitCatalogEntry(string fileName1, string fileName2,
+        byte[] part1, byte[] part2, long? overrideTotal = null)
+    {
+        string digest1 = HexHashBytes(part1);
+        string digest2 = HexHashBytes(part2);
+        long total = overrideTotal ?? (part1.LongLength + part2.LongLength);
+        return new ModelCatalogEntry(
+            "fixture-deepseek-1214-split", "Fixture 1214 Split", fileName1, "fixture/DeepSeek-1214",
+            "rev-fixture", total, digest1, "fixture", "fixture", "2026-12-14",
+            new[] { new ModelCatalogPart(fileName2, part2.LongLength, digest2) }, true);
+    }
+
+    private static void DeepSeek1214Checks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string dummyPart;
+        long metaOffset;
+        int metaPart;
+
+        // Single-file v3 is valid without a -01 suffix and needs engine >= 0.8.0.
+        string singleFolder = Path.Combine(root, "single");
+        string single = CreateV3Pack(singleFolder, "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
+            false, out dummyPart, out metaOffset, out metaPart);
+        BasaltModelInfo singleInfo = BasaltModelInspector.Inspect(single);
+        Assert(singleInfo.Valid && singleInfo.Version == 3 && singleInfo.PartCount == 1 &&
+            !singleInfo.IsSplit && singleInfo.PartPaths.Length == 1 &&
+            singleInfo.Architecture == "deepseek41" && singleInfo.ContextLength == 1048576 &&
+            singleInfo.HasVision && singleInfo.HasExperts && singleInfo.HasDrafter &&
+            singleInfo.HasDspark && singleInfo.ExpertFormat == "mxfp4" &&
+            BasaltModelInspector.FormatLabel(singleInfo) == "BASALTMF v3",
+            "BASALTMF v3 single file reads metadata without requiring -01 suffix");
+        Assert(!BasaltModelInspector.EngineSupportsPack("0.7.3", singleInfo) &&
+            BasaltModelInspector.EngineSupportsPack("0.8.0", singleInfo) &&
+            BasaltModelInspector.EngineSupportsPack("0.9.1", singleInfo) &&
+            !BasaltModelInspector.EngineSupportsPack("", singleInfo) &&
+            !BasaltModelInspector.EngineSupportsPack("unknown", singleInfo),
+            "Version 3 packs require Basalt 0.8.0 or newer");
+        Assert(BasaltModelValidator.IsUsable(single), "Single-file v3 passes the validator");
+
+        // Existing version 2 remains supported; v2 must reject part flags.
+        string v2 = CreateModel(Path.Combine(root, "v2", "v2.basalt"),
+            "qwen4exp", 131072, false, true, false);
+        BasaltModelInfo v2Info = BasaltModelInspector.Inspect(v2);
+        Assert(v2Info.Valid && v2Info.Version == 2 && v2Info.PartCount == 1 &&
+            BasaltModelInspector.EngineSupportsPack("0.7.3", v2Info),
+            "Version 2 pack keeps working on older engines");
+        RewriteHeader(v2, delegate(byte[] h) { h[25] = 1; });
+        Assert(!BasaltModelInspector.Inspect(v2).Valid, "Version 2 rejects extra_parts");
+
+        // Split pack: all metadata sections on part 2, root on part 1.
+        string splitFolder = Path.Combine(root, "split");
+        string split = CreateV3Pack(splitFolder, "DeepSeek-Test-1214", true,
+            out dummyPart, out metaOffset, out metaPart);
+        string splitPart2 = Path.Combine(splitFolder, "DeepSeek-Test-1214-02.basalt");
+        BasaltModelInfo splitInfo = BasaltModelInspector.Inspect(split);
+        Assert(splitInfo.Valid && splitInfo.Version == 3 && splitInfo.PartCount == 2 &&
+            splitInfo.IsSplit && splitInfo.Length == 4L * 1024 * 1024 &&
+            splitInfo.PartPaths.Length == 2 && splitInfo.MetaPartIndex == 1 &&
+            splitInfo.Architecture == "deepseek41" && splitInfo.ContextLength == 1048576 &&
+            splitInfo.HasVision && splitInfo.HasExperts && splitInfo.HasDrafter &&
+            splitInfo.HasDspark && splitInfo.ExpertFormat == "mxfp4" &&
+            BasaltModelInspector.FormatLabel(splitInfo) == "BASALTMF v3 · 2 分片",
+            "Split v3 pack reads metadata from the referenced part 2: valid=" + splitInfo.Valid +
+            " err=" + splitInfo.Error + " ver=" + splitInfo.Version + " parts=" + splitInfo.PartCount +
+            " len=" + splitInfo.Length + " metaPart=" + splitInfo.MetaPartIndex +
+            " arch=" + splitInfo.Architecture + " ctx=" + splitInfo.ContextLength +
+            " vision=" + splitInfo.HasVision + " experts=" + splitInfo.HasExperts +
+            " drafter=" + splitInfo.HasDrafter + " dspark=" + splitInfo.HasDspark +
+            " fmt=" + splitInfo.ExpertFormat + " label=" + BasaltModelInspector.FormatLabel(splitInfo));
+        BasaltModelInfo onlyPart2 = BasaltModelInspector.Inspect(splitPart2);
+        Assert(!onlyPart2.Valid && onlyPart2.Error.IndexOf("-01", StringComparison.Ordinal) >= 0,
+            "Part 2 is rejected with a clear main-part hint");
+        Assert(BasaltModelValidator.IsUsable(split) && !BasaltModelValidator.IsUsable(splitPart2),
+            "Only the part 1 file is accepted as a model entry");
+
+        // Recognition cache invalidates when part 2 changes.
+        BasaltModelInfo cached = ContextPresets.Inspect(split);
+        Assert(cached.ContextLength == 1048576, "Cached split inspection starts from part 2 meta");
+        using (var stream = new FileStream(splitPart2, FileMode.Open, FileAccess.ReadWrite))
+        {
+            byte[] meta = new byte[2048];
+            stream.Position = metaOffset;
+            stream.Read(meta, 0, meta.Length);
+            string text = Encoding.UTF8.GetString(meta);
+            Assert(text.IndexOf("1048576", StringComparison.Ordinal) >= 0, "Fixture meta contains context");
+            text = text.Replace("1048576", " 524288");
+            byte[] replaced = Encoding.UTF8.GetBytes(text);
+            Assert(replaced.Length == meta.Length, "Context replacement keeps meta length");
+            stream.Position = metaOffset;
+            stream.Write(replaced, 0, replaced.Length);
+        }
+        File.SetLastWriteTimeUtc(splitPart2, DateTime.UtcNow.AddSeconds(3));
+        BasaltModelInfo refreshed = ContextPresets.Inspect(split);
+        Assert(refreshed.ContextLength == 524288,
+            "Changing part 2 invalidates the cached split inspection");
+
+        // Changing the root header also invalidates the cached inspection.
+        string cacheRootFolder = Path.Combine(root, "cache-root");
+        string cachePart2;
+        long cacheMetaOffset;
+        int cacheMetaPart;
+        string cacheRoot = CreateV3Pack(cacheRootFolder, "CacheSplit", true,
+            out cachePart2, out cacheMetaOffset, out cacheMetaPart);
+        Assert(ContextPresets.Inspect(cacheRoot).Valid, "Cache fixture starts valid");
+        RewriteHeader(cacheRoot, delegate(byte[] h) { h[32] ^= 1; });
+        Assert(!ContextPresets.Inspect(cacheRoot).Valid,
+            "Changing the root part header invalidates the cached split inspection");
+
+        Action<string, string, Action> invalidSplit = delegate(string name, string expectedPart,
+            Action mutate)
+        {
+            string folder = Path.Combine(root, "invalid-" + name);
+            string p2;
+            long mo;
+            int mp;
+            string p1 = CreateV3Pack(folder, "BadSplit", true, out p2, out mo, out mp);
+            mutate();
+            BasaltModelInfo info = BasaltModelInspector.Inspect(p1);
+            Assert(!info.Valid && info.Error.IndexOf(expectedPart, StringComparison.Ordinal) >= 0,
+                "Invalid split rejected (" + name + "): " + info.Error);
+        };
+        invalidSplit("missing", "缺少", delegate
+        {
+            File.Delete(Path.Combine(root, "invalid-missing", "BadSplit-02.basalt"));
+        });
+        invalidSplit("packid", "pack_id", delegate
+        {
+            RewriteHeader(Path.Combine(root, "invalid-packid", "BadSplit-02.basalt"),
+                delegate(byte[] h) { h[32] ^= 1; });
+        });
+        invalidSplit("partindex", "不匹配", delegate
+        {
+            RewriteHeader(Path.Combine(root, "invalid-partindex", "BadSplit-02.basalt"),
+                delegate(byte[] h) { h[24] = 2; });
+        });
+        invalidSplit("table-size", "不一致", delegate
+        {
+            string p2 = Path.Combine(root, "invalid-table-size", "BadSplit-02.basalt");
+            RewriteHeader(p2, delegate(byte[] h)
+            {
+                BitConverter.GetBytes((ulong)(2L * 1024 * 1024 + 1)).CopyTo(h, 64 + 72);
+            });
+        });
+        invalidSplit("table-packid", "pack_id", delegate
+        {
+            string p1 = Path.Combine(root, "invalid-table-packid", "BadSplit-01.basalt");
+            RewriteHeader(p1, delegate(byte[] h)
+            {
+                int count = BitConverter.ToInt32(h, 12);
+                h[64 + count * 128 + 8] ^= 1;
+            });
+        });
+        invalidSplit("truncated", "截断", delegate
+        {
+            string p2 = Path.Combine(root, "invalid-truncated", "BadSplit-02.basalt");
+            using (var stream = new FileStream(p2, FileMode.Open, FileAccess.Write))
+                stream.SetLength(1024 * 1024);
+        });
+        string noSuffixFolder = Path.Combine(root, "invalid-no-suffix");
+        string noSuffixPart2;
+        long noSuffixMeta;
+        int noSuffixMetaPart;
+        string noSuffixRoot = CreateV3Pack(noSuffixFolder, "BadSplit", true,
+            out noSuffixPart2, out noSuffixMeta, out noSuffixMetaPart);
+        string renamedRoot = Path.Combine(noSuffixFolder, "BadSplit.basalt");
+        File.Move(noSuffixRoot, renamedRoot);
+        BasaltModelInfo noSuffixInfo = BasaltModelInspector.Inspect(renamedRoot);
+        Assert(!noSuffixInfo.Valid &&
+            noSuffixInfo.Error.IndexOf("-01", StringComparison.Ordinal) >= 0,
+            "Split root without -01 suffix is rejected: " + noSuffixInfo.Error);
+
+        Action<string, Action<byte[]>, string> invalidSingle = delegate(string name,
+            Action<byte[]> mutate, string reason)
+        {
+            string folder = Path.Combine(root, "invalid-single-" + name);
+            string p;
+            long mo;
+            int mp;
+            string path = CreateV3Pack(folder, "BadSingle", false, out p, out mo, out mp);
+            RewriteHeader(path, mutate);
+            BasaltModelInfo info = BasaltModelInspector.Inspect(path);
+            Assert(!info.Valid, "Invalid v3 single rejected (" + name + "): " + reason);
+        };
+        invalidSingle("offset-overflow", delegate(byte[] h)
+        {
+            BitConverter.GetBytes(ulong.MaxValue).CopyTo(h, 64 + 64);
+        }, "forged offset overflow");
+        invalidSingle("overlap", delegate(byte[] h)
+        {
+            long firstOffset = BitConverter.ToInt64(h, 64 + 64);
+            BitConverter.GetBytes((ulong)firstOffset).CopyTo(h, 64 + 128 + 64);
+        }, "overlapping sections");
+        invalidSingle("duplicate", delegate(byte[] h)
+        {
+            Array.Clear(h, 64 + 128, 64);
+            Encoding.ASCII.GetBytes("gguf").CopyTo(h, 64 + 128);
+        }, "duplicate section name");
+        invalidSingle("bad-part", delegate(byte[] h) { h[64 + 112] = 1; },
+            "section references a missing part");
+        invalidSingle("bad-version", delegate(byte[] h) { BitConverter.GetBytes(4).CopyTo(h, 8); },
+            "unknown format version");
+
+        // Catalog entries: keep 1017 and add two independent 1214 choices.
+        ModelCatalogEntry old = ModelCatalog.Find("deepseek-v4.1-flash");
+        Assert(old != null && old.Repository == "jesdga/DeepSeek-V4.1-Flash-1017-Basalt" &&
+            old.FileName == "DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt" &&
+            old.Length == 259973824987L && old.FileCount == 1,
+            "Existing 1017 catalog entry and ID remain unchanged");
+        ModelCatalogEntry iq = ModelCatalog.Find("deepseek-v4.1-flash-1214-iq1-m");
+        Assert(iq != null &&
+            iq.DisplayName.IndexOf("1214", StringComparison.Ordinal) >= 0 &&
+            iq.DisplayName.IndexOf("IQ1_M", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            iq.FileName == "DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt" &&
+            iq.Repository == "jesdga/DeepSeek-V4.1-Flash-1214-Basalt" &&
+            iq.Revision == "2370588d40897ed5d0c189e4bfad05edb5fddba0" &&
+            iq.Length == 259957052610L &&
+            iq.Digest == "2417c22e6485749cff27a308d6816ef6a02f1ca95412877e2110f5709846b4c3" &&
+            iq.FileCount == 1 && iq.ModelScopeMaster && iq.ContextLimit == 1048576,
+            "1214 single-file UD-IQ1_M catalog metadata matches the pinned release");
+        ModelCatalogEntry mx = ModelCatalog.Find("deepseek-v4.1-flash-1214-mxfp4");
+        Assert(mx != null &&
+            mx.DisplayName.IndexOf("1214", StringComparison.Ordinal) >= 0 &&
+            mx.DisplayName.IndexOf("MXFP4", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            mx.FileName == "DeepSeek-V4.1-Flash-1214-01.basalt" &&
+            mx.FileCount == 2 && mx.Length == 510747237457L &&
+            mx.LengthAt(0) == 288792511757L &&
+            mx.DigestAt(0) == "8e4eff92411240ae426dbc2a4712b610317f6a013017bd6c6290af20fef9ad5c" &&
+            mx.FileNameAt(1) == "DeepSeek-V4.1-Flash-1214-02.basalt" &&
+            mx.LengthAt(1) == 221954725700L &&
+            mx.DigestAt(1) == "4ec246e59ccaec4e13e7825b71a477fcd34aeac5be2af86850e11d5b912b82e9" &&
+            mx.Repository == "jesdga/DeepSeek-V4.1-Flash-1214-Basalt" &&
+            mx.Revision == "2370588d40897ed5d0c189e4bfad05edb5fddba0" &&
+            mx.ModelScopeMaster && mx.ContextLimit == 1048576,
+            "1214 native MXFP4 split catalog metadata matches both pinned files");
+
+        // Repository scanning must require every part before clearing missing.
+        var scan = mx.Snapshot();
+        Func<string, long, string, Dictionary<string, object>> repoFile =
+            delegate(string path, long length, string digest)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "path", path }, { "size", length },
+                    { "lfs", new Dictionary<string, object> { { "oid", digest } } },
+                    { "lastCommit", new Dictionary<string, object> {
+                        { "id", new string('b', 40) }, { "date", "2026-12-14T00:00:00Z" } } }
+                };
+            };
+        Assert(ModelCatalog.ApplyFile(scan, repoFile(mx.FileNameAt(1), mx.LengthAt(1), mx.DigestAt(1)),
+                mx.Revision, false) && !scan.AllScanMatched,
+            "One split file alone does not satisfy repository verification");
+        Assert(ModelCatalog.ApplyFile(scan, repoFile(mx.FileName, mx.Length, mx.Digest),
+                mx.Revision, false) && scan.AllScanMatched,
+            "All split files satisfy repository verification");
+        var dropped = mx.Snapshot();
+        Assert(ModelCatalog.ApplyFile(dropped, repoFile(mx.FileNameAt(1), mx.LengthAt(1),
+                new string('c', 64)), mx.Revision, false) && dropped.ContextLimit == 0,
+            "Changing any split file clears the verified context limit");
+
+        // Installed detection requires the whole usable group.
+        string installedFolder = Path.Combine(root, "installed");
+        Directory.CreateDirectory(installedFolder);
+        File.Copy(split, Path.Combine(installedFolder, "DeepSeek-Test-1214-01.basalt"));
+        File.Copy(splitPart2, Path.Combine(installedFolder, "DeepSeek-Test-1214-02.basalt"));
+        byte[] p1bytes = File.ReadAllBytes(split);
+        byte[] p2bytes = File.ReadAllBytes(splitPart2);
+        var installedEntry = MakeSplitCatalogEntry("DeepSeek-Test-1214-01.basalt",
+            "DeepSeek-Test-1214-02.basalt", p1bytes, p2bytes);
+        Assert(installedEntry.IsInstalled(installedFolder) &&
+            installedEntry.MatchesInstalledSize(installedFolder),
+            "Installed split group is recognized only when all parts are usable");
+        var scannedModels = SetupWizardForm.ScanModels(Path.Combine(root, "scan-root"),
+            installedFolder);
+        Assert(scannedModels.Count == 1 &&
+            string.Equals(scannedModels[0].Path,
+                Path.Combine(installedFolder, "DeepSeek-Test-1214-01.basalt"),
+                StringComparison.OrdinalIgnoreCase),
+            "Model scanning exposes the split group once through its -01 file");
+        File.Delete(Path.Combine(installedFolder, "DeepSeek-Test-1214-02.basalt"));
+        Assert(!installedEntry.IsInstalled(installedFolder),
+            "Missing split sibling is not marked installed");
+        string part2Folder = Path.Combine(root, "only-part2");
+        Directory.CreateDirectory(part2Folder);
+        File.Copy(splitPart2, Path.Combine(part2Folder, "DeepSeek-Test-1214-02.basalt"));
+        Assert(!installedEntry.IsInstalled(part2Folder),
+            "A lone part 2 is not marked installed");
+        Assert(SetupWizardForm.ScanModels(Path.Combine(root, "scan-root2"), part2Folder).Count == 0,
+            "A lone part 2 is not exposed as a model entry");
+
+        // Local HTTP fixture for split downloads and resume semantics.
+        string sourceFolder = Path.Combine(root, "download-source");
+        string srcPart2;
+        long srcMeta;
+        int srcMetaPart;
+        string srcRoot = CreateV3Pack(sourceFolder, "DeepSeek-Download-1214", true,
+            out srcPart2, out srcMeta, out srcMetaPart);
+        byte[] part1 = File.ReadAllBytes(srcRoot);
+        byte[] part2Bytes = File.ReadAllBytes(srcPart2);
+        string fileName1 = Path.GetFileName(srcRoot);
+        string fileName2 = Path.GetFileName(srcPart2);
+        byte[] corrupt1 = (byte[])part1.Clone();
+        corrupt1[corrupt1.Length - 1] ^= 0x7F;
+
+        bool originalPrefer = DownloadMirrors.PreferOfficial;
+        var originalOverride = DownloadMirrors.ModelEndpointOverride;
+        try
+        {
+            using (var server = new FixtureHttpServer())
+            {
+                server.Add("/good/" + fileName1, part1);
+                server.Add("/good/" + fileName2, part2Bytes);
+                server.Add("/bad/" + fileName1, corrupt1);
+                server.Add("/bad/" + fileName2, part2Bytes);
+                server.AddMissing("/missing/" + fileName2);
+                server.Add("/payload", part1);
+                server.Add("bad-range", part1);
+                server.AddIgnoringRange("/ignore-range", part1);
+                // Fix path spelling for bad-range route.
+                server.Add("/badrange", part1);
+                server.AddBadRange("/badrange", part1);
+                server.AddIgnoringRange("/ignore-range", part1);
+
+                var entry = MakeSplitCatalogEntry(fileName1, fileName2, part1, part2Bytes);
+                DownloadMirrors.PreferOfficial = false;
+                DownloadMirrors.ModelEndpointOverride = delegate(ModelCatalogEntry e, string file)
+                {
+                    return new List<DownloadEndpoint>
+                    {
+                        new DownloadEndpoint("测试镜像", server.BaseUrl + "/good/" + file, true),
+                        new DownloadEndpoint("测试官方", server.BaseUrl + "/good/" + file, false)
+                    };
+                };
+                string models1 = Path.Combine(root, "models-success");
+                var progressEvents = new List<ModelDownloadProgress>();
+                var progress = new SyncProgress<ModelDownloadProgress>(delegate(ModelDownloadProgress p)
+                {
+                    progressEvents.Add(p);
+                });
+                string installed = ModelDownload.Fetch(entry, models1, CancellationToken.None,
+                    progress, false);
+                Assert(File.Exists(installed) &&
+                    File.Exists(Path.Combine(models1, fileName2)) &&
+                    RuntimeEnvironment.Hash(Path.Combine(models1, fileName1)) == entry.DigestAt(0) &&
+                    RuntimeEnvironment.Hash(Path.Combine(models1, fileName2)) == entry.DigestAt(1) &&
+                    entry.IsInstalled(models1) &&
+                    progressEvents.Count > 0 &&
+                    progressEvents[progressEvents.Count - 1].Total == entry.Length,
+                    "Split model downloads both parts with combined total progress");
+                Assert(server.Requests("/good/" + fileName1) == 1 &&
+                    server.Requests("/good/" + fileName2) == 1,
+                    "Split download requests each part once");
+
+                // Existing verified part is reused; only the missing part downloads.
+                server.ResetCounts();
+                File.Delete(Path.Combine(models1, fileName2));
+                ModelDownload.Fetch(entry, models1, CancellationToken.None, null, false);
+                Assert(server.Requests("/good/" + fileName1) == 0 &&
+                    server.Requests("/good/" + fileName2) == 1 &&
+                    File.Exists(Path.Combine(models1, fileName2)),
+                    "Verified existing split part is reused without downloading again");
+
+                // Bad mirror content falls back and never mixes with valid bytes.
+                DownloadMirrors.ModelEndpointOverride = delegate(ModelCatalogEntry e, string file)
+                {
+                    return new List<DownloadEndpoint>
+                    {
+                        new DownloadEndpoint("测试镜像", server.BaseUrl + "/bad/" + file, true),
+                        new DownloadEndpoint("备用官方源", server.BaseUrl + "/good/" + file, false)
+                    };
+                };
+                string models2 = Path.Combine(root, "models-fallback");
+                server.ResetCounts();
+                ModelDownload.Fetch(entry, models2, CancellationToken.None, null, false);
+                Assert(RuntimeEnvironment.Hash(Path.Combine(models2, fileName1)) == entry.DigestAt(0) &&
+                    RuntimeEnvironment.Hash(Path.Combine(models2, fileName2)) == entry.DigestAt(1) &&
+                    server.Requests("/bad/" + fileName1) == 1 &&
+                    server.Requests("/good/" + fileName1) == 1 &&
+                    Directory.GetFiles(models2, "*.rejected-*").Length > 0,
+                    "Hash mismatch falls back to the next source and quarantines the bad partial");
+
+                // Failure on part 2 must not install part 1 or touch existing files.
+                DownloadMirrors.ModelEndpointOverride = delegate(ModelCatalogEntry e, string file)
+                {
+                    if (file == fileName2)
+                        return new List<DownloadEndpoint> {
+                            new DownloadEndpoint("缺失分片", server.BaseUrl + "/missing/" + file, true) };
+                    return new List<DownloadEndpoint> {
+                        new DownloadEndpoint("测试镜像", server.BaseUrl + "/good/" + file, true) };
+                };
+                string models3 = Path.Combine(root, "models-fail");
+                Directory.CreateDirectory(models3);
+                string marker = Path.Combine(models3, fileName1);
+                File.WriteAllText(marker, "existing-model-must-stay");
+                bool failed = false;
+                try
+                {
+                    ModelDownload.Fetch(entry, models3, CancellationToken.None, null, true);
+                }
+                catch (DownloadFailedException)
+                {
+                    failed = true;
+                }
+                Assert(failed && File.ReadAllText(marker) == "existing-model-must-stay" &&
+                    !File.Exists(Path.Combine(models3, fileName2)),
+                    "Failed split group download does not replace existing model or leave part 2");
+
+                // Pre-cancelled download leaves an existing file untouched.
+                using (var canceled = new CancellationTokenSource())
+                {
+                    canceled.Cancel();
+                    bool cancelled = false;
+                    try { ModelDownload.Fetch(entry, models3, canceled.Token, null, true); }
+                    catch (OperationCanceledException) { cancelled = true; }
+                    Assert(cancelled && File.ReadAllText(marker) == "existing-model-must-stay",
+                        "Cancelled download preserves existing model files");
+                }
+
+                // Disk-space check uses missing bytes before network access.
+                DownloadMirrors.ModelEndpointOverride = delegate(ModelCatalogEntry e, string file)
+                {
+                    return new List<DownloadEndpoint> {
+                        new DownloadEndpoint("测试镜像", server.BaseUrl + "/good/" + file, true) };
+                };
+                var huge = MakeSplitCatalogEntry(fileName1, fileName2, part1, part2Bytes,
+                    8000000000000000000L);
+                bool spaceFailed = false;
+                try
+                {
+                    ModelDownload.Fetch(huge, Path.Combine(root, "models-space"),
+                        CancellationToken.None, null, false);
+                }
+                catch (IOException ex)
+                {
+                    spaceFailed = ex.Message.IndexOf("空间不足", StringComparison.Ordinal) >= 0;
+                }
+                Assert(spaceFailed, "Disk-space check reports missing bytes before downloading");
+
+                // Resume path: 206 appends after a valid prefix.
+                string dlFolder = Path.Combine(root, "file-downloader");
+                Directory.CreateDirectory(dlFolder);
+                string resumeTarget = Path.Combine(dlFolder, "resume.bin");
+                string resumePartial = resumeTarget + ".part";
+                int half = part1.Length / 2;
+                using (var partialStream = new FileStream(resumePartial, FileMode.Create))
+                    partialStream.Write(part1, 0, half);
+                File.WriteAllText(resumePartial + ".meta",
+                    "sha256=" + HexHashBytes(part1) + Environment.NewLine +
+                    "length=" + part1.Length + Environment.NewLine);
+                server.SawRange = false;
+                FileDownloader.Download(new List<DownloadEndpoint> {
+                        new DownloadEndpoint("续传", server.BaseUrl + "/payload", true) },
+                    resumeTarget, HexHashBytes(part1), part1.Length,
+                    CancellationToken.None, null);
+                Assert(server.SawRange && File.Exists(resumeTarget) &&
+                    RuntimeEnvironment.Hash(resumeTarget) == HexHashBytes(part1),
+                    "HTTP 206 resumes from the validated prefix and verifies the final hash");
+
+                // A 200 response must replace, not append to, a stale prefix.
+                string fullTarget = Path.Combine(dlFolder, "full.bin");
+                string fullPartial = fullTarget + ".part";
+                using (var partialStream = new FileStream(fullPartial, FileMode.Create))
+                    partialStream.Write(part1, 0, half);
+                File.WriteAllText(fullPartial + ".meta",
+                    "sha256=" + HexHashBytes(part1) + Environment.NewLine +
+                    "length=" + part1.Length + Environment.NewLine);
+                FileDownloader.Download(new List<DownloadEndpoint> {
+                        new DownloadEndpoint("全量", server.BaseUrl + "/ignore-range", true) },
+                    fullTarget, HexHashBytes(part1), part1.Length,
+                    CancellationToken.None, null);
+                Assert(File.Exists(fullTarget) &&
+                    RuntimeEnvironment.Hash(fullTarget) == HexHashBytes(part1),
+                    "HTTP 200 replaces a stale partial instead of appending");
+
+                // Invalid Content-Range is rejected and quarantined.
+                string badRangeTarget = Path.Combine(dlFolder, "badrange.bin");
+                string badRangePartial = badRangeTarget + ".part";
+                using (var partialStream = new FileStream(badRangePartial, FileMode.Create))
+                    partialStream.Write(part1, 0, half);
+                File.WriteAllText(badRangePartial + ".meta",
+                    "sha256=" + HexHashBytes(part1) + Environment.NewLine +
+                    "length=" + part1.Length + Environment.NewLine);
+                bool badRangeFailed = false;
+                try
+                {
+                    FileDownloader.Download(new List<DownloadEndpoint> {
+                            new DownloadEndpoint("错误续传", server.BaseUrl + "/badrange", true) },
+                        badRangeTarget, HexHashBytes(part1), part1.Length,
+                        CancellationToken.None, null);
+                }
+                catch (DownloadFailedException) { badRangeFailed = true; }
+                Assert(badRangeFailed && !File.Exists(badRangeTarget) &&
+                    !File.Exists(badRangePartial),
+                    "Inconsistent 206 Content-Range is rejected and the partial is quarantined");
+
+                // A full-length corrupt temp file is quarantined, then downloaded cleanly.
+                string badTempTarget = Path.Combine(dlFolder, "badtemp.bin");
+                string badTempPartial = badTempTarget + ".part";
+                using (var partialStream = new FileStream(badTempPartial, FileMode.Create))
+                    partialStream.Write(corrupt1, 0, corrupt1.Length);
+                File.WriteAllText(badTempPartial + ".meta",
+                    "sha256=" + HexHashBytes(part1) + Environment.NewLine +
+                    "length=" + part1.Length + Environment.NewLine);
+                FileDownloader.Download(new List<DownloadEndpoint> {
+                        new DownloadEndpoint("正常", server.BaseUrl + "/good/" + fileName1, true) },
+                    badTempTarget, HexHashBytes(part1), part1.Length,
+                    CancellationToken.None, null);
+                Assert(File.Exists(badTempTarget) &&
+                    RuntimeEnvironment.Hash(badTempTarget) == HexHashBytes(part1) &&
+                    Directory.GetFiles(dlFolder, "badtemp.bin.part.rejected-*").Length > 0,
+                    "Corrupt full-length temporary file is isolated and re-downloaded");
+            }
+        }
+        finally
+        {
+            DownloadMirrors.PreferOfficial = originalPrefer;
+            DownloadMirrors.ModelEndpointOverride = originalOverride;
+        }
+    }
+
+    private static string TestSha256(string path)
+    {
+        return HexHashBytes(File.ReadAllBytes(path));
+    }
+
+    private static void TestWriteBytes(string path, byte[] bytes)
+    {
+        string dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllBytes(path, bytes);
+    }
+
+    private static void TestWriteText(string path, string text)
+    {
+        TestWriteBytes(path, new UTF8Encoding(false).GetBytes(text ?? ""));
+    }
+
+    private static string TestHistoryJson(string runId)
+    {
+        return "{\"Schema\":2,\"Runs\":[{\"Id\":\"" + runId +
+            "\",\"StartedAt\":\"2026-12-01T00:00:00.0000000Z\",\"EndedAt\":\"2026-12-01T00:01:00.0000000Z\",\"Status\":\"manual_stop\"}]}";
+    }
+
+    private static bool HasText(IList<string> values, string token)
+    {
+        if (values == null) return false;
+        foreach (string value in values)
+        {
+            if (!string.IsNullOrEmpty(value) &&
+                value.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
+
+    private static int CountMigrationTemps(string directory)
+    {
+        if (!Directory.Exists(directory)) return 0;
+        return Directory.GetFiles(directory, "*.basalt-migrate-*.tmp").Length;
+    }
+
+    private static LauncherInstallEvidence LayoutEvidence(string directory, bool installed,
+        WindowsArchitectureKind pkg)
+    {
+        var evidence = new LauncherInstallEvidence
+        {
+            ExecutablePath = Path.Combine(directory, "Basalt控制台.exe"),
+            ExecutableDirectory = directory,
+            Snapshot = new WindowsArchitectureSnapshot
+            {
+                Os = pkg,
+                Process = pkg,
+                Package = pkg,
+                Source = "fixture"
+            },
+            RegistryReadSucceeded = true,
+            UninstallerExecutableExists = installed,
+            UninstallerDataExists = installed,
+            PackageMarkerState = pkg == WindowsArchitectureKind.Arm64
+                ? LauncherPackageMarkerState.ValidArm64
+                : LauncherPackageMarkerState.ValidX64
+        };
+        if (installed)
+        {
+            evidence.Registrations.Add(new LauncherInstallRegistryEntry
+            {
+                View = "Registry64",
+                KeyName = LauncherInstallClassifier.UninstallKeyName,
+                InstallLocation = directory,
+                AppPath = directory,
+                UninstallString = "\"" + Path.Combine(directory, "unins000.exe") + "\""
+            });
+        }
+        return evidence;
+    }
+
+    private static void StorageLayoutChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string prefsText = "# 用户注释\r\nlanguage=zh\r\nselected_context=2\r\n" +
+            "unknown_future_key=保留 值\r\nlan_api_key_protected=AQAA-ENCRYPTED-BLOB\r\n" +
+            "gpu_preferred_uuid=GPU-1234-UUID\r\n";
+        string pathsText = "# 路径配置\r\nbasalt_root=..\\Basalt 运行目录\r\n" +
+            "models_dir=models\\中文 模型\r\ncustom_key=keep me\r\n";
+        string historyText = TestHistoryJson("run-old-1");
+        string logText = "2026-12-01 earlier debug line" + Environment.NewLine;
+
+        // ---------- A: fresh installed layout (x64 and ARM64) ----------
+        string fresh = Path.Combine(root, "全新 x64 安装");
+        string freshFallback = Path.Combine(root, "fresh-fallback");
+        Directory.CreateDirectory(fresh);
+        var freshEngine = new LauncherStorageLayoutEngine(fresh, freshFallback,
+            LauncherInstallationState.Installed, null, null);
+        freshEngine.Prepare();
+        Assert(string.Equals(freshEngine.GetReadPath("control_prefs.ini"),
+            Path.Combine(fresh, "Config", "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(freshEngine.GetWritePath("launcher_paths.ini"),
+            Path.Combine(fresh, "Config", "launcher_paths.ini"), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(freshEngine.HistoryPath,
+            Path.Combine(fresh, "Data", "run_history.json"), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(freshEngine.ErrorLogPath,
+            Path.Combine(fresh, "Logs", "control_error.log"), StringComparison.OrdinalIgnoreCase),
+            "A: fresh installed layout uses Config/Data/Logs");
+        Assert(!Directory.Exists(Path.Combine(fresh, "Config")) &&
+            !Directory.Exists(Path.Combine(fresh, "Data")) &&
+            !Directory.Exists(Path.Combine(fresh, "Logs")),
+            "A: fresh prepare does not create empty formal directories");
+        Assert(LauncherStorage.UpdateValues(freshEngine.GetWritePath("control_prefs.ini"), new[]
+            {
+                new KeyValuePair<string, string>("language", "en")
+            }), "A: fresh prefs saved under Config");
+        TestWriteText(freshEngine.HistoryPath, TestHistoryJson("fresh-run"));
+        string freshErrPath;
+        Assert(freshEngine.AppendErrorLog("fresh error line" + Environment.NewLine, out freshErrPath) &&
+            string.Equals(freshErrPath, Path.Combine(fresh, "Logs", "control_error.log"),
+                StringComparison.OrdinalIgnoreCase),
+            "A: error log goes to Logs");
+        Assert(File.Exists(Path.Combine(fresh, "Config", "control_prefs.ini")) &&
+            File.Exists(Path.Combine(fresh, "Data", "run_history.json")) &&
+            !File.Exists(Path.Combine(fresh, "control_prefs.ini")) &&
+            !File.Exists(Path.Combine(fresh, "launcher_paths.ini")) &&
+            !File.Exists(Path.Combine(fresh, "run_history.json")) &&
+            !File.Exists(Path.Combine(fresh, "control_error.log")),
+            "A: fresh first writes do not scatter files in install root");
+
+        string armFresh = Path.Combine(root, "全新 ARM64 安装");
+        Directory.CreateDirectory(armFresh);
+        var armFreshEngine = new LauncherStorageLayoutEngine(armFresh,
+            Path.Combine(root, "arm-fallback"), LauncherInstallationState.Installed, null, null);
+        armFreshEngine.Prepare();
+        Assert(string.Equals(armFreshEngine.GetReadPath("control_prefs.ini"),
+            Path.Combine(armFresh, "Config", "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(armFreshEngine.ErrorLogPath,
+            Path.Combine(armFresh, "Logs", "control_error.log"), StringComparison.OrdinalIgnoreCase),
+            "A: fresh ARM64 installed layout identical");
+
+        // ---------- B: legacy install-root migration byte-for-byte ----------
+        string legacy = Path.Combine(root, "历史 D 盘 安装");
+        string legacyFb = Path.Combine(root, "legacy-root-fallback");
+        Directory.CreateDirectory(legacy);
+        byte[] utf16Prefs = new UnicodeEncoding(false, true).GetPreamble();
+        byte[] utf16Body = new UnicodeEncoding(false, false).GetBytes(prefsText);
+        byte[] utf16 = new byte[utf16Prefs.Length + utf16Body.Length];
+        Buffer.BlockCopy(utf16Prefs, 0, utf16, 0, utf16Prefs.Length);
+        Buffer.BlockCopy(utf16Body, 0, utf16, utf16Prefs.Length, utf16Body.Length);
+        TestWriteBytes(Path.Combine(legacy, "control_prefs.ini"), utf16);
+        TestWriteText(Path.Combine(legacy, "launcher_paths.ini"), pathsText);
+        TestWriteText(Path.Combine(legacy, "run_history.json"), historyText);
+        TestWriteText(Path.Combine(legacy, "control_error.log"), logText);
+        TestWriteText(Path.Combine(legacy, "README.md"), "用户自己改过的说明，不能删");
+        TestWriteBytes(Path.Combine(legacy, "Basalt控制台.exe.bak-20261211"), new byte[] { 1, 2, 3, 4 });
+        TestWriteText(Path.Combine(legacy, "notes.txt"), "unknown user file");
+        string legacyPrefsHash = TestSha256(Path.Combine(legacy, "control_prefs.ini"));
+        string legacyPathsHash = TestSha256(Path.Combine(legacy, "launcher_paths.ini"));
+        string legacyHistoryHash = TestSha256(Path.Combine(legacy, "run_history.json"));
+        string legacyLogHash = TestSha256(Path.Combine(legacy, "control_error.log"));
+        var legacyEngine = new LauncherStorageLayoutEngine(legacy, legacyFb,
+            LauncherInstallationState.Installed, null, null);
+        legacyEngine.Prepare();
+        string legacyConfigPrefs = Path.Combine(legacy, "Config", "control_prefs.ini");
+        string legacyConfigPaths = Path.Combine(legacy, "Config", "launcher_paths.ini");
+        string legacyDataHistory = Path.Combine(legacy, "Data", "run_history.json");
+        string legacyLog = Path.Combine(legacy, "Logs", "control_error.log");
+        Assert(TestSha256(legacyConfigPrefs) == legacyPrefsHash &&
+            TestSha256(legacyConfigPaths) == legacyPathsHash &&
+            TestSha256(legacyDataHistory) == legacyHistoryHash &&
+            TestSha256(legacyLog) == legacyLogHash,
+            "B: migration preserves exact bytes/encoding/comments/encrypted values");
+        Assert(LauncherStorage.ReadValue(legacyConfigPrefs, "unknown_future_key") == "保留 值" &&
+            LauncherStorage.ReadValue(legacyConfigPrefs, "lan_api_key_protected") == "AQAA-ENCRYPTED-BLOB" &&
+            LauncherStorage.ReadValue(legacyConfigPaths, "models_dir") == "models\\中文 模型",
+            "B: migrated files parse with existing readers and keep unknown/relative values");
+        Assert(File.Exists(Path.Combine(legacy, "control_prefs.ini")) &&
+            File.Exists(Path.Combine(legacy, "run_history.json")),
+            "B: old files stay until the first healthy launch confirmation");
+        Assert(legacyEngine.ConfirmFirstRunHealthy(),
+            "B: healthy first launch tidies verified old root files");
+        Assert(!File.Exists(Path.Combine(legacy, "control_prefs.ini")) &&
+            !File.Exists(Path.Combine(legacy, "launcher_paths.ini")) &&
+            !File.Exists(Path.Combine(legacy, "run_history.json")) &&
+            !File.Exists(Path.Combine(legacy, "control_error.log")),
+            "B: verified old root data files are tidied after first healthy launch");
+        Assert(File.Exists(Path.Combine(legacy, "README.md")) &&
+            File.Exists(Path.Combine(legacy, "Basalt控制台.exe.bak-20261211")) &&
+            File.Exists(Path.Combine(legacy, "notes.txt")) &&
+            File.ReadAllText(Path.Combine(legacy, "README.md")) == "用户自己改过的说明，不能删",
+            "B: user README, .bak and unknown files are untouched");
+
+        // ---------- C: only old fallback data, root writable ----------
+        string fbOnlyRoot = Path.Combine(root, "only-fallback-root");
+        string fbOnlyStore = Path.Combine(root, "only-fallback-store");
+        Directory.CreateDirectory(fbOnlyRoot);
+        TestWriteText(Path.Combine(fbOnlyStore, "control_prefs.ini"), prefsText);
+        TestWriteText(Path.Combine(fbOnlyStore, "launcher_paths.ini"), pathsText);
+        TestWriteText(Path.Combine(fbOnlyStore, "run_history.json"), historyText);
+        var fbOnlyEngine = new LauncherStorageLayoutEngine(fbOnlyRoot, fbOnlyStore,
+            LauncherInstallationState.Installed, null, null);
+        fbOnlyEngine.Prepare();
+        Assert(TestSha256(Path.Combine(fbOnlyRoot, "Config", "control_prefs.ini")) ==
+            TestSha256(Path.Combine(fbOnlyStore, "control_prefs.ini")) &&
+            TestSha256(Path.Combine(fbOnlyRoot, "Config", "launcher_paths.ini")) ==
+            TestSha256(Path.Combine(fbOnlyStore, "launcher_paths.ini")) &&
+            TestSha256(Path.Combine(fbOnlyRoot, "Data", "run_history.json")) ==
+            TestSha256(Path.Combine(fbOnlyStore, "run_history.json")),
+            "C: only-fallback data is selected per file into root Config/Data");
+        fbOnlyEngine.ConfirmFirstRunHealthy();
+        Assert(File.Exists(Path.Combine(fbOnlyStore, "control_prefs.ini")) &&
+            File.Exists(Path.Combine(fbOnlyStore, "run_history.json")),
+            "C: old shared fallback files are preserved (other instances may use them)");
+
+        // ---------- D: both copies exist, old effective read rule selects source ----------
+        string bothRoot = Path.Combine(root, "both-root-writable");
+        string bothFb = Path.Combine(root, "both-fallback-writable");
+        Directory.CreateDirectory(bothRoot);
+        string rootPrefs = "language=zh\r\nselected_context=1\r\nsource=root\r\n";
+        string fbPrefs = "language=en\r\nselected_context=4\r\nsource=fallback\r\n";
+        TestWriteText(Path.Combine(bothRoot, "control_prefs.ini"), rootPrefs);
+        TestWriteText(Path.Combine(bothFb, "control_prefs.ini"), fbPrefs);
+        var bothEngine = new LauncherStorageLayoutEngine(bothRoot, bothFb,
+            LauncherInstallationState.Installed, null, null);
+        bothEngine.Prepare();
+        Assert(File.Exists(Path.Combine(bothRoot, "Config", "control_prefs.ini")) &&
+            TestSha256(Path.Combine(bothRoot, "Config", "control_prefs.ini")) ==
+                TestSha256(Path.Combine(bothRoot, "control_prefs.ini")) &&
+            string.Equals(bothEngine.GetReadPath("control_prefs.ini"),
+                Path.Combine(bothRoot, "Config", "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+            LauncherStorage.ReadValue(bothEngine.GetReadPath("control_prefs.ini"), "source") == "root" &&
+            HasText(bothEngine.Warnings, "各有一份") &&
+            string.IsNullOrWhiteSpace(bothEngine.StartupNotice),
+            "D: root-writable conflict migrates effective root source silently and keeps both legacy copies");
+        Assert(File.ReadAllText(Path.Combine(bothFb, "control_prefs.ini")) == fbPrefs,
+            "D: non-selected fallback copy is untouched");
+        bothEngine.ConfirmFirstRunHealthy();
+        Assert(File.Exists(Path.Combine(bothFb, "control_prefs.ini")) &&
+            File.ReadAllText(Path.Combine(bothFb, "control_prefs.ini")) == fbPrefs &&
+            File.Exists(Path.Combine(bothRoot, "control_prefs.ini")) &&
+            File.ReadAllText(Path.Combine(bothRoot, "control_prefs.ini")) == rootPrefs,
+            "D: both conflicting legacy copies survive cleanup");
+
+        string bothRoRoot = Path.Combine(root, "both-root-readonly");
+        string bothRoFb = Path.Combine(root, "both-fallback-readonly");
+        Directory.CreateDirectory(bothRoRoot);
+        TestWriteText(Path.Combine(bothRoRoot, "control_prefs.ini"), "source=root-stale\r\n");
+        TestWriteText(Path.Combine(bothRoFb, "control_prefs.ini"), "source=fallback-effective\r\n");
+        Func<string, bool> rootReadOnly = delegate(string dir)
+        {
+            return !string.Equals(LauncherStorageLayoutEngine.NormalizeDirectory(dir),
+                LauncherStorageLayoutEngine.NormalizeDirectory(bothRoRoot),
+                StringComparison.OrdinalIgnoreCase);
+        };
+        var bothRoEngine = new LauncherStorageLayoutEngine(bothRoRoot, bothRoFb,
+            LauncherInstallationState.Installed, rootReadOnly, null);
+        bothRoEngine.Prepare();
+        Assert(bothRoEngine.UsedFallback &&
+            string.Equals(bothRoEngine.GetReadPath("control_prefs.ini"),
+                Path.Combine(bothRoEngine.IsolatedFallbackDirectory, "Config", "control_prefs.ini"),
+                StringComparison.OrdinalIgnoreCase) &&
+            LauncherStorage.ReadValue(bothRoEngine.GetReadPath("control_prefs.ini"), "source") == "fallback-effective" &&
+            LauncherStorage.ReadValue(Path.Combine(bothRoRoot, "control_prefs.ini"), "source") == "root-stale" &&
+            File.ReadAllText(Path.Combine(bothRoFb, "control_prefs.ini")).IndexOf("fallback-effective",
+                StringComparison.Ordinal) >= 0 &&
+            HasText(bothRoEngine.Warnings, "各有一份") &&
+            string.IsNullOrWhiteSpace(bothRoEngine.StartupNotice) &&
+            !bothRoEngine.ConfirmFirstRunHealthy(),
+            "D: read-only root conflict migrates effective fallback source silently and keeps both legacy copies");
+        Assert(File.Exists(Path.Combine(bothRoRoot, "control_prefs.ini")) &&
+            !Directory.Exists(Path.Combine(bothRoRoot, "Config")),
+            "D: read-only root is not written during fallback conflict");
+
+        // ---------- E: scattered files across both old locations ----------
+        string scatteredRoot = Path.Combine(root, "scattered-root");
+        string scatteredFb = Path.Combine(root, "scattered-fallback");
+        Directory.CreateDirectory(scatteredRoot);
+        TestWriteText(Path.Combine(scatteredRoot, "control_prefs.ini"), prefsText);
+        TestWriteText(Path.Combine(scatteredFb, "launcher_paths.ini"), pathsText);
+        TestWriteText(Path.Combine(scatteredFb, "run_history.json"), historyText);
+        TestWriteText(Path.Combine(scatteredFb, "control_error.log"), logText);
+        var scatteredEngine = new LauncherStorageLayoutEngine(scatteredRoot, scatteredFb,
+            LauncherInstallationState.Installed, null, null);
+        scatteredEngine.Prepare();
+        Assert(TestSha256(Path.Combine(scatteredRoot, "Config", "control_prefs.ini")) ==
+            TestSha256(Path.Combine(scatteredRoot, "control_prefs.ini")) &&
+            TestSha256(Path.Combine(scatteredRoot, "Config", "launcher_paths.ini")) ==
+            TestSha256(Path.Combine(scatteredFb, "launcher_paths.ini")) &&
+            TestSha256(Path.Combine(scatteredRoot, "Data", "run_history.json")) ==
+            TestSha256(Path.Combine(scatteredFb, "run_history.json")) &&
+            TestSha256(Path.Combine(scatteredRoot, "Logs", "control_error.log")) ==
+            TestSha256(Path.Combine(scatteredFb, "control_error.log")),
+            "E: scattered root/fallback files are resolved independently per file");
+
+        // ---------- F: existing new data wins; cleared history never revives ----------
+        string newWinsRoot = Path.Combine(root, "new-wins-root");
+        string newWinsFb = Path.Combine(root, "new-wins-fallback");
+        Directory.CreateDirectory(newWinsRoot);
+        TestWriteText(Path.Combine(newWinsRoot, "control_prefs.ini"), prefsText);
+        TestWriteText(Path.Combine(newWinsRoot, "launcher_paths.ini"), pathsText);
+        TestWriteText(Path.Combine(newWinsRoot, "run_history.json"), historyText);
+        var winsEngine1 = new LauncherStorageLayoutEngine(newWinsRoot, newWinsFb,
+            LauncherInstallationState.Installed, null, null);
+        winsEngine1.Prepare();
+        string winsPrefs = Path.Combine(newWinsRoot, "Config", "control_prefs.ini");
+        Assert(LauncherStorage.UpdateValues(winsPrefs, new[]
+            {
+                new KeyValuePair<string, string>("selected_context", "4")
+            }), "F: user changes migrated prefs");
+        Assert(LauncherStorage.ReadValue(winsPrefs, "unknown_future_key") == "保留 值" &&
+            LauncherStorage.ReadValue(winsPrefs, "lan_api_key_protected") == "AQAA-ENCRYPTED-BLOB",
+            "F: key-only save keeps unknown and encrypted values");
+        var winsStore = new RunHistoryStore(winsEngine1.HistoryPath);
+        Assert(winsStore.Clear(), "F: user clears new history while old root history still exists");
+        Assert(new RunHistoryStore(winsEngine1.HistoryPath).Load().Runs.Count == 0,
+            "F: history is empty after clear");
+        var winsEngine2 = new LauncherStorageLayoutEngine(newWinsRoot, newWinsFb,
+            LauncherInstallationState.Installed, null, null);
+        winsEngine2.Prepare();
+        Assert(LauncherStorage.ReadValue(Path.Combine(newWinsRoot, "Config", "control_prefs.ini"),
+            "selected_context") == "4" &&
+            LauncherStorage.ReadValue(Path.Combine(newWinsRoot, "Config", "control_prefs.ini"),
+            "unknown_future_key") == "保留 值",
+            "F: restart keeps newer prefs, does not overwrite with old root copy");
+        Assert(new RunHistoryStore(winsEngine2.HistoryPath).Load().Runs.Count == 0,
+            "F: restart after history clear does not resurrect old records");
+        winsEngine2.ConfirmFirstRunHealthy();
+        var winsEngine3 = new LauncherStorageLayoutEngine(newWinsRoot, newWinsFb,
+            LauncherInstallationState.Installed, null, null);
+        winsEngine3.Prepare();
+        Assert(new RunHistoryStore(winsEngine3.HistoryPath).Load().Runs.Count == 0 &&
+            File.Exists(Path.Combine(newWinsRoot, "run_history.json")) &&
+            HasText(winsEngine2.Warnings, "在迁移后被修改"),
+            "F: cleared history does not revive and changed target keeps root history original");
+
+        // Modified legacy root file after migration must never be deleted.
+        string modRoot = Path.Combine(root, "modified-legacy-root");
+        Directory.CreateDirectory(modRoot);
+        TestWriteText(Path.Combine(modRoot, "control_prefs.ini"), prefsText);
+        var modEngine = new LauncherStorageLayoutEngine(modRoot,
+            Path.Combine(root, "mod-fb"), LauncherInstallationState.Installed, null, null);
+        modEngine.Prepare();
+        TestWriteText(Path.Combine(modRoot, "control_prefs.ini"),
+            "language=en\r\nuser_edited_after_migration=1\r\n");
+        modEngine.ConfirmFirstRunHealthy();
+        Assert(File.Exists(Path.Combine(modRoot, "control_prefs.ini")) &&
+            LauncherStorage.ReadValue(Path.Combine(modRoot, "control_prefs.ini"),
+                "user_edited_after_migration") == "1" &&
+            HasText(modEngine.Warnings, "迁移后被修改"),
+            "F: legacy file modified after migration is kept with warning");
+
+        // ---------- G: corrupt source / corrupt destination are preserved ----------
+        string corruptRoot = Path.Combine(root, "corrupt-source");
+        Directory.CreateDirectory(corruptRoot);
+        byte[] badIni = new byte[] { 0xFF, 0xFF, 0x00, 0x41, 0x80 };
+        TestWriteBytes(Path.Combine(corruptRoot, "control_prefs.ini"), badIni);
+        TestWriteText(Path.Combine(corruptRoot, "run_history.json"), "{ not-json");
+        var corruptEngine = new LauncherStorageLayoutEngine(corruptRoot,
+            Path.Combine(root, "corrupt-fb"), LauncherInstallationState.Installed, null, null);
+        corruptEngine.Prepare();
+        Assert(!File.Exists(Path.Combine(corruptRoot, "Config", "control_prefs.ini")) &&
+            !File.Exists(Path.Combine(corruptRoot, "Data", "run_history.json")),
+            "G: corrupt old source is not migrated and no empty replacement is created");
+        Assert(Convert.ToBase64String(File.ReadAllBytes(Path.Combine(corruptRoot, "control_prefs.ini"))) ==
+            Convert.ToBase64String(badIni) &&
+            File.ReadAllText(Path.Combine(corruptRoot, "run_history.json")) == "{ not-json",
+            "G: corrupt originals are kept byte-for-byte");
+        Assert(!string.IsNullOrWhiteSpace(corruptEngine.StartupNotice) &&
+            HasText(corruptEngine.Warnings, "损坏"),
+            "G: corrupt source produces a user-visible warning");
+
+        string corruptDest = Path.Combine(root, "corrupt-destination");
+        Directory.CreateDirectory(corruptDest);
+        TestWriteBytes(Path.Combine(corruptDest, "Config", "control_prefs.ini"), badIni);
+        TestWriteText(Path.Combine(corruptDest, "control_prefs.ini"), prefsText);
+        var corruptDestEngine = new LauncherStorageLayoutEngine(corruptDest,
+            Path.Combine(root, "corrupt-dest-fb"), LauncherInstallationState.Installed, null, null);
+        corruptDestEngine.Prepare();
+        Assert(Convert.ToBase64String(File.ReadAllBytes(Path.Combine(corruptDest, "Config", "control_prefs.ini"))) ==
+            Convert.ToBase64String(badIni) &&
+            File.Exists(Path.Combine(corruptDest, "control_prefs.ini")) &&
+            !string.IsNullOrWhiteSpace(corruptDestEngine.StartupNotice),
+            "G: corrupt destination is preserved, not overwritten by old source or empty defaults");
+
+        // ---------- H: read-only fallback, permission restore never reads stale root ----------
+        string roRoot = Path.Combine(root, "readonly-initial");
+        string roFb = Path.Combine(root, "readonly-initial-fb");
+        Directory.CreateDirectory(roRoot);
+        TestWriteText(Path.Combine(roRoot, "control_prefs.ini"), prefsText);
+        var roEngine = new LauncherStorageLayoutEngine(roRoot, roFb,
+            LauncherInstallationState.Installed, rootReadOnlyFor(roRoot), null);
+        roEngine.Prepare();
+        Assert(roEngine.UsedFallback && !roEngine.DegradedReadOnly &&
+            File.Exists(Path.Combine(roEngine.IsolatedFallbackDirectory, "Config", "control_prefs.ini")) &&
+            TestSha256(Path.Combine(roEngine.IsolatedFallbackDirectory, "Config", "control_prefs.ini")) ==
+            TestSha256(Path.Combine(roRoot, "control_prefs.ini")),
+            "H: read-only install root migrates into isolated per-install fallback");
+        string roFallbackPrefs = Path.Combine(roEngine.IsolatedFallbackDirectory, "Config", "control_prefs.ini");
+        Assert(LauncherStorage.UpdateValues(roFallbackPrefs, new[]
+            {
+                new KeyValuePair<string, string>("selected_context", "6")
+            }), "H: new value saved in isolated fallback");
+        var roRecovered = new LauncherStorageLayoutEngine(roRoot, roFb,
+            LauncherInstallationState.Installed, null, null);
+        roRecovered.Prepare();
+        Assert(roRecovered.UsedFallback &&
+            LauncherStorage.ReadValue(roRecovered.GetReadPath("control_prefs.ini"), "selected_context") == "6" &&
+            LauncherStorage.ReadValue(Path.Combine(roRoot, "control_prefs.ini"), "selected_context") == "2",
+            "H: permission restored keeps fallback state and does not read stale root prefs");
+
+        string permRoot = Path.Combine(root, "permission-lost-after-primary");
+        string permFb = Path.Combine(root, "permission-lost-fallback");
+        Directory.CreateDirectory(permRoot);
+        TestWriteText(Path.Combine(permRoot, "control_prefs.ini"), prefsText);
+        var permEngine1 = new LauncherStorageLayoutEngine(permRoot, permFb,
+            LauncherInstallationState.Installed, null, null);
+        permEngine1.Prepare();
+        string permPrimaryPrefs = Path.Combine(permRoot, "Config", "control_prefs.ini");
+        Assert(LauncherStorage.UpdateValues(permPrimaryPrefs, new[]
+            {
+                new KeyValuePair<string, string>("selected_context", "5")
+            }), "H: newer value saved in primary before permission change");
+        var permEngine2 = new LauncherStorageLayoutEngine(permRoot, permFb,
+            LauncherInstallationState.Installed, rootReadOnlyFor(permRoot), null);
+        permEngine2.Prepare();
+        Assert(permEngine2.UsedFallback &&
+            LauncherStorage.ReadValue(Path.Combine(permEngine2.IsolatedFallbackDirectory,
+                "Config", "control_prefs.ini"), "selected_context") == "5",
+            "H: later read-only primary copies current new data into isolated fallback");
+        LauncherStorageState permState = permEngine2.State;
+        Assert(permState != null && permState.ActiveLocation == "fallback" && permState.Generation >= 2,
+            "H: fallback state has higher generation than superseded primary state");
+        var permEngine3 = new LauncherStorageLayoutEngine(permRoot, permFb,
+            LauncherInstallationState.Installed, null, null);
+        permEngine3.Prepare();
+        Assert(permEngine3.UsedFallback &&
+            LauncherStorage.ReadValue(permEngine3.GetReadPath("control_prefs.ini"), "selected_context") == "5",
+            "H: after permission returns, higher-generation fallback remains authoritative");
+
+        string freshPermRoot = Path.Combine(root, "fresh-save-then-readonly");
+        string freshPermFb = Path.Combine(root, "fresh-save-then-readonly-fb");
+        Directory.CreateDirectory(freshPermRoot);
+        var freshPerm1 = new LauncherStorageLayoutEngine(freshPermRoot, freshPermFb,
+            LauncherInstallationState.Installed, null, null);
+        freshPerm1.Prepare();
+        Assert(LauncherStorage.UpdateValues(freshPerm1.GetWritePath("control_prefs.ini"), new[]
+            {
+                new KeyValuePair<string, string>("selected_context", "3")
+            }), "H: fresh primary prefs saved without migration state");
+        var freshPerm2 = new LauncherStorageLayoutEngine(freshPermRoot, freshPermFb,
+            LauncherInstallationState.Installed, rootReadOnlyFor(freshPermRoot), null);
+        freshPerm2.Prepare();
+        Assert(freshPerm2.UsedFallback &&
+            TestSha256(freshPerm2.GetReadPath("control_prefs.ini")) ==
+            TestSha256(Path.Combine(freshPermRoot, "Config", "control_prefs.ini")),
+            "H: fresh primary data copied to fallback when directory becomes read-only");
+
+        // ---------- I: disk-full / interrupted / after-commit crash simulation ----------
+        string failRoot = Path.Combine(root, "interrupted-before-commit");
+        Directory.CreateDirectory(failRoot);
+        TestWriteText(Path.Combine(failRoot, "control_prefs.ini"), prefsText);
+        TestWriteText(Path.Combine(failRoot, "launcher_paths.ini"), pathsText);
+        TestWriteText(Path.Combine(failRoot, "run_history.json"), historyText);
+        var failEngine = new LauncherStorageLayoutEngine(failRoot,
+            Path.Combine(root, "interrupted-fb"), LauncherInstallationState.Installed, null,
+            delegate(string phase)
+            {
+                if (phase == "before-commit:legacy:run_history.json")
+                    throw new IOException("simulated disk full");
+            });
+        failEngine.Prepare();
+        Assert(File.Exists(Path.Combine(failRoot, "Config", "control_prefs.ini")) &&
+            File.Exists(Path.Combine(failRoot, "Config", "launcher_paths.ini")) &&
+            !File.Exists(Path.Combine(failRoot, "Data", "run_history.json")) &&
+            File.Exists(Path.Combine(failRoot, "run_history.json")) &&
+            CountMigrationTemps(Path.Combine(failRoot, "Data")) == 0,
+            "I: interrupted commit leaves no partial destination/temp and original readable");
+        LauncherStorageState failState = failEngine.State;
+        Assert(failState.Files.ContainsKey("run_history.json") &&
+            failState.Files["run_history.json"].Status == "Failed" &&
+            !string.IsNullOrWhiteSpace(failEngine.StartupNotice),
+            "I: interrupted migration records Failed and warns");
+        var failRetry = new LauncherStorageLayoutEngine(failRoot,
+            Path.Combine(root, "interrupted-fb"), LauncherInstallationState.Installed, null, null);
+        failRetry.Prepare();
+        Assert(TestSha256(Path.Combine(failRoot, "Data", "run_history.json")) ==
+            TestSha256(Path.Combine(failRoot, "run_history.json")) &&
+            failRetry.ConfirmFirstRunHealthy(),
+            "I: retry after failure completes migration and cleanup");
+
+        string noSpaceRoot = Path.Combine(root, "disk-full-write-temp");
+        Directory.CreateDirectory(noSpaceRoot);
+        TestWriteText(Path.Combine(noSpaceRoot, "control_prefs.ini"), prefsText);
+        TestWriteText(Path.Combine(noSpaceRoot, "launcher_paths.ini"), pathsText);
+        var noSpaceEngine = new LauncherStorageLayoutEngine(noSpaceRoot,
+            Path.Combine(root, "no-space-fb"), LauncherInstallationState.Installed, null,
+            delegate(string phase)
+            {
+                if (phase == "write-temp:legacy:control_prefs.ini")
+                    throw new IOException("simulated disk full");
+            });
+        noSpaceEngine.Prepare();
+        Assert(!File.Exists(Path.Combine(noSpaceRoot, "Config", "control_prefs.ini")) &&
+            File.Exists(Path.Combine(noSpaceRoot, "Config", "launcher_paths.ini")) &&
+            File.Exists(Path.Combine(noSpaceRoot, "control_prefs.ini")),
+            "I: disk-full during temp write leaves source intact and other files independent");
+        var noSpaceRetry = new LauncherStorageLayoutEngine(noSpaceRoot,
+            Path.Combine(root, "no-space-fb"), LauncherInstallationState.Installed, null, null);
+        noSpaceRetry.Prepare();
+        Assert(TestSha256(Path.Combine(noSpaceRoot, "Config", "control_prefs.ini")) ==
+            TestSha256(Path.Combine(noSpaceRoot, "control_prefs.ini")),
+            "I: retry after disk-full succeeds");
+
+        string occupiedRoot = Path.Combine(root, "file-in-use-simulation");
+        Directory.CreateDirectory(occupiedRoot);
+        TestWriteText(Path.Combine(occupiedRoot, "control_prefs.ini"), prefsText);
+        TestWriteText(Path.Combine(occupiedRoot, "launcher_paths.ini"), pathsText);
+        var occupiedEngine = new LauncherStorageLayoutEngine(occupiedRoot,
+            Path.Combine(root, "occupied-fb"), LauncherInstallationState.Installed, null,
+            delegate(string phase)
+            {
+                if (phase == "before-commit:legacy:launcher_paths.ini")
+                    throw new IOException("simulated target file in use");
+            });
+        occupiedEngine.Prepare();
+        Assert(File.Exists(Path.Combine(occupiedRoot, "Config", "control_prefs.ini")) &&
+            !File.Exists(Path.Combine(occupiedRoot, "Config", "launcher_paths.ini")) &&
+            File.Exists(Path.Combine(occupiedRoot, "launcher_paths.ini")) &&
+            CountMigrationTemps(Path.Combine(occupiedRoot, "Config")) == 0,
+            "I: occupied target keeps partial temp out, source intact, other files independent");
+        var occupiedRetry = new LauncherStorageLayoutEngine(occupiedRoot,
+            Path.Combine(root, "occupied-fb"), LauncherInstallationState.Installed, null, null);
+        occupiedRetry.Prepare();
+        Assert(TestSha256(Path.Combine(occupiedRoot, "Config", "launcher_paths.ini")) ==
+            TestSha256(Path.Combine(occupiedRoot, "launcher_paths.ini")),
+            "I: retry after target is released succeeds");
+
+        string afterRoot = Path.Combine(root, "crash-after-commit");
+        Directory.CreateDirectory(afterRoot);
+        TestWriteText(Path.Combine(afterRoot, "control_prefs.ini"), prefsText);
+        var afterEngine = new LauncherStorageLayoutEngine(afterRoot,
+            Path.Combine(root, "after-fb"), LauncherInstallationState.Installed, null,
+            delegate(string phase)
+            {
+                if (phase == "after-commit:legacy:control_prefs.ini")
+                    throw new IOException("simulated power loss after commit");
+            });
+        afterEngine.Prepare();
+        Assert(TestSha256(Path.Combine(afterRoot, "Config", "control_prefs.ini")) ==
+            TestSha256(Path.Combine(afterRoot, "control_prefs.ini")) &&
+            CountMigrationTemps(Path.Combine(afterRoot, "Config")) == 0,
+            "I: power loss after atomic commit leaves complete valid destination, no temp");
+        var afterRetry = new LauncherStorageLayoutEngine(afterRoot,
+            Path.Combine(root, "after-fb"), LauncherInstallationState.Installed, null, null);
+        afterRetry.Prepare();
+        Assert(afterRetry.State.Files.ContainsKey("control_prefs.ini") &&
+            afterRetry.State.Files["control_prefs.ini"].Status == "Migrated" &&
+            afterRetry.ConfirmFirstRunHealthy(),
+            "I: restart after post-commit crash confirms destination and tidies root original");
+
+        string staleRoot = Path.Combine(root, "stale-temp-power-loss");
+        Directory.CreateDirectory(staleRoot);
+        TestWriteText(Path.Combine(staleRoot, "control_prefs.ini"), prefsText);
+        TestWriteText(Path.Combine(staleRoot, "Config",
+            "control_prefs.ini.basalt-migrate-deadbeef.tmp"), "partial half-written");
+        var staleEngine = new LauncherStorageLayoutEngine(staleRoot,
+            Path.Combine(root, "stale-fb"), LauncherInstallationState.Installed, null, null);
+        staleEngine.Prepare();
+        Assert(TestSha256(Path.Combine(staleRoot, "Config", "control_prefs.ini")) ==
+            TestSha256(Path.Combine(staleRoot, "control_prefs.ini")) &&
+            CountMigrationTemps(Path.Combine(staleRoot, "Config")) == 0,
+            "I: stale own temp from power loss is cleaned and migration completes");
+
+        // ---------- J: concurrent startup ----------
+        string concRoot = Path.Combine(root, "concurrent-startup");
+        string concFb = Path.Combine(root, "concurrent-fb");
+        Directory.CreateDirectory(concRoot);
+        TestWriteText(Path.Combine(concRoot, "control_prefs.ini"), prefsText);
+        TestWriteText(Path.Combine(concRoot, "launcher_paths.ini"), pathsText);
+        TestWriteText(Path.Combine(concRoot, "run_history.json"), historyText);
+        var startGate = new ManualResetEvent(false);
+        var concErrors = new List<string>();
+        var concWarnings = new List<string>();
+        var concThreads = new List<Thread>();
+        object concGate = new object();
+        for (int i = 0; i < 4; i++)
+        {
+            var thread = new Thread(delegate()
+            {
+                try
+                {
+                    startGate.WaitOne();
+                    var concurrentEngine = new LauncherStorageLayoutEngine(concRoot, concFb,
+                        LauncherInstallationState.Installed, null, null);
+                    concurrentEngine.Prepare();
+                    lock (concGate)
+                    {
+                        foreach (string warning in concurrentEngine.Warnings)
+                            concWarnings.Add(warning);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lock (concGate) concErrors.Add(ex.ToString());
+                }
+            });
+            concThreads.Add(thread);
+            thread.Start();
+        }
+        startGate.Set();
+        foreach (Thread thread in concThreads) thread.Join(15000);
+        Assert(concErrors.Count == 0, "J: concurrent startup threads did not throw: " +
+            (concErrors.Count > 0 ? concErrors[0] : ""));
+        Assert(TestSha256(Path.Combine(concRoot, "Config", "control_prefs.ini")) ==
+            TestSha256(Path.Combine(concRoot, "control_prefs.ini")) &&
+            TestSha256(Path.Combine(concRoot, "Data", "run_history.json")) ==
+            TestSha256(Path.Combine(concRoot, "run_history.json")) &&
+            CountMigrationTemps(Path.Combine(concRoot, "Config")) == 0 &&
+            CountMigrationTemps(Path.Combine(concRoot, "Data")) == 0,
+            "J: concurrent startup performs one consistent migration without temp leftovers");
+        Assert(!HasText(concWarnings, "失败") && !HasText(concWarnings, "异常"),
+            "J: concurrent startup has no false migration failures");
+
+        // ---------- K: portable stays legacy and can read existing new data ----------
+        string portRoot = Path.Combine(root, "便携 副本");
+        string portFb = Path.Combine(root, "portable-fallback");
+        Directory.CreateDirectory(portRoot);
+        TestWriteText(Path.Combine(portRoot, "Config", "control_prefs.ini"), "language=en\r\nselected_context=6\r\n");
+        Directory.CreateDirectory(Path.Combine(portRoot, "Docs"));
+        var portEngine = new LauncherStorageLayoutEngine(portRoot, portFb,
+            LauncherInstallationState.Portable, null, null);
+        portEngine.Prepare();
+        Assert(string.Equals(portEngine.GetReadPath("control_prefs.ini"),
+            Path.Combine(portRoot, "Config", "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+            !File.Exists(Path.Combine(portRoot, "Config", "storage-state.json")) &&
+            portEngine.State == null,
+            "K: portable can read existing new-layout data without being treated as installed");
+        TestWriteText(Path.Combine(portRoot, "control_prefs.ini"), "language=zh\r\nselected_context=1\r\n");
+        var portEngine2 = new LauncherStorageLayoutEngine(portRoot, portFb,
+            LauncherInstallationState.Portable, null, null);
+        portEngine2.Prepare();
+        Assert(string.Equals(portEngine2.GetReadPath("control_prefs.ini"),
+            Path.Combine(portRoot, "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(portEngine2.GetWritePath("control_prefs.ini"),
+            Path.Combine(portRoot, "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+            LauncherStorage.ReadValue(Path.Combine(portRoot, "Config", "control_prefs.ini"), "language") == "en",
+            "K: portable with legacy root prefs keeps legacy convention and does not overwrite new data");
+
+        // Presence of Config or Docs never changes install classification.
+        string classifyDir = Path.Combine(root, "分类 安装目录");
+        Directory.CreateDirectory(Path.Combine(classifyDir, "Config"));
+        Directory.CreateDirectory(Path.Combine(classifyDir, "Docs"));
+        Assert(LauncherInstallClassifier.Classify(LayoutEvidence(classifyDir, false,
+            WindowsArchitectureKind.X64)).State == LauncherInstallationState.Portable,
+            "K: Config/Docs folders beside portable EXE do not prove installed state");
+        Assert(LauncherInstallClassifier.Classify(LayoutEvidence(classifyDir, true,
+            WindowsArchitectureKind.X64)).State == LauncherInstallationState.Installed &&
+            LauncherInstallClassifier.Classify(LayoutEvidence(classifyDir, true,
+            WindowsArchitectureKind.Arm64)).State == LauncherInstallationState.Installed,
+            "K: x64/ARM64 installed evidence remains recognized with Config/Data/Docs layout");
+
+        // ---------- L: rollback restores old-readable positions safely ----------
+        string rbRoot = Path.Combine(root, "rollback-layout");
+        string rbFb = Path.Combine(root, "rollback-fallback");
+        Directory.CreateDirectory(rbRoot);
+        TestWriteText(Path.Combine(rbRoot, "control_prefs.ini"), prefsText);
+        TestWriteText(Path.Combine(rbRoot, "launcher_paths.ini"), pathsText);
+        TestWriteText(Path.Combine(rbRoot, "run_history.json"), historyText);
+        var rbEngine1 = new LauncherStorageLayoutEngine(rbRoot, rbFb,
+            LauncherInstallationState.Installed, null, null);
+        rbEngine1.Prepare();
+        rbEngine1.ConfirmFirstRunHealthy();
+        Assert(LauncherStorage.UpdateValues(Path.Combine(rbRoot, "Config", "control_prefs.ini"), new[]
+            {
+                new KeyValuePair<string, string>("selected_context", "7")
+            }), "L: newer config after cleanup");
+        TestWriteText(Path.Combine(rbRoot, "Data", "run_history.json"), TestHistoryJson("run-new-latest"));
+        var rbEngine2 = new LauncherStorageLayoutEngine(rbRoot, rbFb,
+            LauncherInstallationState.Installed, null, null);
+        rbEngine2.Prepare();
+        LauncherStorageRollbackReport rbReport = rbEngine2.PrepareLegacyRollback();
+        Assert(rbReport.Success &&
+            !string.IsNullOrWhiteSpace(rbReport.ReportPath) &&
+            File.Exists(rbReport.ReportPath) &&
+            File.ReadAllText(rbReport.ReportPath).IndexOf("旧版可直接读取到最新新版内容",
+                StringComparison.Ordinal) >= 0 &&
+            TestSha256(Path.Combine(rbRoot, "control_prefs.ini")) ==
+            TestSha256(Path.Combine(rbRoot, "Config", "control_prefs.ini")) &&
+            TestSha256(Path.Combine(rbRoot, "launcher_paths.ini")) ==
+            TestSha256(Path.Combine(rbRoot, "Config", "launcher_paths.ini")) &&
+            TestSha256(Path.Combine(rbRoot, "run_history.json")) ==
+            TestSha256(Path.Combine(rbRoot, "Data", "run_history.json")) &&
+            LauncherStorage.ReadValue(Path.Combine(rbRoot, "control_prefs.ini"), "selected_context") == "7",
+            "L: rollback restores latest new data to legacy root-readable paths");
+
+        TestWriteText(Path.Combine(rbRoot, "control_prefs.ini"), "language=en\r\nconflict=keep-existing\r\n");
+        string conflictBefore = TestSha256(Path.Combine(rbRoot, "control_prefs.ini"));
+        LauncherStorageRollbackReport rbConflict = rbEngine2.PrepareLegacyRollback();
+        LauncherStorageRollbackItem conflictItem = null;
+        foreach (LauncherStorageRollbackItem item in rbConflict.Items)
+        {
+            if (item.FileName == "control_prefs.ini") conflictItem = item;
+        }
+        Assert(rbConflict.Success && conflictItem != null &&
+            !string.IsNullOrWhiteSpace(rbConflict.ReportPath) &&
+            File.Exists(rbConflict.ReportPath) &&
+            File.ReadAllText(rbConflict.ReportPath).IndexOf("旧版仍读取原来的冲突文件",
+                StringComparison.Ordinal) >= 0 &&
+            conflictItem.Result.IndexOf("未覆盖", StringComparison.Ordinal) >= 0 &&
+            TestSha256(Path.Combine(rbRoot, "control_prefs.ini")) == conflictBefore &&
+            !string.IsNullOrWhiteSpace(conflictItem.Detail) &&
+            File.Exists(conflictItem.Detail) &&
+            TestSha256(conflictItem.Detail) ==
+            TestSha256(Path.Combine(rbRoot, "Config", "control_prefs.ini")),
+            "L: rollback never overwrites a conflicting legacy file, preserves latest in Backups");
+
+        string rbRoRoot = Path.Combine(root, "rollback-readonly-root");
+        string rbRoFb = Path.Combine(root, "rollback-readonly-fb");
+        Directory.CreateDirectory(rbRoRoot);
+        TestWriteText(Path.Combine(rbRoRoot, "control_prefs.ini"), prefsText);
+        var rbRoEngine = new LauncherStorageLayoutEngine(rbRoRoot, rbRoFb,
+            LauncherInstallationState.Installed, rootReadOnlyFor(rbRoRoot), null);
+        rbRoEngine.Prepare();
+        LauncherStorageRollbackReport rbRoReport = rbRoEngine.PrepareLegacyRollback();
+        Assert(rbRoReport.Success &&
+            File.Exists(Path.Combine(rbRoFb, "control_prefs.ini")) &&
+            TestSha256(Path.Combine(rbRoFb, "control_prefs.ini")) ==
+            TestSha256(Path.Combine(rbRoEngine.IsolatedFallbackDirectory, "Config", "control_prefs.ini")),
+            "L: read-only root rollback restores into legacy user fallback that old version reads");
+
+        // ---------- M: error log uses unified path and writable fallback ----------
+        string errRoot = Path.Combine(root, "error-log-fallback");
+        Directory.CreateDirectory(errRoot);
+        var errEngine = new LauncherStorageLayoutEngine(errRoot,
+            Path.Combine(root, "error-log-fb"), LauncherInstallationState.Installed, null, null);
+        int errHookCalls = 0;
+        errEngine.TestHook = delegate(string phase)
+        {
+            if (phase.StartsWith("error-log:", StringComparison.Ordinal) && errHookCalls++ == 0)
+                throw new IOException("simulated locked primary log");
+        };
+        string actualErrPath;
+        Assert(errEngine.AppendErrorLog("fallback-log-line" + Environment.NewLine, out actualErrPath) &&
+            actualErrPath.IndexOf(errEngine.IsolatedFallbackDirectory,
+                StringComparison.OrdinalIgnoreCase) == 0 &&
+            File.ReadAllText(actualErrPath).IndexOf("fallback-log-line", StringComparison.Ordinal) >= 0 &&
+            !File.Exists(Path.Combine(errRoot, "Logs", "control_error.log")),
+            "M: unwritable primary error log falls back to isolated Logs without creating root log");
+
+        // ---------- N: help priority and verified old documentation cleanup ----------
+        string helpDir = Path.Combine(root, "help-priority");
+        Directory.CreateDirectory(helpDir);
+        TestWriteText(Path.Combine(helpDir, "Docs", "guide.html"), "NEW Docs guide");
+        TestWriteText(Path.Combine(helpDir, "guide.html"), "OLD root guide");
+        TestWriteText(Path.Combine(helpDir, "docs", "guide.html"), "LOWER docs guide");
+        Assert(string.Equals(SetupWizardForm.FindManualSetupGuide(helpDir),
+            Path.Combine(helpDir, "Docs", "guide.html"), StringComparison.OrdinalIgnoreCase),
+            "N: Docs/guide.html wins over old root and embedded guide");
+        File.Delete(Path.Combine(helpDir, "Docs", "guide.html"));
+        Assert(string.Equals(SetupWizardForm.FindManualSetupGuide(helpDir),
+            Path.Combine(helpDir, "guide.html"), StringComparison.OrdinalIgnoreCase),
+            "N: old root guide.html remains a fallback");
+        File.Delete(Path.Combine(helpDir, "guide.html"));
+        string lowerHelpDir = Path.Combine(root, "help-priority-lower");
+        Directory.CreateDirectory(lowerHelpDir);
+        TestWriteText(Path.Combine(lowerHelpDir, "docs", "guide.html"), "LOWER docs guide");
+        Assert(string.Equals(SetupWizardForm.FindManualSetupGuide(lowerHelpDir),
+            Path.Combine(lowerHelpDir, "docs", "guide.html"), StringComparison.OrdinalIgnoreCase),
+            "N: legacy lowercase docs remains a fallback");
+
+        string docRoot = Path.Combine(root, "legacy-doc-cleanup");
+        Directory.CreateDirectory(docRoot);
+        TestWriteText(Path.Combine(docRoot, "Docs", "README.md"), "new bundled readme");
+        TestWriteText(Path.Combine(docRoot, "README.md"), "old package readme");
+        string oldDocHash = TestSha256(Path.Combine(docRoot, "README.md"));
+        string cleanupResult;
+        Assert(LegacyDocsCleanup.TryCleanupDocument(docRoot, "README.md",
+            new[] { oldDocHash }, out cleanupResult) &&
+            !File.Exists(Path.Combine(docRoot, "README.md")) &&
+            File.Exists(Path.Combine(docRoot, "Docs", "README.md")),
+            "N: known old root README removed after readable Docs copy exists");
+        TestWriteText(Path.Combine(docRoot, "README.md"), "user changed readme");
+        string userHash = TestSha256(Path.Combine(docRoot, "README.md"));
+        Assert(!LegacyDocsCleanup.TryCleanupDocument(docRoot, "README.md",
+            new[] { oldDocHash }, out cleanupResult) &&
+            cleanupResult.IndexOf("kept", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            File.Exists(Path.Combine(docRoot, "README.md")) &&
+            TestSha256(Path.Combine(docRoot, "README.md")) == userHash,
+            "N: modified README hash mismatch is kept untouched");
+        File.Delete(Path.Combine(docRoot, "Docs", "README.md"));
+        Assert(!LegacyDocsCleanup.TryCleanupDocument(docRoot, "README.md",
+            new[] { userHash }, out cleanupResult) &&
+            File.Exists(Path.Combine(docRoot, "README.md")),
+            "N: missing new Docs copy keeps old root README");
+        TestWriteText(Path.Combine(docRoot, "Basalt控制台.exe.bak-20261211"), "backup");
+        TestWriteText(Path.Combine(docRoot, "Basalt控制台.exe.old"), "old exe");
+        TestWriteText(Path.Combine(docRoot, "user-notes.txt"), "keep");
+        Assert(LegacyDocsCleanup.Run(docRoot) == 0 &&
+            File.Exists(Path.Combine(docRoot, "Basalt控制台.exe.bak-20261211")) &&
+            File.Exists(Path.Combine(docRoot, "Basalt控制台.exe.old")) &&
+            File.Exists(Path.Combine(docRoot, "user-notes.txt")) &&
+            File.Exists(Path.Combine(docRoot, "README.md")),
+            "N: installer cleanup run keeps .bak/.old/unknown/user README");
+
+        // ---------- O: LauncherStorage wiring, relative paths stay launcher-root based ----------
+        string wireRoot = Path.Combine(root, "接线 安装目录");
+        string wireFb = Path.Combine(root, "wiring-fallback");
+        Directory.CreateDirectory(wireRoot);
+        TestWriteText(Path.Combine(wireRoot, "control_prefs.ini"), prefsText);
+        TestWriteText(Path.Combine(wireRoot, "launcher_paths.ini"), pathsText);
+        TestWriteText(Path.Combine(wireRoot, "run_history.json"), historyText);
+        string previousModelsOverride = LauncherStorage.CustomModelsDirectoryOverride;
+        LauncherStorage.CustomModelsDirectoryOverride = null;
+        LauncherStorage.ConfigureForTests(wireRoot, wireFb,
+            LauncherInstallationState.Installed, null, null);
+        try
+        {
+            Assert(string.Equals(LauncherStorage.LauncherDirectory,
+                LauncherStorageLayoutEngine.NormalizeDirectory(wireRoot), StringComparison.OrdinalIgnoreCase),
+                "O: LauncherDirectory remains install root, not Config");
+            Assert(string.Equals(LauncherStorage.PrefsReadPath,
+                Path.Combine(wireRoot, "Config", "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+                LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "selected_context") == "2",
+                "O: central storage entry migrates before first prefs read");
+            Assert(LauncherStorage.ReadModelsDirectory() == "models\\中文 模型" &&
+                string.Equals(LauncherStorage.NormalizeConfiguredDirectory(LauncherStorage.ReadModelsDirectory()),
+                    Path.GetFullPath(Path.Combine(wireRoot, "models\\中文 模型")),
+                    StringComparison.OrdinalIgnoreCase),
+                "O: relative models_dir resolves against launcher root, not Config");
+            Assert(string.Equals(LauncherStorage.HistoryPath,
+                Path.Combine(wireRoot, "Data", "run_history.json"), StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(LauncherStorage.ErrorLogPath,
+                Path.Combine(wireRoot, "Logs", "control_error.log"), StringComparison.OrdinalIgnoreCase),
+                "O: HistoryPath/ErrorLogPath use new layout");
+        }
+        finally
+        {
+            LauncherStorage.CustomModelsDirectoryOverride = previousModelsOverride;
+            LauncherStorage.ResetForTests();
+        }
+    }
+
+    private static void StorageLayoutRepairChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+
+        // ---------- P0: failed migration + ordinary save + confirm + restart ----------
+        string p0Root = Path.Combine(root, "P0 失败保存");
+        string p0Fb = Path.Combine(root, "p0-fallback");
+        Directory.CreateDirectory(p0Root);
+        TestWriteText(Path.Combine(p0Root, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\nunknown_future_key=保留 值\r\n");
+        var p0Engine = new LauncherStorageLayoutEngine(p0Root, p0Fb,
+            LauncherInstallationState.Installed, null,
+            delegate(string phase)
+            {
+                if (phase == "before-commit:legacy:control_prefs.ini")
+                    throw new IOException("P0 simulated before-commit failure");
+            });
+        p0Engine.Prepare();
+        string p0Name = "control_prefs.ini";
+        string p0ReadBefore = LauncherStorage.ReadValue(p0Engine.GetReadPath(p0Name), "language");
+        bool p0Saved = LauncherStorage.WriteValue(p0Engine.GetWritePath(p0Name), "ui_zoom", "125");
+        bool p0Confirm = p0Engine.ConfirmFirstRunHealthy();
+        string p0Target = Path.Combine(p0Root, "Config", p0Name);
+        bool p0FailedTargetMissing = !File.Exists(p0Target);
+        var p0Restart = new LauncherStorageLayoutEngine(p0Root, p0Fb,
+            LauncherInstallationState.Installed, null, null);
+        p0Restart.Prepare();
+        string p0Content = File.Exists(p0Target) ? File.ReadAllText(p0Target) : "<missing>";
+        Console.WriteLine("P0_REPRO readBefore=" + p0ReadBefore + " saved=" + p0Saved +
+            " confirm=" + p0Confirm + " rootExists=" + File.Exists(Path.Combine(p0Root, p0Name)) +
+            " content=" + p0Content.Replace("\r", "\\r").Replace("\n", "\\n"));
+        Assert(p0ReadBefore == "en" && p0Saved && !p0Confirm && p0FailedTargetMissing &&
+            File.Exists(Path.Combine(p0Root, p0Name)) &&
+            LauncherStorage.ReadValue(p0Restart.GetReadPath(p0Name), "language") == "en" &&
+            LauncherStorage.ReadValue(p0Restart.GetReadPath(p0Name), "selected_context") == "4" &&
+            LauncherStorage.ReadValue(p0Restart.GetReadPath(p0Name), "ui_zoom") == "125" &&
+            LauncherStorage.ReadValue(p0Restart.GetReadPath(p0Name), "unknown_future_key") == "保留 值",
+            "P0: failed migration + ordinary save + confirm + restart keeps all old/unknown/new keys");
+
+        // ---------- commit-after failure + save on old path + retry archives stale destination ----------
+        string postRoot = Path.Combine(root, "P0 提交后失败");
+        Directory.CreateDirectory(postRoot);
+        TestWriteText(Path.Combine(postRoot, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\nunknown_future_key=保留 值\r\n");
+        var postEngine = new LauncherStorageLayoutEngine(postRoot,
+            Path.Combine(root, "post-fb"), LauncherInstallationState.Installed, null,
+            delegate(string phase)
+            {
+                if (phase == "after-commit:legacy:control_prefs.ini")
+                    throw new IOException("simulated post-commit failure");
+            });
+        postEngine.Prepare();
+        Assert(File.Exists(Path.Combine(postRoot, "Config", "control_prefs.ini")) &&
+            string.Equals(postEngine.GetReadPath("control_prefs.ini"),
+                Path.Combine(postRoot, "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+            postEngine.State.Files["control_prefs.ini"].Status == "Failed" &&
+            HasText(postEngine.Warnings, "迁移未完成"),
+            "P0-post: post-commit failure keeps valid destination but routes reads/writes to verified old source");
+        Assert(LauncherStorage.WriteValue(postEngine.GetWritePath("control_prefs.ini"),
+                "ui_zoom", "125") &&
+            !postEngine.ConfirmFirstRunHealthy() &&
+            LauncherStorage.ReadValue(Path.Combine(postRoot, "control_prefs.ini"), "ui_zoom") == "125",
+            "P0-post: save after post-commit failure goes to old source and cleanup is refused");
+        var postRetry = new LauncherStorageLayoutEngine(postRoot,
+            Path.Combine(root, "post-fb"), LauncherInstallationState.Installed, null, null);
+        postRetry.Prepare();
+        Assert(postRetry.State.Files["control_prefs.ini"].Status == "Migrated" &&
+            LauncherStorage.ReadValue(Path.Combine(postRoot, "Config", "control_prefs.ini"), "language") == "en" &&
+            LauncherStorage.ReadValue(Path.Combine(postRoot, "Config", "control_prefs.ini"), "ui_zoom") == "125" &&
+            LauncherStorage.ReadValue(Path.Combine(postRoot, "Config", "control_prefs.ini"),
+                "unknown_future_key") == "保留 值" &&
+            File.Exists(Path.Combine(postRoot, "control_prefs.ini")) &&
+            Directory.GetDirectories(Path.Combine(postRoot, "Backups"), "migration-stale-*").Length > 0,
+            "P0-post: retry archives stale destination and migrates updated source without losing keys");
+
+        // ---------- state commit failure: rollback unconfirmed copies and keep old path writable ----------
+        string stateRoot = Path.Combine(root, "P0 状态提交失败");
+        Directory.CreateDirectory(stateRoot);
+        TestWriteText(Path.Combine(stateRoot, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\nunknown_future_key=保留 值\r\n");
+        var stateEngine = new LauncherStorageLayoutEngine(stateRoot,
+            Path.Combine(root, "state-fb"), LauncherInstallationState.Installed, null,
+            delegate(string phase)
+            {
+                if (phase.StartsWith("state-save:", StringComparison.Ordinal))
+                    throw new IOException("simulated state save failure");
+            });
+        stateEngine.Prepare();
+        Assert(stateEngine.DegradedReadOnly &&
+            HasText(stateEngine.Warnings, "状态") &&
+            !string.IsNullOrWhiteSpace(stateEngine.StartupNotice) &&
+            !File.Exists(Path.Combine(stateRoot, "Config", "control_prefs.ini")) &&
+            string.Equals(stateEngine.GetReadPath("control_prefs.ini"),
+                Path.Combine(stateRoot, "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(Path.Combine(stateRoot, "control_prefs.ini")),
+            "P0-state: state commit failure rolls back unconfirmed destination and preserves old source");
+        Assert(LauncherStorage.WriteValue(stateEngine.GetWritePath("control_prefs.ini"),
+                "ui_zoom", "125") && !stateEngine.ConfirmFirstRunHealthy(),
+            "P0-state: save succeeds on preserved old source and confirm refuses cleanup");
+        var stateRetry = new LauncherStorageLayoutEngine(stateRoot,
+            Path.Combine(root, "state-fb"), LauncherInstallationState.Installed, null, null);
+        stateRetry.Prepare();
+        Assert(LauncherStorage.ReadValue(stateRetry.GetReadPath("control_prefs.ini"), "language") == "en" &&
+            LauncherStorage.ReadValue(stateRetry.GetReadPath("control_prefs.ini"), "selected_context") == "4" &&
+            LauncherStorage.ReadValue(stateRetry.GetReadPath("control_prefs.ini"), "ui_zoom") == "125" &&
+            LauncherStorage.ReadValue(stateRetry.GetReadPath("control_prefs.ini"),
+                "unknown_future_key") == "保留 值" &&
+            stateRetry.ConfirmFirstRunHealthy() &&
+            !File.Exists(Path.Combine(stateRoot, "control_prefs.ini")),
+            "P0-state: restart migrates complete updated source and cleanup succeeds");
+
+        // ---------- empty destination: treated as absent, migrated safely ----------
+        string emptyRoot = Path.Combine(root, "P0 空目标");
+        Directory.CreateDirectory(emptyRoot);
+        TestWriteText(Path.Combine(emptyRoot, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\n");
+        TestWriteText(Path.Combine(emptyRoot, "run_history.json"), TestHistoryJson("empty-dest-run"));
+        TestWriteBytes(Path.Combine(emptyRoot, "Config", "control_prefs.ini"), new byte[0]);
+        TestWriteBytes(Path.Combine(emptyRoot, "Data", "run_history.json"), new byte[0]);
+        var emptyEngine = new LauncherStorageLayoutEngine(emptyRoot,
+            Path.Combine(root, "empty-fb"), LauncherInstallationState.Installed, null, null);
+        emptyEngine.Prepare();
+        Assert(EmptyEngineOk(emptyRoot, emptyEngine) &&
+            LauncherStorage.ReadValue(Path.Combine(emptyRoot, "Config", "control_prefs.ini"),
+                "language") == "en" &&
+            new RunHistoryStore(Path.Combine(emptyRoot, "Data", "run_history.json")).Load().Runs.Count == 1,
+            "P0-empty: zero-byte destination is not mistaken for valid data and is safely replaced");
+        Assert(emptyEngine.ConfirmFirstRunHealthy() &&
+            !File.Exists(Path.Combine(emptyRoot, "control_prefs.ini")) &&
+            !File.Exists(Path.Combine(emptyRoot, "run_history.json")),
+            "P0-empty: verified migrated empty-target replacement confirms cleanup");
+
+        // ---------- corrupt destination: keep corrupt original, keep using verified old source ----------
+        string corruptRoot = Path.Combine(root, "P0 损坏目标");
+        Directory.CreateDirectory(corruptRoot);
+        TestWriteText(Path.Combine(corruptRoot, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\nunknown_future_key=保留 值\r\n");
+        byte[] badIni = new byte[] { 0xFF, 0xFF, 0x00, 0x41, 0x80 };
+        TestWriteBytes(Path.Combine(corruptRoot, "Config", "control_prefs.ini"), badIni);
+        var corruptEngine = new LauncherStorageLayoutEngine(corruptRoot,
+            Path.Combine(root, "corrupt-dest-fb"), LauncherInstallationState.Installed, null, null);
+        corruptEngine.Prepare();
+        Assert(corruptEngine.State.Files["control_prefs.ini"].Status == "DestinationCorrupt" &&
+            string.Equals(corruptEngine.GetReadPath("control_prefs.ini"),
+                Path.Combine(corruptRoot, "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+            LauncherStorage.WriteValue(corruptEngine.GetWritePath("control_prefs.ini"), "ui_zoom", "125") &&
+            !corruptEngine.ConfirmFirstRunHealthy() &&
+            Convert.ToBase64String(File.ReadAllBytes(Path.Combine(corruptRoot, "Config", "control_prefs.ini"))) ==
+                Convert.ToBase64String(badIni),
+            "P0-corrupt-dest: corrupt target preserved, old verified source readable/writable, no cleanup");
+        var corruptRestart = new LauncherStorageLayoutEngine(corruptRoot,
+            Path.Combine(root, "corrupt-dest-fb"), LauncherInstallationState.Installed, null, null);
+        corruptRestart.Prepare();
+        Assert(LauncherStorage.ReadValue(corruptRestart.GetReadPath("control_prefs.ini"), "ui_zoom") == "125" &&
+            LauncherStorage.ReadValue(corruptRestart.GetReadPath("control_prefs.ini"),
+                "unknown_future_key") == "保留 值" &&
+            Convert.ToBase64String(File.ReadAllBytes(Path.Combine(corruptRoot, "Config", "control_prefs.ini"))) ==
+                Convert.ToBase64String(badIni) &&
+            File.Exists(Path.Combine(corruptRoot, "control_prefs.ini")),
+            "P0-corrupt-dest: restart keeps corrupt target and reads/writes the verified old source");
+
+        // ---------- different valid destination stays authoritative; old source is kept ----------
+        string diffRoot = Path.Combine(root, "P0 不同合法目标");
+        Directory.CreateDirectory(diffRoot);
+        TestWriteText(Path.Combine(diffRoot, "control_prefs.ini"), "language=zh\r\nsource=old\r\n");
+        TestWriteText(Path.Combine(diffRoot, "Config", "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\nsource=new\r\n");
+        var diffEngine = new LauncherStorageLayoutEngine(diffRoot,
+            Path.Combine(root, "diff-fb"), LauncherInstallationState.Installed, null, null);
+        diffEngine.Prepare();
+        Assert(diffEngine.State.Files["control_prefs.ini"].Status == "AlreadyPresent" &&
+            LauncherStorage.ReadValue(diffEngine.GetReadPath("control_prefs.ini"), "source") == "new" &&
+            !diffEngine.ConfirmFirstRunHealthy() &&
+            File.Exists(Path.Combine(diffRoot, "control_prefs.ini")) &&
+            LauncherStorage.ReadValue(Path.Combine(diffRoot, "control_prefs.ini"), "source") == "old",
+            "P0-different: valid different destination is authoritative and old source is preserved");
+
+        // ---------- corrupt source refuses writes and keeps original bytes ----------
+        string badSourceRoot = Path.Combine(root, "P0 损坏源");
+        Directory.CreateDirectory(badSourceRoot);
+        TestWriteBytes(Path.Combine(badSourceRoot, "control_prefs.ini"), badIni);
+        var badSourceEngine = new LauncherStorageLayoutEngine(badSourceRoot,
+            Path.Combine(root, "bad-source-fb"), LauncherInstallationState.Installed, null, null);
+        badSourceEngine.Prepare();
+        Assert(badSourceEngine.State.Files["control_prefs.ini"].Status == "SourceCorrupt" &&
+            !string.IsNullOrWhiteSpace(badSourceEngine.StartupNotice) &&
+            !LauncherStorage.WriteValue(badSourceEngine.GetWritePath("control_prefs.ini"), "ui_zoom", "125") &&
+            !File.Exists(Path.Combine(badSourceRoot, "Config", "control_prefs.ini")) &&
+            Convert.ToBase64String(File.ReadAllBytes(Path.Combine(badSourceRoot, "control_prefs.ini"))) ==
+                Convert.ToBase64String(badIni),
+            "P0-corrupt-source: save is refused with notice and corrupt source is not overwritten");
+
+        // ---------- conflict migrates the effective source silently; both old copies stay; cleanup waits ----------
+        string conflictRoot = Path.Combine(root, "P0 冲突");
+        string conflictFb = Path.Combine(root, "conflict-fb");
+        Directory.CreateDirectory(conflictRoot);
+        string conflictRootPrefs = "language=zh\r\nselected_context=2\r\nsource=root\r\n";
+        TestWriteText(Path.Combine(conflictRoot, "control_prefs.ini"), conflictRootPrefs);
+        TestWriteText(Path.Combine(conflictFb, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\nsource=fallback\r\n");
+        var conflictEngine = new LauncherStorageLayoutEngine(conflictRoot, conflictFb,
+            LauncherInstallationState.Installed, null, null);
+        conflictEngine.Prepare();
+        Assert(conflictEngine.State.Files["control_prefs.ini"].Status == "Migrated" &&
+            conflictEngine.State.Files["control_prefs.ini"].Conflict &&
+            string.Equals(conflictEngine.GetReadPath("control_prefs.ini"),
+                Path.Combine(conflictRoot, "Config", "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+            LauncherStorage.ReadValue(conflictEngine.GetReadPath("control_prefs.ini"), "source") == "root" &&
+            string.IsNullOrWhiteSpace(conflictEngine.StartupNotice) &&
+            LauncherStorage.WriteValue(conflictEngine.GetWritePath("control_prefs.ini"), "ui_zoom", "125") &&
+            !conflictEngine.ConfirmFirstRunHealthy() &&
+            File.Exists(Path.Combine(conflictRoot, "control_prefs.ini")) &&
+            File.ReadAllText(Path.Combine(conflictRoot, "control_prefs.ini")) == conflictRootPrefs &&
+            File.Exists(Path.Combine(conflictFb, "control_prefs.ini")),
+            "P0-conflict: effective root migrates silently, both old copies stay, cleanup refused");
+        File.Delete(Path.Combine(conflictFb, "control_prefs.ini"));
+        var conflictResolved = new LauncherStorageLayoutEngine(conflictRoot, conflictFb,
+            LauncherInstallationState.Installed, null, null);
+        conflictResolved.Prepare();
+        Assert(LauncherStorage.ReadValue(conflictResolved.GetReadPath("control_prefs.ini"),
+                "ui_zoom") == "125" &&
+            !conflictResolved.State.Files["control_prefs.ini"].Conflict &&
+            !conflictResolved.ConfirmFirstRunHealthy() &&
+            File.Exists(Path.Combine(conflictRoot, "control_prefs.ini")),
+            "P0-conflict: resolved conflict clears flag but modified new data keeps old root copy");
+        string conflictCleanRoot = Path.Combine(root, "P0 冲突可清理");
+        string conflictCleanFb = Path.Combine(root, "conflict-clean-fb");
+        Directory.CreateDirectory(conflictCleanRoot);
+        TestWriteText(Path.Combine(conflictCleanRoot, "control_prefs.ini"),
+            "language=zh\r\nselected_context=2\r\nsource=root\r\n");
+        TestWriteText(Path.Combine(conflictCleanFb, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\nsource=fallback\r\n");
+        var conflictCleanEngine = new LauncherStorageLayoutEngine(conflictCleanRoot, conflictCleanFb,
+            LauncherInstallationState.Installed, null, null);
+        conflictCleanEngine.Prepare();
+        File.Delete(Path.Combine(conflictCleanFb, "control_prefs.ini"));
+        var conflictCleanAgain = new LauncherStorageLayoutEngine(conflictCleanRoot, conflictCleanFb,
+            LauncherInstallationState.Installed, null, null);
+        conflictCleanAgain.Prepare();
+        Assert(conflictCleanAgain.ConfirmFirstRunHealthy() &&
+            !File.Exists(Path.Combine(conflictCleanRoot, "control_prefs.ini")) &&
+            LauncherStorage.ReadValue(Path.Combine(conflictCleanRoot, "Config", "control_prefs.ini"),
+                "source") == "root",
+            "P0-conflict: unchanged migrated root is tidied after the fallback conflict is removed");
+        // ---------- persisted Conflict state from the previous build resumes as silent migration ----------
+        string oldStateRoot = Path.Combine(root, "P0 旧状态冲突续迁");
+        string oldStateFb = Path.Combine(root, "conflict-old-state-fb");
+        Directory.CreateDirectory(Path.Combine(oldStateRoot, "Config"));
+        TestWriteText(Path.Combine(oldStateRoot, "control_prefs.ini"),
+            "language=zh\r\nselected_context=2\r\nsource=root\r\n");
+        TestWriteText(Path.Combine(oldStateFb, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\nsource=fallback\r\n");
+        string oldStateJson = "{\"Version\":1,\"ActiveLocation\":\"primary\",\"Generation\":1," +
+            "\"InstallDirectory\":\"" + oldStateRoot.Replace("\\", "\\\\") + "\"," +
+            "\"Files\":{\"control_prefs.ini\":{\"Status\":\"Conflict\",\"SourceKind\":\"root\"," +
+            "\"SourceSha256\":\"" + TestSha256(Path.Combine(oldStateRoot, "control_prefs.ini")) + "\"," +
+            "\"Cleaned\":false,\"Conflict\":true,\"Detail\":\"旧状态\"}}}";
+        TestWriteText(Path.Combine(oldStateRoot, "Config", "storage-state.json"), oldStateJson);
+        var oldStateEngine = new LauncherStorageLayoutEngine(oldStateRoot, oldStateFb,
+            LauncherInstallationState.Installed, null, null);
+        oldStateEngine.Prepare();
+        Assert(oldStateEngine.State.Files["control_prefs.ini"].Status == "Migrated" &&
+            oldStateEngine.State.Files["control_prefs.ini"].Conflict &&
+            File.Exists(Path.Combine(oldStateRoot, "Config", "control_prefs.ini")) &&
+            LauncherStorage.ReadValue(oldStateEngine.GetReadPath("control_prefs.ini"), "source") == "root" &&
+            string.IsNullOrWhiteSpace(oldStateEngine.StartupNotice) &&
+            File.Exists(Path.Combine(oldStateRoot, "control_prefs.ini")) &&
+            File.Exists(Path.Combine(oldStateFb, "control_prefs.ini")),
+            "P0-conflict: persisted Conflict state resumes silent migration and keeps both copies");
+
+        // ---------- one failed file does not block other successfully migrated files ----------
+        string mixRoot = Path.Combine(root, "P0 单项失败独立");
+        Directory.CreateDirectory(mixRoot);
+        TestWriteText(Path.Combine(mixRoot, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\nunknown_future_key=保留 值\r\n");
+        TestWriteText(Path.Combine(mixRoot, "launcher_paths.ini"),
+            "basalt_root=..\\Basalt 运行目录\r\nmodels_dir=models\r\n");
+        TestWriteText(Path.Combine(mixRoot, "run_history.json"), TestHistoryJson("mix-run"));
+        var mixEngine = new LauncherStorageLayoutEngine(mixRoot,
+            Path.Combine(root, "mix-fb"), LauncherInstallationState.Installed, null,
+            delegate(string phase)
+            {
+                if (phase == "before-commit:legacy:launcher_paths.ini")
+                    throw new IOException("simulated single-file failure");
+            });
+        mixEngine.Prepare();
+        Assert(File.Exists(Path.Combine(mixRoot, "Config", "control_prefs.ini")) &&
+            File.Exists(Path.Combine(mixRoot, "Data", "run_history.json")) &&
+            !File.Exists(Path.Combine(mixRoot, "Config", "launcher_paths.ini")) &&
+            mixEngine.State.Files["launcher_paths.ini"].Status == "Failed" &&
+            string.Equals(mixEngine.GetWritePath("launcher_paths.ini"),
+                Path.Combine(mixRoot, "launcher_paths.ini"), StringComparison.OrdinalIgnoreCase) &&
+            LauncherStorage.WriteValue(mixEngine.GetWritePath("launcher_paths.ini"), "ui_zoom", "125") &&
+            mixEngine.ConfirmFirstRunHealthy(),
+            "P0-mix: failed file keeps old path while successful files migrate and clean up");
+        Assert(!File.Exists(Path.Combine(mixRoot, "control_prefs.ini")) &&
+            !File.Exists(Path.Combine(mixRoot, "run_history.json")) &&
+            File.Exists(Path.Combine(mixRoot, "launcher_paths.ini")) &&
+            LauncherStorage.ReadValue(Path.Combine(mixRoot, "launcher_paths.ini"), "ui_zoom") == "125",
+            "P0-mix: only failed file root copy remains after independent successful cleanup");
+        var mixRetry = new LauncherStorageLayoutEngine(mixRoot,
+            Path.Combine(root, "mix-fb"), LauncherInstallationState.Installed, null, null);
+        mixRetry.Prepare();
+        Assert(LauncherStorage.ReadValue(mixRetry.GetReadPath("launcher_paths.ini"), "ui_zoom") == "125" &&
+            LauncherStorage.ReadValue(mixRetry.GetReadPath("launcher_paths.ini"),
+                "basalt_root") == "..\\Basalt 运行目录" &&
+            mixRetry.ConfirmFirstRunHealthy() &&
+            !File.Exists(Path.Combine(mixRoot, "launcher_paths.ini")),
+            "P0-mix: retry migrates updated failed file while successful entries stay intact");
+
+        // ---------- mutex create/acquire failure performs no migration or cleanup ----------
+        string[] mutexHooks = new string[] { "mutex:create", "mutex:acquire" };
+        foreach (string mutexHook in mutexHooks)
+        {
+            string mutexRoot = Path.Combine(root, "P0 mutex " + mutexHook.Replace(':', '-'));
+            Directory.CreateDirectory(mutexRoot);
+            TestWriteText(Path.Combine(mutexRoot, "control_prefs.ini"),
+                "language=en\r\nselected_context=4\r\n");
+            string capturedHook = mutexHook;
+            var mutexEngine = new LauncherStorageLayoutEngine(mutexRoot,
+                Path.Combine(root, "mutex-fb-" + mutexHook.Replace(':', '-')),
+                LauncherInstallationState.Installed, null,
+                delegate(string phase)
+                {
+                    if (phase == capturedHook) throw new IOException("simulated lock failure");
+                });
+            mutexEngine.Prepare();
+            Assert(mutexEngine.DegradedReadOnly &&
+                HasText(mutexEngine.Warnings, "互斥锁") &&
+                !File.Exists(Path.Combine(mutexRoot, "Config", "control_prefs.ini")) &&
+                File.Exists(Path.Combine(mutexRoot, "control_prefs.ini")) &&
+                string.Equals(mutexEngine.GetReadPath("control_prefs.ini"),
+                    Path.Combine(mutexRoot, "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+                LauncherStorage.ReadValue(mutexEngine.GetReadPath("control_prefs.ini"), "language") == "en" &&
+                !mutexEngine.ConfirmFirstRunHealthy(),
+                "P0-mutex(" + mutexHook + "): failure keeps old paths and does not migrate/clean");
+            var mutexRetry = new LauncherStorageLayoutEngine(mutexRoot,
+                Path.Combine(root, "mutex-fb-" + mutexHook.Replace(':', '-')),
+                LauncherInstallationState.Installed, null, null);
+            mutexRetry.Prepare();
+            Assert(LauncherStorage.ReadValue(mutexRetry.GetReadPath("control_prefs.ini"), "language") == "en" &&
+                mutexRetry.ConfirmFirstRunHealthy(),
+                "P0-mutex(" + mutexHook + "): next start migrates normally");
+        }
+
+        // ---------- reparse point (junction) in target path is skipped conservatively ----------
+        string junctionRoot = Path.Combine(root, "P0 重解析点");
+        string junctionOutside = Path.Combine(root, "P0 junction 外部目标");
+        Directory.CreateDirectory(junctionRoot);
+        Directory.CreateDirectory(junctionOutside);
+        TestWriteText(Path.Combine(junctionRoot, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\n");
+        bool junctionCreated = TryCreateJunction(Path.Combine(junctionRoot, "Config"), junctionOutside);
+        Assert(junctionCreated, "P0-reparse: test environment can create a directory junction");
+        try
+        {
+            var junctionEngine = new LauncherStorageLayoutEngine(junctionRoot,
+                Path.Combine(root, "junction-fb"), LauncherInstallationState.Installed, null, null);
+            junctionEngine.Prepare();
+            Assert(junctionEngine.State.Files["control_prefs.ini"].Status == "UnsafeDestination" &&
+                string.Equals(junctionEngine.GetReadPath("control_prefs.ini"),
+                    Path.Combine(junctionRoot, "control_prefs.ini"), StringComparison.OrdinalIgnoreCase) &&
+                LauncherStorage.WriteValue(junctionEngine.GetWritePath("control_prefs.ini"), "ui_zoom", "125") &&
+                !junctionEngine.ConfirmFirstRunHealthy() &&
+                Directory.GetFiles(junctionOutside).Length == 0 &&
+                !Directory.Exists(Path.Combine(junctionOutside, "Config")) &&
+                LauncherStorage.ReadValue(Path.Combine(junctionRoot, "control_prefs.ini"), "ui_zoom") == "125",
+                "P0-reparse: junction target skipped, nothing written through junction, old path stays usable");
+        }
+        finally
+        {
+            RemoveJunction(Path.Combine(junctionRoot, "Config"));
+        }
+
+        // ---------- P1: MissingAfterMigration is persistent across restarts (root source) ----------
+        string missingRoot = Path.Combine(root, "P1 缺失目标 根目录");
+        string missingFb = Path.Combine(root, "p1-missing-root-fb");
+        string missingReserve = Path.Combine(root, "p1-missing-reserve");
+        Directory.CreateDirectory(missingRoot);
+        Directory.CreateDirectory(missingReserve);
+        TestWriteText(Path.Combine(missingRoot, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\nunknown_future_key=保留 值\r\n");
+        TestWriteText(Path.Combine(missingRoot, "run_history.json"), TestHistoryJson("missing-run"));
+        var missingPrepare = new LauncherStorageLayoutEngine(missingRoot, missingFb,
+            LauncherInstallationState.Installed, null, null);
+        missingPrepare.Prepare();
+        string missingTargetPrefs = Path.Combine(missingRoot, "Config", "control_prefs.ini");
+        string missingTargetHistory = Path.Combine(missingRoot, "Data", "run_history.json");
+        string reservedPrefs = Path.Combine(missingReserve, "control_prefs.ini");
+        string reservedHistory = Path.Combine(missingReserve, "run_history.json");
+        File.Move(missingTargetPrefs, reservedPrefs);
+        File.Move(missingTargetHistory, reservedHistory);
+        for (int start = 1; start <= 3; start++)
+        {
+            var missingEngine = new LauncherStorageLayoutEngine(missingRoot, missingFb,
+                LauncherInstallationState.Installed, null, null);
+            missingEngine.Prepare();
+            Assert(missingEngine.State.Files["control_prefs.ini"].Status == "MissingAfterMigration" &&
+                missingEngine.State.Files["run_history.json"].Status == "MissingAfterMigration" &&
+                !File.Exists(missingTargetPrefs) && !File.Exists(missingTargetHistory) &&
+                File.Exists(Path.Combine(missingRoot, "control_prefs.ini")) &&
+                File.Exists(Path.Combine(missingRoot, "run_history.json")) &&
+                string.Equals(missingEngine.GetReadPath("control_prefs.ini"),
+                    missingTargetPrefs, StringComparison.OrdinalIgnoreCase) &&
+                LauncherStorage.ReadValue(missingEngine.GetReadPath("control_prefs.ini"), "language") == "" &&
+                !missingEngine.ConfirmFirstRunHealthy() &&
+                missingEngine.StartupNotice.IndexOf("旧版有效副本", StringComparison.Ordinal) >= 0,
+                "P1-missing-root start " + start + ": stays missing, no silent reimport, old copies kept, prompt shown");
+        }
+        File.Copy(reservedPrefs, missingTargetPrefs, false);
+        var missingRecovered = new LauncherStorageLayoutEngine(missingRoot, missingFb,
+            LauncherInstallationState.Installed, null, null);
+        missingRecovered.Prepare();
+        Assert(missingRecovered.State.Files["control_prefs.ini"].Status == "MissingAfterMigration" &&
+            LauncherStorage.ReadValue(missingRecovered.GetReadPath("control_prefs.ini"), "language") == "en" &&
+            LauncherStorage.ReadValue(missingRecovered.GetReadPath("control_prefs.ini"),
+                "unknown_future_key") == "保留 值" &&
+            !missingRecovered.ConfirmFirstRunHealthy() &&
+            File.Exists(Path.Combine(missingRoot, "control_prefs.ini")),
+            "P1-missing-root: manual restore is explicit, readable, and still never cleans old source");
+
+        // ---------- P1: MissingAfterMigration with legacy fallback source ----------
+        string missingFbRoot = Path.Combine(root, "P1 缺失目标 回退源");
+        string missingFbStore = Path.Combine(root, "p1-missing-legacy-fb");
+        Directory.CreateDirectory(missingFbRoot);
+        TestWriteText(Path.Combine(missingFbStore, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\n");
+        TestWriteText(Path.Combine(missingFbStore, "run_history.json"), TestHistoryJson("fb-missing-run"));
+        var missingFbPrepare = new LauncherStorageLayoutEngine(missingFbRoot, missingFbStore,
+            LauncherInstallationState.Installed, null, null);
+        missingFbPrepare.Prepare();
+        string fbTargetPrefs = Path.Combine(missingFbRoot, "Config", "control_prefs.ini");
+        string fbTargetHistory = Path.Combine(missingFbRoot, "Data", "run_history.json");
+        File.Move(fbTargetPrefs, Path.Combine(missingReserve, "fb-control_prefs.ini"));
+        File.Move(fbTargetHistory, Path.Combine(missingReserve, "fb-run_history.json"));
+        for (int start = 1; start <= 3; start++)
+        {
+            var missingFbEngine = new LauncherStorageLayoutEngine(missingFbRoot, missingFbStore,
+                LauncherInstallationState.Installed, null, null);
+            missingFbEngine.Prepare();
+            Assert(missingFbEngine.State.Files["control_prefs.ini"].Status == "MissingAfterMigration" &&
+                missingFbEngine.State.Files["run_history.json"].Status == "MissingAfterMigration" &&
+                !File.Exists(fbTargetPrefs) && !File.Exists(fbTargetHistory) &&
+                File.Exists(Path.Combine(missingFbStore, "control_prefs.ini")) &&
+                File.Exists(Path.Combine(missingFbStore, "run_history.json")) &&
+                !missingFbEngine.ConfirmFirstRunHealthy(),
+                "P1-missing-fallback start " + start + ": persistent missing status, old fallback preserved");
+        }
+
+        // ---------- P1: permission change while target is missing keeps MissingAfterMigration ----------
+        string permMissingRoot = Path.Combine(root, "P1 权限变化缺失");
+        string permMissingFb = Path.Combine(root, "p1-perm-missing-fb");
+        Directory.CreateDirectory(permMissingRoot);
+        TestWriteText(Path.Combine(permMissingRoot, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\n");
+        var permMissing1 = new LauncherStorageLayoutEngine(permMissingRoot, permMissingFb,
+            LauncherInstallationState.Installed, null, null);
+        permMissing1.Prepare();
+        File.Move(Path.Combine(permMissingRoot, "Config", "control_prefs.ini"),
+            Path.Combine(missingReserve, "perm-missing-control_prefs.ini"));
+        var permMissing2 = new LauncherStorageLayoutEngine(permMissingRoot, permMissingFb,
+            LauncherInstallationState.Installed, rootReadOnlyFor(permMissingRoot), null);
+        permMissing2.Prepare();
+        Assert(permMissing2.UsedFallback &&
+            permMissing2.State.Files["control_prefs.ini"].Status == "MissingAfterMigration" &&
+            !File.Exists(Path.Combine(permMissing2.IsolatedFallbackDirectory, "Config", "control_prefs.ini")) &&
+            File.Exists(Path.Combine(permMissingRoot, "control_prefs.ini")),
+            "P1-missing-permission: fallback switch preserves Missing status and does not reimport root old file");
+        var permMissing3 = new LauncherStorageLayoutEngine(permMissingRoot, permMissingFb,
+            LauncherInstallationState.Installed, rootReadOnlyFor(permMissingRoot), null);
+        permMissing3.Prepare();
+        var permMissing4 = new LauncherStorageLayoutEngine(permMissingRoot, permMissingFb,
+            LauncherInstallationState.Installed, null, null);
+        permMissing4.Prepare();
+        Assert(permMissing3.UsedFallback && permMissing4.UsedFallback &&
+            permMissing4.State.Files["control_prefs.ini"].Status == "MissingAfterMigration" &&
+            !File.Exists(Path.Combine(permMissing2.IsolatedFallbackDirectory, "Config", "control_prefs.ini")) &&
+            File.Exists(Path.Combine(permMissingRoot, "control_prefs.ini")),
+            "P1-missing-permission: later restarts and permission restore keep missing status, no resurrection (used=" +
+            permMissing3.UsedFallback + "/" + permMissing4.UsedFallback + " status=" +
+            permMissing4.State.Files["control_prefs.ini"].Status + " fallbackPrefs=" +
+            File.Exists(Path.Combine(permMissing2.IsolatedFallbackDirectory, "Config", "control_prefs.ini")) +
+            " rootLegacy=" + File.Exists(Path.Combine(permMissingRoot, "control_prefs.ini")) + ")");
+
+        // ---------- P1: real RunHistoryStore.Clear and Delete keep old root history untouched ----------
+        string clearRoot = Path.Combine(root, "P1 清空历史");
+        Directory.CreateDirectory(clearRoot);
+        TestWriteText(Path.Combine(clearRoot, "run_history.json"), TestHistoryJson("clear-run"));
+        var clearEngine1 = new LauncherStorageLayoutEngine(clearRoot,
+            Path.Combine(root, "clear-fb"), LauncherInstallationState.Installed, null, null);
+        clearEngine1.Prepare();
+        var clearStore = new RunHistoryStore(clearEngine1.HistoryPath);
+        Assert(clearStore.Clear(), "P1-clear: real RunHistoryStore.Clear writes cleared target");
+        var clearEngine2 = new LauncherStorageLayoutEngine(clearRoot,
+            Path.Combine(root, "clear-fb"), LauncherInstallationState.Installed, null, null);
+        clearEngine2.Prepare();
+        Assert(new RunHistoryStore(clearEngine2.HistoryPath).Load().Runs.Count == 0 &&
+            !clearEngine2.ConfirmFirstRunHealthy() &&
+            File.Exists(Path.Combine(clearRoot, "run_history.json")) &&
+            HasText(clearEngine2.Warnings, "在迁移后被修改"),
+            "P1-clear: restart stays cleared and changed target prevents deleting old root history");
+
+        string deleteRoot = Path.Combine(root, "P1 删除历史记录");
+        Directory.CreateDirectory(deleteRoot);
+        TestWriteText(Path.Combine(deleteRoot, "run_history.json"), TestHistoryJson("delete-run"));
+        var deleteEngine1 = new LauncherStorageLayoutEngine(deleteRoot,
+            Path.Combine(root, "delete-fb"), LauncherInstallationState.Installed, null, null);
+        deleteEngine1.Prepare();
+        var deleteStore = new RunHistoryStore(deleteEngine1.HistoryPath);
+        Assert(deleteStore.Delete("delete-run"), "P1-delete: real RunHistoryStore.Delete removes the migrated run");
+        var deleteEngine2 = new LauncherStorageLayoutEngine(deleteRoot,
+            Path.Combine(root, "delete-fb"), LauncherInstallationState.Installed, null, null);
+        deleteEngine2.Prepare();
+        Assert(new RunHistoryStore(deleteEngine2.HistoryPath).Load().Runs.Count == 0 &&
+            !deleteEngine2.ConfirmFirstRunHealthy() &&
+            File.Exists(Path.Combine(deleteRoot, "run_history.json")),
+            "P1-delete: deleted run does not revive and old root history stays preserved");
+
+        // ---------- first-run confirm interruption resumes safely ----------
+        string interruptRoot = Path.Combine(root, "P1 首次确认中断");
+        Directory.CreateDirectory(interruptRoot);
+        TestWriteText(Path.Combine(interruptRoot, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\n");
+        TestWriteText(Path.Combine(interruptRoot, "launcher_paths.ini"),
+            "basalt_root=..\\Basalt 运行目录\r\n");
+        var interruptEngine1 = new LauncherStorageLayoutEngine(interruptRoot,
+            Path.Combine(root, "interrupt-fb"), LauncherInstallationState.Installed, null, null);
+        interruptEngine1.Prepare();
+        interruptEngine1.TestHook = delegate(string phase)
+        {
+            if (phase == "cleanup-delete:launcher_paths.ini")
+                throw new IOException("simulated confirm interruption");
+        };
+        Assert(interruptEngine1.ConfirmFirstRunHealthy() &&
+            !File.Exists(Path.Combine(interruptRoot, "control_prefs.ini")) &&
+            File.Exists(Path.Combine(interruptRoot, "launcher_paths.ini")) &&
+            interruptEngine1.State.Files["control_prefs.ini"].Cleaned &&
+            !interruptEngine1.State.Files["launcher_paths.ini"].Cleaned,
+            "P1-confirm-interrupt: partial confirmation persists per-file cleaned state");
+        var interruptEngine2 = new LauncherStorageLayoutEngine(interruptRoot,
+            Path.Combine(root, "interrupt-fb"), LauncherInstallationState.Installed, null, null);
+        interruptEngine2.Prepare();
+        Assert(interruptEngine2.ConfirmFirstRunHealthy() &&
+            !File.Exists(Path.Combine(interruptRoot, "launcher_paths.ini")) &&
+            LauncherStorage.ReadValue(Path.Combine(interruptRoot, "Config", "launcher_paths.ini"),
+                "basalt_root") == "..\\Basalt 运行目录",
+            "P1-confirm-interrupt: next startup finishes remaining verified cleanup");
+
+        // ---------- P1 rollback entry CLI: production code path, restore + conflict report ----------
+        string cliRoot = Path.Combine(root, "P1 回滚入口 CLI");
+        string cliFb = Path.Combine(root, "p1-rollback-cli-fb");
+        Directory.CreateDirectory(cliRoot);
+        TestWriteText(Path.Combine(cliRoot, "control_prefs.ini"),
+            "language=en\r\nselected_context=4\r\n");
+        LauncherStorage.ConfigureForTests(cliRoot, cliFb,
+            LauncherInstallationState.Installed, null, null);
+        try
+        {
+            LauncherStorage.PrepareAtStartup();
+            Assert(LauncherStorage.ConfirmFirstRunHealthy() &&
+                !File.Exists(Path.Combine(cliRoot, "control_prefs.ini")),
+                "P1-rollback-cli: setup migration and cleanup");
+            Assert(LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+                {
+                    new KeyValuePair<string, string>("selected_context", "8")
+                }), "P1-rollback-cli: modify new prefs before rollback");
+            int cliCode;
+            bool handled = Program.TryRunMaintenanceCommand(
+                new string[] { "--prepare-legacy-rollback" }, out cliCode);
+            Assert(handled && cliCode == 0 &&
+                LauncherStorage.ReadValue(Path.Combine(cliRoot, "control_prefs.ini"),
+                    "selected_context") == "8",
+                "P1-rollback-cli: --prepare-legacy-rollback exits 0 and restores latest prefs");
+            string[] rollbackDirs = Directory.GetDirectories(
+                Path.Combine(cliRoot, "Backups"), "rollback-*");
+            Array.Sort(rollbackDirs, StringComparer.OrdinalIgnoreCase);
+            Assert(rollbackDirs.Length > 0 &&
+                File.Exists(Path.Combine(rollbackDirs[rollbackDirs.Length - 1], "report.txt")),
+                "P1-rollback-cli: rollback writes a readable report.txt");
+
+            TestWriteText(Path.Combine(cliRoot, "control_prefs.ini"),
+                "language=fr\r\nconflict=keep-old-position\r\n");
+            string oldConflictHash = TestSha256(Path.Combine(cliRoot, "control_prefs.ini"));
+            Assert(LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+                {
+                    new KeyValuePair<string, string>("selected_context", "9")
+                }), "P1-rollback-cli: modify new prefs again before conflict rollback");
+            handled = Program.TryRunMaintenanceCommand(
+                new string[] { "--prepare-legacy-rollback" }, out cliCode);
+            string[] conflictDirs = Directory.GetDirectories(
+                Path.Combine(cliRoot, "Backups"), "rollback-*");
+            Array.Sort(conflictDirs, StringComparer.OrdinalIgnoreCase);
+            string latestReport = conflictDirs.Length > 0
+                ? Path.Combine(conflictDirs[conflictDirs.Length - 1], "report.txt") : "";
+            Assert(handled && cliCode == 0 && File.Exists(latestReport) &&
+                File.ReadAllText(latestReport).IndexOf("旧版仍读取原来的冲突文件",
+                    StringComparison.Ordinal) >= 0 &&
+                TestSha256(Path.Combine(cliRoot, "control_prefs.ini")) == oldConflictHash &&
+                File.Exists(Path.Combine(conflictDirs[conflictDirs.Length - 1],
+                    "control_prefs.ini")),
+                "P1-rollback-cli: conflict rollback preserves both copies and report explains old-version result");
+        }
+        finally
+        {
+            LauncherStorage.ResetForTests();
+        }
+    }
+
+    private static int CountEvents(List<string> events, string value)
+    {
+        int count = 0;
+        if (events == null) return 0;
+        for (int i = 0; i < events.Count; i++)
+        {
+            if (string.Equals(events[i], value, StringComparison.Ordinal)) count++;
+        }
+        return count;
+    }
+
+    private static bool PumpUntil(Func<bool> condition, int timeoutMs)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (watch.ElapsedMilliseconds >= timeoutMs) return false;
+            Application.DoEvents();
+            Thread.Sleep(10);
+        }
+        Application.DoEvents();
+        return true;
+    }
+
+    private static void PumpFor(int milliseconds)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (watch.ElapsedMilliseconds < milliseconds)
+        {
+            Application.DoEvents();
+            Thread.Sleep(10);
+        }
+    }
+
+    private static void PrepareStartupRuntimeFixture(string appRoot)
+    {
+        Directory.CreateDirectory(Path.Combine(appRoot, "bin"));
+        TestWriteBytes(Path.Combine(appRoot, "bin", "basalt.exe"), new byte[0]);
+        Directory.CreateDirectory(Path.Combine(appRoot, "serve"));
+        TestWriteText(Path.Combine(appRoot, "serve", "server.py"), "# startup fixture\n");
+        Directory.CreateDirectory(Path.Combine(appRoot, ".venv", "Scripts"));
+        TestWriteText(Path.Combine(appRoot, ".venv", "pyvenv.cfg"), "home = startup-fixture\n");
+        TestWriteBytes(Path.Combine(appRoot, ".venv", "Scripts", "python.exe"), new byte[0]);
+        TestWriteText(Path.Combine(appRoot,
+            SetupWizardForm.ContextConfigs[SetupWizardForm.DefaultContextIndex]), "{}\n");
+        CreateModel(Path.Combine(appRoot, "models", "startup.basalt"),
+            "qwen4exp", 1048576, true, true, true);
+    }
+
+    private static string StartupPrefsFixtureText()
+    {
+        return "language=zh\r\nselected_context=4\r\n" +
+            "selected_model=models\\startup.basalt\r\nselected_model_alias=StartupTest\r\n" +
+            "last_basalt_update_check=" +
+            DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) + "\r\n";
+    }
+
+    private static void PrepareStartupControlForm(ControlForm form)
+    {
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var timer = (System.Windows.Forms.Timer)typeof(ControlForm)
+            .GetField("pollTimer", flags).GetValue(form);
+        if (timer != null) timer.Stop();
+        typeof(ControlForm).GetField("launcherUpdateCheckRunning", flags)
+            .SetValue(form, true);
+        form.StartPosition = FormStartPosition.Manual;
+        form.Location = new Point(-3200, -3200);
+        form.ShowInTaskbar = false;
+    }
+
+    private static bool ControlFormNeedsSetup(ControlForm form)
+    {
+        return (bool)typeof(ControlForm).GetMethod("NeedsSetup",
+            BindingFlags.NonPublic | BindingFlags.Instance).Invoke(form, null);
+    }
+
+    private static void StorageLayoutSecondRepairChecks(string root, string onlyCase)
+    {
+        string selected = (onlyCase ?? "").Trim();
+        if (selected.Length == 0 || selected == "1")
+            SecondRepairStartupCleanupChecks(Path.Combine(root, "cleanup-timing"));
+        if (selected.Length == 0 || selected == "2")
+            SecondRepairRollbackPathChecks(Path.Combine(root, "rollback-path"));
+        if (selected.Length == 0 || selected == "3")
+            SecondRepairRollbackReportChecks(Path.Combine(root, "rollback-report"));
+    }
+
+    private static void SecondRepairStartupCleanupChecks(string root)
+    {
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        bool originalEnglish = UiLanguage.English;
+        int originalZoom = UiZoom.Percent;
+        try
+        {
+            // ---------- pending startup refresh must not clean root legacy files ----------
+            string app1 = Path.Combine(root, "app1");
+            string fb1 = Path.Combine(root, "fallback1");
+            Directory.CreateDirectory(app1);
+            PrepareStartupRuntimeFixture(app1);
+            string rootPrefs1 = Path.Combine(app1, "control_prefs.ini");
+            TestWriteText(rootPrefs1, StartupPrefsFixtureText());
+            var events1 = new List<string>();
+            LauncherStorage.ConfigureForTests(app1, fb1, LauncherInstallationState.Installed,
+                null, delegate(string phase) { events1.Add(phase); });
+            LauncherStorage.PrepareAtStartup();
+            var gate1 = new System.Threading.Tasks.TaskCompletionSource<bool>();
+            bool started1 = false;
+            ControlForm.StartupRefreshOverride = delegate
+            {
+                started1 = true;
+                return gate1.Task;
+            };
+            using (var form1 = new ControlForm())
+            {
+                Assert(!ControlFormNeedsSetup(form1),
+                    "SECOND-1: startup fixture satisfies NeedsSetup before showing the form");
+                PrepareStartupControlForm(form1);
+                form1.Show();
+                Assert(PumpUntil(delegate { return started1; }, 5000),
+                    "SECOND-1: real ControlForm.Shown path reaches the first refresh task");
+                bool pendingRootExists = File.Exists(rootPrefs1);
+                int pendingConfirms = CountEvents(events1, "confirm-enter");
+                Console.WriteLine("REPRO1 pendingRootExists=" + pendingRootExists +
+                    " confirmEvents=" + pendingConfirms + " refreshPending=True");
+                Assert(pendingRootExists && pendingConfirms == 0,
+                    "SECOND-1: pending startup refresh must not clean the legacy root source");
+                form1.Hide();
+            }
+            // Completing the refresh after the form was closed is an interrupted startup:
+            // it must still leave the legacy source untouched.
+            gate1.SetResult(true);
+            PumpFor(150);
+            Assert(File.Exists(rootPrefs1) && CountEvents(events1, "confirm-enter") == 0,
+                "SECOND-1: interrupted startup leaves legacy root intact even if refresh later completes");
+
+            // ---------- failed startup save must not confirm; next successful startup cleans once ----------
+            string cfgPrefs1 = Path.Combine(app1, "Config", "control_prefs.ini");
+            string savedCfgPrefs1 = cfgPrefs1 + ".keep";
+            var events2 = new List<string>();
+            LauncherStorage.ConfigureForTests(app1, fb1, LauncherInstallationState.Installed,
+                null, delegate(string phase) { events2.Add(phase); });
+            LauncherStorage.PrepareAtStartup();
+            var gate2 = new System.Threading.Tasks.TaskCompletionSource<bool>();
+            bool started2 = false;
+            ControlForm.StartupRefreshOverride = delegate
+            {
+                started2 = true;
+                return gate2.Task;
+            };
+            using (var form2 = new ControlForm())
+            {
+                Assert(!ControlFormNeedsSetup(form2),
+                    "SECOND-1: failure fixture satisfies NeedsSetup before sabotage");
+                PrepareStartupControlForm(form2);
+                File.Move(cfgPrefs1, savedCfgPrefs1);
+                Directory.CreateDirectory(cfgPrefs1);
+                try
+                {
+                    typeof(ControlForm).GetField("contextPreferenceNeedsSave", flags)
+                        .SetValue(form2, true);
+                    form2.Show();
+                    Assert(PumpUntil(delegate { return started2; }, 5000),
+                        "SECOND-1: failed startup reaches its first refresh hook");
+                    gate2.SetResult(true);
+                    Assert(PumpUntil(delegate
+                    {
+                        return (bool)typeof(ControlForm).GetField("initialRefreshComplete", flags)
+                            .GetValue(form2);
+                    }, 5000), "SECOND-1: failed startup exits its first-refresh wait");
+                    PumpFor(150);
+                    bool rootAfterFailure = File.Exists(rootPrefs1);
+                    int confirmsAfterFailure = CountEvents(events2, "confirm-enter");
+                    Console.WriteLine("SECOND1 failure rootExists=" + rootAfterFailure +
+                        " confirmEvents=" + confirmsAfterFailure);
+                    Assert(rootAfterFailure && confirmsAfterFailure == 0,
+                        "SECOND-1: failed startup path must not confirm or clean legacy files");
+                    form2.Hide();
+                }
+                finally
+                {
+                    if (Directory.Exists(cfgPrefs1)) Directory.Delete(cfgPrefs1, false);
+                    if (File.Exists(savedCfgPrefs1)) File.Move(savedCfgPrefs1, cfgPrefs1);
+                }
+            }
+
+            var events3 = new List<string>();
+            LauncherStorage.ConfigureForTests(app1, fb1, LauncherInstallationState.Installed,
+                null, delegate(string phase) { events3.Add(phase); });
+            LauncherStorage.PrepareAtStartup();
+            var gate3 = new System.Threading.Tasks.TaskCompletionSource<bool>();
+            bool started3 = false;
+            ControlForm.StartupRefreshOverride = delegate
+            {
+                started3 = true;
+                return gate3.Task;
+            };
+            using (var form3 = new ControlForm())
+            {
+                Assert(!ControlFormNeedsSetup(form3),
+                    "SECOND-1: recovery fixture satisfies NeedsSetup before showing the form");
+                PrepareStartupControlForm(form3);
+                form3.Show();
+                Assert(PumpUntil(delegate { return started3; }, 5000),
+                    "SECOND-1: recovery startup reaches the pending refresh");
+                Assert(File.Exists(rootPrefs1) && CountEvents(events3, "confirm-enter") == 0,
+                    "SECOND-1: recovery startup keeps source while refresh is pending");
+                gate3.SetResult(true);
+                Assert(PumpUntil(delegate { return !File.Exists(rootPrefs1); }, 5000),
+                    "SECOND-1: successful startup cleans verified root legacy file");
+                PumpFor(200);
+                int confirms3 = CountEvents(events3, "confirm-enter");
+                Console.WriteLine("SECOND1 recovery rootCleaned=" + !File.Exists(rootPrefs1) +
+                    " confirmEvents=" + confirms3);
+                Assert(!File.Exists(rootPrefs1) && confirms3 == 1,
+                    "SECOND-1: next successful startup confirms cleanup exactly once");
+                form3.Hide();
+            }
+
+            // ---------- a normal fresh startup with completed refresh confirms exactly once ----------
+            string app2 = Path.Combine(root, "app2");
+            string fb2 = Path.Combine(root, "fallback2");
+            Directory.CreateDirectory(app2);
+            PrepareStartupRuntimeFixture(app2);
+            string rootPrefs2 = Path.Combine(app2, "control_prefs.ini");
+            TestWriteText(rootPrefs2, StartupPrefsFixtureText());
+            var events4 = new List<string>();
+            LauncherStorage.ConfigureForTests(app2, fb2, LauncherInstallationState.Installed,
+                null, delegate(string phase) { events4.Add(phase); });
+            LauncherStorage.PrepareAtStartup();
+            var gate4 = new System.Threading.Tasks.TaskCompletionSource<bool>();
+            bool started4 = false;
+            ControlForm.StartupRefreshOverride = delegate
+            {
+                started4 = true;
+                return gate4.Task;
+            };
+            using (var form4 = new ControlForm())
+            {
+                Assert(!ControlFormNeedsSetup(form4),
+                    "SECOND-1: normal fixture satisfies NeedsSetup before showing the form");
+                PrepareStartupControlForm(form4);
+                form4.Show();
+                Assert(PumpUntil(delegate { return started4; }, 5000),
+                    "SECOND-1: normal startup reaches the pending refresh");
+                Assert(File.Exists(rootPrefs2) && CountEvents(events4, "confirm-enter") == 0,
+                    "SECOND-1: normal startup does not confirm before refresh completes");
+                gate4.SetResult(true);
+                Assert(PumpUntil(delegate { return !File.Exists(rootPrefs2); }, 5000),
+                    "SECOND-1: normal startup cleans root after completed refresh");
+                PumpFor(200);
+                int confirms4 = CountEvents(events4, "confirm-enter");
+                Console.WriteLine("SECOND1 normal rootCleaned=" + !File.Exists(rootPrefs2) +
+                    " confirmEvents=" + confirms4);
+                Assert(!File.Exists(rootPrefs2) && confirms4 == 1,
+                    "SECOND-1: normal startup calls ConfirmFirstRunHealthy once after refresh completion");
+                form4.Hide();
+            }
+
+            // ---------- an exception in the first refresh must not confirm cleanup ----------
+            string app3 = Path.Combine(root, "app3");
+            string fb3 = Path.Combine(root, "fallback3");
+            Directory.CreateDirectory(app3);
+            PrepareStartupRuntimeFixture(app3);
+            string rootPrefs3 = Path.Combine(app3, "control_prefs.ini");
+            TestWriteText(rootPrefs3, StartupPrefsFixtureText());
+            var events5 = new List<string>();
+            LauncherStorage.ConfigureForTests(app3, fb3, LauncherInstallationState.Installed,
+                null, delegate(string phase) { events5.Add(phase); });
+            LauncherStorage.PrepareAtStartup();
+            ControlForm.StartupRefreshOverride = delegate
+            {
+                return System.Threading.Tasks.Task.FromException(
+                    new IOException("simulated startup refresh failure"));
+            };
+            using (var form5 = new ControlForm())
+            {
+                Assert(!ControlFormNeedsSetup(form5),
+                    "SECOND-1: exception fixture satisfies NeedsSetup before showing the form");
+                PrepareStartupControlForm(form5);
+                form5.Show();
+                Assert(PumpUntil(delegate
+                {
+                    return (bool)typeof(ControlForm).GetField("initialRefreshComplete", flags)
+                        .GetValue(form5);
+                }, 5000), "SECOND-1: faulted refresh exits startup wait");
+                PumpFor(150);
+                Console.WriteLine("SECOND1 exception rootExists=" + File.Exists(rootPrefs3) +
+                    " confirmEvents=" + CountEvents(events5, "confirm-enter"));
+                Assert(File.Exists(rootPrefs3) && CountEvents(events5, "confirm-enter") == 0,
+                    "SECOND-1: startup refresh exception must not confirm or clean legacy files");
+                form5.Hide();
+            }
+        }
+        finally
+        {
+            ControlForm.StartupRefreshOverride = null;
+            LauncherStorage.ResetForTests();
+            UiLanguage.English = originalEnglish;
+            try
+            {
+                typeof(UiZoom).GetField("percent",
+                    BindingFlags.NonPublic | BindingFlags.Static).SetValue(null, originalZoom);
+            }
+            catch
+            {
+            }
+            try { PerformanceOverlayForm.Shutdown(); } catch { }
+        }
+    }
+
+    private static void SecondRepairRollbackPathChecks(string root)
+    {
+        string prefs = "language=en\r\nselected_context=4\r\nunknown_future_key=保留 值\r\n";
+
+        // ---------- rollback must reject a Backups junction before restoring any file ----------
+        string app = Path.Combine(root, "rollback junction");
+        string fb = Path.Combine(root, "rollback junction-fb");
+        string sink = Path.Combine(root, "rollback junction-sink");
+        Directory.CreateDirectory(app);
+        Directory.CreateDirectory(sink);
+        TestWriteText(Path.Combine(app, "control_prefs.ini"), prefs);
+        var engine = new LauncherStorageLayoutEngine(app, fb,
+            LauncherInstallationState.Installed, null, null);
+        engine.Prepare();
+        Assert(engine.ConfirmFirstRunHealthy() &&
+            !File.Exists(Path.Combine(app, "control_prefs.ini")),
+            "SECOND-2: fixture migrates and removes root source before rollback");
+        Assert(LauncherStorage.UpdateValues(Path.Combine(app, "Config", "control_prefs.ini"), new[]
+            {
+                new KeyValuePair<string, string>("selected_context", "7")
+            }), "SECOND-2: update new prefs after cleanup");
+        string sourceHash = TestSha256(Path.Combine(app, "Config", "control_prefs.ini"));
+        TestWriteText(Path.Combine(sink, "sentinel.txt"), "sink-sentinel");
+        string sentinelHash = TestSha256(Path.Combine(sink, "sentinel.txt"));
+        string backupsLink = Path.Combine(app, "Backups");
+        bool linked = TryCreateJunction(backupsLink, sink);
+        Assert(linked, "SECOND-2: test environment creates Backups junction");
+        try
+        {
+            LauncherStorageRollbackReport report = engine.PrepareLegacyRollback();
+            string[] sinkEntries = Directory.GetFileSystemEntries(sink);
+            bool linkStillReparse = (File.GetAttributes(backupsLink) &
+                FileAttributes.ReparsePoint) != 0;
+            Console.WriteLine("REPRO2 reportSuccess=" + report.Success +
+                " rootRestored=" + File.Exists(Path.Combine(app, "control_prefs.ini")) +
+                " sinkEntries=" + sinkEntries.Length + " reportPath=" +
+                (report.ReportPath ?? ""));
+            Assert(!report.Success && string.IsNullOrWhiteSpace(report.ReportPath) &&
+                !string.IsNullOrWhiteSpace(report.Error) &&
+                !File.Exists(Path.Combine(app, "control_prefs.ini")) &&
+                sinkEntries.Length == 1 && TestSha256(Path.Combine(sink, "sentinel.txt")) == sentinelHash &&
+                linkStillReparse && TestSha256(Path.Combine(app, "Config", "control_prefs.ini")) == sourceHash,
+                "SECOND-2: unsafe Backups junction must fail before restore, leave sink untouched and preserve source");
+        }
+        finally
+        {
+            RemoveJunction(backupsLink);
+        }
+
+        // ---------- normal directory rollback and conflict copy still work ----------
+        string normal = Path.Combine(root, "normal");
+        string normalFb = Path.Combine(root, "normal-fb");
+        Directory.CreateDirectory(normal);
+        TestWriteText(Path.Combine(normal, "control_prefs.ini"), prefs);
+        var normalEngine = new LauncherStorageLayoutEngine(normal, normalFb,
+            LauncherInstallationState.Installed, null, null);
+        normalEngine.Prepare();
+        Assert(normalEngine.ConfirmFirstRunHealthy(), "SECOND-2: normal fixture cleanup");
+        Assert(LauncherStorage.UpdateValues(Path.Combine(normal, "Config", "control_prefs.ini"), new[]
+            {
+                new KeyValuePair<string, string>("selected_context", "7")
+            }), "SECOND-2: modify normal new prefs");
+        LauncherStorageRollbackReport normalReport = normalEngine.PrepareLegacyRollback();
+        string normalSourceHash = TestSha256(Path.Combine(normal, "Config", "control_prefs.ini"));
+        Assert(normalReport.Success, "SECOND-2: normal success flag: " + normalReport.Error);
+        Assert(!string.IsNullOrWhiteSpace(normalReport.ReportPath) &&
+            File.Exists(normalReport.ReportPath), "SECOND-2: normal report exists: " + normalReport.ReportPath);
+        Assert(normalReport.ReportPath.StartsWith(Path.Combine(normal, "Backups", "rollback-"),
+                StringComparison.OrdinalIgnoreCase), "SECOND-2: normal report path location: " + normalReport.ReportPath);
+        Assert(TestSha256(Path.Combine(normal, "control_prefs.ini")) == normalSourceHash,
+            "SECOND-2: normal rollback restores new data hash");
+        Assert(File.ReadAllText(normalReport.ReportPath).IndexOf("旧版回滚准备报告",
+                StringComparison.Ordinal) >= 0, "SECOND-2: normal report header");
+
+        TestWriteText(Path.Combine(normal, "control_prefs.ini"),
+            "language=fr\r\nconflict=keep-old-position\r\n");
+        string conflictHash = TestSha256(Path.Combine(normal, "control_prefs.ini"));
+        Assert(LauncherStorage.UpdateValues(Path.Combine(normal, "Config", "control_prefs.ini"), new[]
+            {
+                new KeyValuePair<string, string>("selected_context", "8")
+            }), "SECOND-2: modify new prefs before conflict rollback");
+        LauncherStorageRollbackReport conflictReport = normalEngine.PrepareLegacyRollback();
+        LauncherStorageRollbackItem conflictItem = null;
+        foreach (LauncherStorageRollbackItem item in conflictReport.Items)
+        {
+            if (item.FileName == "control_prefs.ini") conflictItem = item;
+        }
+        string conflictSourceHash = TestSha256(Path.Combine(normal, "Config", "control_prefs.ini"));
+        Assert(conflictReport.Success && !string.Equals(conflictReport.ReportPath,
+                normalReport.ReportPath, StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(conflictReport.ReportPath) && conflictItem != null &&
+            conflictItem.Result.IndexOf("未覆盖", StringComparison.Ordinal) >= 0 &&
+            TestSha256(Path.Combine(normal, "control_prefs.ini")) == conflictHash &&
+            File.Exists(conflictItem.Detail) &&
+            Path.GetDirectoryName(conflictItem.Detail).Equals(
+                Path.GetDirectoryName(conflictReport.ReportPath), StringComparison.OrdinalIgnoreCase) &&
+            TestSha256(conflictItem.Detail) == conflictSourceHash &&
+            File.ReadAllText(conflictReport.ReportPath).IndexOf("旧版仍读取原来的冲突文件",
+                StringComparison.Ordinal) >= 0,
+            "SECOND-2: conflict rollback preserves both files and exclusive report/backup in same run directory");
+
+        // ---------- fallback root normal and Backups junction cases ----------
+        string appFb = Path.Combine(root, "fallback-normal");
+        string legacyFb = Path.Combine(root, "legacy-fallback-normal");
+        Directory.CreateDirectory(appFb);
+        Directory.CreateDirectory(legacyFb);
+        TestWriteText(Path.Combine(appFb, "control_prefs.ini"), prefs);
+        var fbEngine = new LauncherStorageLayoutEngine(appFb, legacyFb,
+            LauncherInstallationState.Installed, rootReadOnlyFor(appFb), null);
+        fbEngine.Prepare();
+        LauncherStorageRollbackReport fbReport = fbEngine.PrepareLegacyRollback();
+        Assert(fbReport.Success && !string.IsNullOrWhiteSpace(fbReport.ReportPath) &&
+            File.Exists(fbReport.ReportPath) &&
+            fbReport.ReportPath.StartsWith(Path.Combine(legacyFb, "Backups", "rollback-"),
+                StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(Path.Combine(legacyFb, "control_prefs.ini")) &&
+            TestSha256(Path.Combine(legacyFb, "control_prefs.ini")) ==
+            TestSha256(Path.Combine(fbEngine.IsolatedFallbackDirectory, "Config", "control_prefs.ini")),
+            "SECOND-2: read-only root rollback validates and uses legacy fallback directory");
+
+        string appFbJ = Path.Combine(root, "fallback-junction");
+        string legacyFbJ = Path.Combine(root, "legacy-fallback-junction");
+        string sinkFb = Path.Combine(root, "fallback-junction-sink");
+        Directory.CreateDirectory(appFbJ);
+        Directory.CreateDirectory(legacyFbJ);
+        Directory.CreateDirectory(sinkFb);
+        TestWriteText(Path.Combine(appFbJ, "control_prefs.ini"), prefs);
+        TestWriteText(Path.Combine(sinkFb, "sentinel.txt"), "fallback-sink-sentinel");
+        string sinkFbHash = TestSha256(Path.Combine(sinkFb, "sentinel.txt"));
+        var fbJEngine = new LauncherStorageLayoutEngine(appFbJ, legacyFbJ,
+            LauncherInstallationState.Installed, rootReadOnlyFor(appFbJ), null);
+        fbJEngine.Prepare();
+        string fbSource = Path.Combine(fbJEngine.IsolatedFallbackDirectory, "Config", "control_prefs.ini");
+        string fbSourceHash = TestSha256(fbSource);
+        string fbBackupsLink = Path.Combine(legacyFbJ, "Backups");
+        Assert(TryCreateJunction(fbBackupsLink, sinkFb),
+            "SECOND-2: test creates fallback Backups junction");
+        try
+        {
+            LauncherStorageRollbackReport fbJReport = fbJEngine.PrepareLegacyRollback();
+            Assert(!fbJReport.Success && string.IsNullOrWhiteSpace(fbJReport.ReportPath) &&
+                !string.IsNullOrWhiteSpace(fbJReport.Error) &&
+                !File.Exists(Path.Combine(legacyFbJ, "control_prefs.ini")) &&
+                Directory.GetFileSystemEntries(sinkFb).Length == 1 &&
+                TestSha256(Path.Combine(sinkFb, "sentinel.txt")) == sinkFbHash &&
+                (File.GetAttributes(fbBackupsLink) & FileAttributes.ReparsePoint) != 0 &&
+                TestSha256(fbSource) == fbSourceHash,
+                "SECOND-2: fallback Backups junction rejected before restore without touching sink/source");
+        }
+        finally
+        {
+            RemoveJunction(fbBackupsLink);
+        }
+
+        // ---------- migration archive failure must keep source and stale target ----------
+        string arch = Path.Combine(root, "archive-junction");
+        string archFb = Path.Combine(root, "archive-junction-fb");
+        string archSink = Path.Combine(root, "archive-junction-sink");
+        Directory.CreateDirectory(arch);
+        Directory.CreateDirectory(archSink);
+        TestWriteText(Path.Combine(arch, "control_prefs.ini"), prefs);
+        var postEngine = new LauncherStorageLayoutEngine(arch, archFb,
+            LauncherInstallationState.Installed, null,
+            delegate(string phase)
+            {
+                if (phase == "after-commit:legacy:control_prefs.ini")
+                    throw new IOException("simulated post-commit failure");
+            });
+        postEngine.Prepare();
+        Assert(postEngine.State.Files["control_prefs.ini"].Status == "Failed" &&
+            LauncherStorage.WriteValue(postEngine.GetWritePath("control_prefs.ini"), "ui_zoom", "125"),
+            "SECOND-2: post-commit failure fixture can save updated old source");
+        string archTarget = Path.Combine(arch, "Config", "control_prefs.ini");
+        string staleHash = TestSha256(archTarget);
+        string updatedSourceHash = TestSha256(Path.Combine(arch, "control_prefs.ini"));
+        TestWriteText(Path.Combine(archSink, "sentinel.txt"), "archive-sink-sentinel");
+        string archSinkHash = TestSha256(Path.Combine(archSink, "sentinel.txt"));
+        string archBackups = Path.Combine(arch, "Backups");
+        Assert(TryCreateJunction(archBackups, archSink),
+            "SECOND-2: test creates archive Backups junction");
+        try
+        {
+            var retryArchive = new LauncherStorageLayoutEngine(arch, archFb,
+                LauncherInstallationState.Installed, null, null);
+            retryArchive.Prepare();
+            bool targetReplaced = TestSha256(archTarget) != staleHash;
+            Console.WriteLine("REPRO2 archiveStatus=" + retryArchive.State.Files["control_prefs.ini"].Status +
+                " sinkEntries=" + Directory.GetFileSystemEntries(archSink).Length +
+                " targetReplaced=" + targetReplaced);
+            Assert(retryArchive.State.Files["control_prefs.ini"].Status == "Failed" &&
+                !targetReplaced && TestSha256(archTarget) == staleHash &&
+                TestSha256(Path.Combine(arch, "control_prefs.ini")) == updatedSourceHash &&
+                LauncherStorage.ReadValue(Path.Combine(arch, "control_prefs.ini"), "ui_zoom") == "125" &&
+                Directory.GetFileSystemEntries(archSink).Length == 1 &&
+                TestSha256(Path.Combine(archSink, "sentinel.txt")) == archSinkHash &&
+                (File.GetAttributes(archBackups) & FileAttributes.ReparsePoint) != 0 &&
+                HasText(retryArchive.Warnings, "归档"),
+                "SECOND-2: unsafe archive rejects retry overwrite, keeps source and stale target, sink untouched");
+        }
+        finally
+        {
+            RemoveJunction(archBackups);
+        }
+    }
+
+    private static void SecondRepairRollbackReportChecks(string root)
+    {
+        string prefs = "language=en\r\nselected_context=4\r\nunknown_future_key=保留 值\r\n";
+        Func<string, string, string, string> migrateApp = delegate(string name, string fallbackName,
+            string context)
+        {
+            string app = Path.Combine(root, name);
+            string fb = Path.Combine(root, fallbackName);
+            Directory.CreateDirectory(app);
+            TestWriteText(Path.Combine(app, "control_prefs.ini"), prefs);
+            LauncherStorage.ConfigureForTests(app, fb, LauncherInstallationState.Installed, null, null);
+            LauncherStorage.PrepareAtStartup();
+            Assert(LauncherStorage.ConfirmFirstRunHealthy(), "SECOND-3: fixture migrated and confirmed: " + name);
+            Assert(LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+                {
+                    new KeyValuePair<string, string>("selected_context", context)
+                }), "SECOND-3: update new prefs: " + name);
+            return app;
+        };
+
+        try
+        {
+            // ---------- report location failure must fail before restoring anything ----------
+            string blockedApp = migrateApp("blocked-report", "blocked-report-fb", "7");
+            string backupsFile = Path.Combine(blockedApp, "Backups");
+            TestWriteText(backupsFile, "backup-placeholder");
+            string backupsHash = TestSha256(backupsFile);
+            string blockedSourceHash = TestSha256(Path.Combine(blockedApp, "Config", "control_prefs.ini"));
+            int exitCode;
+            bool handled = Program.TryRunMaintenanceCommand(
+                new string[] { "--prepare-legacy-rollback" }, out exitCode);
+            bool blockedRootRestored = File.Exists(Path.Combine(blockedApp, "control_prefs.ini"));
+            bool placeholderPreserved = File.Exists(backupsFile) &&
+                TestSha256(backupsFile) == backupsHash &&
+                File.ReadAllText(backupsFile) == "backup-placeholder";
+            Console.WriteLine("REPRO3 exitCode=" + exitCode + " rootRestored=" + blockedRootRestored +
+                " placeholderPreserved=" + placeholderPreserved + " reportPath=<none>");
+            Assert(handled && exitCode == 1 && !blockedRootRestored && placeholderPreserved &&
+                TestSha256(Path.Combine(blockedApp, "Config", "control_prefs.ini")) == blockedSourceHash,
+                "SECOND-3: uncreatable report location fails with exit 1 before restoring, keeps placeholder/source");
+
+            // Swap the source after preparation to exercise rollback's own path check.
+            string swapped = migrateApp("swapped-config", "swapped-config-fb", "7");
+            string config = Path.Combine(swapped, "Config");
+            string saved = Path.Combine(swapped, "ConfigSaved");
+            string sink = Path.Combine(root, "swapped-sink");
+            Directory.CreateDirectory(sink);
+            string sentinel = Path.Combine(sink, "control_prefs.ini");
+            TestWriteText(sentinel, "language=en\r\n");
+            string sentinelHash = TestSha256(sentinel);
+            string originalHash = TestSha256(Path.Combine(config, "control_prefs.ini"));
+            Directory.Move(config, saved);
+            Assert(TryCreateJunction(config, sink), "Rollback: create post-prepare Config junction");
+            try
+            {
+                var rejected = LauncherStorage.PrepareLegacyRollback();
+                string summary = File.ReadAllText(rejected.ReportPath);
+                handled = Program.TryRunMaintenanceCommand(
+                    new string[] { "--prepare-legacy-rollback" }, out exitCode);
+                Console.WriteLine("Rollback swapped Config: success=" + rejected.Success +
+                    " exitCode=" + exitCode);
+                Assert(!rejected.Success && !string.IsNullOrWhiteSpace(rejected.Error) &&
+                    summary.Contains("结果：存在失败或警告") && summary.Contains(rejected.Error) &&
+                    summary.Contains("失败（路径安全检查未通过）") && handled && exitCode == 1,
+                    "Rollback: unsafe source fails in report and maintenance command");
+                Assert(!File.Exists(Path.Combine(swapped, "control_prefs.ini")) &&
+                    TestSha256(Path.Combine(saved, "control_prefs.ini")) == originalHash &&
+                    Directory.GetFileSystemEntries(sink).Length == 1 &&
+                    TestSha256(sentinel) == sentinelHash,
+                    "Rollback: leave original and junction target intact");
+            }
+            finally
+            {
+                RemoveJunction(config);
+            }
+
+            // ---------- normal run, conflict run and consecutive runs use the current report ----------
+            string okApp = migrateApp("ok-report", "ok-report-fb", "7");
+            string oldReportDir = Path.Combine(okApp, "Backups", "rollback-19990101-000000");
+            Directory.CreateDirectory(oldReportDir);
+            string oldReport = Path.Combine(oldReportDir, "report.txt");
+            TestWriteText(oldReport, "OLD REPORT SENTINEL");
+            LauncherStorageRollbackReport okReport = LauncherStorage.PrepareLegacyRollback();
+            Assert(okReport.Success && !string.IsNullOrWhiteSpace(okReport.ReportPath) &&
+                File.Exists(okReport.ReportPath) &&
+                !string.Equals(okReport.ReportPath, oldReport, StringComparison.OrdinalIgnoreCase) &&
+                File.ReadAllText(oldReport) == "OLD REPORT SENTINEL" &&
+                File.ReadAllText(okReport.ReportPath).IndexOf("旧版回滚准备报告",
+                    StringComparison.Ordinal) >= 0 &&
+                File.ReadAllText(okReport.ReportPath).IndexOf("已恢复到旧版可读位置",
+                    StringComparison.Ordinal) >= 0 &&
+                TestSha256(Path.Combine(okApp, "control_prefs.ini")) ==
+                TestSha256(Path.Combine(okApp, "Config", "control_prefs.ini")),
+                "SECOND-3: normal rollback returns and reads only this run's complete report");
+            LauncherStorageRollbackReport secondReport = LauncherStorage.PrepareLegacyRollback();
+            Assert(secondReport.Success && !string.IsNullOrWhiteSpace(secondReport.ReportPath) &&
+                File.Exists(secondReport.ReportPath) &&
+                !string.Equals(secondReport.ReportPath, okReport.ReportPath, StringComparison.OrdinalIgnoreCase) &&
+                File.ReadAllText(secondReport.ReportPath).IndexOf("已在旧版位置且内容一致",
+                    StringComparison.Ordinal) >= 0,
+                "SECOND-3: consecutive rollback creates a separate current report rather than reusing old one");
+
+            TestWriteText(Path.Combine(okApp, "control_prefs.ini"),
+                "language=fr\r\nconflict=keep-old-position\r\n");
+            string okConflictHash = TestSha256(Path.Combine(okApp, "control_prefs.ini"));
+            Assert(LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+                {
+                    new KeyValuePair<string, string>("selected_context", "8")
+                }), "SECOND-3: update new prefs before conflict report");
+            LauncherStorageRollbackReport conflict = LauncherStorage.PrepareLegacyRollback();
+            LauncherStorageRollbackItem conflictItem = null;
+            foreach (LauncherStorageRollbackItem item in conflict.Items)
+            {
+                if (item.FileName == "control_prefs.ini") conflictItem = item;
+            }
+            Assert(conflict.Success && File.Exists(conflict.ReportPath) &&
+                conflictItem != null && File.Exists(conflictItem.Detail) &&
+                File.ReadAllText(conflict.ReportPath).IndexOf("旧版仍读取原来的冲突文件",
+                    StringComparison.Ordinal) >= 0 &&
+                TestSha256(Path.Combine(okApp, "control_prefs.ini")) == okConflictHash &&
+                TestSha256(conflictItem.Detail) ==
+                TestSha256(Path.Combine(okApp, "Config", "control_prefs.ini")),
+                "SECOND-3: conflict report is readable, keeps both files and states actual old-version read");
+
+            // ---------- final write failure returns failure with explicit partial-processing warning ----------
+            string writeFailApp = Path.Combine(root, "write-fail");
+            string writeFailFb = Path.Combine(root, "write-fail-fb");
+            Directory.CreateDirectory(writeFailApp);
+            TestWriteText(Path.Combine(writeFailApp, "control_prefs.ini"), prefs);
+            LauncherStorage.ConfigureForTests(writeFailApp, writeFailFb,
+                LauncherInstallationState.Installed, null,
+                delegate(string phase)
+                {
+                    if (phase == "rollback:report-before-write")
+                        throw new IOException("simulated final report write failure");
+                });
+            LauncherStorage.PrepareAtStartup();
+            Assert(LauncherStorage.ConfirmFirstRunHealthy() &&
+                LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+                    {
+                        new KeyValuePair<string, string>("selected_context", "9")
+                    }), "SECOND-3: write-failure fixture prepared");
+            LauncherStorageRollbackReport writeFail = LauncherStorage.PrepareLegacyRollback();
+            Assert(!writeFail.Success && !string.IsNullOrWhiteSpace(writeFail.ReportPath) &&
+                File.Exists(writeFail.ReportPath) &&
+                new FileInfo(writeFail.ReportPath).Length == 0 &&
+                !string.IsNullOrWhiteSpace(writeFail.Error) &&
+                writeFail.Error.IndexOf("部分处理", StringComparison.Ordinal) >= 0 &&
+                writeFail.Error.IndexOf("报告", StringComparison.Ordinal) >= 0,
+                "SECOND-3: final report write failure returns failure, preserves placeholder and warns partial processing");
+            bool handledWriteFail = Program.TryRunMaintenanceCommand(
+                new string[] { "--prepare-legacy-rollback" }, out exitCode);
+            Assert(handledWriteFail && exitCode == 1,
+                "SECOND-3: maintenance CLI maps report write failure to exit code 1");
+
+            // ---------- report readback failure also returns failure ----------
+            string readFailApp = Path.Combine(root, "read-fail");
+            string readFailFb = Path.Combine(root, "read-fail-fb");
+            Directory.CreateDirectory(readFailApp);
+            TestWriteText(Path.Combine(readFailApp, "control_prefs.ini"), prefs);
+            LauncherStorage.ConfigureForTests(readFailApp, readFailFb,
+                LauncherInstallationState.Installed, null,
+                delegate(string phase)
+                {
+                    if (phase == "rollback:report-before-readback")
+                        throw new IOException("simulated report readback failure");
+                });
+            LauncherStorage.PrepareAtStartup();
+            Assert(LauncherStorage.ConfirmFirstRunHealthy() &&
+                LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+                    {
+                        new KeyValuePair<string, string>("selected_context", "9")
+                    }), "SECOND-3: readback-failure fixture prepared");
+            LauncherStorageRollbackReport readFail = LauncherStorage.PrepareLegacyRollback();
+            Assert(!readFail.Success && !string.IsNullOrWhiteSpace(readFail.ReportPath) &&
+                File.Exists(readFail.ReportPath) &&
+                !string.IsNullOrWhiteSpace(readFail.Error) &&
+                readFail.Error.IndexOf("部分处理", StringComparison.Ordinal) >= 0,
+                "SECOND-3: report readback failure returns failure with explicit partial-processing warning");
+        }
+        finally
+        {
+            LauncherStorage.ResetForTests();
+        }
+    }
+
+    private static bool EmptyEngineOk(string root, LauncherStorageLayoutEngine engine)
+    {
+        return engine.State != null &&
+            engine.State.Files.ContainsKey("control_prefs.ini") &&
+            engine.State.Files["control_prefs.ini"].Status == "Migrated" &&
+            engine.State.Files.ContainsKey("run_history.json") &&
+            engine.State.Files["run_history.json"].Status == "Migrated";
+    }
+
+    private static bool TryCreateJunction(string linkPath, string targetPath)
+    {
+        try
+        {
+            var info = new System.Diagnostics.ProcessStartInfo("cmd.exe",
+                "/c mklink /J \"" + linkPath + "\" \"" + targetPath + "\"");
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.RedirectStandardOutput = true;
+            info.RedirectStandardError = true;
+            using (var process = System.Diagnostics.Process.Start(info))
+            {
+                process.StandardOutput.ReadToEnd();
+                process.StandardError.ReadToEnd();
+                if (!process.WaitForExit(10000)) return false;
+                return process.ExitCode == 0 && Directory.Exists(linkPath);
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void RemoveJunction(string linkPath)
+    {
+        try
+        {
+            if (!Directory.Exists(linkPath)) return;
+            var info = new System.Diagnostics.ProcessStartInfo("cmd.exe",
+                "/c rmdir \"" + linkPath + "\"");
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.RedirectStandardOutput = true;
+            info.RedirectStandardError = true;
+            using (var process = System.Diagnostics.Process.Start(info))
+            {
+                process.StandardOutput.ReadToEnd();
+                process.StandardError.ReadToEnd();
+                process.WaitForExit(10000);
+            }
+        }
+        catch
+        {
+        }
+        try { if (Directory.Exists(linkPath)) Directory.Delete(linkPath, false); } catch { }
+    }
+
+    private static Func<string, bool> rootReadOnlyFor(string root)
+    {
+        string normalized = LauncherStorageLayoutEngine.NormalizeDirectory(root);
+        return delegate(string dir)
+        {
+            return !string.Equals(LauncherStorageLayoutEngine.NormalizeDirectory(dir),
+                normalized, StringComparison.OrdinalIgnoreCase);
+        };
+    }
+
+    private static void EngineChannelChecks(string root)
+    {
+        // Isolate storage before any production API reads prefs. Never touch
+        // the real user prefs or fallback directory from these checks.
+        string storageRoot = Path.Combine(root, "isolated-storage");
+        string legacyFallback = Path.Combine(root, "isolated-fallback");
+        Directory.CreateDirectory(storageRoot);
+        Directory.CreateDirectory(legacyFallback);
+        LauncherStorage.ConfigureForTests(storageRoot, legacyFallback,
+            LauncherInstallationState.Portable, null, null);
+        try
+        {
+            EngineChannelChecksCore(root);
+        }
+        finally
+        {
+            SetupWizardForm.LocalChannelPromptOverride = null;
+            SetupWizardForm.ExistingChannelPromptOverride = null;
+            SetupWizardForm.CommunityRuntimePrepareOverride = null;
+            SetupWizardForm.EnvironmentPrepareOverride = null;
+            SetupWizardForm.FailureReportOverride = null;
+            CommunityEngineCatalog.ResetDefaults();
+            LauncherStorage.ResetForTests();
+        }
+    }
+
+    private static void EngineChannelChecksCore(string root)
+    {
+        Directory.CreateDirectory(root);
+        string testExe = typeof(RuntimeChecks).Assembly.Location;
+        Func<string, string> makeRoot = delegate(string name)
+        {
+            string folder = Path.Combine(root, name);
+            Directory.CreateDirectory(Path.Combine(folder, "bin"));
+            string target = Path.Combine(folder, "bin", "basalt.exe");
+            File.Copy(testExe, target, true);
+            File.WriteAllText(target + ".repair", "");
+            return folder;
+        };
+
+        // 1. Empty directory.
+        string empty = Path.Combine(root, "empty");
+        Directory.CreateDirectory(empty);
+        EngineChannelSnapshot emptySnap = EngineChannelDetector.Detect(empty, false);
+        Assert(emptySnap.State == EngineChannelState.EmptyDirectory && emptySnap.IsEmptyDirectory,
+            "empty directory must be detected as EmptyDirectory");
+
+        // 2. Legacy engine without any channel evidence: probe works, but no
+        //    official authentication and no official overwrite permission.
+        string legacy = makeRoot("legacy");
+        EngineChannelSnapshot legacySnap = EngineChannelDetector.Detect(legacy,
+            new EngineDetectionOptions { AllowProbe = true });
+        Assert(legacySnap.State == EngineChannelState.InstalledUnconfirmed,
+            "legacy engine should stay InstalledUnconfirmed, got " + legacySnap.State);
+        Assert(!legacySnap.IsOfficial && legacySnap.Authentication == "none",
+            "plain numeric version must not authenticate official");
+        EngineUpdatePolicy legacyPolicy = EngineChannelDetector.PolicyFor(legacySnap);
+        Assert(!legacyPolicy.AllowOfficialOverwrite && !legacyPolicy.AllowOfficialCheck &&
+            !legacyPolicy.AllowAutomatic, "unconfirmed engine must block official writes");
+        Assert(legacySnap.CompatibleVersion.StartsWith("0.7.3"),
+            "legacy probe should read version v0.7.3, got " + legacySnap.CompatibleVersion);
+
+        // 3. Weak marker alone does not confirm; one-time user confirmation
+        //    does, and remains tied to the exe identity.
+        string marker = makeRoot("marker-ada");
+        File.WriteAllText(Path.Combine(marker, "basalt-channel.txt"), "Basalt-Ada");
+        EngineChannelSnapshot beforeConfirm = EngineChannelDetector.Detect(marker,
+            new EngineDetectionOptions { AllowProbe = true });
+        Assert(beforeConfirm.State == EngineChannelState.InstalledUnconfirmed &&
+            beforeConfirm.HintKind == EngineChannelKind.BasaltAda,
+            "marker hint alone must not confirm channel, got " + beforeConfirm.State +
+            "/hint=" + beforeConfirm.HintKind + "/auth=" + beforeConfirm.Authentication +
+            "/ver=" + beforeConfirm.RawVersion + "/fail=" + beforeConfirm.ProbeFailure);
+        string errZh, errEn;
+        Assert(EngineChannelDetector.ConfirmChannel(marker, EngineChannelKind.BasaltAda,
+            out errZh, out errEn), "confirm Ada failed: " + errZh);
+        EngineChannelSnapshot adaUser = EngineChannelDetector.Detect(marker, false);
+        Assert(adaUser.State == EngineChannelState.Confirmed &&
+            adaUser.Kind == EngineChannelKind.BasaltAda && adaUser.Authentication == "user",
+            "confirmed user channel should persist for same exe");
+        string reasonZh, reasonEn;
+        Assert(!adaUser.SupportsPackVersion(3, out reasonZh, out reasonEn),
+            "Ada build probed as v0.7.3 must not inherit a hardcoded 0.8.0 v3 baseline");
+        Assert(!EngineChannelDetector.PolicyFor(adaUser).AllowOfficialOverwrite,
+            "community engine must refuse official overwrite");
+        // Ada baseline must come from actual evidence: v0.7.3-ada.5 rejects v3,
+        // v0.8.0-ada.1 accepts v3, and an Ada snapshot without version evidence
+        // rejects v3 conservatively.
+        Assert(!new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAda,
+            RawVersion = "v0.7.3-ada.5", SourceTag = "v0.7.3-ada.5" }.SupportsPackVersion(3, out reasonZh, out reasonEn),
+            "old Ada v0.7.3-ada.5 must reject v3 packs");
+        Assert(new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAda,
+            RawVersion = "0.8.0", SourceTag = "v0.8.0-ada.1" }.SupportsPackVersion(3, out reasonZh, out reasonEn),
+            "Ada v0.8.0-ada.1 must accept v3 packs");
+        Assert(!new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAda }
+                .SupportsPackVersion(3, out reasonZh, out reasonEn),
+            "Ada snapshot without version evidence must reject v3 conservatively");
+
+        // 4. Install source record with matching exe hash authenticates the
+        //    community channel and binds RTX40 to the conservative v3 gate.
+        string rtx = makeRoot("rtx40-record");
+        EngineFileIdentity rtxId = EngineFileIdentity.Capture(RuntimeLayout.Engine(rtx));
+        Assert(rtxId.Exists && rtxId.Sha256.Length == 64, "identity capture should hash exe");
+        EngineChannelDetector.WriteSourceRecord(rtx, EngineChannelKind.BasaltRtx40, rtxId,
+            "Basalt-RTX40 v0.3.12", "https://example.invalid/rtx40", "Basalt-RTX40-v0.3.12",
+            "basalt-rtx40-v0.3.12-windows-x64.zip", new string('a', 64));
+        EngineChannelSnapshot rtxSnap = EngineChannelDetector.Detect(rtx, false);
+        Assert(rtxSnap.State == EngineChannelState.Confirmed &&
+            rtxSnap.Kind == EngineChannelKind.BasaltRtx40 &&
+            rtxSnap.Authentication == "community-record",
+            "RTX40 source record should confirm community-record");
+        Assert(!rtxSnap.SupportsPackVersion(3, out reasonZh, out reasonEn) &&
+            reasonZh.Length > 0 && reasonEn.Length > 0,
+            "RTX40 must refuse unconfirmed v3 packs with bilingual reason");
+        Assert(rtxSnap.SupportsPackVersion(2, out reasonZh, out reasonEn),
+            "RTX40 must keep supporting v2 packs");
+        bool rejected = false;
+        try { EngineChannelDetector.AssertWriteAllowed(rtx, EngineWriteKind.OfficialUpdate); }
+        catch (EngineChannelRejectedException) { rejected = true; }
+        Assert(rejected, "community root must reject official update writes");
+
+        // 5. Official overwrite qualification requires the console's independent
+        //    install credential. A target folder record alone, a copied folder,
+        //    a local-ZIP record or a manual channel choice never authorizes it.
+        string claimedOfficial = makeRoot("official-claimed-record");
+        EngineFileIdentity claimedId = EngineFileIdentity.Capture(RuntimeLayout.Engine(claimedOfficial));
+        EngineChannelDetector.WriteSourceRecord(claimedOfficial, EngineChannelKind.OfficialBlackwell,
+            claimedId, "v0.8.0", "https://github.com/...", "v0.8.0", "basalt.zip", new string('b', 64));
+        EngineChannelSnapshot claimedSnap = EngineChannelDetector.Detect(claimedOfficial, false);
+        Assert(!claimedSnap.OfficialAuthenticated && !EngineChannelDetector.PolicyFor(claimedSnap).AllowOfficialOverwrite,
+            "record inside target folder without independent credential must not authenticate official");
+        string claimedBefore = SnapshotDirectory(claimedOfficial);
+        bool claimedRejected = false;
+        try
+        {
+            BasaltUpdater.PrepareForChannel("v9.9.9", null, claimedOfficial, null,
+                CancellationToken.None, EngineWriteKind.OfficialUpdate);
+        }
+        catch (EngineChannelRejectedException) { claimedRejected = true; }
+        Assert(claimedRejected && SnapshotDirectory(claimedOfficial) == claimedBefore,
+            "claimed official record must be rejected before network/writes");
+
+        string fixtureRoot = Path.Combine(root, "official-credential");
+        string pkg1 = CreateFixturePackage(fixtureRoot, "pkg-080", testExe, null);
+        string official = Path.Combine(fixtureRoot, "installed");
+        Directory.CreateDirectory(official);
+        BasaltUpdater.Install(BuildVerifiedOfficialFixtureUpdate(official, pkg1, "v0.8.0",
+            new string('b', 64), EngineWriteKind.OnlineProvision), official, null);
+        EngineChannelSnapshot officialSnap = EngineChannelDetector.Detect(official, false);
+        Assert(officialSnap.State == EngineChannelState.Confirmed && officialSnap.IsOfficial &&
+            officialSnap.OfficialAuthenticated && officialSnap.Authentication == "official-record",
+            "verified official commit must register independent credential and authenticate");
+        OfficialInstallCredential registeredCredential;
+        Assert(OfficialInstallCredentialStore.TryGet(official, out registeredCredential) &&
+            registeredCredential.Tag == "v0.8.0" &&
+            !OfficialInstallCredentialStore.StorePath.StartsWith(
+                EngineChannelDetector.NormalizeRoot(official) + "\\", StringComparison.OrdinalIgnoreCase),
+            "official credential must live outside target and bind tag/hash");
+        EngineUpdatePolicy officialPolicy = EngineChannelDetector.PolicyFor(officialSnap);
+        Assert(officialPolicy.AllowOfficialCheck && officialPolicy.AllowOfficialOverwrite &&
+            officialPolicy.AllowOfficialRepair && officialPolicy.AllowAutomatic,
+            "authenticated official engine keeps update permissions");
+        EngineChannelDetector.AssertWriteAllowed(official, EngineWriteKind.OfficialUpdate);
+
+        // Copied folder + copied record is a different normalized target and
+        // must not inherit the original credential.
+        Action<string, string> copyTree = null;
+        copyTree = delegate(string source, string destination)
+        {
+            Directory.CreateDirectory(destination);
+            foreach (string file in Directory.GetFiles(source))
+                File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), true);
+            foreach (string dir in Directory.GetDirectories(source))
+                copyTree(dir, Path.Combine(destination, Path.GetFileName(dir)));
+        };
+        string copiedOfficial = Path.Combine(fixtureRoot, "copied");
+        copyTree(official, copiedOfficial);
+        EngineChannelSnapshot copiedSnap = EngineChannelDetector.Detect(copiedOfficial, false);
+        Assert(!copiedSnap.OfficialAuthenticated &&
+            !EngineChannelDetector.PolicyFor(copiedSnap).AllowOfficialOverwrite,
+            "copied official folder must not inherit overwrite qualification");
+        bool copiedRejected = false;
+        try
+        {
+            BasaltUpdater.PrepareForChannel("v9.9.9", null, copiedOfficial, null,
+                CancellationToken.None, EngineWriteKind.OfficialUpdate);
+        }
+        catch (EngineChannelRejectedException) { copiedRejected = true; }
+        Assert(copiedRejected, "copied official folder must reject PrepareForChannel");
+
+        // Manual channel choice on an unverified folder never grants official overwrite.
+        string manualOfficial = makeRoot("official-manual-choice");
+        string manualZh, manualEn;
+        Assert(EngineChannelDetector.ConfirmChannel(manualOfficial,
+            EngineChannelKind.OfficialBlackwell, out manualZh, out manualEn),
+            "manual channel confirmation for a legacy folder should save a bound preference");
+        EngineChannelSnapshot manualSnap = EngineChannelDetector.Detect(manualOfficial, false);
+        Assert(manualSnap.State == EngineChannelState.Confirmed && manualSnap.IsOfficial &&
+            manualSnap.Authentication == "user" && !manualSnap.OfficialAuthenticated &&
+            !EngineChannelDetector.PolicyFor(manualSnap).AllowOfficialOverwrite,
+            "manual official choice must not authorize official overwrite");
+        bool manualRejected = false;
+        try
+        {
+            BasaltUpdater.PrepareForChannel("v9.9.9", null, manualOfficial, null,
+                CancellationToken.None, EngineWriteKind.OfficialUpdate);
+        }
+        catch (EngineChannelRejectedException) { manualRejected = true; }
+        Assert(manualRejected, "manual official choice must not satisfy PrepareForChannel");
+
+        // A failed first official install commits no credential.
+        string failedOfficial = Path.Combine(fixtureRoot, "failed-first");
+        Directory.CreateDirectory(failedOfficial);
+        bool failedInstall = false;
+        try
+        {
+            BasaltUpdater.Install(BuildVerifiedOfficialFixtureUpdate(failedOfficial, pkg1,
+                "v0.8.0", new string('b', 64), EngineWriteKind.OnlineProvision), failedOfficial,
+                delegate(string message)
+                {
+                    if (message.EndsWith("serve", StringComparison.Ordinal))
+                        throw new IOException("fixture official interruption");
+                });
+        }
+        catch (IOException) { failedInstall = true; }
+        OfficialInstallCredential failedCredential;
+        Assert(failedInstall && !OfficialInstallCredentialStore.TryGet(failedOfficial, out failedCredential) &&
+            !File.Exists(RuntimeLayout.Engine(failedOfficial)),
+            "failed first official install must roll back files and leave no credential");
+
+        // Authenticated normal update, then a failed update rollback must keep
+        // the previous executable AND the matching previous credential.
+        string pkg2 = CreateFixturePackage(fixtureRoot, "pkg-081", testExe, "v081");
+        BasaltUpdater.Install(BuildVerifiedOfficialFixtureUpdate(official, pkg2, "v0.8.1",
+            new string('c', 64), EngineWriteKind.OfficialUpdate), official, null);
+        EngineChannelSnapshot updatedSnap = EngineChannelDetector.Detect(official, false);
+        Assert(updatedSnap.OfficialAuthenticated && updatedSnap.CompatibleVersion == "0.8.1",
+            "authenticated official update should commit and re-register credential");
+        string updatedExeHash = EngineFileIdentity.HashFile(RuntimeLayout.Engine(official));
+        string pkg3 = CreateFixturePackage(fixtureRoot, "pkg-082", testExe, "v082");
+        bool updateRolledBack = false;
+        try
+        {
+            BasaltUpdater.Install(BuildVerifiedOfficialFixtureUpdate(official, pkg3, "v0.8.2",
+                new string('d', 64), EngineWriteKind.OfficialUpdate), official,
+                delegate(string message)
+                {
+                    if (message.EndsWith("serve", StringComparison.Ordinal))
+                        throw new IOException("fixture official update interruption");
+                });
+        }
+        catch (IOException) { updateRolledBack = true; }
+        OfficialInstallCredential rollbackCredential;
+        EngineChannelSnapshot rollbackSnap = EngineChannelDetector.Detect(official, false);
+        Assert(updateRolledBack && rollbackSnap.OfficialAuthenticated &&
+            rollbackSnap.CompatibleVersion == "0.8.1" &&
+            EngineFileIdentity.HashFile(RuntimeLayout.Engine(official)) == updatedExeHash &&
+            OfficialInstallCredentialStore.TryGet(official, out rollbackCredential) &&
+            rollbackCredential.Tag == "v0.8.1",
+            "failed official update rollback must restore exe and matching credential");
+
+        // Prepare/install share the same authorization condition: deleting the
+        // credential between PrepareForChannel and Install must reject with zero writes.
+        string pkg4 = CreateFixturePackage(fixtureRoot, "pkg-083", testExe, "v083");
+        BasaltPreparedUpdate staleCredentialUpdate = BuildVerifiedOfficialFixtureUpdate(official,
+            pkg4, "v0.8.3", new string('e', 64), EngineWriteKind.OfficialUpdate);
+        OfficialInstallCredentialStore.Remove(official);
+        string staleBefore = SnapshotDirectory(official);
+        bool staleRejected = false;
+        try { BasaltUpdater.Install(staleCredentialUpdate, official, null); }
+        catch (EngineChannelRejectedException) { staleRejected = true; }
+        Assert(staleRejected && SnapshotDirectory(official) == staleBefore,
+            "Install must reject when official credential disappears after prepare");
+
+        // In-place exe replacement invalidates the credential and token.
+        string tamperedOfficial = Path.Combine(fixtureRoot, "tampered-exe");
+        Directory.CreateDirectory(tamperedOfficial);
+        BasaltUpdater.Install(BuildVerifiedOfficialFixtureUpdate(tamperedOfficial, pkg1,
+            "v0.8.0", new string('f', 64), EngineWriteKind.OnlineProvision), tamperedOfficial, null);
+        EngineChannelSnapshot beforeTamper = EngineChannelDetector.Detect(tamperedOfficial, false);
+        EngineOperationToken tamperToken = EngineOperationTokens.Create(tamperedOfficial,
+            EngineWriteKind.OfficialUpdate, beforeTamper, WindowsArchitecture.CurrentOs);
+        File.AppendAllText(RuntimeLayout.Engine(tamperedOfficial), "changed");
+        EngineChannelSnapshot tamperedExeSnap = EngineChannelDetector.Detect(tamperedOfficial, false);
+        Assert(!tamperedExeSnap.OfficialAuthenticated &&
+            !EngineChannelDetector.PolicyFor(tamperedExeSnap).AllowOfficialOverwrite,
+            "replaced exe must invalidate official credential");
+        bool tokenRejected = false;
+        try
+        {
+            EngineOperationTokens.VerifyForWrite(tamperToken, tamperedOfficial,
+                EngineWriteKind.OfficialUpdate, WindowsArchitecture.CurrentOs);
+        }
+        catch (EngineChannelRejectedException) { tokenRejected = true; }
+        Assert(tokenRejected, "write token must reject exe modified after prepare");
+        bool tamperedRejected = false;
+        try
+        {
+            BasaltUpdater.PrepareForChannel("v9.9.9", null, tamperedOfficial, null,
+                CancellationToken.None, EngineWriteKind.OfficialUpdate);
+        }
+        catch (EngineChannelRejectedException) { tamperedRejected = true; }
+        Assert(tamperedRejected, "replaced official exe must reject PrepareForChannel");
+
+        // 6. Real BasaltUpdater.Install moves pending-install to backup-*/none/new
+        //    (the committed engine is at root/bin), so an updates backup is not
+        //    authenticated official evidence: an old official install without
+        //    a source record stays InstalledUnconfirmed and blocks silent
+        //    overwrite until reinstalled/updated through an explicit path.
+        string oldOfficial = makeRoot("old-official-backup");
+        string backup = Path.Combine(oldOfficial, "updates", "backup-20260101");
+        Directory.CreateDirectory(backup);
+        File.WriteAllText(Path.Combine(backup, "release.txt"), "v0.7.3\n" + new string('c', 64) + "\n");
+        EngineChannelSnapshot oldOfficialSnap = EngineChannelDetector.Detect(oldOfficial, false);
+        Assert(oldOfficialSnap.State == EngineChannelState.InstalledUnconfirmed &&
+            !oldOfficialSnap.IsOfficial && oldOfficialSnap.Authentication == "none",
+            "old official install without source record must not be authenticated by pseudo backup trail");
+        Assert(!EngineChannelDetector.PolicyFor(oldOfficialSnap).AllowOfficialOverwrite,
+            "old official install without source record must not be silently overwritten");
+
+        // 7. Source record whose exe digest no longer matches is not trusted.
+        string tampered = makeRoot("tampered-record");
+        EngineFileIdentity tamperedId = EngineFileIdentity.Capture(RuntimeLayout.Engine(tampered));
+        EngineChannelDetector.WriteSourceRecord(tampered, EngineChannelKind.BasaltAda, tamperedId,
+            "v0.8.0-ada.1", "local-zip", "v0.8.0-ada.1", "x.zip", new string('d', 64));
+        File.AppendAllText(RuntimeLayout.Engine(tampered), "x");
+        EngineChannelSnapshot tamperedSnap = EngineChannelDetector.Detect(tampered, false);
+        Assert(tamperedSnap.State != EngineChannelState.Confirmed && !tamperedSnap.IsOfficial,
+            "digest-mismatched source record must not confirm or authenticate");
+
+        // 8. Record and marker contradiction becomes Conflict.
+        string conflict = makeRoot("conflict");
+        EngineFileIdentity conflictId = EngineFileIdentity.Capture(RuntimeLayout.Engine(conflict));
+        EngineChannelDetector.WriteSourceRecord(conflict, EngineChannelKind.BasaltAda, conflictId,
+            "v0.8.0-ada.1", "local-zip", "v0.8.0-ada.1", "x.zip", new string('e', 64));
+        File.WriteAllText(Path.Combine(conflict, "basalt-channel.txt"), "Basalt-RTX40");
+        EngineChannelSnapshot conflictSnap = EngineChannelDetector.Detect(conflict, false);
+        Assert(conflictSnap.State == EngineChannelState.Conflict &&
+            !EngineChannelDetector.PolicyFor(conflictSnap).AllowOfficialOverwrite,
+            "contradicting record and marker must conflict and block official writes");
+
+        // 8b. Asset-name hint regex and version-rtx40.txt marker are weak hints only.
+        string hintRoot = Path.Combine(root, "hint-assets");
+        Directory.CreateDirectory(hintRoot);
+        EngineChannelSnapshot adaAssetHint = EngineChannelDetector.Detect(hintRoot,
+            new EngineDetectionOptions { AllowProbe = false, HintName = "basalt-v0.8.0-ada.1-windows-x64.zip" });
+        Assert(adaAssetHint.HintKind == EngineChannelKind.BasaltAda &&
+            adaAssetHint.State == EngineChannelState.EmptyDirectory,
+            "Ada asset name must be classified as a weak Ada hint, got " + adaAssetHint.HintKind);
+        EngineChannelSnapshot officialAssetHint = EngineChannelDetector.Detect(hintRoot,
+            new EngineDetectionOptions { AllowProbe = false, HintName = "basalt-v0.8.0-windows-x64.zip" });
+        Assert(officialAssetHint.HintKind == EngineChannelKind.Unknown,
+            "official asset name must not be classified as a community hint");
+        EngineChannelSnapshot rtxAssetHint = EngineChannelDetector.Detect(hintRoot,
+            new EngineDetectionOptions { AllowProbe = false, HintName = "basalt-rtx40-v0.3.12-windows-x64.zip" });
+        Assert(rtxAssetHint.HintKind == EngineChannelKind.BasaltRtx40,
+            "RTX40 asset name must be classified as a weak RTX40 hint");
+        string rtxMarker = makeRoot("marker-version-rtx40");
+        File.WriteAllText(Path.Combine(rtxMarker, "version-rtx40.txt"), "0.3.12\n");
+        EngineChannelSnapshot rtxMarkerSnap = EngineChannelDetector.Detect(rtxMarker,
+            new EngineDetectionOptions { AllowProbe = true });
+        Assert(rtxMarkerSnap.HintKind == EngineChannelKind.BasaltRtx40 &&
+            rtxMarkerSnap.State == EngineChannelState.InstalledUnconfirmed,
+            "version-rtx40.txt must be scanned as a weak RTX40 MarkerHint only");
+
+        // 9. GPU recommendation, explicit physical main card and card eligibility.
+        var sm89A = new GpuReading { Index = 0, Uuid = "GPU-ada-0", ComputeCapability = 8.9, MemoryTotalMib = 16384 };
+        var sm89B = new GpuReading { Index = 1, Uuid = "GPU-ada-1", ComputeCapability = 8.9, MemoryTotalMib = 16384 };
+        var blackwell = new GpuReading { Index = 2, Uuid = "GPU-bw-0001", ComputeCapability = 12.0, MemoryTotalMib = 16384 };
+        var sm86 = new GpuReading { Index = 3, Uuid = "GPU-old-0001", ComputeCapability = 8.6, MemoryTotalMib = 8192 };
+        var unknown = new GpuReading { Index = 4, Uuid = "u-unknown", ComputeCapability = -1, MemoryTotalMib = 8192 };
+        var sm121 = new GpuReading { Index = 0, Uuid = "GPU-arm-0001", ComputeCapability = 12.1, MemoryTotalMib = 32768, UnifiedMemory = true };
+        EngineGpuRecommendationResult rEmpty = EngineGpuRecommendation.Evaluate(
+            new GpuReading[0], WindowsArchitectureKind.X64, null);
+        Assert(rEmpty.State == EngineGpuRecommendationState.Pending &&
+            rEmpty.Recommended == EngineChannelKind.Unknown,
+            "empty GPU list must be pending detection, never default official");
+        EngineGpuRecommendationResult rUnknown = EngineGpuRecommendation.Evaluate(
+            new[] { unknown }, WindowsArchitectureKind.X64, null);
+        Assert(rUnknown.State == EngineGpuRecommendationState.Pending &&
+            rUnknown.Recommended == EngineChannelKind.Unknown,
+            "unknown compute capability must stay pending, never default official");
+        EngineGpuRecommendationResult rSm30 = EngineGpuRecommendation.Evaluate(
+            new[] { sm86 }, WindowsArchitectureKind.X64, null);
+        Assert(rSm30.State == EngineGpuRecommendationState.NoCompatible &&
+            rSm30.Recommended == EngineChannelKind.Unknown,
+            "unsupported sm_86-only machine has no compatible main card");
+        EngineGpuRecommendationResult rAda = EngineGpuRecommendation.Evaluate(
+            new[] { sm89A }, WindowsArchitectureKind.X64, null);
+        Assert(rAda.State == EngineGpuRecommendationState.Recommended &&
+            rAda.Recommended == EngineChannelKind.BasaltAda &&
+            rAda.Backup == EngineChannelKind.BasaltRtx40 &&
+            EngineGpuRecommendation.HighlightsCommunity(new[] { sm89A },
+                WindowsArchitectureKind.X64, EngineChannelKind.BasaltAda) &&
+            !EngineGpuRecommendation.HighlightsCommunity(new[] { sm89A },
+                WindowsArchitectureKind.X64, EngineChannelKind.BasaltRtx40) &&
+            EngineGpuRecommendation.IsCommunityBackup(new[] { sm89A },
+                WindowsArchitectureKind.X64, null, EngineChannelKind.BasaltRtx40),
+            "pure sm_89 x64 machine recommends Ada only, with RTX40 as backup");
+        Assert(EngineGpuRecommendation.Evaluate(new[] { sm89A, sm86 },
+                WindowsArchitectureKind.X64, null).Recommended == EngineChannelKind.BasaltAda,
+            "a confirmed sm_89 alongside an unsupported card still recommends Ada");
+        EngineGpuRecommendationResult rOfficial = EngineGpuRecommendation.Evaluate(
+            new[] { blackwell }, WindowsArchitectureKind.X64, null);
+        Assert(rOfficial.State == EngineGpuRecommendationState.Recommended &&
+            rOfficial.Recommended == EngineChannelKind.OfficialBlackwell,
+            "pure Blackwell x64 machine recommends official");
+        Assert(EngineGpuRecommendation.Evaluate(new[] { blackwell, sm89A },
+                WindowsArchitectureKind.X64, null).Recommended == EngineChannelKind.OfficialBlackwell &&
+            EngineGpuRecommendation.Evaluate(new[] { sm89A, blackwell },
+                WindowsArchitectureKind.X64, null).Recommended == EngineChannelKind.OfficialBlackwell,
+            "mixed 40+50 machines recommend official in either enumeration order");
+        Assert(EngineGpuRecommendation.Evaluate(new[] { blackwell, sm89A },
+                WindowsArchitectureKind.X64, "GPU-ada-0").Recommended == EngineChannelKind.BasaltAda &&
+            EngineGpuRecommendation.Evaluate(new[] { sm89A, blackwell },
+                WindowsArchitectureKind.X64, "GPU-bw-0001").Recommended == EngineChannelKind.OfficialBlackwell,
+            "explicit physical main-card UUID wins over enumeration order");
+        Assert(EngineGpuRecommendation.Evaluate(new[] { sm89A, sm86 },
+                WindowsArchitectureKind.X64, "GPU-old-0001").State == EngineGpuRecommendationState.NoCompatible &&
+            EngineGpuRecommendation.Evaluate(new[] { sm89A, sm86 },
+                WindowsArchitectureKind.X64, "GPU-old-0001").Recommended == EngineChannelKind.Unknown,
+            "an explicit incompatible primary must not fall back to another compatible card");
+        EngineGpuRecommendationResult rArmAda = EngineGpuRecommendation.Evaluate(
+            new[] { sm89A }, WindowsArchitectureKind.Arm64, null);
+        Assert(rArmAda.State == EngineGpuRecommendationState.NoCompatible &&
+            rArmAda.Recommended == EngineChannelKind.Unknown &&
+            !EngineGpuRecommendation.IsChannelCompatible(new[] { sm89A },
+                WindowsArchitectureKind.Arm64, null, EngineChannelKind.OfficialBlackwell),
+            "ARM64 must not recommend or accept sm_89 as official");
+        Assert(EngineGpuRecommendation.Evaluate(new[] { sm121 },
+                WindowsArchitectureKind.Arm64, null).Recommended == EngineChannelKind.OfficialBlackwell &&
+            EngineGpuRecommendation.IsChannelCompatible(new[] { sm121 },
+                WindowsArchitectureKind.Arm64, null, EngineChannelKind.OfficialBlackwell),
+            "ARM64 official recommendation requires a compatible sm_121 device");
+        var fakeNameOld = new GpuReading { Index = 0, Uuid = "u-name-1", Name = "NVIDIA GeForce RTX 5090", ComputeCapability = 8.6 };
+        var fakeNameAda = new GpuReading { Index = 0, Uuid = "u-name-2", Name = "NVIDIA GeForce RTX 4090", ComputeCapability = 8.9 };
+        var fakeNameUnknown = new GpuReading { Index = 0, Uuid = "u-name-3", Name = "NVIDIA GeForce RTX 4090", ComputeCapability = -1 };
+        Assert(EngineGpuRecommendation.Evaluate(new[] { fakeNameOld }, WindowsArchitectureKind.X64, null).State ==
+                EngineGpuRecommendationState.NoCompatible &&
+            EngineGpuRecommendation.Evaluate(new[] { fakeNameAda }, WindowsArchitectureKind.X64, null).Recommended ==
+                EngineChannelKind.BasaltAda &&
+            EngineGpuRecommendation.Evaluate(new[] { fakeNameUnknown }, WindowsArchitectureKind.X64, null).State ==
+                EngineGpuRecommendationState.Pending,
+            "GPU model text must never override compute capability");
+        // Chinese and English forms: at most one recommended option; unknown
+        // hardware selects nothing and disables the provision action.
+        AssertChannelChoiceForm(new[] { sm89A }, WindowsArchitectureKind.X64, null,
+            EngineChannelKind.BasaltAda, false);
+        AssertChannelChoiceForm(new[] { sm89A }, WindowsArchitectureKind.X64, null,
+            EngineChannelKind.BasaltAda, true);
+        AssertChannelChoiceForm(new[] { sm86 }, WindowsArchitectureKind.X64, null,
+            EngineChannelKind.Unknown, false);
+        AssertChannelChoiceForm(new[] { sm86 }, WindowsArchitectureKind.X64, null,
+            EngineChannelKind.Unknown, true);
+        AssertChannelChoiceForm(new[] { blackwell, sm89A }, WindowsArchitectureKind.X64, "GPU-ada-0",
+            EngineChannelKind.BasaltAda, false);
+        AssertChannelChoiceForm(new[] { sm89A, blackwell }, WindowsArchitectureKind.X64, "GPU-bw-0001",
+            EngineChannelKind.OfficialBlackwell, true);
+        AssertChannelChoiceForm(new GpuReading[0], WindowsArchitectureKind.X64, null,
+            EngineChannelKind.Unknown, false);
+
+        // Actual launch selection/preflight and launch command must use the
+        // same primary card as the recommendation for a compatible explicit card.
+        Assert(GpuInfo.ReadPreferredPrimaryUuid() == "",
+            "test storage starts without a saved main-card UUID");
+        LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+        {
+            new KeyValuePair<string, string>("gpu_cards_uuid", "GPU-bw-0001")
+        });
+        Assert(GpuInfo.ReadPreferredPrimaryUuid() == "GPU-bw-0001",
+            "wizard reads the saved main-card UUID");
+        var officialMixed = new[] { sm89A, blackwell };
+        EngineGpuRecommendationResult mixedExplicit = EngineGpuRecommendation.Evaluate(
+            officialMixed, WindowsArchitectureKind.X64, GpuInfo.ReadPreferredPrimaryUuid());
+        Assert(mixedExplicit.Recommended == EngineChannelKind.OfficialBlackwell &&
+            mixedExplicit.Primary != null && mixedExplicit.Primary.Index == blackwell.Index,
+            "explicit Blackwell UUID chooses the Blackwell primary");
+        using (var a1Form = new ControlForm())
+        {
+            BindingFlags a1Flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            typeof(ControlForm).GetField("root", a1Flags).SetValue(a1Form, "");
+            typeof(ControlForm).GetField("gpuCardUuidPreference", a1Flags).SetValue(a1Form,
+                new List<string> { "GPU-bw-0001" });
+            MethodInfo resolve = typeof(ControlForm).GetMethod("ResolveGpuCards", a1Flags);
+            List<int> selected = (List<int>)resolve.Invoke(a1Form, new object[]
+            {
+                new BasaltModelInfo { Valid = true }, officialMixed,
+                GpuDeviceView.Create(officialMixed, "")
+            });
+            Assert(selected.Count == 1 && selected[0] == mixedExplicit.Primary.Index,
+                "official preflight must select the same physical primary card as the recommendation");
+            string a1Root = Path.Combine(root, "a1-launch-command");
+            Directory.CreateDirectory(a1Root);
+            string a1Model = CreateModel(Path.Combine(a1Root, "models", "pick.basalt"),
+                "qwen4exp", 131072, false, true, true);
+            SetupWizardForm.EnsureConfigs(a1Root, a1Model, "pick");
+            GpuDeviceView a1View = GpuDeviceView.Create(officialMixed, "");
+            int launchOrdinal = a1View.OrdinalOf(selected[0]);
+            Dictionary<string, object> launchDoc = LauncherConfig.DocumentForLaunch(
+                a1Root, "basalt_config_128k.json", a1Model, "pick", 8081, false,
+                new[] { launchOrdinal });
+            Dictionary<string, object> launchModel =
+                (Dictionary<string, object>)((IList)launchDoc["models"])[0];
+            Assert(launchOrdinal == a1View.OrdinalOf(mixedExplicit.Primary.Index) &&
+                Convert.ToString(launchModel["gpu"]) == launchOrdinal.ToString(CultureInfo.InvariantCulture),
+                "launch command must target the CUDA ordinal of the recommended main card");
+        }
+        LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+        {
+            new KeyValuePair<string, string>("gpu_cards_uuid", "")
+        });
+        // Community scoped preference selects the same explicitly chosen sm_89
+        // card that the recommendation marks as primary.
+        var communityChannel = new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAda };
+        var twoAda = new[] { sm89A, sm89B };
+        LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+        {
+            new KeyValuePair<string, string>("gpu_cards_uuid_ada", "GPU-ada-1"),
+            new KeyValuePair<string, string>("gpu_cards_ada", "1")
+        });
+        EngineGpuRecommendationResult adaExplicit = EngineGpuRecommendation.Evaluate(
+            twoAda, WindowsArchitectureKind.X64, "GPU-ada-1");
+        string noticeZh, noticeEn;
+        List<int> adaScoped = GpuInfo.ReadPreferredCardIndices(twoAda, communityChannel,
+            out noticeZh, out noticeEn);
+        Assert(adaExplicit.Recommended == EngineChannelKind.BasaltAda &&
+            adaExplicit.Primary != null && adaExplicit.Primary.Index == sm89B.Index &&
+            adaScoped.Count == 1 && adaScoped[0] == sm89B.Index,
+            "community preflight scoped selection must match the explicit sm_89 main card");
+        LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+        {
+            new KeyValuePair<string, string>("gpu_cards_uuid_ada", ""),
+            new KeyValuePair<string, string>("gpu_cards_ada", "")
+        });
+        List<int> auto = GpuInfo.AutomaticCards(null, new[] { unknown, sm86, sm89A, sm89B }, communityChannel);
+        Assert(auto.Count == 1 && auto[0] == sm89A.Index,
+            "community auto selection should pick only the first confirmed sm_89 main card");
+        List<int> none = GpuInfo.AutomaticCards(null, new[] { unknown, sm86 }, communityChannel);
+        Assert(none.Count == 0, "community auto selection must not fall back to an unsupported or unknown card");
+        Assert(!GpuInfo.CanBePeer(sm89B, null, communityChannel),
+            "community channel must not inherit official multi-GPU peer rule");
+        Assert(!GpuInfo.CanBePeer(sm89B, null, new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltRtx40 }),
+            "RTX40 community channel must not allow peer cards");
+
+        // 10. Model pack version gate per channel.
+        var v3Info = new BasaltModelInfo { Valid = true, Version = 3 };
+        Assert(BasaltModelInspector.EngineSupportsPack("0.8.0", v3Info),
+            "official 0.8.0 should still accept v3 packs");
+        Assert(!BasaltModelInspector.EngineSupportsPack("0.7.3", v3Info),
+            "official 0.7.3 must still refuse v3 packs");
+        Assert(BasaltModelInspector.EngineSupportsPack("0.7.3", v3Info,
+            new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAda,
+                RawVersion = "0.8.0", SourceTag = "v0.8.0-ada.1" }),
+            "Basalt-Ada v0.8.0-ada.1 should accept v3 packs by actual upstream baseline");
+        Assert(!BasaltModelInspector.EngineSupportsPack("0.7.3", v3Info,
+            new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAda,
+                RawVersion = "v0.7.3-ada.5", SourceTag = "v0.7.3-ada.5" }),
+            "old Basalt-Ada v0.7.3-ada.5 must refuse v3 packs");
+        Assert(!BasaltModelInspector.EngineSupportsPack("0.7.3", v3Info,
+            new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAda }),
+            "Ada channel without version evidence must refuse v3 packs");
+        Assert(!BasaltModelInspector.EngineSupportsPack("0.3.12", v3Info,
+            new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltRtx40 }),
+            "RTX40 community channel must refuse unconfirmed v3 packs");
+        var v2Info = new BasaltModelInfo { Valid = true, Version = 2 };
+        Assert(BasaltModelInspector.EngineSupportsPack("0.3.12", v2Info,
+            new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltRtx40 }),
+            "v2 packs stay supported on every channel");
+        EngineFixtureChecks(Path.Combine(root, "fixtures"), testExe);
+    }
+
+    private static void AssertChannelChoiceForm(IList<GpuReading> gpus,
+        WindowsArchitectureKind architecture, string primaryUuid,
+        EngineChannelKind expected, bool english)
+    {
+        bool previousEnglish = UiLanguage.English;
+        UiLanguage.English = english;
+        try
+        {
+            using (var form = new EngineChannelChoiceForm(@"C:\empty-channel-target",
+                gpus, architecture, primaryUuid))
+            {
+                string recommendedMarker = english ? "Recommended" : "推荐";
+                string backupMarker = english ? "Backup" : "备选";
+                int recommendedOptions = 0;
+                int backupOptions = 0;
+                int checkedOptions = 0;
+                string detail = "";
+                Label detailLabel = null;
+                RadioButton official = null;
+                RadioButton ada = null;
+                Control provision = null;
+                foreach (Control control in form.Controls)
+                {
+                    var radio = control as RadioButton;
+                    if (radio != null)
+                    {
+                        if (radio.Text.IndexOf(recommendedMarker, StringComparison.Ordinal) >= 0)
+                            recommendedOptions++;
+                        if (radio.Text.IndexOf(backupMarker, StringComparison.Ordinal) >= 0)
+                            backupOptions++;
+                        if (radio.Checked) checkedOptions++;
+                        if (radio.Text.IndexOf(english ? "Official" : "官方", StringComparison.Ordinal) >= 0)
+                            official = radio;
+                        if (radio.Text.IndexOf("Basalt-Ada", StringComparison.Ordinal) >= 0)
+                            ada = radio;
+                    }
+                    var label = control as Label;
+                    if (label != null && label.BorderStyle == BorderStyle.FixedSingle)
+                        detailLabel = label;
+                    var button = control as IButtonControl;
+                    if (button != null &&
+                        ((Control)button).Text.IndexOf(english ? "Provision online" : "开始在线配置",
+                            StringComparison.Ordinal) >= 0)
+                        provision = (Control)button;
+                }
+                Assert(form.RecommendedKind == expected,
+                    "channel form recommendation mismatch (" + (english ? "en" : "zh") + "): expected " +
+                    expected + " got " + form.RecommendedKind);
+                Assert(recommendedOptions <= 1,
+                    "at most one option may carry the recommended badge (" + (english ? "en" : "zh") + ")");
+                Assert(backupOptions == (expected == EngineChannelKind.BasaltAda ? 1 : 0),
+                    "RTX40 backup badge must appear only when Ada is recommended");
+                Assert(!string.IsNullOrWhiteSpace(form.RecommendationSummary),
+                    "recommendation summary must always be shown");
+                Assert(provision != null, "provision button missing from channel form");
+                if (expected == EngineChannelKind.Unknown)
+                {
+                    Assert(recommendedOptions == 0 && checkedOptions == 0 && !provision.Enabled,
+                        "no recommendation must select nothing and disable provisioning");
+                    Assert(form.RecommendationSummary.IndexOf(
+                            english ? "Pending detection" : "待检测", StringComparison.Ordinal) >= 0 ||
+                        form.RecommendationSummary.IndexOf(
+                            english ? "No compatible main GPU" : "暂无兼容主卡", StringComparison.Ordinal) >= 0,
+                        "unknown/incompatible hardware must show pending or no-compatible text");
+                }
+                else
+                {
+                    Assert(recommendedOptions == 1 && checkedOptions == 1 && provision.Enabled,
+                        "exactly one recommended option must be checked and actionable");
+                }
+                RadioButton incompatible = null;
+                if (expected != EngineChannelKind.OfficialBlackwell) incompatible = official;
+                else if (ada != null && ada.Enabled) incompatible = ada;
+                if (incompatible != null && incompatible.Enabled)
+                {
+                    incompatible.Checked = true;
+                    detail = detailLabel == null ? "" : detailLabel.Text;
+                    string warning = english ? "incompatible" : "不兼容";
+                    Assert(detail.IndexOf(warning, StringComparison.OrdinalIgnoreCase) >= 0,
+                        "switching to an incompatible channel must show an explicit warning detail; incompatibleChecked=" +
+                        incompatible.Checked + " officialChecked=" + (official != null && official.Checked) +
+                        " adaChecked=" + (ada != null && ada.Checked) + " actual=" +
+                        (detail ?? "<null>").Replace("\n", " | "));
+                    Assert(provision.Enabled, "explicit manual choice keeps provisioning enabled");
+                }
+            }
+        }
+        finally
+        {
+            UiLanguage.English = previousEnglish;
+        }
+    }
+
+    private static string CreateFixturePackage(string parent, string name, string testExe,
+        string extraExeText)
+    {
+        string pkg = Path.Combine(parent, name);
+        Directory.CreateDirectory(Path.Combine(pkg, "bin"));
+        Directory.CreateDirectory(Path.Combine(pkg, "serve"));
+        string exe = Path.Combine(pkg, "bin", "basalt.exe");
+        File.Copy(testExe, exe, true);
+        if (!string.IsNullOrEmpty(extraExeText)) File.AppendAllText(exe, extraExeText);
+        File.WriteAllText(Path.Combine(pkg, "serve", "server.py"), "print('ok')\n");
+        File.WriteAllText(Path.Combine(pkg, "requirements.txt"), "fastapi\n");
+        File.WriteAllText(Path.Combine(pkg, "README.md"), "Basalt engine fixture\n");
+        return pkg;
+    }
+
+    /// <summary>
+    /// Controlled simulation of the commit step after PrepareCore has finished
+    /// official manifest/signature/asset/PE/version verification. Only this
+    /// shape lets tests exercise BasaltUpdater.Install registering an official
+    /// credential; tests must never write an official source record directly.
+    /// </summary>
+    private static BasaltPreparedUpdate BuildVerifiedOfficialFixtureUpdate(string root,
+        string packageRoot, string tag, string assetSha256, EngineWriteKind kind)
+    {
+        string exe = Path.Combine(packageRoot, "bin", "basalt.exe");
+        EngineFileIdentity identity = EngineFileIdentity.Capture(exe);
+        Assert(identity.Exists && identity.Sha256.Length == 64,
+            "official fixture package exe must have a valid digest");
+        EngineChannelSnapshot snapshot = EngineChannelDetector.Detect(root, false);
+        EngineOperationToken token = EngineOperationTokens.Create(root, kind, snapshot,
+            WindowsArchitecture.CurrentOs);
+        string version = BasaltUpdateChecker.NormalizeVersionText(tag);
+        return new BasaltPreparedUpdate
+        {
+            Tag = tag,
+            Sha256 = assetSha256,
+            PackageDirectory = packageRoot,
+            Architecture = WindowsArchitecture.CurrentOs,
+            EngineToken = token,
+            VerifiedVersion = version,
+            VerifiedExeSha256 = identity.Sha256,
+            VerifiedOfficialInstall = true,
+            SourceRecordContent = EngineChannelDetector.FormatSourceRecord(
+                EngineChannelKind.OfficialBlackwell, identity, version,
+                BasaltUpdateChecker.RepositoryUrl, tag,
+                "basalt-" + tag + "-windows-x64.zip", assetSha256)
+        };
+    }
+
+    private static void EngineFixtureChecks(string root, string testExe)
+    {
+        Directory.CreateDirectory(root);
+        Assert(WindowsArchitecture.CurrentOs == WindowsArchitectureKind.X64,
+            "multi-engine fixture tests require the x64 test host");
+        Assert(WindowsArchitecture.PeArchitecture(testExe) == WindowsArchitectureKind.X64,
+            "RuntimeChecks must be built as x64 so fixture basalt.exe passes PE checks");
+
+        byte[] exeBytes = File.ReadAllBytes(testExe);
+        Func<string, string, byte[], string, string> makeZip = delegate(string zipPath,
+            string prefix, byte[] engineBytes, string versionText)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(zipPath));
+            using (var archive = System.IO.Compression.ZipFile.Open(zipPath,
+                System.IO.Compression.ZipArchiveMode.Create))
+            {
+                AddZipFile(archive, prefix + "/bin/basalt.exe", engineBytes);
+                if (versionText != null)
+                {
+                    AddZipText(archive, prefix + "/bin/basalt.exe.version", versionText + "\n");
+                }
+                AddZipText(archive, prefix + "/serve/server.py", "print('ok')\n");
+                AddZipText(archive, prefix + "/requirements.txt", "fastapi\n");
+                AddZipText(archive, prefix + "/README.md", "Basalt engine fixture\n");
+            }
+            return zipPath;
+        };
+        Func<string, string> findSingleRoot = delegate(string parent)
+        {
+            string[] dirs = Directory.GetDirectories(parent);
+            Assert(dirs.Length == 1, "expected one extracted folder under " + parent + ", got " + dirs.Length);
+            return dirs[0];
+        };
+        Func<string, string, string> readRecord = delegate(string engineRoot, string key)
+        {
+            Dictionary<string, string> record = EngineChannelDetector.ReadSourceRecord(engineRoot);
+            string value;
+            return record.TryGetValue(key, out value) ? value : "";
+        };
+        Action<CommunityEngineRelease, string, bool> invokeCommunityInstall =
+            delegate(CommunityEngineRelease release, string target, bool resume)
+            {
+                using (var wizard = new SetupWizardForm("", 0))
+                {
+                    MethodInfo method = typeof(SetupWizardForm).GetMethod("InstallCommunityOnlineAsync",
+                        BindingFlags.Instance | BindingFlags.NonPublic);
+                    Assert(method != null, "InstallCommunityOnlineAsync method missing");
+                    Task task = (Task)method.Invoke(wizard, new object[] { release, target, resume });
+                    WaitWithPump(task);
+                }
+            };
+
+        try
+        {
+            // A. Local ZIP import on a clean machine: basalt.exe exits
+            //    0xC0000135 (missing CUDA DLLs), so probing must be deferred,
+            //    the folder must not be deleted, and the local source record
+            //    must carry the real zip hash + extracted exe hash.
+            string localAdaZip = makeZip(Path.Combine(root, "local-ada",
+                "basalt-v0.8.0-ada.1-windows-x64.zip"), "basalt-v0.8.0-ada.1-windows-x64",
+                exeBytes, null);
+            string localAdaDest = Path.Combine(root, "local-ada", "dest");
+            LocalBasaltPackage adaPackage = LocalBasaltPackage.Find(localAdaZip);
+            Assert(adaPackage != null, "Ada local ZIP fixture must be a valid package: " +
+                LocalBasaltPackage.LastRejectReason);
+            string promptZipSeen = "";
+            int adaPrompts = 0;
+            SetupWizardForm.LocalChannelPromptOverride = delegate(string r, string packageName)
+            {
+                adaPrompts++;
+                promptZipSeen = packageName;
+                return EngineChannelKind.BasaltAda;
+            };
+            string importedAdaRoot = null;
+            using (var wizard = new SetupWizardForm("", 0))
+            {
+                importedAdaRoot = WaitWithPump(wizard.ExtractLocalPackageCoreAsync(adaPackage, localAdaDest));
+            }
+            Assert(adaPrompts == 1, "missing-DLL local Ada import should prompt once for channel confirmation");
+            Assert(Directory.Exists(importedAdaRoot) &&
+                File.Exists(RuntimeLayout.Engine(importedAdaRoot)),
+                "missing-DLL local ZIP import must keep the extracted folder for runtime setup");
+            string localZipHash = EngineFileIdentity.HashFile(localAdaZip);
+            string importedExeHash = EngineFileIdentity.HashFile(RuntimeLayout.Engine(importedAdaRoot));
+            Assert(string.Equals(readRecord(importedAdaRoot, "asset_sha256"), localZipHash,
+                StringComparison.OrdinalIgnoreCase),
+                "local ZIP source record must store the real zip hash in asset_sha256");
+            Assert(string.Equals(readRecord(importedAdaRoot, "exe_sha256"), importedExeHash,
+                StringComparison.OrdinalIgnoreCase),
+                "local ZIP source record must bind the extracted exe hash");
+            EngineChannelSnapshot localAdaSnap = EngineChannelDetector.Detect(importedAdaRoot, false);
+            Assert(localAdaSnap.State == EngineChannelState.Confirmed &&
+                localAdaSnap.Kind == EngineChannelKind.BasaltAda,
+                "local Ada import should stay confirmed after writing its source record");
+
+            // Same clean-machine condition for an official local ZIP: user
+            // confirms official, folder survives, no official authentication
+            // record is fabricated and official overwrite stays blocked.
+            SetupWizardForm.LocalChannelPromptOverride = delegate(string r, string packageName)
+            {
+                return EngineChannelKind.OfficialBlackwell;
+            };
+            string localOfficialZip = makeZip(Path.Combine(root, "local-official",
+                "basalt-v0.8.0-windows-x64.zip"), "basalt-v0.8.0-windows-x64",
+                exeBytes, null);
+            LocalBasaltPackage officialPackage = LocalBasaltPackage.Find(localOfficialZip);
+            Assert(officialPackage != null, "official local ZIP fixture must be valid");
+            string importedOfficialRoot = null;
+            using (var wizard = new SetupWizardForm("", 0))
+            {
+                importedOfficialRoot = WaitWithPump(wizard.ExtractLocalPackageCoreAsync(officialPackage,
+                    Path.Combine(root, "local-official", "dest")));
+            }
+            Assert(Directory.Exists(importedOfficialRoot),
+                "missing-DLL official local ZIP import must not delete the extracted folder");
+            EngineChannelSnapshot localOfficialSnap = EngineChannelDetector.Detect(importedOfficialRoot, false);
+            Assert(!localOfficialSnap.OfficialAuthenticated &&
+                !File.Exists(Path.Combine(importedOfficialRoot, EngineChannelDetector.SourceRecordName)),
+                "official local ZIP import must not fabricate official source authentication");
+            Assert(!EngineChannelDetector.PolicyFor(localOfficialSnap).AllowOfficialOverwrite,
+                "user-confirmed official local import still must not silently overwrite");
+
+            // A local ZIP that embeds an official-looking source record (even
+            // with the correct exe digest) still cannot authorize official
+            // overwrite without the console's independent install credential.
+            EngineFileIdentity embeddedId = EngineFileIdentity.Capture(testExe);
+            string embeddedRecord = EngineChannelDetector.FormatSourceRecord(
+                EngineChannelKind.OfficialBlackwell, embeddedId, "v0.8.0",
+                "https://github.com/example/basalt", "v0.8.0",
+                "basalt-v0.8.0-windows-x64.zip", new string('9', 64));
+            string embeddedZipPath = Path.Combine(root, "local-official-embedded",
+                "basalt-v0.8.0-windows-x64.zip");
+            Directory.CreateDirectory(Path.GetDirectoryName(embeddedZipPath));
+            using (var archive = System.IO.Compression.ZipFile.Open(embeddedZipPath,
+                System.IO.Compression.ZipArchiveMode.Create))
+            {
+                AddZipFile(archive, "basalt-v0.8.0-windows-x64/bin/basalt.exe", exeBytes);
+                AddZipText(archive, "basalt-v0.8.0-windows-x64/.basalt-engine-source",
+                    embeddedRecord);
+                AddZipText(archive, "basalt-v0.8.0-windows-x64/serve/server.py", "print('ok')\n");
+                AddZipText(archive, "basalt-v0.8.0-windows-x64/requirements.txt", "fastapi\n");
+                AddZipText(archive, "basalt-v0.8.0-windows-x64/README.md", "fixture\n");
+            }
+            LocalBasaltPackage embeddedPackage = LocalBasaltPackage.Find(embeddedZipPath);
+            Assert(embeddedPackage != null, "embedded-record ZIP fixture must be valid: " +
+                LocalBasaltPackage.LastRejectReason);
+            SetupWizardForm.LocalChannelPromptOverride = delegate(string r, string packageName)
+            {
+                return EngineChannelKind.OfficialBlackwell;
+            };
+            string embeddedRoot = null;
+            using (var wizard = new SetupWizardForm("", 0))
+            {
+                embeddedRoot = WaitWithPump(wizard.ExtractLocalPackageCoreAsync(embeddedPackage,
+                    Path.Combine(root, "local-official-embedded", "dest")));
+            }
+            EngineChannelSnapshot embeddedSnap = EngineChannelDetector.Detect(embeddedRoot, false);
+            OfficialInstallCredential embeddedCredential;
+            Assert(!embeddedSnap.OfficialAuthenticated &&
+                !EngineChannelDetector.PolicyFor(embeddedSnap).AllowOfficialOverwrite &&
+                !OfficialInstallCredentialStore.TryGet(embeddedRoot, out embeddedCredential),
+                "ZIP-embedded official source record must not authorize official overwrite");
+            bool embeddedRejected = false;
+            try
+            {
+                BasaltUpdater.PrepareForChannel("v9.9.9", null, embeddedRoot, null,
+                    CancellationToken.None, EngineWriteKind.OfficialUpdate);
+            }
+            catch (EngineChannelRejectedException) { embeddedRejected = true; }
+            Assert(embeddedRejected,
+                "ZIP-embedded official record must reject PrepareForChannel");
+
+            // B. Multiple valid ZIPs in one folder must not auto-pick by time.
+            string multiDir = Path.Combine(root, "multi-zip");
+            makeZip(Path.Combine(multiDir, "one.zip"), "one", exeBytes, "0.8.0\n");
+            makeZip(Path.Combine(multiDir, "two.zip"), "two", exeBytes, "0.8.0\n");
+            Assert(LocalBasaltPackage.Find(multiDir) == null &&
+                LocalBasaltPackage.LastRejectReason.Contains("多个"),
+                "multiple valid ZIPs in a folder must be rejected with explicit import hint");
+
+            // C. Community online install on a clean machine: the pinned asset
+            //    carries Basalt-Ada metadata but basalt.exe cannot start until
+            //    Python/CUDA prepare runs. The flow must not delete the folder
+            //    before prepare and pure numeric "0.8.0" must still verify via
+            //    the pinned source record after prepare.
+            string cleanZip = makeZip(Path.Combine(root, "online-clean", "ada-clean.zip"),
+                "basalt-v0.8.0-ada.1-windows-x64", exeBytes, null);
+            byte[] cleanZipBytes = File.ReadAllBytes(cleanZip);
+            string cleanSha = EngineFileIdentity.HashFile(cleanZip);
+            using (var server = new FixtureHttpServer())
+            {
+                server.Add("/ada-clean.zip", cleanZipBytes);
+                var cleanRelease = new CommunityEngineRelease
+                {
+                    Channel = EngineChannelKind.BasaltAda,
+                    Author = "FixtureAda",
+                    RepositoryUrl = "https://example.invalid/fixture-ada",
+                    Tag = "v0.8.0-ada.1",
+                    AssetName = "basalt-v0.8.0-ada.1-windows-x64.zip",
+                    Size = cleanZipBytes.Length,
+                    Sha256 = cleanSha,
+                    Architecture = WindowsArchitectureKind.X64,
+                    CustomDownloadUrl = server.BaseUrl + "/ada-clean.zip"
+                };
+                CommunityEngineCatalog.OverrideForTests(EngineChannelKind.BasaltAda, cleanRelease);
+                string cleanTarget = Path.Combine(root, "online-clean", "target");
+                Directory.CreateDirectory(cleanTarget);
+                int prepareCalls = 0;
+                var failures = new List<Exception>();
+                SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
+                {
+                    failures.Add(ex);
+                };
+                SetupWizardForm.CommunityRuntimePrepareOverride = delegate(string r,
+                    Action<SetupProgressUpdate> progress, CancellationToken token)
+                {
+                    prepareCalls++;
+                    // Simulate runtime setup providing the CUDA DLLs: after
+                    // prepare, basalt.exe prints a plain numeric Ada version.
+                    File.WriteAllText(RuntimeLayout.Engine(r) + ".version", "0.8.0\n");
+                    return "fixture-python";
+                };
+                invokeCommunityInstall(cleanRelease, cleanTarget, false);
+                Assert(failures.Count == 0, "clean-machine Ada install should succeed, failed: " +
+                    (failures.Count > 0 ? failures[0].Message : ""));
+                Assert(prepareCalls == 1, "runtime prepare should run exactly once after static verification");
+                Assert(server.Requests("/ada-clean.zip") >= 1, "fixture server should serve the pinned zip");
+                string installedRoot = findSingleRoot(cleanTarget);
+                Assert(File.Exists(RuntimeLayout.Engine(installedRoot)),
+                    "clean-machine community install must keep the extracted engine");
+                Assert(string.Equals(readRecord(installedRoot, "channel"), "ada", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(readRecord(installedRoot, "asset_sha256"), cleanSha,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(readRecord(installedRoot, "exe_sha256"),
+                        EngineFileIdentity.HashFile(RuntimeLayout.Engine(installedRoot)),
+                        StringComparison.OrdinalIgnoreCase),
+                    "community install source record must bind channel, asset hash and exe hash");
+                EngineChannelSnapshot verified = EngineChannelDetector.Detect(installedRoot,
+                    new EngineDetectionOptions { AllowProbe = true, HintName = cleanRelease.AssetName });
+                Assert(verified.State == EngineChannelState.Confirmed &&
+                    verified.Kind == EngineChannelKind.BasaltAda &&
+                    verified.Authentication == "community-record",
+                    "plain numeric 0.8.0 after prepare must verify through pinned source record, got " +
+                    verified.State + "/" + verified.Kind + "/" + verified.ConflictReason);
+                string packReasonZh, packReasonEn;
+                Assert(verified.SupportsPackVersion(3, out packReasonZh, out packReasonEn),
+                    "v0.8.0-ada.1 pinned record should allow v3 model packs");
+
+                // C2. Channel confirmation and this-run verification are
+                // separate: a pinned record cannot make a post-prepare probe
+                // failure a success. Each failure must report clearly, clean
+                // only the newly created target and never commit a new root.
+                Action<string, string, string> runCommunityPostPrepareFailure =
+                    delegate(string caseName, string versionPayload, string expectedFragment)
+                {
+                    SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
+                    {
+                        failures.Clear();
+                        failures.Add(ex);
+                    };
+                    string caseTarget = Path.Combine(root, "online-verify-" + caseName, "target");
+                    Directory.CreateDirectory(caseTarget);
+                    SetupWizardForm.CommunityRuntimePrepareOverride = delegate(string r,
+                        Action<SetupProgressUpdate> progress, CancellationToken token)
+                    {
+                        if (versionPayload != null)
+                            File.WriteAllText(RuntimeLayout.Engine(r) + ".version", versionPayload);
+                        return "fixture-python";
+                    };
+                    invokeCommunityInstall(cleanRelease, caseTarget, false);
+                    Assert(failures.Count == 1,
+                        "post-prepare " + caseName + " must fail once, got " + failures.Count);
+                    Assert(failures[0].Message.Contains("复验社区引擎失败"),
+                        "post-prepare " + caseName + " failure must be explicit, got: " +
+                        failures[0].Message);
+                    Assert(failures[0].Message.Contains(expectedFragment),
+                        "post-prepare " + caseName + " failure should mention " + expectedFragment +
+                        ", got: " + failures[0].Message);
+                    Assert(Directory.GetFileSystemEntries(caseTarget).Length == 0,
+                        "post-prepare " + caseName + " must not commit a new root or leave created files");
+                };
+                runCommunityPostPrepareFailure("missing-dll", null, "0xC0000135");
+                runCommunityPostPrepareFailure("timeout", "__timeout__\n", "探测超时");
+                runCommunityPostPrepareFailure("empty-output", "\n", "未输出可用版本");
+                runCommunityPostPrepareFailure("conflict", "Basalt-RTX40 0.3.12\n", "冲突");
+            }
+
+            // D. Wrong SHA-256 must reject before extraction and not change an
+            //    existing target; paused resume with a non-empty or switched
+            //    target must be refused without touching files.
+            string badZip = makeZip(Path.Combine(root, "online-bad-sha", "ada-bad.zip"),
+                "basalt-v0.8.0-ada.1-windows-x64", exeBytes, "0.8.0\n");
+            byte[] badZipBytes = File.ReadAllBytes(badZip);
+            using (var server = new FixtureHttpServer())
+            {
+                server.Add("/ada-bad.zip", badZipBytes);
+                var badRelease = new CommunityEngineRelease
+                {
+                    Channel = EngineChannelKind.BasaltAda,
+                    Author = "FixtureAda",
+                    RepositoryUrl = "https://example.invalid/fixture-ada",
+                    Tag = "v0.8.0-ada.1",
+                    AssetName = "basalt-v0.8.0-ada.1-windows-x64.zip",
+                    Size = badZipBytes.Length,
+                    Sha256 = new string('f', 64),
+                    Architecture = WindowsArchitectureKind.X64,
+                    CustomDownloadUrl = server.BaseUrl + "/ada-bad.zip"
+                };
+                CommunityEngineCatalog.OverrideForTests(EngineChannelKind.BasaltAda, badRelease);
+                string badTarget = Path.Combine(root, "online-bad-sha", "target");
+                Directory.CreateDirectory(badTarget);
+                var badFailures = new List<Exception>();
+                SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
+                {
+                    badFailures.Add(ex);
+                };
+                SetupWizardForm.CommunityRuntimePrepareOverride = delegate(string r,
+                    Action<SetupProgressUpdate> progress, CancellationToken token)
+                {
+                    throw new Exception("prepare must not run after SHA rejection");
+                };
+                invokeCommunityInstall(badRelease, badTarget, false);
+                Assert(badFailures.Count == 1, "SHA mismatch should report one failure");
+                Assert(Directory.GetFileSystemEntries(badTarget).Length == 0,
+                    "SHA mismatch must not extract or modify the target folder");
+                Assert(server.Requests("/ada-bad.zip") >= 1, "fixture server should have been contacted");
+
+                // Resume target non-empty: reject before download and keep the
+                // sentinel file byte-for-byte.
+                string resumeTarget = Path.Combine(root, "online-bad-sha", "resume-nonempty");
+                Directory.CreateDirectory(resumeTarget);
+                string sentinel = Path.Combine(resumeTarget, "keep.txt");
+                File.WriteAllText(sentinel, "keep-me");
+                string beforeResume = SnapshotDirectory(resumeTarget);
+                server.ResetCounts();
+                invokeCommunityInstall(badRelease, resumeTarget, true);
+                Assert(SnapshotDirectory(resumeTarget) == beforeResume,
+                    "resuming into a non-empty target must not modify existing files");
+                Assert(server.Requests("/ada-bad.zip") == 0,
+                    "resuming into a non-empty target must be refused before download");
+                string reasonZh, reasonEn;
+                Assert(!SetupWizardForm.CommunityResumeAllowed(badRelease, resumeTarget,
+                    resumeTarget, out reasonZh, out reasonEn),
+                    "resume into non-empty target must be rejected by resume validation");
+                string changedTarget = Path.Combine(root, "online-bad-sha", "resume-empty-switched");
+                string pinnedTarget = Path.Combine(root, "online-bad-sha", "resume-empty-original");
+                Directory.CreateDirectory(changedTarget);
+                Directory.CreateDirectory(pinnedTarget);
+                Assert(!SetupWizardForm.CommunityResumeAllowed(badRelease, changedTarget,
+                    pinnedTarget, out reasonZh, out reasonEn),
+                    "resuming after switching target folder must be rejected");
+                Assert(SetupWizardForm.CommunityResumeAllowed(badRelease, pinnedTarget,
+                    pinnedTarget, out reasonZh, out reasonEn),
+                    "unchanged empty pinned target should still be resumable");
+            }
+
+            // E. Official PrepareForChannel / Install must reject community,
+            //    conflict and unconfirmed roots with zero writes, and reject
+            //    Install after the target exe changed or target root switched.
+            Func<string, string> makeOfficialRoot = delegate(string name)
+            {
+                string folder = Path.Combine(root, "update-guard", name);
+                Directory.CreateDirectory(Path.Combine(folder, "bin"));
+                string exe = Path.Combine(folder, "bin", "basalt.exe");
+                File.Copy(testExe, exe, true);
+                File.WriteAllText(exe + ".repair", "");
+                return folder;
+            };
+            string communityRoot = makeOfficialRoot("community");
+            EngineChannelDetector.WriteSourceRecord(communityRoot, EngineChannelKind.BasaltAda,
+                EngineFileIdentity.Capture(RuntimeLayout.Engine(communityRoot)),
+                "v0.8.0-ada.1", "https://example.invalid/ada", "v0.8.0-ada.1", "a.zip", new string('1', 64));
+            string conflictRoot = makeOfficialRoot("conflict");
+            EngineChannelDetector.WriteSourceRecord(conflictRoot, EngineChannelKind.BasaltAda,
+                EngineFileIdentity.Capture(RuntimeLayout.Engine(conflictRoot)),
+                "v0.8.0-ada.1", "https://example.invalid/ada", "v0.8.0-ada.1", "a.zip", new string('2', 64));
+            File.WriteAllText(Path.Combine(conflictRoot, "basalt-channel.txt"), "Basalt-RTX40");
+            string unconfirmedRoot = makeOfficialRoot("unconfirmed");
+            string prefsBefore = File.Exists(LauncherStorage.PrefsWritePath)
+                ? Convert.ToBase64String(File.ReadAllBytes(LauncherStorage.PrefsWritePath)) : "";
+            foreach (string blockedRoot in new[] { communityRoot, conflictRoot, unconfirmedRoot })
+            {
+                string before = SnapshotDirectory(blockedRoot);
+                bool rejected = false;
+                try
+                {
+                    BasaltUpdater.PrepareForChannel("v9.9.9", null, blockedRoot, null,
+                        CancellationToken.None, EngineWriteKind.OfficialUpdate);
+                }
+                catch (EngineChannelRejectedException)
+                {
+                    rejected = true;
+                }
+                Assert(rejected, "PrepareForChannel must reject " + Path.GetFileName(blockedRoot));
+                Assert(SnapshotDirectory(blockedRoot) == before,
+                    "rejected PrepareForChannel must not write into " + Path.GetFileName(blockedRoot));
+            }
+            string prefsAfter = File.Exists(LauncherStorage.PrefsWritePath)
+                ? Convert.ToBase64String(File.ReadAllBytes(LauncherStorage.PrefsWritePath)) : "";
+            Assert(prefsBefore == prefsAfter, "rejected updates must not modify preferences");
+
+            string officialRoot = Path.Combine(root, "update-guard", "official");
+            Directory.CreateDirectory(officialRoot);
+            string officialFixturePkg = CreateFixturePackage(
+                Path.Combine(root, "update-guard"), "official-fixture-pkg", testExe, "");
+            BasaltUpdater.Install(BuildVerifiedOfficialFixtureUpdate(officialRoot,
+                officialFixturePkg, "v0.8.0", new string('3', 64),
+                EngineWriteKind.OnlineProvision), officialRoot, null);
+            EngineChannelSnapshot officialSnap = EngineChannelDetector.Detect(officialRoot, false);
+            Assert(officialSnap.OfficialAuthenticated,
+                "official fixture root must be authenticated through verified commit");
+            EngineOperationToken updateToken = EngineOperationTokens.Create(officialRoot,
+                EngineWriteKind.OfficialUpdate, officialSnap, WindowsArchitecture.CurrentOs);
+            string pkg = Path.Combine(root, "update-guard", "prepared-pkg");
+            Directory.CreateDirectory(Path.Combine(pkg, "bin"));
+            Directory.CreateDirectory(Path.Combine(pkg, "serve"));
+            File.Copy(testExe, Path.Combine(pkg, "bin", "basalt.exe"), true);
+            File.WriteAllText(Path.Combine(pkg, "serve", "server.py"), "print('ok')\n");
+            File.WriteAllText(Path.Combine(pkg, "requirements.txt"), "fastapi\n");
+            var prepared = new BasaltPreparedUpdate
+            {
+                Tag = "v9.9.9",
+                PackageDirectory = pkg,
+                Architecture = WindowsArchitecture.CurrentOs,
+                EngineToken = updateToken
+            };
+            string otherRoot = makeOfficialRoot("other-root");
+            string otherBefore = SnapshotDirectory(otherRoot);
+            bool switchedRejected = false;
+            try { BasaltUpdater.Install(prepared, otherRoot, null); }
+            catch (EngineChannelRejectedException) { switchedRejected = true; }
+            Assert(switchedRejected, "Install must reject a prepared update when the target folder switched");
+            Assert(SnapshotDirectory(otherRoot) == otherBefore &&
+                !Directory.Exists(Path.Combine(otherRoot, "updates")),
+                "switched-root Install rejection must write nothing");
+            File.AppendAllText(RuntimeLayout.Engine(officialRoot), "changed-after-prepare");
+            string changedBefore = SnapshotDirectory(officialRoot);
+            bool changedRejected = false;
+            try { BasaltUpdater.Install(prepared, officialRoot, null); }
+            catch (EngineChannelRejectedException) { changedRejected = true; }
+            Assert(changedRejected, "Install must reject after target basalt.exe changes post-prepare");
+            Assert(SnapshotDirectory(officialRoot) == changedBefore &&
+                !Directory.Exists(Path.Combine(officialRoot, "updates", "pending-install")),
+                "changed-exe Install rejection must write nothing");
+
+            // F. Real wizard InstallEnvironmentAsync post-prepare verification:
+            //    local Ada ZIP import has a legitimate source record, but
+            //    environment readiness still requires THIS probe to start,
+            //    exit normally without timeout and yield a usable version.
+            var rootBoxField = typeof(SetupWizardForm).GetField("rootBox",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            MethodInfo envInstallMethod = typeof(SetupWizardForm).GetMethod(
+                "InstallEnvironmentAsync", BindingFlags.Instance | BindingFlags.NonPublic,
+                null, new[] { typeof(bool) }, null);
+            Assert(rootBoxField != null && envInstallMethod != null,
+                "wizard environment install test hooks missing");
+            Func<string, string> makeLocalAdaRoot = delegate(string caseName)
+            {
+                string zip = makeZip(Path.Combine(root, "env-verify", caseName, "pkg",
+                    "basalt-v0.8.0-ada.1-windows-x64.zip"), "basalt-v0.8.0-ada.1-windows-x64",
+                    exeBytes, null);
+                LocalBasaltPackage localPkg = LocalBasaltPackage.Find(zip);
+                Assert(localPkg != null, "environment fixture ZIP should be valid: " +
+                    LocalBasaltPackage.LastRejectReason);
+                SetupWizardForm.LocalChannelPromptOverride = delegate(string r, string packageName)
+                {
+                    return EngineChannelKind.BasaltAda;
+                };
+                using (var extractWizard = new SetupWizardForm("", 0))
+                {
+                    string extracted = WaitWithPump(extractWizard.ExtractLocalPackageCoreAsync(
+                        localPkg, Path.Combine(root, "env-verify", caseName, "dest")));
+                    Assert(extracted != null && Directory.Exists(extracted),
+                        "environment fixture extraction failed: " + caseName);
+                    return extracted;
+                }
+            };
+            string v3PackDir = Path.Combine(root, "env-verify", "v3-pack");
+            string v3PackPart2;
+            long v3PackMetaOffset;
+            int v3PackMetaPart;
+            string v3PackRoot = CreateV3Pack(v3PackDir, "DeepSeek-1214", true,
+                out v3PackPart2, out v3PackMetaOffset, out v3PackMetaPart);
+            Action<string, string, bool, bool> checkEnvironmentVersion = delegate(
+                string engineRoot, string expectedVersion, bool expectV3, bool checkLaunch)
+            {
+                EngineChannelSnapshot reopenedStatic = EngineChannelDetector.Detect(engineRoot, false);
+                Assert(reopenedStatic.State == EngineChannelState.Confirmed &&
+                    reopenedStatic.Kind == EngineChannelKind.BasaltAda,
+                    "post-environment static detection must keep confirmed Ada identity, got " +
+                    reopenedStatic.State + "/" + reopenedStatic.Kind + "/" + reopenedStatic.Authentication);
+                Assert(reopenedStatic.CompatibleVersion == expectedVersion,
+                    "post-environment static detection must expose persisted probe version '" +
+                    expectedVersion + "', got '" + reopenedStatic.CompatibleVersion + "'");
+                string packZh = "", packEn = "";
+                bool v3Allowed = reopenedStatic.SupportsPackVersion(3, out packZh, out packEn);
+                Assert(v3Allowed == expectV3,
+                    "post-environment static v3 gate should be " + expectV3 +
+                    ", got " + v3Allowed + " (" + packZh + ")");
+                if (!checkLaunch) return;
+                Assert(SetupWizardForm.EnsureConfigs(engineRoot, v3PackRoot, "deepseek1214") == 7,
+                    "post-environment launch config fixture should generate presets");
+                bool threw = false;
+                string launchError = "";
+                try
+                {
+                    LauncherConfig.DocumentForLaunch(engineRoot, "basalt_config_128k.json",
+                        v3PackRoot, "deepseek1214", 8081, false, new[] { 0 }, false, 0);
+                }
+                catch (Exception launchEx)
+                {
+                    threw = true;
+                    launchError = launchEx.Message;
+                }
+                Assert(threw != expectV3,
+                    "DocumentForLaunch v3 outcome should follow static channel gate (expectV3=" +
+                    expectV3 + "), error=" + launchError);
+                if (!expectV3)
+                    Assert(launchError.Contains("v3"),
+                        "DocumentForLaunch rejection should explain v3 gate, got: " + launchError);
+            };
+            Func<string, string, string, bool, string> runEnvironmentCase =
+                delegate(string caseName, string versionPayload, string expectedFragment,
+                    bool expectSuccess)
+            {
+                string engineRoot = makeLocalAdaRoot(caseName);
+                string rootBefore = SnapshotDirectory(engineRoot);
+                var caseFailures = new List<Exception>();
+                SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
+                {
+                    caseFailures.Add(ex);
+                };
+                SetupWizardForm.EnvironmentPrepareOverride = delegate(string r, string target,
+                    Action<SetupProgressUpdate> progress, CancellationToken token)
+                {
+                    if (versionPayload != null)
+                        File.WriteAllText(RuntimeLayout.Engine(r) + ".version", versionPayload);
+                    return "fixture-python";
+                };
+                using (var wizard = new SetupWizardForm(engineRoot, 0))
+                {
+                    object rootBoxObj = rootBoxField.GetValue(wizard);
+                    MethodInfo textGetter = rootBoxObj.GetType().GetProperty("Text").GetGetMethod();
+                    string selectedBefore = Convert.ToString(textGetter.Invoke(rootBoxObj, null));
+                    Task task = (Task)envInstallMethod.Invoke(wizard, new object[] { true });
+                    WaitWithPump(task);
+                    string selectedAfter = Convert.ToString(textGetter.Invoke(rootBoxObj, null));
+                    Assert(selectedAfter == selectedBefore,
+                        "environment " + caseName + " must keep the selected folder/text");
+                }
+                if (expectSuccess)
+                {
+                    Assert(caseFailures.Count == 0,
+                        "environment " + caseName + " should succeed, got: " +
+                        (caseFailures.Count > 0 ? caseFailures[0].Message : ""));
+                    Assert(Directory.Exists(engineRoot),
+                        "environment success must keep the selected engine folder");
+                }
+                else
+                {
+                    Assert(caseFailures.Count == 1,
+                        "environment " + caseName + " must report one failure, got " +
+                        caseFailures.Count);
+                    Assert(caseFailures[0].Message.Contains("运行验证") ||
+                        caseFailures[0].Message.Contains("渠道冲突"),
+                        "environment " + caseName + " failure must be explicit, got: " +
+                        caseFailures[0].Message);
+                    if (expectedFragment.Length > 0)
+                        Assert(caseFailures[0].Message.Contains(expectedFragment),
+                            "environment " + caseName + " should mention " + expectedFragment +
+                            ", got: " + caseFailures[0].Message);
+                    Assert(Directory.Exists(engineRoot) &&
+                        File.Exists(RuntimeLayout.Engine(engineRoot)),
+                        "environment failure must keep the original folder and files");
+                    Assert(SnapshotDirectory(engineRoot).Contains(
+                        "basalt.exe|" + new FileInfo(RuntimeLayout.Engine(engineRoot)).Length),
+                        "environment failure must preserve the engine executable");
+                }
+                return engineRoot;
+            };
+            string okNumericRoot = runEnvironmentCase("ok-numeric", "0.8.0\n", "", true);
+            checkEnvironmentVersion(okNumericRoot, "0.8.0", true, true);
+            string old073Root = runEnvironmentCase("old-073", "0.7.3\n", "", true);
+            checkEnvironmentVersion(old073Root, "0.7.3", false, true);
+            string missingDllRoot = runEnvironmentCase("missing-dll", null, "0xC0000135", false);
+            checkEnvironmentVersion(missingDllRoot, "", false, false);
+            string timeoutRoot = runEnvironmentCase("timeout", "__timeout__\n", "探测超时", false);
+            checkEnvironmentVersion(timeoutRoot, "", false, false);
+            string emptyOutputRoot = runEnvironmentCase("empty-output", "\n", "未输出可用版本", false);
+            checkEnvironmentVersion(emptyOutputRoot, "", false, false);
+            string conflictOutputRoot = runEnvironmentCase("conflict", "Basalt-RTX40 0.3.12\n", "冲突", false);
+            checkEnvironmentVersion(conflictOutputRoot, "", false, false);
+            string replacedEnvRoot = runEnvironmentCase("replace-exe", "0.8.0\n", "", true);
+            checkEnvironmentVersion(replacedEnvRoot, "0.8.0", true, true);
+            File.AppendAllText(RuntimeLayout.Engine(replacedEnvRoot), "replaced-after-setup");
+            EngineChannelSnapshot replacedEnvSnap = EngineChannelDetector.Detect(replacedEnvRoot, false);
+            string replacedPackZh = "", replacedPackEn = "";
+            Assert(!replacedEnvSnap.SupportsPackVersion(3, out replacedPackZh, out replacedPackEn),
+                "replacing basalt.exe after environment setup must not inherit v3 capability");
+
+            // G. Existing folders bypass ZIP import: explicit confirmation is
+            //    hash-bound, persists across reopened wizards, reaches model/
+            //    tuning/preflight paths and never grants official overwrite.
+            Func<string, string, string, string> makeExistingRoot =
+                delegate(string caseName, string versionText, string markerName)
+            {
+                string folder = Path.Combine(root, "existing-dir", caseName);
+                Directory.CreateDirectory(Path.Combine(folder, "bin"));
+                Directory.CreateDirectory(Path.Combine(folder, "serve"));
+                string exe = Path.Combine(folder, "bin", "basalt.exe");
+                File.Copy(testExe, exe, true);
+                if (versionText != null)
+                    File.WriteAllText(exe + ".version", versionText);
+                if (markerName != null)
+                    File.WriteAllText(Path.Combine(folder, markerName), "");
+                File.WriteAllText(Path.Combine(folder, "serve", "server.py"), "print('ok')\n");
+                File.WriteAllText(Path.Combine(folder, "requirements.txt"), "fastapi\n");
+                return folder;
+            };
+            string adaExisting = makeExistingRoot("ada-numeric", "0.8.0\n", null);
+            File.WriteAllText(RuntimeLayout.Engine(adaExisting) + ".version-calls", "");
+            EngineChannelSnapshot adaInitial = EngineChannelDetector.Detect(adaExisting, false);
+            Assert(adaInitial.State == EngineChannelState.InstalledUnconfirmed &&
+                adaInitial.Kind == EngineChannelKind.Unknown &&
+                adaInitial.Authentication == "none",
+                "plain numeric existing folder must start unconfirmed without probing");
+            var scopeModel = new BasaltModelInfo
+            {
+                Valid = true,
+                Path = Path.Combine(root, "scope-model.basalt")
+            };
+            string adaScopeInitial = EngineTuning.KvResidentScope(adaExisting, scopeModel, "scope");
+            // Opening/scanning a wizard must not execute the unknown engine.
+            using (var scanWizard = new SetupWizardForm(adaExisting, 0))
+            {
+                string callsPath = RuntimeLayout.Engine(adaExisting) + ".version-calls";
+                Assert(!File.Exists(callsPath) || new FileInfo(callsPath).Length == 0,
+                    "wizard directory scan must not launch basalt.exe --version");
+            }
+            // Cancellation leaves prefs and identity unchanged.
+            string prefsBeforeCancel = File.Exists(LauncherStorage.PrefsWritePath)
+                ? Convert.ToBase64String(File.ReadAllBytes(LauncherStorage.PrefsWritePath)) : "";
+            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
+            {
+                return EngineChannelKind.Unknown;
+            };
+            using (var cancelWizard = new SetupWizardForm("", 0))
+            {
+                Assert(!WaitWithPump(cancelWizard.ConfirmExistingDirectoryAsync(adaExisting)),
+                    "cancelled existing-folder confirmation must return false");
+            }
+            string prefsAfterCancel = File.Exists(LauncherStorage.PrefsWritePath)
+                ? Convert.ToBase64String(File.ReadAllBytes(LauncherStorage.PrefsWritePath)) : "";
+            Assert(prefsBeforeCancel == prefsAfterCancel,
+                "cancelled confirmation must not change channel preferences");
+            Assert(EngineChannelDetector.Detect(adaExisting, false).State ==
+                EngineChannelState.InstalledUnconfirmed,
+                "cancelled confirmation must keep the folder unconfirmed");
+
+            // Old length+timestamp key from earlier builds is stale and ignored.
+            FileInfo adaExeInfo = new FileInfo(RuntimeLayout.Engine(adaExisting));
+            string oldKey = "engine_channel_" + EngineFileIdentity.HashText(
+                EngineChannelDetector.NormalizeRoot(adaExisting).ToLowerInvariant()) + "_" +
+                adaExeInfo.Length.ToString(CultureInfo.InvariantCulture) + "_" +
+                adaExeInfo.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+            LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+            {
+                new KeyValuePair<string, string>(oldKey, "ada")
+            });
+            Assert(EngineChannelDetector.Detect(adaExisting, false).State ==
+                EngineChannelState.InstalledUnconfirmed,
+                "stale length/timestamp preference key must not confirm a folder");
+            Assert(EngineTuning.KvResidentScope(adaExisting, scopeModel, "scope") == adaScopeInitial,
+                "stale preference key must not alter preset/KV resident binding");
+
+            int existingPromptCalls = 0;
+            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
+            {
+                existingPromptCalls++;
+                return EngineChannelKind.BasaltAda;
+            };
+            using (var confirmWizard = new SetupWizardForm("", 0))
+            {
+                Assert(WaitWithPump(confirmWizard.ConfirmExistingDirectoryAsync(adaExisting)),
+                    "explicit Ada confirmation for numeric existing folder should succeed");
+            }
+            Assert(existingPromptCalls == 1, "numeric existing folder should prompt once");
+            EngineFileIdentity adaIdentity = EngineFileIdentity.Capture(RuntimeLayout.Engine(adaExisting));
+            string boundKey = EngineChannelDetector.ChannelPreferenceKey(adaExisting, adaIdentity);
+            string boundPrefs = File.ReadAllText(LauncherStorage.PrefsWritePath);
+            Assert(boundPrefs.Contains(boundKey) && boundKey != oldKey,
+                "confirmation must save a new preference key bound to exe SHA-256");
+            EngineChannelSnapshot adaConfirmed = EngineChannelDetector.Detect(adaExisting, false);
+            Assert(adaConfirmed.State == EngineChannelState.Confirmed &&
+                adaConfirmed.Kind == EngineChannelKind.BasaltAda &&
+                adaConfirmed.Authentication == "user",
+                "reopened static detection must keep confirmed Ada identity");
+            string adaPackZh = "", adaPackEn = "";
+            Assert(adaConfirmed.CompatibleVersion == "0.8.0" &&
+                adaConfirmed.SupportsPackVersion(3, out adaPackZh, out adaPackEn),
+                "reopened confirmed Ada folder must keep verified 0.8.0 baseline for pack v3, got " +
+                adaConfirmed.CompatibleVersion + "/" + adaPackZh);
+            Assert(EngineTuning.RootCommunityKind(adaExisting) == EngineChannelKind.BasaltAda,
+                "tuning must use the confirmed Ada identity instead of raw record text");
+            Assert(EngineTuning.KvResidentScope(adaExisting, scopeModel, "scope") != adaScopeInitial,
+                "confirmed Ada identity must bind preset/KV resident scope to this exe");
+            var adaGpu = new GpuReading { Index = 0, Uuid = "ada-existing-0",
+                ComputeCapability = 8.9, MemoryTotalMib = 16384 };
+            var bwGpu = new GpuReading { Index = 1, Uuid = "ada-existing-1",
+                ComputeCapability = 12.0, MemoryTotalMib = 16384 };
+            List<int> adaAuto = GpuInfo.AutomaticCards(null, new[] { bwGpu, adaGpu }, adaConfirmed);
+            Assert(adaAuto.Count == 1 && adaAuto[0] == 0,
+                "confirmed Ada existing folder must auto-select only the sm_89 main card");
+            AutoTuningEnvironment adaEnv = AutoTuningEnvironment.ReadLive(adaConfirmed);
+            Assert(adaEnv.Channel != null && adaEnv.Channel.Kind == EngineChannelKind.BasaltAda &&
+                adaEnv.Channel.Identity != null && adaConfirmed.Identity != null &&
+                adaEnv.Channel.Identity.SameFileIdentity(adaConfirmed.Identity),
+                "live tuning environment must carry the confirmed channel identity");
+            using (var reopened = new SetupWizardForm(adaExisting, 0))
+            {
+                EngineChannelSnapshot reopenedSnap = EngineChannelDetector.Detect(adaExisting, false);
+                Assert(reopenedSnap.Kind == EngineChannelKind.BasaltAda &&
+                    reopenedSnap.Authentication == "user" &&
+                    new FileInfo(RuntimeLayout.Engine(adaExisting) + ".version-calls").Length > 0,
+                    "reopened wizard must read the saved identity without losing it");
+            }
+
+            // Branded RTX40 existing folder is detected by explicit probe and
+            // persists as a hash-bound confirmation across reopen.
+            string rtxExisting = makeExistingRoot("rtx40-branded", "Basalt-RTX40 0.3.12\n", null);
+            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
+            {
+                throw new InvalidOperationException("branded RTX40 should not need manual prompt");
+            };
+            using (var rtxWizard = new SetupWizardForm("", 0))
+            {
+                Assert(WaitWithPump(rtxWizard.ConfirmExistingDirectoryAsync(rtxExisting)),
+                    "branded RTX40 existing folder confirmation should succeed");
+            }
+            EngineChannelSnapshot rtxConfirmed = EngineChannelDetector.Detect(rtxExisting, false);
+            Assert(rtxConfirmed.State == EngineChannelState.Confirmed &&
+                rtxConfirmed.Kind == EngineChannelKind.BasaltRtx40 &&
+                rtxConfirmed.Authentication == "user",
+                "reopened RTX40 existing folder must keep its confirmed channel, got " +
+                rtxConfirmed.State + "/" + rtxConfirmed.Kind + "/" + rtxConfirmed.Authentication);
+            var rtxSm89 = new GpuReading { Index = 0, Uuid = "rtx-existing-0",
+                ComputeCapability = 8.9, MemoryTotalMib = 16384 };
+            var rtxBw = new GpuReading { Index = 1, Uuid = "rtx-existing-1",
+                ComputeCapability = 12.0, MemoryTotalMib = 16384 };
+            List<int> rtxAuto = GpuInfo.AutomaticCards(null, new[] { rtxBw, rtxSm89 }, rtxConfirmed);
+            Assert(rtxAuto.Count == 1 && rtxAuto[0] == 0,
+                "reopened RTX40 existing folder must still be able to select sm_89 main card");
+
+            // Existing directory path: first probe fails on missing dependency,
+            // explicit confirmation persists only the channel, then a later
+            // successful environment setup persists the real probed version so
+            // static reopen and launch document generation accept v3.
+            string adaRepairExisting = makeExistingRoot("ada-repair-missing-dll", null, null);
+            var repairFailures = new List<Exception>();
+            SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
+            {
+                repairFailures.Add(ex);
+            };
+            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
+            {
+                return EngineChannelKind.BasaltAda;
+            };
+            using (var repairConfirm = new SetupWizardForm("", 0))
+            {
+                Assert(WaitWithPump(repairConfirm.ConfirmExistingDirectoryAsync(adaRepairExisting)),
+                    "missing-DLL existing Ada folder should confirm through prompt");
+            }
+            EngineChannelSnapshot adaRepairBefore = EngineChannelDetector.Detect(adaRepairExisting, false);
+            Assert(adaRepairBefore.State == EngineChannelState.Confirmed &&
+                adaRepairBefore.Kind == EngineChannelKind.BasaltAda &&
+                adaRepairBefore.CompatibleVersion.Length == 0,
+                "missing-DLL confirmation must not invent a version before a real probe succeeds");
+            int repairPrepareCalls = 0;
+            SetupWizardForm.EnvironmentPrepareOverride = delegate(string r, string t,
+                Action<SetupProgressUpdate> progress, CancellationToken token)
+            {
+                repairPrepareCalls++;
+                File.WriteAllText(RuntimeLayout.Engine(r) + ".version", "0.8.0\n");
+                return "fixture-python";
+            };
+            using (var repairWizard = new SetupWizardForm(adaRepairExisting, 0))
+            {
+                object repairBox = rootBoxField.GetValue(repairWizard);
+                string repairSelected = Convert.ToString(repairBox.GetType()
+                    .GetProperty("Text").GetGetMethod().Invoke(repairBox, null));
+                Task repairTask = (Task)envInstallMethod.Invoke(repairWizard, new object[] { true });
+                WaitWithPump(repairTask);
+                string repairSelectedAfter = Convert.ToString(repairBox.GetType()
+                    .GetProperty("Text").GetGetMethod().Invoke(repairBox, null));
+                Assert(repairSelectedAfter == repairSelected,
+                    "existing directory environment setup must keep the selected folder/text");
+            }
+            Assert(repairFailures.Count == 0,
+                "existing directory missing-DLL repair should succeed, got: " +
+                (repairFailures.Count > 0 ? repairFailures[0].Message : ""));
+            Assert(repairPrepareCalls == 1,
+                "existing directory environment prepare should run once after confirmation");
+            checkEnvironmentVersion(adaRepairExisting, "0.8.0", true, true);
+
+            // Same path, same length and same timestamp but different exe bytes
+            // invalidates the old confirmation; stale old-style keys stay inert.
+            FileInfo beforeReplace = new FileInfo(RuntimeLayout.Engine(adaExisting));
+            long oldLength = beforeReplace.Length;
+            DateTime oldWrite = beforeReplace.LastWriteTimeUtc;
+            byte[] replacedBytes = File.ReadAllBytes(RuntimeLayout.Engine(adaExisting));
+            replacedBytes[replacedBytes.Length - 1] = (byte)(replacedBytes[replacedBytes.Length - 1] ^ 0x5A);
+            File.WriteAllBytes(RuntimeLayout.Engine(adaExisting), replacedBytes);
+            new FileInfo(RuntimeLayout.Engine(adaExisting)).LastWriteTimeUtc = oldWrite;
+            FileInfo afterReplace = new FileInfo(RuntimeLayout.Engine(adaExisting));
+            Assert(afterReplace.Length == oldLength &&
+                afterReplace.LastWriteTimeUtc == oldWrite,
+                "replacement fixture must keep same length and timestamp");
+            EngineChannelSnapshot replacedSnap = EngineChannelDetector.Detect(adaExisting, false);
+            Assert(replacedSnap.State != EngineChannelState.Confirmed &&
+                replacedSnap.Kind != EngineChannelKind.BasaltAda &&
+                EngineTuning.RootCommunityKind(adaExisting) == EngineChannelKind.Unknown,
+                "same path/size/time replacement must invalidate old confirmation");
+            Assert(EngineTuning.KvResidentScope(adaExisting, scopeModel, "scope") == adaScopeInitial,
+                "stale preference records must not keep the replaced exe on the old preset binding");
+
+            // Legacy official install without credential still starts locally
+            // under official rules but never gets in-place overwrite.
+            string legacyOfficial = makeExistingRoot("legacy-official", null, null);
+            File.WriteAllText(Path.Combine(legacyOfficial, "bin", "basalt.exe.repair"), "");
+            Assert(File.Exists(Path.Combine(legacyOfficial, "bin", "basalt.exe.repair")),
+                "legacy official repair fixture marker should exist next to engine");
+            EngineChannelSnapshot legacySnap = EngineChannelDetector.Detect(legacyOfficial,
+                new EngineDetectionOptions { AllowProbe = true });
+            Assert(legacySnap.HasEngine && legacySnap.ProbeSucceeded &&
+                legacySnap.ProbeVersion.Contains("0.7.3"),
+                "legacy official folder must still launch/probe for local start");
+            Assert(legacySnap.State == EngineChannelState.InstalledUnconfirmed &&
+                !legacySnap.OfficialAuthenticated &&
+                !EngineChannelDetector.PolicyFor(legacySnap).AllowOfficialOverwrite &&
+                EngineChannelDetector.PolicyFor(legacySnap).MigrationZh.Contains("空目录"),
+                "legacy official folder must keep local start while blocking in-place overwrite with recovery steps");
+            OfficialInstallCredential legacyCredential;
+            Assert(!OfficialInstallCredentialStore.TryGet(legacyOfficial, out legacyCredential),
+                "legacy official folder without verified commit has no credential");
+
+            // H. Known channel conflicts must stop before any environment
+            //    preparation: zero Prepare calls, zero target/preference writes.
+            Func<string, string> makeConflictRoot = delegate(string caseName)
+            {
+                string folder = makeExistingRoot(caseName, "0.8.0\n", null);
+                File.WriteAllText(Path.Combine(folder, ".basalt-channel"), "Basalt-Ada\n");
+                File.WriteAllText(Path.Combine(folder, "version-rtx40.txt"), "Basalt-RTX40\n");
+                return folder;
+            };
+            Func<string> readPrefsBase64 = delegate
+            {
+                return File.Exists(LauncherStorage.PrefsWritePath)
+                    ? Convert.ToBase64String(File.ReadAllBytes(LauncherStorage.PrefsWritePath)) : "";
+            };
+            Func<SetupWizardForm, string> readWizardRoot = delegate(SetupWizardForm form)
+            {
+                object box = rootBoxField.GetValue(form);
+                return Convert.ToString(box.GetType().GetProperty("Text").GetGetMethod()
+                    .Invoke(box, null));
+            };
+            Action<string, bool> runPrePrepareConflict = delegate(string caseName, bool resume)
+            {
+                string conflictPreRoot = makeConflictRoot(caseName);
+                EngineChannelSnapshot conflictSnap = EngineChannelDetector.Detect(conflictPreRoot, false);
+                Assert(conflictSnap.State == EngineChannelState.Conflict,
+                    "conflict fixture must start in Conflict state, got " + conflictSnap.State);
+                string beforeTree = SnapshotDirectory(conflictPreRoot);
+                string beforePrefs = readPrefsBase64();
+                int prepareCalls = 0;
+                var conflictFailures = new List<Exception>();
+                SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
+                {
+                    conflictFailures.Add(ex);
+                };
+                SetupWizardForm.EnvironmentPrepareOverride = delegate(string r, string t,
+                    Action<SetupProgressUpdate> progress, CancellationToken token)
+                {
+                    prepareCalls++;
+                    throw new Exception("prepare must not run for a known channel conflict");
+                };
+                using (var conflictWizard = new SetupWizardForm(conflictPreRoot, 0))
+                {
+                    string selectedBefore = readWizardRoot(conflictWizard);
+                    Task conflictTask = (Task)envInstallMethod.Invoke(conflictWizard,
+                        new object[] { resume });
+                    WaitWithPump(conflictTask);
+                    Assert(readWizardRoot(conflictWizard) == selectedBefore,
+                        "conflict rejection must keep the original folder selection");
+                }
+                Assert(prepareCalls == 0,
+                    "known channel conflict must not call runtime prepare (" + caseName + ")");
+                Assert(conflictFailures.Count == 1 &&
+                    conflictFailures[0].Message.Contains("渠道冲突") &&
+                    conflictFailures[0].Message.Contains(conflictSnap.ConflictReason),
+                    "known channel conflict must report an explicit reason (" + caseName + "), got: " +
+                    (conflictFailures.Count > 0 ? conflictFailures[0].Message : "none"));
+                Assert(SnapshotDirectory(conflictPreRoot) == beforeTree,
+                    "known channel conflict must not write into the target folder (" + caseName + ")");
+                Assert(readPrefsBase64() == beforePrefs,
+                    "known channel conflict must not change channel preferences (" + caseName + ")");
+            };
+            runPrePrepareConflict("conflict-initial", false);
+            runPrePrepareConflict("conflict-resume", true);
+
+            // Conflict appearing while the channel confirmation prompt was open
+            // must be caught right after confirmation returns, before Prepare.
+            string conflictAfterConfirmRoot = makeExistingRoot("conflict-after-confirm", "0.8.0\n", null);
+            int afterConfirmPrepareCalls = 0;
+            var afterConfirmFailures = new List<Exception>();
+            string afterConfirmTree = "";
+            SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
+            {
+                afterConfirmFailures.Add(ex);
+            };
+            SetupWizardForm.EnvironmentPrepareOverride = delegate(string r, string t,
+                Action<SetupProgressUpdate> progress, CancellationToken token)
+            {
+                afterConfirmPrepareCalls++;
+                throw new Exception("prepare must not run after confirmation-time conflict");
+            };
+            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
+            {
+                File.WriteAllText(Path.Combine(r, ".basalt-channel"), "Basalt-Ada\n");
+                File.WriteAllText(Path.Combine(r, "version-rtx40.txt"), "Basalt-RTX40\n");
+                afterConfirmTree = SnapshotDirectory(r);
+                return EngineChannelKind.BasaltAda;
+            };
+            using (var afterConfirmWizard = new SetupWizardForm(conflictAfterConfirmRoot, 0))
+            {
+                string selectedBefore = readWizardRoot(afterConfirmWizard);
+                Task afterConfirmTask = (Task)envInstallMethod.Invoke(afterConfirmWizard,
+                    new object[] { false });
+                WaitWithPump(afterConfirmTask);
+                Assert(readWizardRoot(afterConfirmWizard) == selectedBefore,
+                    "confirmation-return conflict must keep original folder selection");
+            }
+            Assert(afterConfirmPrepareCalls == 0,
+                "conflict appearing after confirmation return must not call runtime prepare");
+            Assert(afterConfirmFailures.Count == 1 &&
+                afterConfirmFailures[0].Message.Contains("渠道冲突"),
+                "confirmation-return conflict must report explicit channel conflict, got: " +
+                (afterConfirmFailures.Count > 0 ? afterConfirmFailures[0].Message : "none"));
+            Assert(afterConfirmTree.Length > 0 && SnapshotDirectory(conflictAfterConfirmRoot) == afterConfirmTree,
+                "confirmation-return conflict must leave target files unchanged after the conflict appears");
+
+            // Conflict introduced during Prepare is reported with honest wording
+            // (runtime preparation may already have changed the environment).
+            string conflictDuringPrepareRoot = makeExistingRoot("conflict-during-prepare", "0.8.0\n", null);
+            var duringPrepareFailures = new List<Exception>();
+            int duringPrepareCalls = 0;
+            SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
+            {
+                duringPrepareFailures.Add(ex);
+            };
+            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
+            {
+                return EngineChannelKind.BasaltAda;
+            };
+            using (var duringConfirm = new SetupWizardForm("", 0))
+            {
+                Assert(WaitWithPump(duringConfirm.ConfirmExistingDirectoryAsync(conflictDuringPrepareRoot)),
+                    "conflict-during-prepare fixture should confirm first");
+            }
+            SetupWizardForm.EnvironmentPrepareOverride = delegate(string r, string t,
+                Action<SetupProgressUpdate> progress, CancellationToken token)
+            {
+                duringPrepareCalls++;
+                File.WriteAllText(Path.Combine(r, ".basalt-channel"), "Basalt-Ada\n");
+                File.WriteAllText(Path.Combine(r, "version-rtx40.txt"), "Basalt-RTX40\n");
+                return "fixture-python";
+            };
+            using (var duringWizard = new SetupWizardForm(conflictDuringPrepareRoot, 0))
+            {
+                Task duringTask = (Task)envInstallMethod.Invoke(duringWizard, new object[] { true });
+                WaitWithPump(duringTask);
+            }
+            Assert(duringPrepareCalls == 1,
+                "conflict introduced inside prepare should execute prepare exactly once");
+            Assert(duringPrepareFailures.Count == 1 &&
+                duringPrepareFailures[0].Message.Contains("渠道冲突") &&
+                !duringPrepareFailures[0].Message.Contains("未改动") &&
+                !duringPrepareFailures[0].Message.Contains("未删除"),
+                "post-prepare conflict must report actual ambiguity honestly, got: " +
+                (duringPrepareFailures.Count > 0 ? duringPrepareFailures[0].Message : "none"));
+            Assert(File.Exists(Path.Combine(conflictDuringPrepareRoot, ".basalt-channel")) &&
+                File.Exists(Path.Combine(conflictDuringPrepareRoot, "version-rtx40.txt")),
+                "post-prepare conflict must keep target files and selection");
+
+            // I. Old official folder in-place identity recovery (section 12).
+            //    All fixtures live under the isolated test root; no real user
+            //    folders, prefs, engines or services are touched.
+            string recoveryRoot = Path.Combine(root, "official-recovery");
+            Directory.CreateDirectory(recoveryRoot);
+            string evidenceFile = OfficialRecoveryEvidenceStore.FilePath;
+            if (!string.IsNullOrWhiteSpace(evidenceFile) && File.Exists(evidenceFile))
+                File.Delete(evidenceFile);
+            BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests = null;
+            OfficialEngineRecovery.CommitTestHookForTests = null;
+            Action<string, string> copyRecoveryTree = null;
+            copyRecoveryTree = delegate(string source, string destination)
+            {
+                Directory.CreateDirectory(destination);
+                foreach (string file in Directory.GetFiles(source))
+                    File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), true);
+                foreach (string dir in Directory.GetDirectories(source))
+                    copyRecoveryTree(dir, Path.Combine(destination, Path.GetFileName(dir)));
+            };
+            Func<string, string, string> extractRecoveryRoot = delegate(string zipPath, string target)
+            {
+                Directory.CreateDirectory(target);
+                string temp = Path.Combine(recoveryRoot, "extract-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(temp);
+                try
+                {
+                    System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, temp);
+                    string packageRoot = OfficialEngineRecovery.FindPackageRoot(temp);
+                    Assert(packageRoot.Length > 0, "recovery fixture zip must have bin/basalt.exe + serve");
+                    copyRecoveryTree(packageRoot, target);
+                }
+                finally
+                {
+                    try { if (Directory.Exists(temp)) Directory.Delete(temp, true); } catch { }
+                }
+                return target;
+            };
+            Action<string> addRecoveryUserState = delegate(string engineRoot)
+            {
+                File.WriteAllText(Path.Combine(engineRoot, "basalt_config_128k.json"),
+                    "{\"fixture\":\"user-config-sentinel\"}\n");
+                Directory.CreateDirectory(Path.Combine(engineRoot, "models"));
+                File.WriteAllText(Path.Combine(engineRoot, "models", "sentinel.gguf"),
+                    "model-sentinel-bytes");
+                Directory.CreateDirectory(Path.Combine(engineRoot, "serve", "__pycache__"));
+                File.WriteAllText(Path.Combine(engineRoot, "serve", "__pycache__", "server.pyc"),
+                    "runtime-pyc");
+                File.WriteAllText(Path.Combine(engineRoot, "serve", "runtime.log"), "runtime-log\n");
+            };
+            Func<string, string> recoveryHash = delegate(string path)
+            {
+                return File.Exists(path) ? EngineFileIdentity.HashFile(path) : "<missing>";
+            };
+            Func<string, string, string, long, string, WindowsArchitectureKind, BasaltReleaseAsset>
+                makeRecoveryAsset = delegate(string fileName, string url, string ignoredTag, long size,
+                    string sha, WindowsArchitectureKind arch)
+            {
+                return new BasaltReleaseAsset
+                {
+                    FileName = fileName,
+                    Url = url,
+                    Size = size,
+                    Sha256 = sha,
+                    Architecture = arch,
+                    ManifestVerified = true
+                };
+            };
+            string goodOfficialZipName = "basalt-v0.8.0-windows-x64.zip";
+            string goodOfficialZip = makeZip(Path.Combine(recoveryRoot, "official-v080", goodOfficialZipName),
+                "basalt-v0.8.0-windows-x64", exeBytes, "0.8.0");
+            long goodZipSize = new FileInfo(goodOfficialZip).Length;
+            string goodZipSha = EngineFileIdentity.HashFile(goodOfficialZip);
+            byte[] goodZipBytes = File.ReadAllBytes(goodOfficialZip);
+            Func<string, string, string> makeOldOfficialRoot = delegate(string name, string zipPath)
+            {
+                string folder = Path.Combine(recoveryRoot, name);
+                extractRecoveryRoot(zipPath, folder);
+                addRecoveryUserState(folder);
+                return folder;
+            };
+            BasaltReleaseAsset goodOfficialAsset = makeRecoveryAsset(goodOfficialZipName,
+                "https://example.invalid/" + goodOfficialZipName, "v0.8.0", goodZipSize, goodZipSha,
+                WindowsArchitectureKind.X64);
+
+            try
+            {
+                // I1. Local ZIP recovery: exact core match restores identity in
+                //     place, leaves exe/serve/config/model untouched, and
+                //     unlocks the normal PrepareForChannel + commit/rollback path.
+                string recoveredRoot = makeOldOfficialRoot("local-success", goodOfficialZip);
+                string preExeHash = recoveryHash(RuntimeLayout.Engine(recoveredRoot));
+                string preServeHash = recoveryHash(Path.Combine(recoveredRoot, "serve", "server.py"));
+                string preConfigHash = recoveryHash(Path.Combine(recoveredRoot, "basalt_config_128k.json"));
+                string preModelHash = recoveryHash(Path.Combine(recoveredRoot, "models", "sentinel.gguf"));
+                EngineChannelSnapshot recoverSnap = EngineChannelDetector.Detect(recoveredRoot,
+                    new EngineDetectionOptions { AllowProbe = true });
+                Assert(OfficialEngineRecovery.IsEligibleCandidate(recoverSnap) &&
+                    EngineChannelDetector.PolicyFor(recoverSnap).MigrationZh.Contains("验证当前官方版本"),
+                    "old official candidate must be eligible and expose the manual verification entry");
+                int fetchCalls = 0;
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                {
+                    fetchCalls++;
+                    Assert(tag == "v0.8.0" && arch == WindowsArchitectureKind.X64,
+                        "local ZIP manifest fetch must request its exact tag/architecture");
+                    return goodOfficialAsset;
+                };
+                OfficialRecoveryOutcome recovered = OfficialEngineRecovery.RecoverFromLocalZip(
+                    recoveredRoot, goodOfficialZip, CancellationToken.None);
+                Assert(recovered.Success && recovered.Changed && recovered.Tag == "v0.8.0",
+                    "local ZIP recovery should commit: " + recovered.ErrorZh);
+                Assert(fetchCalls == 1, "local ZIP recovery should fetch the signed manifest once");
+                EngineChannelSnapshot afterRecover = EngineChannelDetector.Detect(recoveredRoot, false);
+                OfficialInstallCredential recoveryCredential;
+                Assert(afterRecover.OfficialAuthenticated &&
+                    afterRecover.Authentication == "official-record" &&
+                    afterRecover.CompatibleVersion == "0.8.0" &&
+                    OfficialInstallCredentialStore.TryGet(recoveredRoot, out recoveryCredential) &&
+                    recoveryCredential.Tag == "v0.8.0" &&
+                    recoveryCredential.AssetSha256 == goodZipSha &&
+                    recoveryCredential.ExeSha256 == preExeHash &&
+                    !OfficialInstallCredentialStore.StorePath.StartsWith(
+                        EngineChannelDetector.NormalizeRoot(recoveredRoot) + "\\",
+                        StringComparison.OrdinalIgnoreCase),
+                    "recovery must write matching source record + external credential bound to exe/zip hash");
+                Assert(recoveryHash(RuntimeLayout.Engine(recoveredRoot)) == preExeHash &&
+                    recoveryHash(Path.Combine(recoveredRoot, "serve", "server.py")) == preServeHash &&
+                    recoveryHash(Path.Combine(recoveredRoot, "basalt_config_128k.json")) == preConfigHash &&
+                    recoveryHash(Path.Combine(recoveredRoot, "models", "sentinel.gguf")) == preModelHash &&
+                    File.Exists(Path.Combine(recoveredRoot, "serve", "__pycache__", "server.pyc")) &&
+                    File.Exists(Path.Combine(recoveredRoot, "serve", "runtime.log")),
+                    "identity recovery must not change exe/core/config/models or remove runtime cache/logs");
+                Assert(!OfficialEngineRecovery.IsEligibleCandidate(afterRecover),
+                    "recovered official folder must no longer be an unverified candidate");
+                int fetchBeforeRepeat = fetchCalls;
+                OfficialRecoveryOutcome repeat = OfficialEngineRecovery.RecoverFromLocalZip(
+                    recoveredRoot, goodOfficialZip, CancellationToken.None);
+                Assert(!repeat.Success && repeat.NotCandidate && fetchCalls == fetchBeforeRepeat,
+                    "repeat verification on an authenticated root must not fetch packages again");
+
+                // An older official source record written without the new
+                // console-side credential is eligible for the same in-place
+                // verification and is upgraded to the paired record+credential.
+                string legacyOfficialRoot = makeOldOfficialRoot("legacy-official-record", goodOfficialZip);
+                EngineFileIdentity legacyOfficialIdentity = EngineFileIdentity.Capture(
+                    RuntimeLayout.Engine(legacyOfficialRoot));
+                EngineChannelDetector.WriteSourceRecord(legacyOfficialRoot,
+                    EngineChannelKind.OfficialBlackwell, legacyOfficialIdentity, "0.8.0",
+                    BasaltUpdateChecker.RepositoryUrl, "v0.8.0", goodOfficialZipName, goodZipSha);
+                EngineChannelSnapshot legacyOfficialSnap = EngineChannelDetector.Detect(legacyOfficialRoot,
+                    new EngineDetectionOptions { AllowProbe = true });
+                Assert(!legacyOfficialSnap.OfficialAuthenticated &&
+                    OfficialEngineRecovery.IsEligibleCandidate(legacyOfficialSnap),
+                    "legacy official record without matching credential should be a recovery candidate");
+                OfficialRecoveryOutcome legacyOfficialRecovered = OfficialEngineRecovery.RecoverFromLocalZip(
+                    legacyOfficialRoot, goodOfficialZip, CancellationToken.None);
+                EngineChannelSnapshot legacyOfficialAfter = EngineChannelDetector.Detect(legacyOfficialRoot, false);
+                OfficialInstallCredential legacyOfficialCredential;
+                Assert(legacyOfficialRecovered.Success && legacyOfficialRecovered.Changed &&
+                    legacyOfficialAfter.OfficialAuthenticated &&
+                    OfficialInstallCredentialStore.TryGet(legacyOfficialRoot, out legacyOfficialCredential) &&
+                    legacyOfficialCredential.Tag == "v0.8.0" &&
+                    recoveryHash(RuntimeLayout.Engine(legacyOfficialRoot)) ==
+                        EngineFileIdentity.HashFile(legacyOfficialIdentity.Path),
+                    "legacy official record should upgrade to paired record/credential in place");
+
+                // A stale task generation or a changed current folder must be
+                // refused before any metadata write.
+                string staleRoot = makeOldOfficialRoot("stale-task-generation", goodOfficialZip);
+                string staleBefore = SnapshotDirectory(staleRoot);
+                OfficialRecoveryOutcome staleOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    staleRoot, goodOfficialZip, CancellationToken.None, delegate { return false; });
+                OfficialInstallCredential staleCred;
+                Assert(!staleOutcome.Success && staleOutcome.Code == "stale_task" &&
+                    !OfficialInstallCredentialStore.TryGet(staleRoot, out staleCred) &&
+                    SnapshotDirectory(staleRoot) == staleBefore,
+                    "stale task generation must be refused before writes without changing the folder");
+
+                // Custom/Unicode/space folder names work without hard-coded paths.
+                string unicodeOfficialRoot = makeOldOfficialRoot("中文 路径/旧官方 引擎", goodOfficialZip);
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome unicodeOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    unicodeOfficialRoot, goodOfficialZip, CancellationToken.None);
+                Assert(unicodeOutcome.Success && unicodeOutcome.Changed &&
+                    EngineChannelDetector.Detect(unicodeOfficialRoot, false).OfficialAuthenticated,
+                    "recovery must work in a folder path containing CJK characters and spaces: " +
+                    unicodeOutcome.ErrorZh);
+
+                // New dialogs keep all controls inside the client area and
+                // pairwise non-overlapping in the default design layout.
+                using (var choiceForm = new OfficialRecoveryChoiceForm(recoveredRoot, "v0.8.0",
+                    "旧版官方目录需要一次验证，验证不会改动引擎本体、模型或配置。"))
+                using (var confirmForm = new OfficialRecoveryDownloadConfirmForm("v0.8.0",
+                    goodOfficialAsset))
+                {
+                    Form[] recoveryForms = new Form[] { choiceForm, confirmForm };
+                    for (int fi = 0; fi < recoveryForms.Length; fi++)
+                    {
+                        Form form = recoveryForms[fi];
+                        Rectangle client = new Rectangle(Point.Empty, form.ClientSize);
+                        for (int ci = 0; ci < form.Controls.Count; ci++)
+                        {
+                            Control control = form.Controls[ci];
+                            Assert(client.Contains(control.Bounds),
+                                "recovery dialog control must stay inside the client area: " +
+                                control.GetType().Name + " " + control.Bounds);
+                            for (int cj = ci + 1; cj < form.Controls.Count; cj++)
+                            {
+                                Assert(!control.Bounds.IntersectsWith(form.Controls[cj].Bounds),
+                                    "recovery dialog controls must not overlap: " +
+                                    control.GetType().Name + " / " +
+                                    form.Controls[cj].GetType().Name);
+                            }
+                        }
+                    }
+                }
+
+                // Normal channel-gated PrepareForChannel reaches the (fixture)
+                // fetch step, then simulated same-channel update commit and a
+                // failed update rollback keep the recovered authorization chain.
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                {
+                    throw new IOException("fixture-stop-after-channel-gate");
+                };
+                bool passedChannelGate = false;
+                try
+                {
+                    BasaltUpdater.PrepareForChannel("v0.8.1", null, recoveredRoot, null,
+                        CancellationToken.None, EngineWriteKind.OfficialUpdate);
+                }
+                catch (EngineChannelRejectedException ex)
+                {
+                    Assert(false, "recovered official root was still rejected by PrepareForChannel: " + ex.Message);
+                }
+                catch (IOException ex)
+                {
+                    passedChannelGate = ex.Message.Contains("fixture-stop-after-channel-gate");
+                }
+                Assert(passedChannelGate,
+                    "recovered official root must pass PrepareForChannel authorization up to the fixture fetch stop");
+                string recoveryPkg081 = CreateFixturePackage(Path.Combine(recoveryRoot, "pkg081"),
+                    "pkg-081", testExe, "v081");
+                BasaltUpdater.Install(BuildVerifiedOfficialFixtureUpdate(recoveredRoot, recoveryPkg081,
+                    "v0.8.1", new string('c', 64), EngineWriteKind.OfficialUpdate), recoveredRoot, null);
+                EngineChannelSnapshot updatedRecovered = EngineChannelDetector.Detect(recoveredRoot, false);
+                Assert(updatedRecovered.OfficialAuthenticated && updatedRecovered.CompatibleVersion == "0.8.1",
+                    "recovered official root accepts simulated same-channel update success");
+                string updatedRecoveredExeHash = recoveryHash(RuntimeLayout.Engine(recoveredRoot));
+                string recoveryPkg082 = CreateFixturePackage(Path.Combine(recoveryRoot, "pkg082"),
+                    "pkg-082", testExe, "v082");
+                bool recoveryRollback = false;
+                try
+                {
+                    BasaltUpdater.Install(BuildVerifiedOfficialFixtureUpdate(recoveredRoot, recoveryPkg082,
+                        "v0.8.2", new string('d', 64), EngineWriteKind.OfficialUpdate), recoveredRoot,
+                        delegate(string message)
+                        {
+                            if (message.EndsWith("serve", StringComparison.Ordinal))
+                                throw new IOException("fixture recovery update interruption");
+                        });
+                }
+                catch (IOException) { recoveryRollback = true; }
+                OfficialInstallCredential rollbackCredential;
+                EngineChannelSnapshot rollbackRecovered = EngineChannelDetector.Detect(recoveredRoot, false);
+                Assert(recoveryRollback && rollbackRecovered.OfficialAuthenticated &&
+                    rollbackRecovered.CompatibleVersion == "0.8.1" &&
+                    recoveryHash(RuntimeLayout.Engine(recoveredRoot)) == updatedRecoveredExeHash &&
+                    OfficialInstallCredentialStore.TryGet(recoveredRoot, out rollbackCredential) &&
+                    rollbackCredential.Tag == "v0.8.1",
+                    "failed update after recovery must still roll back exe and credential together");
+
+                // I2. Local trusted evidence cache: automatic recovery needs no
+                //     user action and no network; a mismatched core is refused.
+                string autoRoot = makeOldOfficialRoot("auto-local-evidence", goodOfficialZip);
+                string autoExeHash = recoveryHash(RuntimeLayout.Engine(autoRoot));
+                string autoConfigHash = recoveryHash(Path.Combine(autoRoot, "basalt_config_128k.json"));
+                string autoModelHash = recoveryHash(Path.Combine(autoRoot, "models", "sentinel.gguf"));
+                List<OfficialRecoveryCoreFile> autoCore = OfficialEngineRecovery.BuildCoreManifest(autoRoot);
+                Assert(autoCore != null && OfficialRecoveryEvidenceStore.Record(goodOfficialAsset,
+                    "v0.8.0", autoCore), "verified official fixture should populate local evidence cache");
+                string cachedEvidencePath = OfficialRecoveryEvidenceStore.FilePath;
+                Assert(cachedEvidencePath.Length > 0 && !cachedEvidencePath.StartsWith(
+                        EngineChannelDetector.NormalizeRoot(autoRoot) + "\\",
+                        StringComparison.OrdinalIgnoreCase),
+                    "recovery evidence cache must live outside the engine directory");
+                int autoFetchCalls = 0;
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                {
+                    autoFetchCalls++;
+                    throw new IOException("automatic local recovery must not fetch");
+                };
+                EngineChannelSnapshot autoSnap = EngineChannelDetector.Detect(autoRoot,
+                    new EngineDetectionOptions { AllowProbe = true });
+                OfficialRecoveryOutcome autoOutcome = OfficialEngineRecovery.TryAutoRecoverFromLocalEvidence(
+                    autoRoot, autoSnap, CancellationToken.None);
+                Assert(autoOutcome.Success && autoOutcome.Changed && autoFetchCalls == 0,
+                    "local evidence recovery must succeed automatically without network: " + autoOutcome.ErrorZh);
+                EngineChannelSnapshot autoAfter = EngineChannelDetector.Detect(autoRoot, false);
+                Assert(autoAfter.OfficialAuthenticated &&
+                    recoveryHash(RuntimeLayout.Engine(autoRoot)) == autoExeHash &&
+                    recoveryHash(Path.Combine(autoRoot, "basalt_config_128k.json")) == autoConfigHash &&
+                    recoveryHash(Path.Combine(autoRoot, "models", "sentinel.gguf")) == autoModelHash,
+                    "automatic local evidence recovery restores identity without touching exe/config/models");
+                OfficialRecoveryOutcome autoRepeat = OfficialEngineRecovery.TryAutoRecoverFromLocalEvidence(
+                    autoRoot, autoAfter, CancellationToken.None);
+                Assert(!autoRepeat.Success && autoRepeat.NotCandidate && autoFetchCalls == 0,
+                    "automatic recovery must not repeat or migrate again after success");
+                string autoBadRoot = makeOldOfficialRoot("auto-local-evidence-mismatch", goodOfficialZip);
+                File.AppendAllText(Path.Combine(autoBadRoot, "serve", "server.py"), "# tampered\n");
+                string autoBadBefore = SnapshotDirectory(autoBadRoot);
+                EngineChannelSnapshot autoBadSnap = EngineChannelDetector.Detect(autoBadRoot,
+                    new EngineDetectionOptions { AllowProbe = true });
+                OfficialRecoveryOutcome autoBad = OfficialEngineRecovery.TryAutoRecoverFromLocalEvidence(
+                    autoBadRoot, autoBadSnap, CancellationToken.None);
+                OfficialInstallCredential autoBadCred;
+                Assert(!autoBad.Success && !OfficialInstallCredentialStore.TryGet(autoBadRoot, out autoBadCred) &&
+                    !File.Exists(Path.Combine(autoBadRoot, EngineChannelDetector.SourceRecordName)) &&
+                    SnapshotDirectory(autoBadRoot) == autoBadBefore,
+                    "local evidence with different core files must not authorize or modify the folder");
+
+                // I3. Clear failure categories: signature/manifest, platform,
+                //     digest, same-name different exe, mixed nonofficial serve.
+                BasaltReleaseManifest invalidManifest;
+                string invalidSigError;
+                Assert(!BasaltReleaseManifestVerifier.TryVerifyAndParse(
+                        Encoding.UTF8.GetBytes("{\"schema\":1}"), "untrusted-signature",
+                        out invalidManifest, out invalidSigError) &&
+                    invalidSigError.Contains("签名"),
+                    "invalid official manifest signature must be rejected by MiniSign verifier");
+                var x64Manifest = new BasaltReleaseManifest
+                {
+                    Schema = 1,
+                    Version = "0.8.0",
+                    Tag = "v0.8.0"
+                };
+                x64Manifest.Assets.Add(new BasaltReleaseManifestAsset
+                {
+                    Name = goodOfficialZipName,
+                    Platform = "windows-x64",
+                    Size = goodZipSize,
+                    Sha256 = goodZipSha
+                });
+                BasaltReleaseManifestAsset wrongPlatformAsset;
+                string wrongPlatformError;
+                Assert(!BasaltReleaseManifestVerifier.TrySelectAsset(x64Manifest, "v0.8.0",
+                        WindowsArchitectureKind.Arm64, out wrongPlatformAsset, out wrongPlatformError),
+                    "signed x64 manifest must not be selected for ARM64");
+
+                string sigRoot = makeOldOfficialRoot("manifest-signature-failure", goodOfficialZip);
+                string sigBefore = SnapshotDirectory(sigRoot);
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        throw new InvalidOperationException("官方发布清单签名验证失败：fixture invalid signature");
+                    };
+                OfficialRecoveryOutcome sigOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    sigRoot, goodOfficialZip, CancellationToken.None);
+                OfficialInstallCredential sigCred;
+                Assert(!sigOutcome.Success && sigOutcome.Code == "manifest_invalid" &&
+                    !sigOutcome.Temporary && !OfficialInstallCredentialStore.TryGet(sigRoot, out sigCred) &&
+                    SnapshotDirectory(sigRoot) == sigBefore,
+                    "manifest signature failure must stop before writes and preserve the folder");
+
+                string netRoot = makeOldOfficialRoot("manifest-network-failure", goodOfficialZip);
+                string netBefore = SnapshotDirectory(netRoot);
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        throw new WebException("fixture offline");
+                    };
+                OfficialRecoveryOutcome netOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    netRoot, goodOfficialZip, CancellationToken.None);
+                OfficialInstallCredential netCred;
+                Assert(!netOutcome.Success && netOutcome.Code == "manifest_unavailable" &&
+                    netOutcome.Temporary && !OfficialInstallCredentialStore.TryGet(netRoot, out netCred) &&
+                    SnapshotDirectory(netRoot) == netBefore,
+                    "network manifest failure must be reported as temporary without changes");
+
+                // Historical release without signed manifest (local ZIP path).
+                string missingRoot = makeOldOfficialRoot("manifest-missing-history-zip", goodOfficialZip);
+                string missingBefore = SnapshotDirectory(missingRoot);
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        throw new BasaltReleaseManifestMissingException(
+                            "fixture v0.7.3 Release 未提供签名清单 release.json / release.json.minisig（HTTP 404）");
+                    };
+                OfficialRecoveryOutcome missingOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    missingRoot, goodOfficialZip, CancellationToken.None);
+                OfficialInstallCredential missingCred;
+                Assert(!missingOutcome.Success && missingOutcome.Code == "manifest_missing" &&
+                    missingOutcome.MissingManifest && !missingOutcome.Temporary && !missingOutcome.Mismatch &&
+                    !OfficialInstallCredentialStore.TryGet(missingRoot, out missingCred) &&
+                    SnapshotDirectory(missingRoot) == missingBefore,
+                    "historical missing signed manifest must be classified accurately with zero writes");
+                string missingZh = missingOutcome.ErrorZh;
+                Assert(missingZh.Contains("旧目录可继续使用") &&
+                    missingZh.Contains("新的空目录") && missingZh.Contains("原 models") &&
+                    missingZh.Contains("不会绕过官方 MiniSign") &&
+                    missingZh.Contains("不会用 GitHub 摘要") &&
+                    missingZh.Contains("无需反复选择同一个旧 ZIP") &&
+                    missingZh.Contains("服务运行状态不受影响") &&
+                    !missingZh.Contains("暂时无法获取"),
+                    "missing-manifest guidance must give migration path without retry loop or bypass");
+
+                // Historical release without signed manifest (download path).
+                string missingDlRoot = makeOldOfficialRoot("manifest-missing-history-download", goodOfficialZip);
+                string missingDlBefore = SnapshotDirectory(missingDlRoot);
+                BasaltReleaseAsset missingDlAsset;
+                OfficialRecoveryOutcome missingDlOutcome =
+                    OfficialEngineRecovery.FetchRecoveryAssetForDownload(missingDlRoot, "v0.7.3",
+                        WindowsArchitecture.CurrentOs, CancellationToken.None, out missingDlAsset);
+                OfficialInstallCredential missingDlCred;
+                Assert(!missingDlOutcome.Success && missingDlAsset == null &&
+                    missingDlOutcome.Code == "manifest_missing" && missingDlOutcome.MissingManifest &&
+                    !missingDlOutcome.Temporary && !missingDlOutcome.Mismatch &&
+                    !OfficialInstallCredentialStore.TryGet(missingDlRoot, out missingDlCred) &&
+                    SnapshotDirectory(missingDlRoot) == missingDlBefore &&
+                    missingDlOutcome.ErrorZh.Contains("旧目录可继续使用") &&
+                    missingDlOutcome.ErrorZh.Contains("新的空目录") &&
+                    missingDlOutcome.ErrorZh.Contains("服务运行状态不受影响"),
+                    "download-path historical missing manifest must stop before writes with accurate guidance");
+
+                string platRoot = makeOldOfficialRoot("asset-platform-mismatch", goodOfficialZip);
+                string platBefore = SnapshotDirectory(platRoot);
+                var armAsset = makeRecoveryAsset("basalt-v0.8.0-windows-arm64.zip",
+                    "https://example.invalid/arm64.zip", "v0.8.0", goodZipSize, goodZipSha,
+                    WindowsArchitectureKind.Arm64);
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        return armAsset;
+                    };
+                string validatePlatZh, validatePlatEn;
+                Assert(!OfficialEngineRecovery.ValidateVerifiedAsset("v0.8.0",
+                        WindowsArchitectureKind.X64, armAsset, out validatePlatZh, out validatePlatEn),
+                    "asset platform mismatch must be rejected by metadata validation");
+                OfficialRecoveryOutcome platOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    platRoot, goodOfficialZip, CancellationToken.None);
+                OfficialInstallCredential platCred;
+                Assert(!platOutcome.Success && platOutcome.Mismatch &&
+                    !OfficialInstallCredentialStore.TryGet(platRoot, out platCred) &&
+                    SnapshotDirectory(platRoot) == platBefore,
+                    "platform mismatch must be rejected with no writes");
+
+                string digestRoot = makeOldOfficialRoot("zip-digest-mismatch", goodOfficialZip);
+                string digestBefore = SnapshotDirectory(digestRoot);
+                string badDigestZip = Path.Combine(recoveryRoot, "bad-digest", goodOfficialZipName);
+                Directory.CreateDirectory(Path.GetDirectoryName(badDigestZip));
+                byte[] badDigestBytes = (byte[])goodZipBytes.Clone();
+                badDigestBytes[0] = (byte)(badDigestBytes[0] ^ 0x5A);
+                File.WriteAllBytes(badDigestZip, badDigestBytes);
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome digestOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    digestRoot, badDigestZip, CancellationToken.None);
+                OfficialInstallCredential digestCred;
+                Assert(!digestOutcome.Success && digestOutcome.Code == "zip_mismatch" &&
+                    digestOutcome.Mismatch && !OfficialInstallCredentialStore.TryGet(digestRoot, out digestCred) &&
+                    SnapshotDirectory(digestRoot) == digestBefore,
+                    "digest mismatch between selected ZIP and signed manifest must be refused");
+
+                byte[] differentExeBytes = new byte[exeBytes.Length + 1];
+                Array.Copy(exeBytes, differentExeBytes, exeBytes.Length);
+                differentExeBytes[differentExeBytes.Length - 1] = 0x90;
+                string differentExeZip = makeZip(Path.Combine(recoveryRoot, "same-name-different-exe",
+                    goodOfficialZipName), "basalt-v0.8.0-windows-x64", differentExeBytes, "0.8.0");
+                long differentZipSize = new FileInfo(differentExeZip).Length;
+                string differentZipSha = EngineFileIdentity.HashFile(differentExeZip);
+                string diffRoot = makeOldOfficialRoot("same-name-different-exe/old-root", goodOfficialZip);
+                string diffBefore = SnapshotDirectory(diffRoot);
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        return makeRecoveryAsset(goodOfficialZipName, "https://example.invalid/bad.zip",
+                            "v0.8.0", differentZipSize, differentZipSha, WindowsArchitectureKind.X64);
+                    };
+                OfficialRecoveryOutcome diffOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    diffRoot, differentExeZip, CancellationToken.None);
+                OfficialInstallCredential diffCred;
+                Assert(!diffOutcome.Success && diffOutcome.Mismatch &&
+                    diffOutcome.ErrorZh.Contains("basalt.exe") &&
+                    !OfficialInstallCredentialStore.TryGet(diffRoot, out diffCred) &&
+                    SnapshotDirectory(diffRoot) == diffBefore,
+                    "same-name official asset with a different exe must not authorize installed folder");
+
+                string mixedServeRoot = makeOldOfficialRoot("mixed-nonofficial-serve", goodOfficialZip);
+                File.AppendAllText(Path.Combine(mixedServeRoot, "serve", "server.py"), "# nonofficial serve\n");
+                string mixedExeHash = recoveryHash(RuntimeLayout.Engine(mixedServeRoot));
+                string mixedConfigHash = recoveryHash(Path.Combine(mixedServeRoot, "basalt_config_128k.json"));
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome mixedOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    mixedServeRoot, goodOfficialZip, CancellationToken.None);
+                OfficialInstallCredential mixedCred;
+                Assert(!mixedOutcome.Success && mixedOutcome.Mismatch &&
+                    mixedOutcome.ErrorZh.Contains("server.py") &&
+                    !OfficialInstallCredentialStore.TryGet(mixedServeRoot, out mixedCred) &&
+                    recoveryHash(RuntimeLayout.Engine(mixedServeRoot)) == mixedExeHash &&
+                    recoveryHash(Path.Combine(mixedServeRoot, "basalt_config_128k.json")) == mixedConfigHash,
+                    "official exe mixed with a nonofficial serve entry must be refused without changes");
+
+                // I4. Isolation boundaries: community pure numeric 0.8.0 / brand
+                //     package, conflict, probe failure, user-confirmed community
+                //     and marker-only records never start official recovery.
+                string numericCommunity = CreateFixturePackage(Path.Combine(recoveryRoot,
+                    "community-numeric"), "root", testExe, null);
+                File.WriteAllText(RuntimeLayout.Engine(numericCommunity) + ".version", "0.8.0\n");
+                File.WriteAllText(Path.Combine(numericCommunity, "serve", "server.py"),
+                    "print('community-ada')\n");
+                addRecoveryUserState(numericCommunity);
+                string numericBefore = SnapshotDirectory(numericCommunity);
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome numericOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    numericCommunity, goodOfficialZip, CancellationToken.None);
+                OfficialInstallCredential numericCred;
+                Assert(!numericOutcome.Success && numericOutcome.Mismatch &&
+                    !OfficialInstallCredentialStore.TryGet(numericCommunity, out numericCred) &&
+                    SnapshotDirectory(numericCommunity) == numericBefore,
+                    "pure numeric community 0.8.0 must not get official updates even with the same version tag");
+
+                string brandedZip = makeZip(Path.Combine(recoveryRoot, "community-branded",
+                    goodOfficialZipName), "basalt-v0.8.0-windows-x64", exeBytes, "Basalt-Ada 0.8.0");
+                string brandedRoot = extractRecoveryRoot(brandedZip, Path.Combine(recoveryRoot,
+                    "community-branded", "root"));
+                EngineChannelSnapshot brandedSnap = EngineChannelDetector.Detect(brandedRoot,
+                    new EngineDetectionOptions { AllowProbe = true });
+                Assert(!OfficialEngineRecovery.IsEligibleCandidate(brandedSnap),
+                    "branded community package must not be an official recovery candidate");
+                int brandedFetch = 0;
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        brandedFetch++;
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome brandedOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    brandedRoot, goodOfficialZip, CancellationToken.None);
+                OfficialInstallCredential brandedCred;
+                Assert(!brandedOutcome.Success && brandedOutcome.NotCandidate && brandedFetch == 0 &&
+                    !OfficialInstallCredentialStore.TryGet(brandedRoot, out brandedCred) &&
+                    !File.Exists(Path.Combine(brandedRoot, EngineChannelDetector.SourceRecordName)),
+                    "branded community package must be refused before any manifest fetch or write");
+
+                string conflictRecoveryRoot = makeOldOfficialRoot("recovery-conflict", goodOfficialZip);
+                File.WriteAllText(Path.Combine(conflictRecoveryRoot, ".basalt-channel"), "Basalt-Ada\n");
+                File.WriteAllText(Path.Combine(conflictRecoveryRoot, "version-rtx40.txt"), "Basalt-RTX40\n");
+                EngineChannelSnapshot conflictRecoverySnap = EngineChannelDetector.Detect(conflictRecoveryRoot,
+                    new EngineDetectionOptions { AllowProbe = true });
+                Assert(conflictRecoverySnap.State == EngineChannelState.Conflict &&
+                    !OfficialEngineRecovery.IsEligibleCandidate(conflictRecoverySnap),
+                    "conflict folder must not be a recovery candidate");
+                int conflictFetch = 0;
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        conflictFetch++;
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome conflictOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    conflictRecoveryRoot, goodOfficialZip, CancellationToken.None);
+                Assert(!conflictOutcome.Success && conflictOutcome.NotCandidate && conflictFetch == 0 &&
+                    File.Exists(Path.Combine(conflictRecoveryRoot, ".basalt-channel")) &&
+                    File.Exists(Path.Combine(conflictRecoveryRoot, "version-rtx40.txt")),
+                    "conflict folder must be refused before fetch/writes and keep marker files");
+
+                string noVersionOfficialZip = makeZip(Path.Combine(recoveryRoot, "probe-failed",
+                    goodOfficialZipName), "basalt-v0.8.0-windows-x64", exeBytes, null);
+                string probeFailedRoot = extractRecoveryRoot(noVersionOfficialZip,
+                    Path.Combine(recoveryRoot, "probe-failed", "root"));
+                EngineChannelSnapshot probeFailedSnap = EngineChannelDetector.Detect(probeFailedRoot,
+                    new EngineDetectionOptions { AllowProbe = true });
+                Assert(probeFailedSnap.State == EngineChannelState.ProbeFailed &&
+                    !OfficialEngineRecovery.IsEligibleCandidate(probeFailedSnap),
+                    "probe-failed folder must not be a recovery candidate");
+                int probeFailFetch = 0;
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        probeFailFetch++;
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome probeFailedOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    probeFailedRoot, goodOfficialZip, CancellationToken.None);
+                OfficialInstallCredential probeFailedCred;
+                Assert(!probeFailedOutcome.Success && probeFailedOutcome.NotCandidate &&
+                    probeFailFetch == 0 &&
+                    !OfficialInstallCredentialStore.TryGet(probeFailedRoot, out probeFailedCred) &&
+                    !File.Exists(Path.Combine(probeFailedRoot, EngineChannelDetector.SourceRecordName)),
+                    "probe failure must not start official verification or fetch manifests");
+
+                string userCommunityRoot = makeOldOfficialRoot("recovery-user-community", goodOfficialZip);
+                string ucErrZh, ucErrEn;
+                Assert(EngineChannelDetector.ConfirmChannel(userCommunityRoot, EngineChannelKind.BasaltAda,
+                        out ucErrZh, out ucErrEn),
+                    "fixture should save one-time Ada choice: " + ucErrZh);
+                EngineChannelSnapshot ucSnap = EngineChannelDetector.Detect(userCommunityRoot,
+                    new EngineDetectionOptions { AllowProbe = true });
+                Assert(ucSnap.IsCommunity && !OfficialEngineRecovery.IsEligibleCandidate(ucSnap),
+                    "user-confirmed community folder must never be an official recovery candidate");
+                int ucFetch = 0;
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        ucFetch++;
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome ucOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    userCommunityRoot, goodOfficialZip, CancellationToken.None);
+                OfficialInstallCredential ucCred;
+                Assert(!ucOutcome.Success && ucOutcome.NotCandidate && ucFetch == 0 &&
+                    !OfficialInstallCredentialStore.TryGet(userCommunityRoot, out ucCred) &&
+                    !File.Exists(Path.Combine(userCommunityRoot, EngineChannelDetector.SourceRecordName)),
+                    "user-confirmed community folder must be refused before fetch/writes");
+
+                string markerRoot = makeOldOfficialRoot("marker-only-record", goodOfficialZip);
+                string markerText = "schema=1\nchannel=unknown\nexe_sha256=" +
+                    EngineFileIdentity.HashFile(RuntimeLayout.Engine(markerRoot)) + "\n";
+                File.WriteAllText(Path.Combine(markerRoot, EngineChannelDetector.SourceRecordName), markerText);
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome markerOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                    markerRoot, goodOfficialZip, CancellationToken.None);
+                OfficialInstallCredential markerCred;
+                Assert(!markerOutcome.Success && markerOutcome.Code == "conflict_record" &&
+                    File.ReadAllText(Path.Combine(markerRoot, EngineChannelDetector.SourceRecordName)) == markerText &&
+                    !OfficialInstallCredentialStore.TryGet(markerRoot, out markerCred),
+                    "marker-only/conflicting record must be preserved and never authorize official updates");
+
+                // I5. Commit binding: prepared plan must reject replaced exe/core,
+                //     switched directory, junction/reparse escape, and interrupted
+                //     writes must roll back both record and credential.
+                string changedRoot = makeOldOfficialRoot("prepare-then-exe-replaced", goodOfficialZip);
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome preparedChanged = OfficialEngineRecovery.PrepareFromLocalZip(
+                    changedRoot, goodOfficialZip, CancellationToken.None);
+                Assert(preparedChanged.Success && preparedChanged.Plan != null,
+                    "plan should prepare before target mutation: " + preparedChanged.ErrorZh);
+                string changedConfigHash = recoveryHash(Path.Combine(changedRoot, "basalt_config_128k.json"));
+                string changedModelHash = recoveryHash(Path.Combine(changedRoot, "models", "sentinel.gguf"));
+                File.AppendAllText(RuntimeLayout.Engine(changedRoot), "changed-after-prepare");
+                OfficialRecoveryOutcome changedCommit = OfficialEngineRecovery.Commit(
+                    preparedChanged.Plan, changedRoot, CancellationToken.None);
+                OfficialInstallCredential changedCred;
+                Assert(!changedCommit.Success && changedCommit.Code == "target_changed" &&
+                    !OfficialInstallCredentialStore.TryGet(changedRoot, out changedCred) &&
+                    !File.Exists(Path.Combine(changedRoot, EngineChannelDetector.SourceRecordName)) &&
+                    recoveryHash(Path.Combine(changedRoot, "basalt_config_128k.json")) == changedConfigHash &&
+                    recoveryHash(Path.Combine(changedRoot, "models", "sentinel.gguf")) == changedModelHash,
+                    "exe replacement after prepare must abort commit without credential or config changes");
+
+                string swapRoot = makeOldOfficialRoot("prepare-then-switch-dir", goodOfficialZip);
+                string swapOtherRoot = makeOldOfficialRoot("prepare-then-switch-dir-other", goodOfficialZip);
+                OfficialRecoveryOutcome preparedSwap = OfficialEngineRecovery.PrepareFromLocalZip(
+                    swapRoot, goodOfficialZip, CancellationToken.None);
+                Assert(preparedSwap.Success, "swap plan should prepare");
+                OfficialRecoveryOutcome swapCommit = OfficialEngineRecovery.Commit(
+                    preparedSwap.Plan, swapOtherRoot, CancellationToken.None);
+                OfficialInstallCredential swapCredA, swapCredB;
+                Assert(!swapCommit.Success && swapCommit.Code == "target_changed" &&
+                    !OfficialInstallCredentialStore.TryGet(swapRoot, out swapCredA) &&
+                    !OfficialInstallCredentialStore.TryGet(swapOtherRoot, out swapCredB) &&
+                    !File.Exists(Path.Combine(swapRoot, EngineChannelDetector.SourceRecordName)) &&
+                    !File.Exists(Path.Combine(swapOtherRoot, EngineChannelDetector.SourceRecordName)),
+                    "switching target directory after prepare must be rejected with no writes");
+
+                string junctionRoot = makeOldOfficialRoot("prepare-then-junction", goodOfficialZip);
+                OfficialRecoveryOutcome preparedJunction = OfficialEngineRecovery.PrepareFromLocalZip(
+                    junctionRoot, goodOfficialZip, CancellationToken.None);
+                Assert(preparedJunction.Success, "junction plan should prepare");
+                string junctionBackup = junctionRoot + "-backup";
+                Directory.Move(junctionRoot, junctionBackup);
+                bool junctionCreated = TryCreateJunction(junctionRoot, junctionBackup);
+                Assert(junctionCreated, "fixture should create a directory junction for reparse test");
+                try
+                {
+                    OfficialRecoveryOutcome junctionCommit = OfficialEngineRecovery.Commit(
+                        preparedJunction.Plan, junctionRoot, CancellationToken.None);
+                    OfficialInstallCredential junctionCred;
+                    Assert(!junctionCommit.Success &&
+                        (junctionCommit.Code == "target_changed" || junctionCommit.Code == "reparse_point") &&
+                        !OfficialInstallCredentialStore.TryGet(junctionBackup, out junctionCred) &&
+                        !File.Exists(Path.Combine(junctionBackup, EngineChannelDetector.SourceRecordName)),
+                        "reparse point / junction target must not be accepted for official commit");
+                }
+                finally
+                {
+                    RemoveJunction(junctionRoot);
+                }
+
+                string interruptedRecordRoot = makeOldOfficialRoot("commit-interrupt-after-record", goodOfficialZip);
+                OfficialRecoveryOutcome recordPlan = OfficialEngineRecovery.PrepareFromLocalZip(
+                    interruptedRecordRoot, goodOfficialZip, CancellationToken.None);
+                Assert(recordPlan.Success, "record interrupt plan should prepare");
+                string interruptConfigHash = recoveryHash(Path.Combine(interruptedRecordRoot,
+                    "basalt_config_128k.json"));
+                string interruptModelHash = recoveryHash(Path.Combine(interruptedRecordRoot,
+                    "models", "sentinel.gguf"));
+                OfficialEngineRecovery.CommitTestHookForTests = delegate(string phase)
+                {
+                    if (phase == "after-record") throw new IOException("fixture interrupt after record");
+                };
+                OfficialRecoveryOutcome recordInterrupt = OfficialEngineRecovery.Commit(
+                    recordPlan.Plan, interruptedRecordRoot, CancellationToken.None);
+                OfficialEngineRecovery.CommitTestHookForTests = null;
+                OfficialInstallCredential recordInterruptCred;
+                Assert(!recordInterrupt.Success && recordInterrupt.Code == "commit_failed" &&
+                    !OfficialInstallCredentialStore.TryGet(interruptedRecordRoot, out recordInterruptCred) &&
+                    !File.Exists(Path.Combine(interruptedRecordRoot, EngineChannelDetector.SourceRecordName)) &&
+                    !EngineChannelDetector.Detect(interruptedRecordRoot, false).OfficialAuthenticated &&
+                    recoveryHash(Path.Combine(interruptedRecordRoot, "basalt_config_128k.json")) == interruptConfigHash &&
+                    recoveryHash(Path.Combine(interruptedRecordRoot, "models", "sentinel.gguf")) == interruptModelHash,
+                    "interruption after record write must roll back record and remain unauthorized");
+
+                string interruptedCredentialRoot = makeOldOfficialRoot("commit-interrupt-after-credential",
+                    goodOfficialZip);
+                OfficialRecoveryOutcome credentialPlan = OfficialEngineRecovery.PrepareFromLocalZip(
+                    interruptedCredentialRoot, goodOfficialZip, CancellationToken.None);
+                Assert(credentialPlan.Success, "credential interrupt plan should prepare");
+                OfficialEngineRecovery.CommitTestHookForTests = delegate(string phase)
+                {
+                    if (phase == "after-credential") throw new IOException("fixture interrupt after credential");
+                };
+                OfficialRecoveryOutcome credentialInterrupt = OfficialEngineRecovery.Commit(
+                    credentialPlan.Plan, interruptedCredentialRoot, CancellationToken.None);
+                OfficialEngineRecovery.CommitTestHookForTests = null;
+                OfficialInstallCredential credentialInterruptCred;
+                Assert(!credentialInterrupt.Success && credentialInterrupt.Code == "commit_failed" &&
+                    !OfficialInstallCredentialStore.TryGet(interruptedCredentialRoot, out credentialInterruptCred) &&
+                    !File.Exists(Path.Combine(interruptedCredentialRoot, EngineChannelDetector.SourceRecordName)) &&
+                    !EngineChannelDetector.Detect(interruptedCredentialRoot, false).OfficialAuthenticated,
+                    "interruption after credential write must roll back both stores and remain unauthorized");
+
+                // I6. Online old-package download in an isolated loopback
+                //     temporary directory; bad download digest and cancel keep
+                //     the target untouched. Confirmation UI is only reachable
+                //     after showing version/arch/size and pressing confirm.
+                using (var recoveryServer = new FixtureHttpServer())
+                {
+                    recoveryServer.Add("/official-" + goodOfficialZipName, goodZipBytes);
+                    string downloadRoot = makeOldOfficialRoot("download-success", goodOfficialZip);
+                    string downloadExeHash = recoveryHash(RuntimeLayout.Engine(downloadRoot));
+                    string downloadConfigHash = recoveryHash(Path.Combine(downloadRoot,
+                        "basalt_config_128k.json"));
+                    BasaltReleaseAsset downloadAsset = makeRecoveryAsset(goodOfficialAsset.FileName,
+                        recoveryServer.BaseUrl + "/official-" + goodOfficialZipName, "v0.8.0",
+                        goodZipSize, goodZipSha, WindowsArchitectureKind.X64);
+                    OfficialRecoveryOutcome downloadOutcome = OfficialEngineRecovery.RecoverFromVerifiedAsset(
+                        downloadRoot, "v0.8.0", downloadAsset, null, CancellationToken.None);
+                    Assert(downloadOutcome.Success && downloadOutcome.Changed &&
+                        recoveryServer.Requests("/official-" + goodOfficialZipName) >= 1 &&
+                        EngineChannelDetector.Detect(downloadRoot, false).OfficialAuthenticated &&
+                        recoveryHash(RuntimeLayout.Engine(downloadRoot)) == downloadExeHash &&
+                        recoveryHash(Path.Combine(downloadRoot, "basalt_config_128k.json")) == downloadConfigHash,
+                        "confirmed same-version official download should verify and restore identity without touching engine/config");
+
+                    byte[] tamperedDownloadBytes = (byte[])goodZipBytes.Clone();
+                    tamperedDownloadBytes[tamperedDownloadBytes.Length - 1] =
+                        (byte)(tamperedDownloadBytes[tamperedDownloadBytes.Length - 1] ^ 0x33);
+                    recoveryServer.Add("/tampered-" + goodOfficialZipName, tamperedDownloadBytes);
+                    string tamperedDownloadRoot = makeOldOfficialRoot("download-mismatch", goodOfficialZip);
+                    string tamperedBefore = SnapshotDirectory(tamperedDownloadRoot);
+                    BasaltReleaseAsset tamperedAsset = makeRecoveryAsset(downloadAsset.FileName,
+                        recoveryServer.BaseUrl + "/tampered-" + goodOfficialZipName, "v0.8.0",
+                        goodZipSize, goodZipSha, WindowsArchitectureKind.X64);
+                    OfficialRecoveryOutcome tamperedOutcome = OfficialEngineRecovery.RecoverFromVerifiedAsset(
+                        tamperedDownloadRoot, "v0.8.0", tamperedAsset, null, CancellationToken.None);
+                    OfficialInstallCredential tamperedCred;
+                    Assert(!tamperedOutcome.Success && tamperedOutcome.Code == "download_mismatch" &&
+                        tamperedOutcome.Mismatch &&
+                        !OfficialInstallCredentialStore.TryGet(tamperedDownloadRoot, out tamperedCred) &&
+                        SnapshotDirectory(tamperedDownloadRoot) == tamperedBefore,
+                        "tampered downloaded package must be discarded with target unchanged");
+
+                    string cancelRoot = makeOldOfficialRoot("download-cancelled", goodOfficialZip);
+                    string cancelBefore = SnapshotDirectory(cancelRoot);
+                    using (var cancelled = new CancellationTokenSource())
+                    {
+                        cancelled.Cancel();
+                        OfficialRecoveryOutcome cancelOutcome = OfficialEngineRecovery.RecoverFromVerifiedAsset(
+                            cancelRoot, "v0.8.0", downloadAsset, null, cancelled.Token);
+                        OfficialInstallCredential cancelCred;
+                        Assert(!cancelOutcome.Success && cancelOutcome.Cancelled &&
+                            !OfficialInstallCredentialStore.TryGet(cancelRoot, out cancelCred) &&
+                            SnapshotDirectory(cancelRoot) == cancelBefore,
+                            "cancelled download/verification must leave the target untouched");
+                    }
+                    string midCancelRoot = makeOldOfficialRoot("download-mid-cancelled", goodOfficialZip);
+                    string midCancelBefore = SnapshotDirectory(midCancelRoot);
+                    using (var midCancel = new CancellationTokenSource())
+                    {
+                        OfficialRecoveryOutcome midCancelOutcome = OfficialEngineRecovery.RecoverFromVerifiedAsset(
+                            midCancelRoot, "v0.8.0", downloadAsset,
+                            delegate(int percent, long received, long total)
+                            {
+                                if (received > 0) midCancel.Cancel();
+                            }, midCancel.Token);
+                        OfficialInstallCredential midCancelCred;
+                        Assert(!midCancelOutcome.Success && midCancelOutcome.Cancelled &&
+                            !OfficialInstallCredentialStore.TryGet(midCancelRoot, out midCancelCred) &&
+                            SnapshotDirectory(midCancelRoot) == midCancelBefore,
+                            "cancelling during the package download stream must leave the target untouched");
+                    }
+                }
+
+            // J. Section 13 targeted fixtures: model-reader coverage, reparse
+            //    safety, stale task guards, concurrent rollback ownership and
+            //    early-exit performance. All fixtures stay under recoveryRoot.
+            {
+                string r13Evidence = OfficialRecoveryEvidenceStore.FilePath;
+                if (!string.IsNullOrWhiteSpace(r13Evidence) && File.Exists(r13Evidence))
+                    File.Delete(r13Evidence);
+                OfficialEngineRecovery.RecoveryTestHookForTests = null;
+                OfficialEngineRecovery.CoreScanTestHookForTests = null;
+                OfficialEngineRecovery.CommitTestHookForTests = null;
+                Func<string, string, string, string, string> r13MakeLayoutZip =
+                    delegate(string parent, string zipName, string versionText, string readerRel)
+                {
+                    Directory.CreateDirectory(parent);
+                    string building = Path.Combine(parent, "build-" + Guid.NewGuid().ToString("N"));
+                    string prefix = Path.GetFileNameWithoutExtension(zipName);
+                    string packageRoot = Path.Combine(building, prefix);
+                    Directory.CreateDirectory(Path.Combine(packageRoot, "bin"));
+                    Directory.CreateDirectory(Path.Combine(packageRoot, "serve"));
+                    File.WriteAllBytes(Path.Combine(packageRoot, "bin", "basalt.exe"), exeBytes);
+                    File.WriteAllText(Path.Combine(packageRoot, "bin", "basalt.exe.version"),
+                        versionText + "\n");
+                    File.WriteAllText(Path.Combine(packageRoot, "serve", "server.py"), "print('ok')\n");
+                    File.WriteAllText(Path.Combine(packageRoot, "requirements.txt"), "fastapi\n");
+                    if (!string.IsNullOrEmpty(readerRel))
+                    {
+                        string readerPath = Path.Combine(packageRoot,
+                            readerRel.Replace('/', Path.DirectorySeparatorChar));
+                        Directory.CreateDirectory(Path.GetDirectoryName(readerPath));
+                        File.WriteAllText(readerPath, "reader-layout-" + readerRel + "\n");
+                    }
+                    string zipPath = Path.Combine(parent, zipName);
+                    if (File.Exists(zipPath)) File.Delete(zipPath);
+                    System.IO.Compression.ZipFile.CreateFromDirectory(building, zipPath,
+                        System.IO.Compression.CompressionLevel.Optimal, true);
+                    return zipPath;
+                };
+                Func<string, string, BasaltReleaseAsset> r13Asset = delegate(string tag, string zipPath)
+                {
+                    return new BasaltReleaseAsset
+                    {
+                        FileName = Path.GetFileName(zipPath),
+                        Url = "https://example.invalid/" + Path.GetFileName(zipPath),
+                        Size = new FileInfo(zipPath).Length,
+                        Sha256 = EngineFileIdentity.HashFile(zipPath),
+                        Architecture = WindowsArchitectureKind.X64,
+                        ManifestVerified = true
+                    };
+                };
+                Func<List<OfficialRecoveryCoreFile>, string, bool> r13HasCore = delegate(
+                    List<OfficialRecoveryCoreFile> core, string relative)
+                {
+                    for (int i = 0; core != null && i < core.Count; i++)
+                    {
+                        if (string.Equals(core[i].RelativePath, relative,
+                            StringComparison.OrdinalIgnoreCase)) return true;
+                    }
+                    return false;
+                };
+                string r13OldZip = r13MakeLayoutZip(Path.Combine(recoveryRoot, "r13-old-layout"),
+                    "basalt-v0.6.9-windows-x64.zip", "0.6.9", "tools/model_file.py");
+                string r13NewZip = r13MakeLayoutZip(Path.Combine(recoveryRoot, "r13-new-layout"),
+                    "basalt-v0.8.9-windows-x64.zip", "0.8.9", "serve/engine/modelfile.py");
+                BasaltReleaseAsset r13OldAsset = r13Asset("v0.6.9", r13OldZip);
+                BasaltReleaseAsset r13NewAsset = r13Asset("v0.8.9", r13NewZip);
+                try
+                {
+                    // J1. Old/new model-reader layouts: signed package layout
+                    //     decides which reader is required; changing/deleting a
+                    //     reader changes the manifest and blocks all entries.
+                    string r13OldRoot = makeOldOfficialRoot("r13-old-root", r13OldZip);
+                    string r13NewRoot = makeOldOfficialRoot("r13-new-root", r13NewZip);
+                    List<OfficialRecoveryCoreFile> r13OldCore = OfficialEngineRecovery.BuildCoreManifest(r13OldRoot);
+                    List<OfficialRecoveryCoreFile> r13NewCore = OfficialEngineRecovery.BuildCoreManifest(r13NewRoot);
+                    Assert(r13OldCore != null &&
+                        r13HasCore(r13OldCore, "tools/model_file.py") &&
+                        !r13HasCore(r13OldCore, "serve/engine/modelfile.py"),
+                        "old layout manifest must include tools/model_file.py and not force the new reader");
+                    Assert(r13NewCore != null &&
+                        r13HasCore(r13NewCore, "serve/engine/modelfile.py") &&
+                        !r13HasCore(r13NewCore, "tools/model_file.py"),
+                        "new layout manifest must include serve/engine/modelfile.py and not force the old reader");
+                    File.AppendAllText(Path.Combine(r13OldRoot, "tools", "model_file.py"), "# modified\n");
+                    List<OfficialRecoveryCoreFile> r13OldModified =
+                        OfficialEngineRecovery.BuildCoreManifest(r13OldRoot);
+                    Assert(r13OldModified != null && !OfficialEngineRecovery.CoreEquals(r13OldCore, r13OldModified),
+                        "modifying tools/model_file.py must change CoreEquals");
+                    File.Delete(Path.Combine(r13OldRoot, "tools", "model_file.py"));
+                    List<OfficialRecoveryCoreFile> r13OldDeleted =
+                        OfficialEngineRecovery.BuildCoreManifest(r13OldRoot);
+                    Assert(r13OldDeleted != null && !OfficialEngineRecovery.CoreEquals(r13OldCore, r13OldDeleted),
+                        "deleting tools/model_file.py must change CoreEquals");
+                    File.AppendAllText(Path.Combine(r13NewRoot, "serve", "engine", "modelfile.py"), "# changed\n");
+                    List<OfficialRecoveryCoreFile> r13NewModified =
+                        OfficialEngineRecovery.BuildCoreManifest(r13NewRoot);
+                    Assert(r13NewModified != null && !OfficialEngineRecovery.CoreEquals(r13NewCore, r13NewModified),
+                        "modifying serve/engine/modelfile.py must change CoreEquals");
+
+                    // Positive: old layout via local ZIP; new layout via
+                    // confirmed-download path; automatic local evidence for both.
+                    string r13OldPositive = makeOldOfficialRoot("r13-old-positive", r13OldZip);
+                    BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                        delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                        {
+                            return r13OldAsset;
+                        };
+                    OfficialRecoveryOutcome r13OldOk = OfficialEngineRecovery.RecoverFromLocalZip(
+                        r13OldPositive, r13OldZip, CancellationToken.None);
+                    Assert(r13OldOk.Success && r13OldOk.Changed &&
+                        File.Exists(Path.Combine(r13OldPositive, "tools", "model_file.py")),
+                        "old layout local ZIP recovery should succeed without touching tools/model_file.py: " +
+                        r13OldOk.ErrorZh);
+                    using (var r13Server = new FixtureHttpServer())
+                    {
+                        byte[] r13NewBytes = File.ReadAllBytes(r13NewZip);
+                        r13Server.Add("/" + r13NewAsset.FileName, r13NewBytes);
+                        r13NewAsset.Url = r13Server.BaseUrl + "/" + r13NewAsset.FileName;
+                        string r13NewPositive = makeOldOfficialRoot("r13-new-positive", r13NewZip);
+                        OfficialRecoveryOutcome r13NewOk = OfficialEngineRecovery.RecoverFromVerifiedAsset(
+                            r13NewPositive, "v0.8.9", r13NewAsset, null, CancellationToken.None);
+                        Assert(r13NewOk.Success && r13NewOk.Changed &&
+                            File.Exists(Path.Combine(r13NewPositive, "serve", "engine", "modelfile.py")),
+                            "new layout confirmed-download recovery should succeed: " + r13NewOk.ErrorZh);
+
+                        // Local ZIP, confirmed download and automatic cache
+                        // entries all reject a modified/deleted reader.
+                        string r13ModZipRoot = makeOldOfficialRoot("r13-old-modified-zip", r13OldZip);
+                        File.AppendAllText(Path.Combine(r13ModZipRoot, "tools", "model_file.py"), "# bad\n");
+                        BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                            delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                            {
+                                return r13OldAsset;
+                            };
+                        OfficialRecoveryOutcome r13ModZip = OfficialEngineRecovery.RecoverFromLocalZip(
+                            r13ModZipRoot, r13OldZip, CancellationToken.None);
+                        OfficialInstallCredential r13ModZipCred;
+                        Assert(!r13ModZip.Success && r13ModZip.Code == "content_mismatch" &&
+                            !OfficialInstallCredentialStore.TryGet(r13ModZipRoot, out r13ModZipCred) &&
+                            !File.Exists(Path.Combine(r13ModZipRoot, EngineChannelDetector.SourceRecordName)),
+                            "local ZIP entry must reject a modified old model reader");
+
+                        string r13ModDlRoot = makeOldOfficialRoot("r13-old-modified-download", r13OldZip);
+                        File.Delete(Path.Combine(r13ModDlRoot, "tools", "model_file.py"));
+                        using (var r13OldServer = new FixtureHttpServer())
+                        {
+                            byte[] r13OldBytes = File.ReadAllBytes(r13OldZip);
+                            r13OldServer.Add("/" + r13OldAsset.FileName, r13OldBytes);
+                            BasaltReleaseAsset r13OldDlAsset = r13Asset("v0.6.9", r13OldZip);
+                            r13OldDlAsset.Url = r13OldServer.BaseUrl + "/" + r13OldDlAsset.FileName;
+                            OfficialRecoveryOutcome r13ModDl = OfficialEngineRecovery.RecoverFromVerifiedAsset(
+                                r13ModDlRoot, "v0.6.9", r13OldDlAsset, null, CancellationToken.None);
+                            OfficialInstallCredential r13ModDlCred;
+                            Assert(!r13ModDl.Success && r13ModDl.Code == "content_mismatch" &&
+                                !OfficialInstallCredentialStore.TryGet(r13ModDlRoot, out r13ModDlCred) &&
+                                !File.Exists(Path.Combine(r13ModDlRoot, EngineChannelDetector.SourceRecordName)),
+                                "confirmed-download entry must reject a deleted old model reader");
+                        }
+
+                        string r13ModAutoRoot = makeOldOfficialRoot("r13-old-modified-auto", r13OldZip);
+                        List<OfficialRecoveryCoreFile> r13ModAutoCore =
+                            OfficialEngineRecovery.BuildCoreManifest(r13ModAutoRoot);
+                        Assert(OfficialRecoveryEvidenceStore.Record(r13OldAsset, "v0.6.9", r13ModAutoCore),
+                            "fixture should cache the pristine old layout");
+                        File.AppendAllText(Path.Combine(r13ModAutoRoot, "tools", "model_file.py"), "# bad\n");
+                        EngineChannelSnapshot r13ModAutoSnap = EngineChannelDetector.Detect(r13ModAutoRoot,
+                            new EngineDetectionOptions { AllowProbe = true });
+                        OfficialRecoveryOutcome r13ModAuto = OfficialEngineRecovery.TryAutoRecoverFromLocalEvidence(
+                            r13ModAutoRoot, r13ModAutoSnap, CancellationToken.None);
+                        OfficialInstallCredential r13ModAutoCred;
+                        Assert(!r13ModAuto.Success &&
+                            !OfficialInstallCredentialStore.TryGet(r13ModAutoRoot, out r13ModAutoCred) &&
+                            !File.Exists(Path.Combine(r13ModAutoRoot, EngineChannelDetector.SourceRecordName)),
+                            "automatic cache entry must reject a modified old model reader");
+
+                        // Legacy v1 cache without layout coverage must be ignored.
+                        string r13V1Root = makeOldOfficialRoot("r13-v1-cache", r13OldZip);
+                        List<OfficialRecoveryCoreFile> r13V1Core = OfficialEngineRecovery.BuildCoreManifest(r13V1Root);
+                        var v1Text = new StringBuilder();
+                        v1Text.Append("# Basalt Control Panel official recovery evidence v1\n");
+                        v1Text.Append("record\tv0.6.9\tX64\t").Append(r13OldAsset.FileName).Append('\t')
+                            .Append(r13OldAsset.Sha256).Append('\t')
+                            .Append(r13V1Core.Count.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                        for (int vi = 0; vi < r13V1Core.Count; vi++)
+                        {
+                            v1Text.Append("file\t").Append(r13V1Core[vi].RelativePath).Append('\t')
+                                .Append(r13V1Core[vi].Size.ToString(CultureInfo.InvariantCulture)).Append('\t')
+                                .Append(r13V1Core[vi].Sha256).Append('\n');
+                        }
+                        File.WriteAllText(r13Evidence, v1Text.ToString(), new UTF8Encoding(false));
+                        Assert(OfficialRecoveryEvidenceStore.ReadAll().Count == 0,
+                            "legacy v1 evidence cache without layout coverage must be rejected");
+                        EngineChannelSnapshot r13V1Snap = EngineChannelDetector.Detect(r13V1Root,
+                            new EngineDetectionOptions { AllowProbe = true });
+                        OfficialRecoveryOutcome r13V1Outcome = OfficialEngineRecovery.TryAutoRecoverFromLocalEvidence(
+                            r13V1Root, r13V1Snap, CancellationToken.None);
+                        OfficialInstallCredential r13V1Cred;
+                        Assert(!r13V1Outcome.Success && r13V1Outcome.Code == "no_local_evidence" &&
+                            !OfficialInstallCredentialStore.TryGet(r13V1Root, out r13V1Cred) &&
+                            !File.Exists(Path.Combine(r13V1Root, EngineChannelDetector.SourceRecordName)),
+                            "old v1 cache must not authorize recovery");
+
+                        // Unreadable dependency declaration must be treated as
+                        // unverifiable, not silently skipped.
+                        string r13LockRoot = makeOldOfficialRoot("r13-locked-dependency", r13OldZip);
+                        string r13Req = Path.Combine(r13LockRoot, "requirements.txt");
+                        using (var r13Lock = new FileStream(r13Req, FileMode.Open, FileAccess.ReadWrite,
+                            FileShare.None))
+                        {
+                            List<OfficialRecoveryCoreFile> r13LockedCore;
+                            string r13LockedCode;
+                            Assert(!OfficialEngineRecovery.TryBuildCoreManifest(r13LockRoot,
+                                    out r13LockedCore, out r13LockedCode) &&
+                                r13LockedCode == "core_unreadable",
+                                "unreadable requirements.txt must fail core manifest construction: " + r13LockedCode);
+                            BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                                delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                                {
+                                    return r13OldAsset;
+                                };
+                            OfficialRecoveryOutcome r13LockOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                                r13LockRoot, r13OldZip, CancellationToken.None);
+                            OfficialInstallCredential r13LockCred;
+                            Assert(!r13LockOutcome.Success &&
+                                !OfficialInstallCredentialStore.TryGet(r13LockRoot, out r13LockCred) &&
+                                !File.Exists(Path.Combine(r13LockRoot, EngineChannelDetector.SourceRecordName)),
+                                "unreadable dependency must not authorize recovery");
+                        }
+                    }
+
+                    // J2. Reparse point protection: ancestor, serve child,
+                    //     file-position, dependency path and post-prepare swaps.
+                    string r13Ext = Path.Combine(recoveryRoot, "r13-junction-ext");
+                    Directory.CreateDirectory(r13Ext);
+                    File.WriteAllText(Path.Combine(r13Ext, "server.py"), "external-sentinel\n");
+                    string r13ExtBefore = SnapshotDirectory(r13Ext);
+
+                    string r13ChildRoot = makeOldOfficialRoot("r13-reparse-serve-child", goodOfficialZip);
+                    string r13ChildLink = Path.Combine(r13ChildRoot, "serve", "linked");
+                    Assert(TryCreateJunction(r13ChildLink, r13Ext),
+                        "fixture should create serve/linked junction");
+                    try
+                    {
+                        List<OfficialRecoveryCoreFile> r13ChildCore;
+                        string r13ChildCode;
+                        Assert(!OfficialEngineRecovery.TryBuildCoreManifest(r13ChildRoot,
+                                out r13ChildCore, out r13ChildCode) &&
+                            r13ChildCode == "reparse_point",
+                            "serve/linked junction must be rejected before reading its contents");
+                        BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                            delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                            {
+                                return goodOfficialAsset;
+                            };
+                        OfficialRecoveryOutcome r13ChildOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                            r13ChildRoot, goodOfficialZip, CancellationToken.None);
+                        OfficialInstallCredential r13ChildCred;
+                        Assert(!r13ChildOutcome.Success && r13ChildOutcome.Code == "reparse_point" &&
+                            !OfficialInstallCredentialStore.TryGet(r13ChildRoot, out r13ChildCred) &&
+                            !File.Exists(Path.Combine(r13ChildRoot, EngineChannelDetector.SourceRecordName)) &&
+                            SnapshotDirectory(r13Ext) == r13ExtBefore &&
+                            (File.GetAttributes(r13ChildLink) & FileAttributes.ReparsePoint) != 0,
+                            "serve child junction must stop recovery without touching its target");
+                    }
+                    finally
+                    {
+                        RemoveJunction(r13ChildLink);
+                    }
+
+                    string r13SameExt = Path.Combine(recoveryRoot, "r13-junction-same-ext");
+                    Directory.CreateDirectory(r13SameExt);
+                    File.WriteAllText(Path.Combine(r13SameExt, "server.py"), "print('ok')\n");
+                    string r13SameRoot = makeOldOfficialRoot("r13-reparse-same-content", goodOfficialZip);
+                    string r13SameLink = Path.Combine(r13SameRoot, "serve", "linked");
+                    Assert(TryCreateJunction(r13SameLink, r13SameExt),
+                        "fixture should create same-content serve junction");
+                    try
+                    {
+                        List<OfficialRecoveryCoreFile> r13SameCore;
+                        string r13SameCode;
+                        Assert(!OfficialEngineRecovery.TryBuildCoreManifest(r13SameRoot,
+                                out r13SameCore, out r13SameCode) &&
+                            r13SameCode == "reparse_point",
+                            "same-content junction under serve must still be rejected by path");
+                    }
+                    finally
+                    {
+                        RemoveJunction(r13SameLink);
+                    }
+
+                    string r13BinRoot = makeOldOfficialRoot("r13-reparse-bin-file", goodOfficialZip);
+                    string r13BinExe = RuntimeLayout.Engine(r13BinRoot);
+                    File.Delete(r13BinExe);
+                    Assert(TryCreateJunction(r13BinExe, r13Ext),
+                        "fixture should create bin/basalt.exe junction for file-level reparse test");
+                    try
+                    {
+                        List<OfficialRecoveryCoreFile> r13BinCore;
+                        string r13BinCode;
+                        Assert(!OfficialEngineRecovery.TryBuildCoreManifest(r13BinRoot,
+                                out r13BinCore, out r13BinCode) &&
+                            r13BinCode == "reparse_point",
+                            "file-position reparse under bin must be rejected");
+                    }
+                    finally
+                    {
+                        RemoveJunction(r13BinExe);
+                    }
+
+                    string r13AncestorReal = Path.Combine(recoveryRoot, "r13-ancestor-real");
+                    string r13AncestorEngine = extractRecoveryRoot(goodOfficialZip,
+                        Path.Combine(r13AncestorReal, "engine"));
+                    addRecoveryUserState(r13AncestorEngine);
+                    string r13AncestorLink = Path.Combine(recoveryRoot, "r13-ancestor-link");
+                    Assert(TryCreateJunction(r13AncestorLink, r13AncestorReal),
+                        "fixture should create ancestor junction");
+                    string r13AncestorBefore = SnapshotDirectory(r13AncestorReal);
+                    try
+                    {
+                        string r13ViaAncestor = Path.Combine(r13AncestorLink, "engine");
+                        List<OfficialRecoveryCoreFile> r13AncestorCore;
+                        string r13AncestorCode;
+                        Assert(!OfficialEngineRecovery.TryBuildCoreManifest(r13ViaAncestor,
+                                out r13AncestorCore, out r13AncestorCode) &&
+                            r13AncestorCode == "reparse_point",
+                            "ancestor junction must be rejected before scanning the engine folder");
+                        BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                            delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                            {
+                                return goodOfficialAsset;
+                            };
+                        OfficialRecoveryOutcome r13AncestorOutcome = OfficialEngineRecovery.RecoverFromLocalZip(
+                            r13ViaAncestor, goodOfficialZip, CancellationToken.None);
+                        OfficialInstallCredential r13AncestorCred;
+                        Assert(!r13AncestorOutcome.Success && r13AncestorOutcome.Code == "reparse_point" &&
+                            !OfficialInstallCredentialStore.TryGet(r13ViaAncestor, out r13AncestorCred) &&
+                            !File.Exists(Path.Combine(r13AncestorEngine, EngineChannelDetector.SourceRecordName)) &&
+                            SnapshotDirectory(r13AncestorReal) == r13AncestorBefore,
+                            "ancestor junction must not be modified or authorized");
+                    }
+                    finally
+                    {
+                        RemoveJunction(r13AncestorLink);
+                    }
+
+                    string r13ServeSwapRoot = makeOldOfficialRoot("r13-prepare-serve-junction", goodOfficialZip);
+                    BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                        delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                        {
+                            return goodOfficialAsset;
+                        };
+                    OfficialRecoveryOutcome r13ServePlan = OfficialEngineRecovery.PrepareFromLocalZip(
+                        r13ServeSwapRoot, goodOfficialZip, CancellationToken.None);
+                    Assert(r13ServePlan.Success, "serve swap plan should prepare: " + r13ServePlan.ErrorZh);
+                    string r13ServeBackup = r13ServeSwapRoot + "-serve-backup";
+                    Directory.Move(Path.Combine(r13ServeSwapRoot, "serve"), r13ServeBackup);
+                    string r13ServeLink = Path.Combine(r13ServeSwapRoot, "serve");
+                    Assert(TryCreateJunction(r13ServeLink, r13ServeBackup),
+                        "fixture should replace serve with a junction after prepare");
+                    try
+                    {
+                        string r13ServeBackupBefore = SnapshotDirectory(r13ServeBackup);
+                        OfficialRecoveryOutcome r13ServeCommit = OfficialEngineRecovery.Commit(
+                            r13ServePlan.Plan, r13ServeSwapRoot, CancellationToken.None);
+                        OfficialInstallCredential r13ServeCred;
+                        Assert(!r13ServeCommit.Success && r13ServeCommit.Code == "reparse_point" &&
+                            !OfficialInstallCredentialStore.TryGet(r13ServeSwapRoot, out r13ServeCred) &&
+                            !File.Exists(Path.Combine(r13ServeSwapRoot, EngineChannelDetector.SourceRecordName)) &&
+                            SnapshotDirectory(r13ServeBackup) == r13ServeBackupBefore,
+                            "serve junction introduced after prepare must be rejected without touching its target");
+                    }
+                    finally
+                    {
+                        RemoveJunction(r13ServeLink);
+                    }
+
+                    string r13RecordRoot = makeOldOfficialRoot("r13-record-junction", goodOfficialZip);
+                    OfficialRecoveryOutcome r13RecordPlan = OfficialEngineRecovery.PrepareFromLocalZip(
+                        r13RecordRoot, goodOfficialZip, CancellationToken.None);
+                    Assert(r13RecordPlan.Success, "record junction plan should prepare");
+                    string r13RecordLink = Path.Combine(r13RecordRoot, EngineChannelDetector.SourceRecordName);
+                    Assert(TryCreateJunction(r13RecordLink, r13Ext),
+                        "fixture should create record-path junction");
+                    try
+                    {
+                        OfficialRecoveryOutcome r13RecordCommit = OfficialEngineRecovery.Commit(
+                            r13RecordPlan.Plan, r13RecordRoot, CancellationToken.None);
+                        OfficialInstallCredential r13RecordCred;
+                        Assert(!r13RecordCommit.Success && r13RecordCommit.Code == "reparse_point" &&
+                            !OfficialInstallCredentialStore.TryGet(r13RecordRoot, out r13RecordCred) &&
+                            SnapshotDirectory(r13Ext) == r13ExtBefore,
+                            "metadata record path junction must be rejected without modifying its target");
+                    }
+                    finally
+                    {
+                        RemoveJunction(r13RecordLink);
+                    }
+
+                    string r13DirRecordRoot = makeOldOfficialRoot("r13-record-directory", goodOfficialZip);
+                    OfficialRecoveryOutcome r13DirPlan = OfficialEngineRecovery.PrepareFromLocalZip(
+                        r13DirRecordRoot, goodOfficialZip, CancellationToken.None);
+                    Assert(r13DirPlan.Success, "record directory conflict plan should prepare");
+                    string r13RecordDir = Path.Combine(r13DirRecordRoot, EngineChannelDetector.SourceRecordName);
+                    Directory.CreateDirectory(r13RecordDir);
+                    OfficialRecoveryOutcome r13DirCommit = OfficialEngineRecovery.Commit(
+                        r13DirPlan.Plan, r13DirRecordRoot, CancellationToken.None);
+                    OfficialInstallCredential r13DirCred;
+                    Assert(!r13DirCommit.Success && r13DirCommit.Code == "conflict_record" &&
+                        Directory.Exists(r13RecordDir) &&
+                        !OfficialInstallCredentialStore.TryGet(r13DirRecordRoot, out r13DirCred),
+                        "directory occupying the metadata record path must be preserved and block commit");
+
+                    string r13DepRoot = makeOldOfficialRoot("r13-reparse-dependency", goodOfficialZip);
+                    string r13DepPath = Path.Combine(r13DepRoot, "requirements.txt");
+                    File.Delete(r13DepPath);
+                    Assert(TryCreateJunction(r13DepPath, r13Ext),
+                        "fixture should create dependency-path junction");
+                    try
+                    {
+                        List<OfficialRecoveryCoreFile> r13DepCore;
+                        string r13DepCode;
+                        Assert(!OfficialEngineRecovery.TryBuildCoreManifest(r13DepRoot,
+                                out r13DepCore, out r13DepCode) &&
+                            r13DepCode == "reparse_point",
+                            "dependency declaration reparse path must be rejected");
+                    }
+                    finally
+                    {
+                        RemoveJunction(r13DepPath);
+                    }
+
+                    // J3. Concurrent recovery ownership: old task paused after
+                    //     writing its record must not roll back the newer
+                    //     task's successful credential/record.
+                    string r13ConcRoot = makeOldOfficialRoot("r13-concurrency-owner", goodOfficialZip);
+                    List<OfficialRecoveryCoreFile> r13ConcCore = OfficialEngineRecovery.BuildCoreManifest(r13ConcRoot);
+                    Assert(OfficialRecoveryEvidenceStore.Record(goodOfficialAsset, "v0.8.0", r13ConcCore),
+                        "fixture should cache concurrency root evidence");
+                    EngineChannelSnapshot r13ConcSnap = EngineChannelDetector.Detect(r13ConcRoot,
+                        new EngineDetectionOptions { AllowProbe = true });
+                    using (var r13Entered = new ManualResetEvent(false))
+                    using (var r13Release = new ManualResetEvent(false))
+                    {
+                        int r13HookCount = 0;
+                        OfficialEngineRecovery.CommitTestHookForTests = delegate(string phase)
+                        {
+                            if (phase == "after-record" &&
+                                Interlocked.Increment(ref r13HookCount) == 1)
+                            {
+                                r13Entered.Set();
+                                r13Release.WaitOne(15000);
+                            }
+                        };
+                        OfficialRecoveryOutcome r13OldOutcome = null;
+                        Task r13OldTask = Task.Run(delegate
+                        {
+                            r13OldOutcome = OfficialEngineRecovery.TryAutoRecoverFromLocalEvidence(
+                                r13ConcRoot, r13ConcSnap, CancellationToken.None,
+                                delegate { return true; });
+                        });
+                        Assert(r13Entered.WaitOne(15000),
+                            "old concurrent recovery should pause after-record on barrier");
+                        OfficialRecoveryOutcome r13NewOutcome = OfficialEngineRecovery.TryAutoRecoverFromLocalEvidence(
+                            r13ConcRoot, r13ConcSnap, CancellationToken.None,
+                            delegate { return true; });
+                        Assert(r13NewOutcome.Success && r13NewOutcome.Changed,
+                            "newer concurrent recovery should finish while old is paused: " + r13NewOutcome.ErrorZh);
+                        r13Release.Set();
+                        Assert(r13OldTask.Wait(15000), "old paused task should finish after barrier release");
+                        OfficialEngineRecovery.CommitTestHookForTests = null;
+                        OfficialInstallCredential r13FinalCred;
+                        EngineChannelSnapshot r13FinalSnap = EngineChannelDetector.Detect(r13ConcRoot, false);
+                        Assert(r13OldOutcome != null && !r13OldOutcome.Success && r13OldOutcome.Cancelled &&
+                            r13FinalSnap.OfficialAuthenticated &&
+                            OfficialInstallCredentialStore.TryGet(r13ConcRoot, out r13FinalCred) &&
+                            r13FinalCred.Tag == "v0.8.0" &&
+                            File.Exists(Path.Combine(r13ConcRoot, EngineChannelDetector.SourceRecordName)),
+                            "old task rollback must not overwrite newer successful authorization");
+                    }
+
+                    // J4. Automatic recovery task guard with a synchronous
+                    //     barrier: A -> B -> A switch + close invalidation
+                    //     prevents old writes/UI; next task succeeds normally.
+                    string r13UiRoot = makeOldOfficialRoot("r13-ui-guard", goodOfficialZip);
+                    List<OfficialRecoveryCoreFile> r13UiCore = OfficialEngineRecovery.BuildCoreManifest(r13UiRoot);
+                    Assert(OfficialRecoveryEvidenceStore.Record(goodOfficialAsset, "v0.8.0", r13UiCore),
+                        "fixture should cache UI guard root evidence");
+                    EngineChannelSnapshot r13UiSnap = BasaltUpdateChecker.DetectChannel(r13UiRoot, true);
+                    using (var r13UiEntered = new ManualResetEvent(false))
+                    using (var r13UiRelease = new ManualResetEvent(false))
+                    using (var r13GuardForm = new ControlForm())
+                    {
+                        BindingFlags r13Flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                        FieldInfo r13RootField = typeof(ControlForm).GetField("root", r13Flags);
+                        Assert(r13RootField != null, "ControlForm root field missing");
+                        r13RootField.SetValue(r13GuardForm, r13UiRoot);
+                        MethodInfo r13AutoMethod = typeof(ControlForm).GetMethod("TryAutoRecoverOfficialAsync",
+                            r13Flags);
+                        MethodInfo r13Invalidate = typeof(ControlForm).GetMethod("InvalidateEngineRecoveryContext",
+                            r13Flags);
+                        Assert(r13AutoMethod != null && r13Invalidate != null,
+                            "automatic recovery/invalidation methods missing");
+                        int r13UiHookCount = 0;
+                        OfficialEngineRecovery.RecoveryTestHookForTests = delegate(string phase)
+                        {
+                            if (phase == "auto-after-core" &&
+                                Interlocked.Increment(ref r13UiHookCount) == 1)
+                            {
+                                r13UiEntered.Set();
+                                r13UiRelease.WaitOne(15000);
+                            }
+                        };
+                        Task<EngineChannelSnapshot> r13OldUiTask = (Task<EngineChannelSnapshot>)
+                            r13AutoMethod.Invoke(r13GuardForm, new object[] { r13UiSnap });
+                        Assert(r13UiEntered.WaitOne(15000),
+                            "automatic recovery should pause at post-scan barrier");
+                        r13RootField.SetValue(r13GuardForm, Path.Combine(recoveryRoot, "r13-other-A"));
+                        r13Invalidate.Invoke(r13GuardForm, null);
+                        r13RootField.SetValue(r13GuardForm, r13UiRoot);
+                        r13Invalidate.Invoke(r13GuardForm, null);
+                        r13UiRelease.Set();
+                        EngineChannelSnapshot r13OldUiResult = WaitWithPump(r13OldUiTask);
+                        OfficialInstallCredential r13OldUiCred;
+                        Assert(!r13OldUiResult.OfficialAuthenticated &&
+                            !OfficialInstallCredentialStore.TryGet(r13UiRoot, out r13OldUiCred) &&
+                            !File.Exists(Path.Combine(r13UiRoot, EngineChannelDetector.SourceRecordName)),
+                            "stale auto recovery after A->B->A/close switch must not commit or update UI");
+                        OfficialEngineRecovery.RecoveryTestHookForTests = null;
+                        Task<EngineChannelSnapshot> r13NewUiTask = (Task<EngineChannelSnapshot>)
+                            r13AutoMethod.Invoke(r13GuardForm, new object[] { r13UiSnap });
+                        EngineChannelSnapshot r13NewUiResult = WaitWithPump(r13NewUiTask);
+                        Assert(r13NewUiResult.OfficialAuthenticated &&
+                            EngineChannelDetector.Detect(r13UiRoot, false).OfficialAuthenticated,
+                            "new automatic recovery task should complete after old task was invalidated");
+                    }
+
+                    // J4a. Repeated refresh: starting a new automatic recovery
+                    //      cancels the superseded one; only the new task may
+                    //      publish authentication.
+                    string r13RepeatRoot = makeOldOfficialRoot("r13-ui-repeat", goodOfficialZip);
+                    List<OfficialRecoveryCoreFile> r13RepeatCore =
+                        OfficialEngineRecovery.BuildCoreManifest(r13RepeatRoot);
+                    Assert(OfficialRecoveryEvidenceStore.Record(goodOfficialAsset, "v0.8.0", r13RepeatCore),
+                        "fixture should cache repeat-refresh root evidence");
+                    EngineChannelSnapshot r13RepeatSnap =
+                        BasaltUpdateChecker.DetectChannel(r13RepeatRoot, true);
+                    using (var r13RepeatEntered = new ManualResetEvent(false))
+                    using (var r13RepeatRelease = new ManualResetEvent(false))
+                    using (var r13RepeatForm = new ControlForm())
+                    {
+                        BindingFlags r13RepeatFlags = BindingFlags.Instance | BindingFlags.NonPublic;
+                        FieldInfo r13RepeatRootField = typeof(ControlForm).GetField("root", r13RepeatFlags);
+                        MethodInfo r13RepeatAuto = typeof(ControlForm).GetMethod("TryAutoRecoverOfficialAsync",
+                            r13RepeatFlags);
+                        r13RepeatRootField.SetValue(r13RepeatForm, r13RepeatRoot);
+                        int r13RepeatHook = 0;
+                        OfficialEngineRecovery.RecoveryTestHookForTests = delegate(string phase)
+                        {
+                            if (phase == "auto-after-core" &&
+                                Interlocked.Increment(ref r13RepeatHook) == 1)
+                            {
+                                r13RepeatEntered.Set();
+                                r13RepeatRelease.WaitOne(15000);
+                            }
+                        };
+                        Task<EngineChannelSnapshot> r13FirstRepeat = (Task<EngineChannelSnapshot>)
+                            r13RepeatAuto.Invoke(r13RepeatForm, new object[] { r13RepeatSnap });
+                        Assert(r13RepeatEntered.WaitOne(15000),
+                            "superseded repeated refresh task should reach scan barrier");
+                        Task<EngineChannelSnapshot> r13SecondRepeat = (Task<EngineChannelSnapshot>)
+                            r13RepeatAuto.Invoke(r13RepeatForm, new object[] { r13RepeatSnap });
+                        EngineChannelSnapshot r13SecondResult = WaitWithPump(r13SecondRepeat);
+                        Assert(r13SecondResult.OfficialAuthenticated &&
+                            EngineChannelDetector.Detect(r13RepeatRoot, false).OfficialAuthenticated,
+                            "repeated refresh should let the latest task finish normally");
+                        r13RepeatRelease.Set();
+                        EngineChannelSnapshot r13FirstResult = WaitWithPump(r13FirstRepeat);
+                        Assert(!r13FirstResult.OfficialAuthenticated,
+                            "superseded repeated refresh task must not return or publish authentication");
+                        OfficialEngineRecovery.RecoveryTestHookForTests = null;
+                    }
+
+                    // J4b. Window close through the real FormClosing handler also
+                    //      cancels a paused automatic recovery and prevents writes.
+                    string r13CloseRoot = makeOldOfficialRoot("r13-ui-close", goodOfficialZip);
+                    List<OfficialRecoveryCoreFile> r13CloseCore =
+                        OfficialEngineRecovery.BuildCoreManifest(r13CloseRoot);
+                    Assert(OfficialRecoveryEvidenceStore.Record(goodOfficialAsset, "v0.8.0", r13CloseCore),
+                        "fixture should cache close-guard root evidence");
+                    EngineChannelSnapshot r13CloseSnap =
+                        BasaltUpdateChecker.DetectChannel(r13CloseRoot, true);
+                    using (var r13CloseEntered = new ManualResetEvent(false))
+                    using (var r13CloseRelease = new ManualResetEvent(false))
+                    using (var r13CloseForm = new ControlForm())
+                    {
+                        BindingFlags r13CloseFlags = BindingFlags.Instance | BindingFlags.NonPublic;
+                        FieldInfo r13CloseRootField = typeof(ControlForm).GetField("root", r13CloseFlags);
+                        MethodInfo r13CloseAuto = typeof(ControlForm).GetMethod("TryAutoRecoverOfficialAsync",
+                            r13CloseFlags);
+                        MethodInfo r13OnClosing = typeof(Form).GetMethod("OnFormClosing", r13CloseFlags);
+                        r13CloseRootField.SetValue(r13CloseForm, r13CloseRoot);
+                        int r13CloseHook = 0;
+                        OfficialEngineRecovery.RecoveryTestHookForTests = delegate(string phase)
+                        {
+                            if (phase == "auto-after-core" &&
+                                Interlocked.Increment(ref r13CloseHook) == 1)
+                            {
+                                r13CloseEntered.Set();
+                                r13CloseRelease.WaitOne(15000);
+                            }
+                        };
+                        Task<EngineChannelSnapshot> r13CloseTask = (Task<EngineChannelSnapshot>)
+                            r13CloseAuto.Invoke(r13CloseForm, new object[] { r13CloseSnap });
+                        Assert(r13CloseEntered.WaitOne(15000),
+                            "automatic recovery should pause before close-guard fixture");
+                        r13OnClosing.Invoke(r13CloseForm,
+                            new object[] { new FormClosingEventArgs(CloseReason.UserClosing, false) });
+                        r13CloseRelease.Set();
+                        EngineChannelSnapshot r13CloseResult = WaitWithPump(r13CloseTask);
+                        OfficialInstallCredential r13CloseCred;
+                        Assert(!r13CloseResult.OfficialAuthenticated &&
+                            !OfficialInstallCredentialStore.TryGet(r13CloseRoot, out r13CloseCred) &&
+                            !File.Exists(Path.Combine(r13CloseRoot,
+                                EngineChannelDetector.SourceRecordName)),
+                            "closing the window must cancel pending automatic recovery without writes");
+                        OfficialEngineRecovery.RecoveryTestHookForTests = null;
+                    }
+
+                    // J5. Performance: no cache (or no same-architecture
+                    //     candidate) returns before scanning bin/serve.
+                    string r13PerfRoot = makeOldOfficialRoot("r13-perf-no-cache", goodOfficialZip);
+                    if (!string.IsNullOrWhiteSpace(r13Evidence) && File.Exists(r13Evidence))
+                        File.Delete(r13Evidence);
+                    EngineChannelSnapshot r13PerfSnap = EngineChannelDetector.Detect(r13PerfRoot,
+                        new EngineDetectionOptions { AllowProbe = true });
+                    int r13ScanCalls = 0;
+                    OfficialEngineRecovery.CoreScanTestHookForTests = delegate(string path)
+                    {
+                        if (string.Equals(EngineChannelDetector.NormalizeRoot(path),
+                            EngineChannelDetector.NormalizeRoot(r13PerfRoot), StringComparison.OrdinalIgnoreCase))
+                            Interlocked.Increment(ref r13ScanCalls);
+                    };
+                    OfficialRecoveryOutcome r13PerfEmpty = OfficialEngineRecovery.TryAutoRecoverFromLocalEvidence(
+                        r13PerfRoot, r13PerfSnap, CancellationToken.None);
+                    OfficialRecoveryOutcome r13PerfOtherArch = null;
+                    if (!string.IsNullOrWhiteSpace(r13Evidence))
+                    {
+                        var r13ArmText = new StringBuilder();
+                        r13ArmText.Append("# Basalt Control Panel official recovery evidence v2\n");
+                        r13ArmText.Append("record\tv0.8.0\tArm64\tbasalt-v0.8.0-windows-arm64.zip\t")
+                            .Append(new string('a', 64)).Append("\t1\n");
+                        r13ArmText.Append("file\tbin/basalt.exe\t1\t").Append(new string('b', 64)).Append('\n');
+                        File.WriteAllText(r13Evidence, r13ArmText.ToString(), new UTF8Encoding(false));
+                        r13PerfOtherArch = OfficialEngineRecovery.TryAutoRecoverFromLocalEvidence(
+                            r13PerfRoot, r13PerfSnap, CancellationToken.None);
+                    }
+                    Assert(r13PerfEmpty.Code == "no_local_evidence" && r13ScanCalls == 0 &&
+                        r13PerfOtherArch != null && r13PerfOtherArch.Code == "no_local_evidence" &&
+                        r13ScanCalls == 0,
+                        "empty/other-architecture cache must return before scanning target core files");
+                    List<OfficialRecoveryCoreFile> r13PerfCore = OfficialEngineRecovery.BuildCoreManifest(r13PerfRoot);
+                    Assert(OfficialRecoveryEvidenceStore.Record(goodOfficialAsset, "v0.8.0", r13PerfCore),
+                        "fixture should cache performance root evidence");
+                    r13ScanCalls = 0;
+                    OfficialRecoveryOutcome r13PerfHit = OfficialEngineRecovery.TryAutoRecoverFromLocalEvidence(
+                        r13PerfRoot, r13PerfSnap, CancellationToken.None);
+                    Assert(r13PerfHit.Success && r13PerfHit.Changed && r13ScanCalls >= 1,
+                        "cache hit must still fully verify target core files");
+                    OfficialEngineRecovery.CoreScanTestHookForTests = null;
+                }
+                finally
+                {
+                    OfficialEngineRecovery.RecoveryTestHookForTests = null;
+                    OfficialEngineRecovery.CoreScanTestHookForTests = null;
+                    OfficialEngineRecovery.CommitTestHookForTests = null;
+                    BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests = null;
+                    try
+                    {
+                        if (!string.IsNullOrWhiteSpace(r13Evidence) && File.Exists(r13Evidence))
+                            File.Delete(r13Evidence);
+                    }
+                    catch { }
+                }
+            }
+            }
+            finally
+            {
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests = null;
+                OfficialEngineRecovery.CommitTestHookForTests = null;
+                OfficialEngineRecovery.RecoveryTestHookForTests = null;
+                OfficialEngineRecovery.CoreScanTestHookForTests = null;
+                try
+                {
+                    string file = OfficialRecoveryEvidenceStore.FilePath;
+                    if (!string.IsNullOrWhiteSpace(file) && File.Exists(file)) File.Delete(file);
+                }
+                catch
+                {
+                }
+            }
+        }
+        finally
+        {
+            SetupWizardForm.LocalChannelPromptOverride = null;
+            SetupWizardForm.ExistingChannelPromptOverride = null;
+            SetupWizardForm.CommunityRuntimePrepareOverride = null;
+            SetupWizardForm.EnvironmentPrepareOverride = null;
+            SetupWizardForm.FailureReportOverride = null;
+            BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests = null;
+            OfficialEngineRecovery.CommitTestHookForTests = null;
+            OfficialEngineRecovery.RecoveryTestHookForTests = null;
+            OfficialEngineRecovery.CoreScanTestHookForTests = null;
+            CommunityEngineCatalog.ResetDefaults();
+        }
+    }
+
+    private static void WaitWithPump(Task task)
+    {
+        DateTime start = DateTime.UtcNow;
+        while (!task.IsCompleted)
+        {
+            if ((DateTime.UtcNow - start).TotalSeconds > 120)
+                throw new TimeoutException("wizard async workflow timed out");
+            Application.DoEvents();
+            Thread.Sleep(2);
+        }
+        task.GetAwaiter().GetResult();
+    }
+
+    private static T WaitWithPump<T>(Task<T> task)
+    {
+        DateTime start = DateTime.UtcNow;
+        while (!task.IsCompleted)
+        {
+            if ((DateTime.UtcNow - start).TotalSeconds > 120)
+                throw new TimeoutException("wizard async workflow timed out");
+            Application.DoEvents();
+            Thread.Sleep(2);
+        }
+        return task.GetAwaiter().GetResult();
+    }
+
+    private static string SnapshotDirectory(string root)
+    {
+        if (!Directory.Exists(root)) return "<missing>";
+        var files = new List<string>(Directory.GetFiles(root, "*", SearchOption.AllDirectories));
+        files.Sort(StringComparer.Ordinal);
+        var text = new StringBuilder();
+        for (int i = 0; i < files.Count; i++)
+        {
+            string relative = files[i].Substring(root.Length).TrimStart('\\', '/');
+            text.Append(relative).Append('|').Append(new FileInfo(files[i]).Length)
+                .Append('|').Append(EngineFileIdentity.HashFile(files[i])).Append('\n');
+        }
+        return text.ToString();
+    }
+
     static int Main(string[] args)
     {
+        string suite = null;
+        if (args.Length == 2 && args[0] == "--suite" &&
+            (string.Equals(args[1], "Startup", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(args[1], "Tuning", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(args[1], "Engines", StringComparison.OrdinalIgnoreCase)))
+        {
+            suite = args[1];
+        }
+        else if (args.Length > 0 && args[0] == "--suite")
+        {
+            Console.WriteLine("Unknown suite: " + string.Join(" ", args));
+            return 2;
+        }
         if (args.Length == 1 && args[0] == "--tray")
         {
             string folder = Path.Combine(Path.GetTempPath(), "basalt-tray-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
             try { TrayChecks(folder); Console.WriteLine("PASS tray, modal windows and loopback download"); return 0; }
-            catch (Exception e) { Console.WriteLine(e.Message + "\n" + e.StackTrace); return 1; }
-            finally { Directory.Delete(folder, true); }
+            catch (Exception e) { Console.WriteLine(e.ToString()); return 1; }
+            finally
+            {
+                try { if (Directory.Exists(folder)) Directory.Delete(folder, true); }
+                catch (Exception cleanup)
+                {
+                    Console.Error.WriteLine("CLEANUP_WARNING tray: " + cleanup.ToString());
+                }
+            }
         }
         if (args.Length == 1 && args[0] == "--version")
         {
             string exe = typeof(RuntimeChecks).Assembly.Location;
+            if (File.Exists(exe + ".version-calls"))
+                File.AppendAllText(exe + ".version-calls", "version\n");
+            if (File.Exists(exe + ".version"))
+            {
+                string versionText = File.ReadAllText(exe + ".version").Trim();
+                if (versionText == "__timeout__")
+                {
+                    Thread.Sleep(6000);
+                    return 0;
+                }
+                Console.WriteLine(versionText);
+                return 0;
+            }
             if (File.Exists(exe + ".repair"))
             {
                 if (File.Exists(Path.Combine(Path.GetDirectoryName(exe), "cublas64_13.dll")))
@@ -5284,7 +17405,7 @@ internal static class RuntimeChecks
             Console.WriteLine("written=" + SetupWizardForm.EnsureConfigs(args[1], args[2], "real"));
             return 0;
         }
-        if (args.Length > 0)
+        if (args.Length > 0 && suite == null)
         {
             var info = BasaltModelInspector.Inspect(args[0]);
             Console.WriteLine("valid=" + info.Valid + " arch=" + info.Architecture +
@@ -5303,9 +17424,50 @@ internal static class RuntimeChecks
             typeof(DiagnosticsLog).GetField("directory", System.Reflection.BindingFlags.NonPublic |
                 System.Reflection.BindingFlags.Static).SetValue(null, logs.FullName);
             LauncherStorage.CustomModelsDirectoryOverride = "";
+            if (suite != null)
+            {
+                var suiteWatch = System.Diagnostics.Stopwatch.StartNew();
+                if (string.Equals(suite, "Startup", StringComparison.OrdinalIgnoreCase))
+                {
+                    StartupDiagnosisChecks(Path.Combine(root, "startup"));
+                    StartupDiagnosisStructuredChecks(Path.Combine(root, "startup-structured"));
+                    StartupModelValidationChecks(Path.Combine(root, "model-validation"));
+                    StartupWatchdogChecks();
+                    ServerEndpointPortChecks();
+                    StartupCancellationChecks(Path.Combine(root, "startup-cancel"));
+                    Console.WriteLine("PASS suite Startup: items=6 [diagnostics, structured diagnostics, model validation, watchdog, port probe, cancellation] elapsed=" +
+                        suiteWatch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s");
+                    return 0;
+                }
+                if (string.Equals(suite, "Engines", StringComparison.OrdinalIgnoreCase))
+                {
+                    EngineChannelChecks(Path.Combine(root, "engines"));
+                    Console.WriteLine("PASS suite Engines: items=1 [channel detection, policy, write token, GPU and pack gates] elapsed=" +
+                        suiteWatch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s");
+                    return 0;
+                }
+                TuningSemantics(Path.Combine(root, "tuning"));
+                AutoTuningChecks(Path.Combine(root, "autotune"));
+                Console.WriteLine("PASS suite Tuning: items=2 [tuning semantics, auto tuning and pool workers] elapsed=" +
+                    suiteWatch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s");
+                return 0;
+            }
+            string secondRepairCase = Environment.GetEnvironmentVariable("BASALT_TEST_REPAIR2_CASE");
+            if (!string.IsNullOrWhiteSpace(secondRepairCase))
+            {
+                StorageLayoutSecondRepairChecks(Path.Combine(root,
+                    "storage-layout-second-repair-case-" + secondRepairCase.Trim()), secondRepairCase);
+                Console.WriteLine("PASS second repair case " + secondRepairCase.Trim());
+                return 0;
+            }
             AuditChecks(Path.Combine(root, "audit"));
             ExportChecks(Path.Combine(root, "export"));
             StartupDiagnosisChecks(Path.Combine(root, "startup"));
+            StartupDiagnosisStructuredChecks(Path.Combine(root, "startup-structured"));
+            StartupModelValidationChecks(Path.Combine(root, "model-validation"));
+            StartupWatchdogChecks();
+            ServerEndpointPortChecks();
+            StartupCancellationChecks(Path.Combine(root, "startup-cancel"));
             LayoutChecks(Path.Combine(root, "自定义 部署"));
             if (Environment.GetEnvironmentVariable("BASALT_TEST_LAYOUT_ONLY") == "1")
             {
@@ -5317,14 +17479,19 @@ internal static class RuntimeChecks
                 UpdateNoticeLinkChecks();
                 UpdateSourceFallbackChecks();
                 Update(Path.Combine(root, "update"));
+                WindowsArchitectureChecks(Path.Combine(root, "dual-arch"));
                 SetupWizardLayout(Path.Combine(root, "wizard"));
                 WizardCacheChecks(Path.Combine(root, "wizard-cache"));
+                StorageLayoutChecks(Path.Combine(root, "storage-layout"));
+                StorageLayoutRepairChecks(Path.Combine(root, "storage-layout-repair"));
+                StorageLayoutSecondRepairChecks(Path.Combine(root, "storage-layout-second-repair"), null);
                 Console.WriteLine("PASS startup diagnostics, layout, runtime, update and wizard");
                 return 0;
             }
             Configs(Path.Combine(root, "configs"));
             ModelCatalogChecks();
             ContextLimitChecks(Path.Combine(root, "context-limit"));
+            DeepSeek1214Checks(Path.Combine(root, "deepseek-1214"));
             YarnChecks(Path.Combine(root, "yarn"));
             ModelProfiles(Path.Combine(root, "profiles"));
             TuningSemantics(Path.Combine(root, "tuning"));
@@ -5339,6 +17506,8 @@ internal static class RuntimeChecks
             ConfigRollbackChecks(Path.Combine(root, "rollback"));
             GpuChecks(Path.Combine(root, "gpu"));
             AutoTuningChecks(Path.Combine(root, "autotune"));
+            EngineChannelChecks(Path.Combine(root, "engines"));
+            NewFeatureChecks(Path.Combine(root, "new-features"));
             NetworkFailures();
             DiagnosticsChecks(Path.Combine(root, "diagnostics"));
             LogRetention(Path.Combine(root, "retention"));
@@ -5346,6 +17515,7 @@ internal static class RuntimeChecks
             CustomModelsDirChecks(Path.Combine(root, "custom-models"));
             ImportedZipTargetChecks(Path.Combine(root, "imported-zip"));
             WizardCacheChecks(Path.Combine(root, "wizard-cache"));
+            PerformanceOverlayChecks();
             SettingsSafetyChecks(Path.Combine(root, "settings"));
             LanShareChecks(Path.Combine(root, "lan"));
             RuntimeFallback(Path.Combine(root, "runtime"));
@@ -5354,6 +17524,10 @@ internal static class RuntimeChecks
             UpdateNoticeLinkChecks();
             UpdateSourceFallbackChecks();
             Update(Path.Combine(root, "update"));
+            WindowsArchitectureChecks(Path.Combine(root, "dual-arch"));
+            StorageLayoutChecks(Path.Combine(root, "storage-layout"));
+            StorageLayoutRepairChecks(Path.Combine(root, "storage-layout-repair"));
+            StorageLayoutSecondRepairChecks(Path.Combine(root, "storage-layout-second-repair"), null);
             Assert(DiagnosticsLog.FilePath.StartsWith(logs.FullName + Path.DirectorySeparatorChar,
                 StringComparison.OrdinalIgnoreCase), "Diagnostics isolated from the real profile");
             Console.WriteLine("PASS full suite: runtime, downloads, model profiles, tuning, startup, diagnostics and rollback");
@@ -5362,9 +17536,16 @@ internal static class RuntimeChecks
         catch (Exception ex)
         {
             Console.WriteLine("FAIL " + ex.GetType().FullName + ": " + ex.Message);
-            Console.WriteLine(ex.StackTrace);
-            throw;
+            Console.WriteLine(ex.ToString());
+            return 1;
         }
-        finally { Directory.Delete(root, true); }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); }
+            catch (Exception cleanup)
+            {
+                Console.Error.WriteLine("CLEANUP_WARNING full: " + cleanup.ToString());
+            }
+        }
     }
 }

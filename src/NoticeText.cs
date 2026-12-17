@@ -35,6 +35,7 @@ namespace BasaltLauncher
             this.hardware = hardware;
             this.cause = cause;
             this.advice = advice;
+            SetStyle(ControlStyles.SupportsTransparentBackColor, true);
             DoubleBuffered = true;
             TabStop = true;
             var summary = new List<string> { title, subtitle, hardware, cause };
@@ -53,7 +54,7 @@ namespace BasaltLauncher
             return font;
         }
 
-        internal void Reflow(float scale)
+        internal void Reflow(float scale, bool prompt = false)
         {
             int old = bar.Value;
             bar.Value = 0;
@@ -68,7 +69,7 @@ namespace BasaltLauncher
                 Add(title, Face(14f, scale, true), Color.FromArgb(246, 248, 251), 0, measure);
                 Add(subtitle, normal, Color.FromArgb(240, 188, 116), 1, measure);
                 Add(hardware, Face(8f, scale, false), Color.FromArgb(153, 168, 185), 0, measure);
-                Add(cause, Face(9.6f, scale, false), Color.FromArgb(255, 213, 205), 5, measure);
+                Add(cause, Face(9.6f, scale, false), prompt ? Color.FromArgb(197, 208, 222) : Color.FromArgb(255, 213, 205), prompt ? 11 : 5, measure);
                 if (advice != null)
                 {
                     foreach (string tip in advice)

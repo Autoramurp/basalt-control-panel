@@ -12,6 +12,31 @@ using System.Web.Script.Serialization;
 
 namespace BasaltLauncher
 {
+    internal sealed class ModelCatalogPart
+    {
+        internal readonly string FileName;
+        internal long Length;
+        internal string Digest;
+        internal string LastCommitId;
+        internal string UpdatedAt;
+
+        internal ModelCatalogPart(string fileName, long length, string digest)
+        {
+            FileName = fileName;
+            Length = length;
+            Digest = digest;
+        }
+
+        internal ModelCatalogPart Clone()
+        {
+            return new ModelCatalogPart(FileName, Length, Digest)
+            {
+                LastCommitId = LastCommitId,
+                UpdatedAt = UpdatedAt
+            };
+        }
+    }
+
     internal sealed class ModelCatalogEntry
     {
         internal readonly string Key;
@@ -20,9 +45,13 @@ namespace BasaltLauncher
         internal readonly string Repository;
         internal readonly string Description;
         internal readonly string FitNote;
+        internal ModelCatalogPart[] ExtraParts;
+        internal readonly bool ModelScopeMaster;
         internal string Revision;
         internal string Digest;
+        internal long PrimaryLength;
         internal string PublishedAt;
+        /// <summary>Total bytes of every file in the package (single file: its size).</summary>
         internal long Length;
         /// <summary>
         /// Context declared by the pinned package metadata. Zero means the
@@ -34,11 +63,25 @@ namespace BasaltLauncher
         internal long ContextLimit;
         internal string ContextLimitDigest;
         internal long ContextLimitLength;
+        internal string ContextLimitSignature;
         internal bool UpdateAvailable;
         internal bool CheckFailed;
         internal bool MirrorOnly;
         internal string CheckedFolder;
-        internal ModelCatalogEntry Snapshot() { return (ModelCatalogEntry)MemberwiseClone(); }
+        internal bool[] ScanMatched;
+        internal ModelCatalogEntry Snapshot()
+        {
+            var copy = (ModelCatalogEntry)MemberwiseClone();
+            if (ExtraParts != null)
+            {
+                copy.ExtraParts = new ModelCatalogPart[ExtraParts.Length];
+                for (int i = 0; i < ExtraParts.Length; i++)
+                    copy.ExtraParts[i] = ExtraParts[i].Clone();
+            }
+            copy.ScanMatched = new bool[FileCount];
+            copy.CheckedFolder = CheckedFolder;
+            return copy;
+        }
 
         internal bool HasUpdate(string folder)
         {
@@ -50,18 +93,91 @@ namespace BasaltLauncher
         internal ModelCatalogEntry(
             string key, string displayName, string fileName, string repository,
             string revision, long length, string digest, string description, string fitNote,
-            string publishedAt)
+            string publishedAt, ModelCatalogPart[] extraParts = null, bool modelScopeMaster = false)
         {
             Key = key;
             DisplayName = displayName;
             FileName = fileName;
             Repository = repository;
             Revision = revision;
+            PrimaryLength = Math.Max(0, length - ExtraPartTotal(extraParts));
             Length = length;
             Digest = digest;
             Description = description;
             FitNote = fitNote;
             PublishedAt = publishedAt;
+            ExtraParts = extraParts ?? new ModelCatalogPart[0];
+            ModelScopeMaster = modelScopeMaster;
+            ScanMatched = new bool[1 + ExtraParts.Length];
+        }
+
+        internal int FileCount
+        {
+            get { return 1 + (ExtraParts == null ? 0 : ExtraParts.Length); }
+        }
+
+        private static long ExtraPartTotal(ModelCatalogPart[] parts)
+        {
+            long total = 0;
+            if (parts == null) return total;
+            for (int i = 0; i < parts.Length; i++) total += Math.Max(0, parts[i].Length);
+            return total;
+        }
+
+        internal void RecalculateLength()
+        {
+            Length = PrimaryLength + ExtraPartTotal(ExtraParts);
+        }
+
+        internal string FileNameAt(int index)
+        {
+            return index == 0 ? FileName : ExtraParts[index - 1].FileName;
+        }
+
+        internal long LengthAt(int index)
+        {
+            return index == 0 ? PrimaryLength : ExtraParts[index - 1].Length;
+        }
+
+        internal string DigestAt(int index)
+        {
+            return index == 0 ? Digest : ExtraParts[index - 1].Digest;
+        }
+
+        internal int FindFileName(string fileName)
+        {
+            if (string.Equals(FileName, fileName, StringComparison.Ordinal)) return 0;
+            if (ExtraParts != null)
+            {
+                for (int i = 0; i < ExtraParts.Length; i++)
+                {
+                    if (string.Equals(ExtraParts[i].FileName, fileName, StringComparison.Ordinal))
+                        return i + 1;
+                }
+            }
+            return -1;
+        }
+
+        internal bool AllScanMatched
+        {
+            get
+            {
+                if (ScanMatched == null || ScanMatched.Length != FileCount) return false;
+                for (int i = 0; i < ScanMatched.Length; i++)
+                    if (!ScanMatched[i]) return false;
+                return true;
+            }
+        }
+
+        internal string PackageSignature()
+        {
+            var builder = new StringBuilder();
+            for (int i = 0; i < FileCount; i++)
+            {
+                builder.Append(FileNameAt(i)).Append('|').Append(LengthAt(i))
+                    .Append('|').Append(DigestAt(i) ?? "").Append(';');
+            }
+            return builder.ToString();
         }
 
         internal string SourceUrl
@@ -97,12 +213,20 @@ namespace BasaltLauncher
             return Path.Combine(modelsFolder, FileName);
         }
 
+        internal string FullPath(string modelsFolder, string fileName)
+        {
+            return Path.Combine(modelsFolder, fileName);
+        }
+
         internal bool IsInstalled(string modelsFolder)
         {
             try
             {
                 string path = FullPath(modelsFolder);
-                return File.Exists(path) && BasaltModelValidator.IsUsable(path);
+                if (!File.Exists(path)) return false;
+                for (int i = 1; i < FileCount; i++)
+                    if (!File.Exists(FullPath(modelsFolder, FileNameAt(i)))) return false;
+                return BasaltModelValidator.IsUsable(path);
             }
             catch
             {
@@ -114,9 +238,13 @@ namespace BasaltLauncher
         {
             try
             {
-                string path = FullPath(modelsFolder);
-                if (!File.Exists(path)) return false;
-                return new FileInfo(path).Length == Length;
+                for (int i = 0; i < FileCount; i++)
+                {
+                    string path = FullPath(modelsFolder, FileNameAt(i));
+                    if (!File.Exists(path)) return false;
+                    if (new FileInfo(path).Length != LengthAt(i)) return false;
+                }
+                return true;
             }
             catch
             {
@@ -129,18 +257,31 @@ namespace BasaltLauncher
             return FullPath(folder) + "." + Revision + ".download";
         }
 
+        internal string DownloadPath(string folder, int index)
+        {
+            return FullPath(folder, FileNameAt(index)) + "." + Revision + ".download";
+        }
+
         internal bool HasPartial(string modelsFolder)
         {
             try
             {
                 if (!Directory.Exists(modelsFolder)) return false;
-                string path = DownloadPath(modelsFolder);
-                if (File.Exists(path)) return new FileInfo(path).Length == Length;
-                string partial = path + ".part";
-                if (!File.Exists(partial)) return false;
-                long length = new FileInfo(partial).Length;
-                return length == Length || (length > 0 && length < Length &&
-                    FileDownloader.PreparePartial(partial, partial + ".meta", Digest, Length, false) == length);
+                for (int i = 0; i < FileCount; i++)
+                {
+                    string path = DownloadPath(modelsFolder, i);
+                    long length = LengthAt(i);
+                    string digest = DigestAt(i);
+                    if (File.Exists(path) && new FileInfo(path).Length == length) return true;
+                    string partial = path + ".part";
+                    if (!File.Exists(partial)) continue;
+                    long partialLength = new FileInfo(partial).Length;
+                    if (partialLength == length) return true;
+                    if (partialLength > 0 && partialLength < length &&
+                        FileDownloader.PreparePartial(partial, partial + ".meta", digest, length, false) == partialLength)
+                        return true;
+                }
+                return false;
             }
             catch
             {
@@ -166,7 +307,9 @@ namespace BasaltLauncher
                 "d6d9f4bcf403670d2de631fb151ddc48d4d4dc3308c34c98248938675188d2b8",
                 "12B · F8 · 单文件 Basalt 模型",
                 "F8 · 8-bit",
-                "2026-06-03"),
+                "2026-06-03",
+                null,
+                true),
             new ModelCatalogEntry(
                 "gemma-4-26b-a4b",
                 "Gemma 4 26B A4B",
@@ -177,7 +320,9 @@ namespace BasaltLauncher
                 "47b5c5a4fcabee663544a4a6b1f7551bfe780b4925b02b6f1cd0ff5ae8e2db9d",
                 "26B MoE · 4B 激活 · NVFP4-F8 · 带视觉",
                 "26B A4B · NVFP4",
-                "2026-04-02"),
+                "2026-04-02",
+                null,
+                true),
             new ModelCatalogEntry(
                 "gemma-4-31b",
                 "Gemma 4 31B",
@@ -188,7 +333,9 @@ namespace BasaltLauncher
                 "acafc6548e0ce2ca604c5940c961d114fa126100c2a74376312ced42b0040e2c",
                 "31B dense · NVFP4-F8 · 带视觉",
                 "31B · dense",
-                "2026-04-02"),
+                "2026-04-02",
+                null,
+                true),
             new ModelCatalogEntry(
                 "inkling-2-mini",
                 "Inkling 2 Mini",
@@ -199,7 +346,9 @@ namespace BasaltLauncher
                 "28ec70723feaa037942a02f55b9d5e898276f3e62a3b1fa083745f932a041b99",
                 "Inkling 2 Mini · NVFP4-MX8",
                 "NVFP4-MX8",
-                "2026-11-20"),
+                "2026-11-20",
+                null,
+                true),
             new ModelCatalogEntry(
                 "qwen3.6-35b-a3b",
                 "Qwen3.6-35B-A3B",
@@ -210,7 +359,9 @@ namespace BasaltLauncher
                 "57fca1e920fce077e917c5a9d3b9e9f7052a2d94c627d67a8c26ef6472bbd536",
                 "35B MoE · 3B 激活 · NVFP4",
                 "NVFP4 · 4-bit",
-                "2026-04-16"),
+                "2026-04-16",
+                null,
+                true),
             new ModelCatalogEntry(
                 "qwen4-35b-a3b",
                 "Qwen4-35B-A3B · NVFP4",
@@ -221,7 +372,9 @@ namespace BasaltLauncher
                 "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0",
                 "35B MoE · 3B 激活 · NVFP4 · 速度优先",
                 "NVFP4 · 4-bit",
-                "2026-12-04"),
+                "2026-12-04",
+                null,
+                true),
             new ModelCatalogEntry(
                 "qwen4-35b-a3b-mxfp8",
                 "Qwen4-35B-A3B · MXFP8",
@@ -232,7 +385,9 @@ namespace BasaltLauncher
                 "70435cdeaa6df633b8244d4b0ae115926338e8c713f7007f22d8def74e6b73c6",
                 "35B MoE · 3B 激活 · MXFP8 · 质量优先",
                 "MXFP8 · 8-bit",
-                "2026-12-04"),
+                "2026-12-04",
+                null,
+                true),
             new ModelCatalogEntry(
                 "qwen3.8-27b",
                 "Qwen3.8-27B",
@@ -243,7 +398,9 @@ namespace BasaltLauncher
                 "5ec89e71b4bd461a5abf607825d3cd99e74d2476b8ba087fd690f09a067919ba",
                 "27B dense · QUASAR NVFP4 · 带视觉",
                 "27B · dense",
-                "2026-08-14"),
+                "2026-08-14",
+                null,
+                true),
             new ModelCatalogEntry(
                 "qwen3.8-flash-next",
                 "Qwen3.8 Flash-Next",
@@ -254,7 +411,9 @@ namespace BasaltLauncher
                 "177f9b70c63ecd7efd17fc705ad85a8c8253d59e4f04dd10a001b556d15fad33",
                 "Qwen3.8 Flash-Next · 长上下文 MoE · NVFP4",
                 "MoE · 长上下文",
-                "2026-08-26"),
+                "2026-08-26",
+                null,
+                true),
             new ModelCatalogEntry(
                 "deepseek-v4.1-flash",
                 "DeepSeek V4.1 Flash",
@@ -265,7 +424,41 @@ namespace BasaltLauncher
                 "1cd706a3de0dca2623e7461c9eb2f4c916aa26a3ad9e3d90ee10e5730f8ae942",
                 "DeepSeek V4.1 Flash · 长上下文 MoE · IQ1_M",
                 "MoE · 1M context",
-                "2026-10-17"),
+                "2026-10-17",
+                null,
+                true),
+            new ModelCatalogEntry(
+                "deepseek-v4.1-flash-1214-iq1-m",
+                "DeepSeek V4.1 Flash 1214 · UD-IQ1_M",
+                "DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt",
+                "jesdga/DeepSeek-V4.1-Flash-1214-Basalt",
+                "2370588d40897ed5d0c189e4bfad05edb5fddba0",
+                259957052610L,
+                "2417c22e6485749cff27a308d6816ef6a02f1ca95412877e2110f5709846b4c3",
+                "DeepSeek V4.1 Flash 1214 · 长上下文 MoE · UD-IQ1_M 单文件",
+                "MoE · IQ1_M · 单文件",
+                "2026-12-14",
+                null,
+                true),
+            new ModelCatalogEntry(
+                "deepseek-v4.1-flash-1214-mxfp4",
+                "DeepSeek V4.1 Flash 1214 · 原生 MXFP4",
+                "DeepSeek-V4.1-Flash-1214-01.basalt",
+                "jesdga/DeepSeek-V4.1-Flash-1214-Basalt",
+                "2370588d40897ed5d0c189e4bfad05edb5fddba0",
+                510747237457L,
+                "8e4eff92411240ae426dbc2a4712b610317f6a013017bd6c6290af20fef9ad5c",
+                "DeepSeek V4.1 Flash 1214 · 长上下文 MoE · 原生 MXFP4 双分片",
+                "MoE · MXFP4 · 双分片",
+                "2026-12-14",
+                new[]
+                {
+                    new ModelCatalogPart(
+                        "DeepSeek-V4.1-Flash-1214-02.basalt",
+                        221954725700L,
+                        "4ec246e59ccaec4e13e7825b71a477fcd34aeac5be2af86850e11d5b912b82e9")
+                },
+                true),
             new ModelCatalogEntry(
                 "hy4-flash",
                 "Hy4-flash",
@@ -276,7 +469,9 @@ namespace BasaltLauncher
                 "f719c779ed92235e74c40cbb5b1555d6007cf51c073d43ca8ff4eb7e9b340178",
                 "Hy4-flash · MoE · NVFP4 · 带视觉",
                 "MoE · 1M context",
-                "2026-11-18"),
+                "2026-11-18",
+                null,
+                true),
             new ModelCatalogEntry(
                 "ernie-5.5-flash",
                 "ERNIE 5.5 Flash",
@@ -424,6 +619,8 @@ namespace BasaltLauncher
             { "qwen3.8-27b", 262144 },
             { "qwen3.8-flash-next", 262144 },
             { "deepseek-v4.1-flash", 1048576 },
+            { "deepseek-v4.1-flash-1214-iq1-m", 1048576 },
+            { "deepseek-v4.1-flash-1214-mxfp4", 1048576 },
             { "hy4-flash", 1048576 },
             { "ernie-5.5-flash", 1048576 },
             { "community-qwen4-35b-abliterated", 1048576 },
@@ -445,6 +642,7 @@ namespace BasaltLauncher
                     entry.ContextLimit = limit;
                     entry.ContextLimitDigest = entry.Digest;
                     entry.ContextLimitLength = entry.Length;
+                    entry.ContextLimitSignature = entry.PackageSignature();
                 }
             }
         }
@@ -525,9 +723,19 @@ namespace BasaltLauncher
                 entry.Digest = e.Digest;
                 entry.Length = e.Length;
                 entry.Revision = e.Revision;
+                for (int part = 0; part < entry.ExtraParts.Length && part < e.ExtraParts.Length; part++)
+                {
+                    entry.ExtraParts[part].Length = e.ExtraParts[part].Length;
+                    entry.ExtraParts[part].Digest = e.ExtraParts[part].Digest;
+                    entry.ExtraParts[part].LastCommitId = e.ExtraParts[part].LastCommitId;
+                    entry.ExtraParts[part].UpdatedAt = e.ExtraParts[part].UpdatedAt;
+                }
+                entry.PrimaryLength = e.PrimaryLength;
+                entry.RecalculateLength();
                 entry.ContextLimit = e.ContextLimit;
                 entry.ContextLimitDigest = e.ContextLimitDigest;
                 entry.ContextLimitLength = e.ContextLimitLength;
+                entry.ContextLimitSignature = e.ContextLimitSignature;
                 entry.CheckedFolder = folder;
                 entry.UpdateAvailable = e.UpdateAvailable;
             }
@@ -536,8 +744,19 @@ namespace BasaltLauncher
 
         internal static bool LocalDiffers(ModelCatalogEntry e, string folder)
         {
-            var file = new FileInfo(e.FullPath(folder));
-            if (file.Length != e.Length) return true;
+            for (int i = 0; i < e.FileCount; i++)
+            {
+                if (LocalFileDiffers(e.FullPath(folder, e.FileNameAt(i)), e.LengthAt(i), e.DigestAt(i)))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool LocalFileDiffers(string fullPath, long expectedLength, string expectedDigest)
+        {
+            var file = new FileInfo(fullPath);
+            if (!file.Exists) return true;
+            if (file.Length != expectedLength) return true;
             string cache = Path.Combine(LauncherStorage.FallbackDirectory,
                 "sha256-" + RuntimeEnvironment.HashText(file.FullName) + ".txt");
             string stamp = file.Length + "-" + file.LastWriteTimeUtc.Ticks + "-" + file.CreationTimeUtc.Ticks + ":";
@@ -556,7 +775,7 @@ namespace BasaltLauncher
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
-            return !string.Equals(value, stamp + e.Digest, StringComparison.OrdinalIgnoreCase);
+            return !string.Equals(value, stamp + expectedDigest, StringComparison.OrdinalIgnoreCase);
         }
 
         private static void ReadRepository(string host, string repo, List<ModelCatalogEntry> missing)
@@ -578,9 +797,17 @@ namespace BasaltLauncher
                 {
                     var file = item as Dictionary<string, object>;
                     string path = StringValue(file, "path");
-                    var entry = missing.Find(e => e.FileName == path);
-                    if (entry != null && ApplyFile(entry, file, revision, host == DownloadMirrors.HfMirror))
-                        missing.Remove(entry);
+                    for (int i = missing.Count - 1; i >= 0; i--)
+                    {
+                        var entry = missing[i];
+                        int index = entry.FindFileName(path);
+                        if (index < 0) continue;
+                        if (ApplyFile(entry, file, revision, host == DownloadMirrors.HfMirror) &&
+                            entry.AllScanMatched)
+                        {
+                            missing.RemoveAt(i);
+                        }
+                    }
                 }
             }
         }
@@ -588,7 +815,8 @@ namespace BasaltLauncher
         internal static bool ApplyFile(ModelCatalogEntry entry, Dictionary<string, object> file,
             string revision, bool mirror)
         {
-            if (StringValue(file, "path") != entry.FileName) return false;
+            int partIndex = entry.FindFileName(StringValue(file, "path"));
+            if (partIndex < 0) return false;
             object lfs, commit;
             if (!file.TryGetValue("lfs", out lfs) || !file.TryGetValue("lastCommit", out commit)) return false;
             string digest = StringValue(lfs as Dictionary<string, object>, "oid");
@@ -598,9 +826,27 @@ namespace BasaltLauncher
             long length = LongValue(file, "size");
             if (length <= 0 || !Regex.IsMatch(digest ?? "", "^[0-9a-f]{64}$") ||
                 !Regex.IsMatch(id ?? "", "^[0-9a-f]{40}$") || date == null) return false;
-            entry.LastCommitId = id;
-            entry.UpdatedAt = date;
-            // The verified context limit belongs to the exact package file.
+            if (partIndex == 0)
+            {
+                entry.LastCommitId = id;
+                entry.UpdatedAt = date;
+                entry.Revision = revision;
+                entry.PrimaryLength = length;
+                entry.Digest = digest;
+                entry.RecalculateLength();
+            }
+            else
+            {
+                ModelCatalogPart part = entry.ExtraParts[partIndex - 1];
+                part.Length = length;
+                part.Digest = digest;
+                part.LastCommitId = id;
+                part.UpdatedAt = date;
+                entry.RecalculateLength();
+            }
+            if (entry.ScanMatched != null && partIndex < entry.ScanMatched.Length)
+                entry.ScanMatched[partIndex] = true;
+            // The verified context limit belongs to the exact package files.
             // A new repository commit that leaves the LFS digest and byte
             // length unchanged (README-only update) keeps the verified value;
             // a different digest or length is a different weights file and
@@ -608,17 +854,18 @@ namespace BasaltLauncher
             if (entry.ContextLimit > 0 &&
                 (string.IsNullOrWhiteSpace(entry.ContextLimitDigest) ||
                  entry.ContextLimitLength <= 0 ||
-                 !string.Equals(entry.ContextLimitDigest, digest,
+                 !string.Equals(entry.ContextLimitDigest, entry.Digest,
                      StringComparison.OrdinalIgnoreCase) ||
-                 entry.ContextLimitLength != length))
+                 entry.ContextLimitLength != entry.Length ||
+                 (!string.IsNullOrEmpty(entry.ContextLimitSignature) &&
+                  !string.Equals(entry.ContextLimitSignature, entry.PackageSignature(),
+                      StringComparison.OrdinalIgnoreCase))))
             {
                 entry.ContextLimit = 0;
                 entry.ContextLimitDigest = null;
                 entry.ContextLimitLength = 0;
+                entry.ContextLimitSignature = null;
             }
-            entry.Revision = revision;
-            entry.Length = length;
-            entry.Digest = digest;
             entry.CheckFailed = false;
             entry.MirrorOnly = mirror;
             return true;

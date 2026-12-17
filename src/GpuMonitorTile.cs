@@ -117,11 +117,12 @@ namespace BasaltLauncher
             e.Graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
             int radius = S(10);
+            Color gpuTop = UiTheme.IsLight ? UiTheme.CardTopBack : Color.FromArgb(24, 31, 41);
+            Color gpuBottom = UiTheme.IsLight ? UiTheme.CardBottomBack : Color.FromArgb(18, 24, 33);
+            Color gpuBorder = UiTheme.IsLight ? Color.FromArgb(212, 220, 230) : Color.FromArgb(46, 57, 71);
             using (GraphicsPath path = CardPanel.RoundRect(rect, radius))
-            using (var fill = new LinearGradientBrush(rect,
-                       UiTheme.Surface(Color.FromArgb(24, 30, 39)),
-                       UiTheme.Surface(Color.FromArgb(18, 23, 31)), 90f))
-            using (var border = new Pen(UiTheme.Border(Color.FromArgb(44, 55, 69)), Math.Max(1f, UiScale.For(this) * 0.7f)))
+            using (Brush fill = new LinearGradientBrush(rect, gpuTop, gpuBottom, 90f))
+            using (var border = new Pen(gpuBorder, Math.Max(1f, UiScale.For(this) * 0.7f)))
             {
                 e.Graphics.FillPath(fill, path);
                 e.Graphics.DrawPath(border, path);
@@ -131,7 +132,7 @@ namespace BasaltLauncher
             TextRenderer.DrawText(e.Graphics, UiLanguage.T("GPU 监控", "GPU MONITOR"),
                 UiScale.FontFor(this, captionFont),
                 new Rectangle(pad, S(6), S(92), S(16)),
-                UiTheme.Ink(Color.FromArgb(132, 145, 159)),
+                UiTheme.TextMuted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
             if (readings.Count == 0)
@@ -139,7 +140,7 @@ namespace BasaltLauncher
                 TextRenderer.DrawText(e.Graphics, UiLanguage.T("未检测到 NVIDIA 显卡", "No NVIDIA GPU detected"),
                     UiScale.FontFor(this, detailFont),
                     new Rectangle(pad, S(26), Width - pad * 2, Math.Max(1, Height - S(34))),
-                    UiTheme.Ink(Color.FromArgb(120, 133, 147)),
+                    UiTheme.TextFaint,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 return;
             }

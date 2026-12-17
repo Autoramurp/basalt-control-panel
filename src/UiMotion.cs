@@ -10,6 +10,8 @@ namespace BasaltLauncher
     internal static class UiPaint
     {
         private const int WmSetRedraw = 0x000B;
+        private static readonly Dictionary<Control, int> SuspendDepth =
+            new Dictionary<Control, int>();
 
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
@@ -17,11 +19,20 @@ namespace BasaltLauncher
         /// <summary>
         /// Freezes a window while several controls are swapped in one go.
         /// Without it the intermediate layout states reach the screen as a
-        /// short flash or leftover fragments.
+        /// short flash or leftover fragments. Nested calls are reference
+        /// counted so a helper such as ShowCompleted can safely wrap another
+        /// update without re-enabling painting halfway through.
         /// </summary>
         internal static void Suspend(Control control)
         {
-            if (control != null && control.IsHandleCreated)
+            if (control == null || !control.IsHandleCreated)
+            {
+                return;
+            }
+            int depth;
+            SuspendDepth.TryGetValue(control, out depth);
+            SuspendDepth[control] = depth + 1;
+            if (depth == 0)
             {
                 SendMessage(control.Handle, WmSetRedraw, IntPtr.Zero, IntPtr.Zero);
             }
@@ -33,72 +44,205 @@ namespace BasaltLauncher
             {
                 return;
             }
+            int depth;
+            if (!SuspendDepth.TryGetValue(control, out depth) || depth <= 0)
+            {
+                return;
+            }
+            depth--;
+            if (depth > 0)
+            {
+                SuspendDepth[control] = depth;
+                return;
+            }
+            SuspendDepth.Remove(control);
             SendMessage(control.Handle, WmSetRedraw, (IntPtr)1, IntPtr.Zero);
             control.Invalidate(true);
         }
+
+        internal static void Batch(Control control, Action action)
+        {
+            Suspend(control);
+            try
+            {
+                action();
+            }
+            finally
+            {
+                Resume(control);
+            }
+        }
+    }
+
+    internal enum UiMotionCurve
+    {
+        /// <summary>
+        /// Apple-style fast-start deceleration curve: cubic-bezier(0.23, 1.0, 0.32, 1.0).
+        /// Responds immediately on the first frame and settles smoothly without a dead-zone lag.
+        /// </summary>
+        AppleEaseOut,
+
+        /// <summary>
+        /// Apple-style asymmetric ease-in-out: cubic-bezier(0.42, 0.0, 0.2, 1.0).
+        /// </summary>
+        AppleEaseInOut,
+
+        /// <summary>
+        /// Calm page-transition curve: cubic-bezier(0.32, 0.72, 0.0, 1.0).
+        /// Starts gently, moves continuously and settles without overshoot.
+        /// </summary>
+        ApplePage,
+
+        /// <summary>
+        /// Classic symmetric smoothstep: t*t*(3 - 2*t).
+        /// </summary>
+        SmoothStep,
+
+        /// <summary>
+        /// Windows 11 Fluent entrance curve: cubic-bezier(0.1, 0.9, 0.2, 1.0).
+        /// Fast response with a long, calm deceleration; no overshoot.
+        /// </summary>
+        Windows11Decelerate,
+
+        /// <summary>
+        /// Windows 11 Fluent exit curve: cubic-bezier(0.7, 0.0, 1.0, 0.5).
+        /// Leaves quickly and deliberately so the outgoing frame clears the way.
+        /// </summary>
+        Windows11Accelerate,
+
+        /// <summary>
+        /// Windows 11 Fluent easy-ease curve: cubic-bezier(0.8, 0.0, 0.2, 1.0).
+        /// Gentle start, smooth middle and soft landing; used for opacity and
+        /// in-place resizing where abrupt early motion would read as a flash.
+        /// </summary>
+        Windows11Standard,
+
+        /// <summary>
+        /// Raw linear timeline, for phase-based animations that apply their
+        /// own Fluent curves to each phase.
+        /// </summary>
+        Linear
     }
 
     internal static class UiMotion
     {
-        private const double MaxFrameMilliseconds = 26;
-        private const int MinRetargetMilliseconds = 65;
+        private const double MaxFrameMilliseconds = 33.33;
+        private const int MinRetargetMilliseconds = 55;
+
+        // Shared motion tokens. Kept small and boring on purpose: hover/press
+        // feedback is fast and near-imperceptible; state changes stay under
+        // 200 ms so the interface never feels like it is waiting on animation.
+        internal const int HoverInMs = 120;
+        internal const int HoverOutMs = 150;
+        internal const int PressDownMs = 100;
+        internal const int PressUpMs = 120;
+        internal const int StateMs = 160;
+        internal const int PaletteMs = 140;
+        internal const int StatusMs = 180;
+        internal const int PageEntranceMs = 160;
+        internal const int ZoomMs = 180;
 
         private sealed class Entry
         {
             public Control Owner;
             public string Key;
-            public float From;
+            public bool IsSpring;
+
+            // Shared state
             public float To;
-            public int Duration;
             public Action<float> Apply;
             public long LastTick;
-            public double Elapsed;
             public float Last;
             public float Span;
+
+            // Timed curve state
+            public float From;
+            public int Duration;
+            public double Elapsed;
+            public UiMotionCurve Curve;
+
+            // Analytical spring state (Apple SwiftUI / UIKit response + dampingFraction)
+            public double Velocity;
+            public double Response;
+            public double DampingFraction;
+            public double RestEpsilon;
+            public double RestVelocity;
+            public bool HighPrecision;
         }
 
         private static readonly List<Entry> Entries = new List<Entry>();
+        private static readonly List<Entry> TickBuffer = new List<Entry>(16);
         private static readonly System.Windows.Forms.Timer Ticker;
+        private static bool highResTimerActive;
+        private static bool keyboardTriggered;
+
+        /// <summary>
+        /// True only while a control is dispatching a click initiated from the
+        /// keyboard (Space/Enter). Page hosts skip their entrance in that case
+        /// so keyboard navigation stays instant, matching the other controls.
+        /// </summary>
+        internal static bool KeyboardTriggered { get { return keyboardTriggered; } }
+
+        internal static void WithKeyboardTrigger(Action action)
+        {
+            bool previous = keyboardTriggered;
+            keyboardTriggered = true;
+            try
+            {
+                action();
+            }
+            finally
+            {
+                keyboardTriggered = previous;
+            }
+        }
 
         static UiMotion()
         {
             Ticker = new System.Windows.Forms.Timer();
-            Ticker.Interval = 15;
+            Ticker.Interval = 16;
             Ticker.Tick += delegate { Tick(); };
+            Application.ApplicationExit += delegate { EndHighResTimer(); };
         }
 
+        // WinForms reports Visible=true on a detached control. Restoring saved
+        // values before parenting (or in Load) must never enqueue a first-frame
+        // animation from a constructor default.
+        internal static bool CanAnimate(Control owner)
+        {
+            if (!owner.IsHandleCreated || !owner.Visible) return false;
+            Form form = owner.FindForm();
+            if (form == null || !form.Visible) return false;
+            var scaled = form as ScaledForm;
+            return (scaled == null || scaled.HasBeenShown) && Enabled;
+        }
+
+        /// <summary>
+        /// Animates a value with the default Windows 11 Fluent deceleration
+        /// curve, keeping hover and selection feedback consistent with the
+        /// system motion language.
+        /// </summary>
         internal static void Animate(Control owner, string key, float from, float to,
-            int duration, Action<float> apply)
+            int duration, Action<float> apply,
+            UiMotionCurve curve = UiMotionCurve.Windows11Decelerate, bool highPrecision = false)
         {
             if (owner == null || owner.IsDisposed || apply == null)
             {
                 return;
             }
 
-            if (duration <= 0 || !owner.Visible || !Enabled)
+            if (duration <= 0 || !CanAnimate(owner))
             {
                 Stop(owner, key);
                 apply(to);
                 return;
             }
 
-            Entry current = null;
-            for (int i = 0; i < Entries.Count; i++)
-            {
-                if (Entries[i].Owner == owner && Entries[i].Key == key)
-                {
-                    current = Entries[i];
-                    break;
-                }
-            }
-
+            Entry current = FindEntry(owner, key);
             if (current != null)
             {
-                if (Math.Abs(current.To - to) < 0.0001f)
+                if (!current.IsSpring && Math.Abs(current.To - to) < 0.0001f)
                 {
-                    // The goal did not change. Keep the in-flight clock so a
-                    // repeated hover/leave/capture event cannot restart a
-                    // complete curve and visibly kick the control.
                     return;
                 }
 
@@ -113,14 +257,19 @@ namespace BasaltLauncher
                 float remaining = Math.Abs(to - now);
                 float span = Math.Max(0.0001f, current.Span);
                 int adjusted = Math.Min(duration, Math.Max(MinRetargetMilliseconds,
-                    (int)Math.Round(duration * Math.Min(1f, remaining / span))));
+                    (int)Math.Round(duration * Math.Min(1f, Math.Sqrt(remaining / span)))));
+                current.IsSpring = false;
                 current.From = now;
                 current.To = to;
                 current.Duration = adjusted;
+                current.Curve = curve;
                 current.Apply = apply;
                 current.LastTick = Stopwatch.GetTimestamp();
                 current.Elapsed = 0;
+                current.Velocity = 0;
                 current.Span = Math.Max(span, remaining);
+                current.HighPrecision = highPrecision;
+                RefreshTickerMode();
                 return;
             }
 
@@ -133,18 +282,112 @@ namespace BasaltLauncher
             {
                 Owner = owner,
                 Key = key,
+                IsSpring = false,
                 From = from,
                 To = to,
                 Duration = duration,
+                Curve = curve,
                 Apply = apply,
                 LastTick = Stopwatch.GetTimestamp(),
                 Last = from,
-                Span = Math.Max(0.0001f, Math.Abs(to - from))
+                Span = Math.Max(0.0001f, Math.Abs(to - from)),
+                HighPrecision = highPrecision
             });
-            if (!Ticker.Enabled)
+            StartTicker();
+        }
+
+        /// <summary>
+        /// Animates a value using an analytical damped harmonic spring modeled after
+        /// Apple SwiftUI / UIKit (.spring(response:, dampingFraction:)).
+        /// Retargeting mid-flight preserves current position AND velocity for
+        /// completely continuous, interruption-safe motion.
+        /// </summary>
+        internal static void Spring(Control owner, string key, float from, float to,
+            float response, float dampingFraction, Action<float> apply,
+            float epsilon = 0.0005f, bool highPrecision = false)
+        {
+            if (owner == null || owner.IsDisposed || apply == null)
             {
-                Ticker.Start();
+                return;
             }
+
+            if (response <= 0.01f || !CanAnimate(owner))
+            {
+                Stop(owner, key);
+                apply(to);
+                return;
+            }
+
+            // All interface springs are critically damped: they preserve
+            // velocity when retargeted mid-flight, but never overshoot or
+            // bounce, which is what made toggles and selectors look jumpy.
+            double clampedResponse = Math.Max(0.05, response);
+            double clampedDamping = Math.Max(1.0, Math.Min(2.0, dampingFraction));
+            double restEps = Math.Max(0.0001, epsilon);
+            double restVel = restEps * 6.0;
+
+            Entry current = FindEntry(owner, key);
+            if (current != null)
+            {
+                if (current.IsSpring && Math.Abs(current.To - to) < restEps * 0.25)
+                {
+                    current.Apply = apply;
+                    return;
+                }
+
+                // Preserve both position and velocity on retargeting.
+                float now = current.Last;
+                double vel = current.IsSpring ? current.Velocity : EstimateTimedVelocity(current);
+                if (Math.Abs(to - now) < restEps && Math.Abs(vel) < restVel)
+                {
+                    Stop(owner, key);
+                    apply(to);
+                    return;
+                }
+
+                current.IsSpring = true;
+                current.To = to;
+                current.Velocity = vel;
+                current.Response = clampedResponse;
+                current.DampingFraction = clampedDamping;
+                current.RestEpsilon = restEps;
+                current.RestVelocity = restVel;
+                current.Apply = apply;
+                current.LastTick = Stopwatch.GetTimestamp();
+                current.Span = Math.Max(current.Span, Math.Abs(to - now));
+                current.HighPrecision = highPrecision;
+                RefreshTickerMode();
+                return;
+            }
+
+            if (Math.Abs(to - from) < restEps)
+            {
+                if (Math.Abs(to - from) > 0f)
+                {
+                    apply(to);
+                }
+                return;
+            }
+
+            Entries.Add(new Entry
+            {
+                Owner = owner,
+                Key = key,
+                IsSpring = true,
+                From = from,
+                To = to,
+                Last = from,
+                Velocity = 0.0,
+                Response = clampedResponse,
+                DampingFraction = clampedDamping,
+                RestEpsilon = restEps,
+                RestVelocity = restVel,
+                Apply = apply,
+                LastTick = Stopwatch.GetTimestamp(),
+                Span = Math.Max(0.0001f, Math.Abs(to - from)),
+                HighPrecision = highPrecision
+            });
+            StartTicker();
         }
 
         internal static void Stop(Control owner, string key = null)
@@ -157,10 +400,7 @@ namespace BasaltLauncher
                     Entries.RemoveAt(i);
                 }
             }
-            if (Entries.Count == 0)
-            {
-                Ticker.Stop();
-            }
+            RefreshTickerMode();
         }
 
         internal static bool Enabled
@@ -169,7 +409,21 @@ namespace BasaltLauncher
             {
                 try
                 {
-                    return SystemInformation.UIEffectsEnabled;
+                    if (!SystemInformation.UIEffectsEnabled)
+                    {
+                        return false;
+                    }
+                    // Windows 11 exposes its "Animation effects" switch through
+                    // SPI_GETCLIENTAREAANIMATION. Respect it together with the
+                    // classic UI effects flag so turning system animations off
+                    // also disables the launcher's custom motion.
+                    bool clientAreaAnimation;
+                    if (SystemParametersInfo(SpiGetClientAreaAnimation, 0,
+                        out clientAreaAnimation, 0))
+                    {
+                        return clientAreaAnimation;
+                    }
+                    return true;
                 }
                 catch
                 {
@@ -185,10 +439,9 @@ namespace BasaltLauncher
 
         internal static void EnableWindowTransitions(IntPtr handle)
         {
-            // Minimize/restore is the one place where the native DWM
-            // transition is worth keeping: it is the animation that visibly
-            // collapses the window into its taskbar button. The rest of the
-            // launcher keeps transitions disabled to avoid a fade-in on open.
+            // Let DWM play the native Windows 11 open, close, minimize and
+            // restore transitions instead of replacing them with a custom
+            // window animation. DWM follows the system animation setting.
             SetWindowTransitions(handle, false);
         }
 
@@ -208,6 +461,19 @@ namespace BasaltLauncher
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute,
             ref int value, int size);
 
+        private const uint SpiGetClientAreaAnimation = 0x1042;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SystemParametersInfo(uint action, uint param,
+            [MarshalAs(UnmanagedType.Bool)] out bool value, uint winIni);
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeEndPeriod(uint uPeriod);
+
         internal static Color Blend(Color from, Color to, float amount)
         {
             float t = Math.Max(0f, Math.Min(1f, amount));
@@ -218,16 +484,234 @@ namespace BasaltLauncher
                 (int)Math.Round(from.B + (to.B - from.B) * t));
         }
 
+        internal static float Clamp01(float value)
+        {
+            return value < 0f ? 0f : (value > 1f ? 1f : value);
+        }
+
+        internal static float EvaluateCurve(float t, UiMotionCurve curve)
+        {
+            t = Clamp01(t);
+            if (t <= 0f) return 0f;
+            if (t >= 1f) return 1f;
+            switch (curve)
+            {
+                case UiMotionCurve.AppleEaseOut:
+                    return CubicBezier(t, 0.23, 1.0, 0.32, 1.0);
+                case UiMotionCurve.AppleEaseInOut:
+                    return CubicBezier(t, 0.42, 0.0, 0.20, 1.0);
+                case UiMotionCurve.ApplePage:
+                    return CubicBezier(t, 0.32, 0.72, 0.0, 1.0);
+                case UiMotionCurve.Windows11Decelerate:
+                    return CubicBezier(t, 0.10, 0.90, 0.20, 1.00);
+                case UiMotionCurve.Windows11Accelerate:
+                    return CubicBezier(t, 0.70, 0.00, 1.00, 0.50);
+                case UiMotionCurve.Windows11Standard:
+                    return CubicBezier(t, 0.80, 0.00, 0.20, 1.00);
+                case UiMotionCurve.Linear:
+                    return t;
+                default:
+                    return t * t * (3f - 2f * t);
+            }
+        }
+
+        private static float CubicBezier(float x, double x1, double y1, double x2, double y2)
+        {
+            // Solve B_x(u) = x via Newton-Raphson (clamped to [0, 1]).
+            double ax = 3.0 * x1 - 3.0 * x2 + 1.0;
+            double bx = 3.0 * x2 - 6.0 * x1;
+            double cx = 3.0 * x1;
+
+            double u = x;
+            for (int i = 0; i < 5; i++)
+            {
+                double currentX = ((ax * u + bx) * u + cx) * u;
+                double err = currentX - x;
+                if (Math.Abs(err) < 1e-5) break;
+                double dx = (3.0 * ax * u + 2.0 * bx) * u + cx;
+                if (Math.Abs(dx) < 1e-6) break;
+                u -= err / dx;
+                if (u < 0.0) u = 0.0;
+                else if (u > 1.0) u = 1.0;
+            }
+
+            double ay = 3.0 * y1 - 3.0 * y2 + 1.0;
+            double by = 3.0 * y2 - 6.0 * y1;
+            double cy = 3.0 * y1;
+            return (float)(((ay * u + by) * u + cy) * u);
+        }
+
+        private static double EstimateTimedVelocity(Entry entry)
+        {
+            if (entry.Duration <= 0) return 0.0;
+            float t = (float)Math.Min(1.0, entry.Elapsed / entry.Duration);
+            float dt = 0.01f;
+            float t0 = Math.Max(0f, t - dt);
+            float t1 = Math.Min(1f, t + dt);
+            if (t1 <= t0) return 0.0;
+            float dCurve = (EvaluateCurve(t1, entry.Curve) - EvaluateCurve(t0, entry.Curve)) / (t1 - t0);
+            return (entry.To - entry.From) * dCurve / (entry.Duration / 1000.0);
+        }
+
+        private static Entry FindEntry(Control owner, string key)
+        {
+            for (int i = 0; i < Entries.Count; i++)
+            {
+                if (Entries[i].Owner == owner && Entries[i].Key == key)
+                {
+                    return Entries[i];
+                }
+            }
+            return null;
+        }
+
+        private static void StartTicker()
+        {
+            RefreshTickerMode();
+            if (!Ticker.Enabled)
+            {
+                Ticker.Start();
+            }
+        }
+
+        /// <summary>
+        /// Keeps ordinary color/hover tweens on the standard ~60 Hz timer and
+        /// only switches to the high-resolution 8 ms timer while a full-surface
+        /// snapshot transition or window zoom is running.
+        /// </summary>
+        private static void RefreshTickerMode()
+        {
+            if (Entries.Count == 0)
+            {
+                StopTicker();
+                return;
+            }
+            bool highPrecision = false;
+            for (int i = 0; i < Entries.Count; i++)
+            {
+                if (Entries[i].HighPrecision)
+                {
+                    highPrecision = true;
+                    break;
+                }
+            }
+            int interval = highPrecision ? 8 : 16;
+            if (Ticker.Interval != interval)
+            {
+                Ticker.Interval = interval;
+            }
+            if (highPrecision)
+            {
+                BeginHighResTimer();
+            }
+            else
+            {
+                EndHighResTimer();
+            }
+        }
+
+        private static void StopTicker()
+        {
+            if (Ticker.Enabled)
+            {
+                Ticker.Stop();
+            }
+            EndHighResTimer();
+        }
+
+        private static void BeginHighResTimer()
+        {
+            if (highResTimerActive) return;
+            try
+            {
+                if (timeBeginPeriod(1) == 0)
+                {
+                    highResTimerActive = true;
+                }
+            }
+            catch { }
+        }
+
+        private static void EndHighResTimer()
+        {
+            if (!highResTimerActive) return;
+            highResTimerActive = false;
+            try
+            {
+                timeEndPeriod(1);
+            }
+            catch { }
+        }
+
+        private static bool StepSpring(Entry entry, double dtSeconds)
+        {
+            double x0 = entry.Last - entry.To;
+            double v0 = entry.Velocity;
+            double omega0 = (2.0 * Math.PI) / entry.Response;
+            double zeta = entry.DampingFraction;
+
+            double x;
+            double v;
+
+            if (Math.Abs(zeta - 1.0) < 0.0005)
+            {
+                // Critically damped
+                double decay = Math.Exp(-omega0 * dtSeconds);
+                double c = v0 + omega0 * x0;
+                x = decay * (x0 + c * dtSeconds);
+                v = decay * (v0 - omega0 * c * dtSeconds);
+            }
+            else if (zeta < 1.0)
+            {
+                // Underdamped
+                double omegaD = omega0 * Math.Sqrt(1.0 - zeta * zeta);
+                double decay = Math.Exp(-zeta * omega0 * dtSeconds);
+                double a = x0;
+                double b = (v0 + zeta * omega0 * x0) / omegaD;
+                double cos = Math.Cos(omegaD * dtSeconds);
+                double sin = Math.Sin(omegaD * dtSeconds);
+                x = decay * (a * cos + b * sin);
+                v = decay * ((b * omegaD - zeta * omega0 * a) * cos - (a * omegaD + zeta * omega0 * b) * sin);
+            }
+            else
+            {
+                // Overdamped
+                double root = Math.Sqrt(zeta * zeta - 1.0);
+                double r1 = -omega0 * (zeta - root);
+                double r2 = -omega0 * (zeta + root);
+                double c1 = (v0 - r2 * x0) / (r1 - r2);
+                double c2 = x0 - c1;
+                double e1 = Math.Exp(r1 * dtSeconds);
+                double e2 = Math.Exp(r2 * dtSeconds);
+                x = c1 * e1 + c2 * e2;
+                v = c1 * r1 * e1 + c2 * r2 * e2;
+            }
+
+            if (Math.Abs(x) <= entry.RestEpsilon && Math.Abs(v) <= entry.RestVelocity)
+            {
+                entry.Last = entry.To;
+                entry.Velocity = 0.0;
+                return true;
+            }
+
+            entry.Last = (float)(entry.To + x);
+            entry.Velocity = v;
+            return false;
+        }
+
         private static void Tick()
         {
             if (Entries.Count == 0)
             {
-                Ticker.Stop();
+                StopTicker();
                 return;
             }
 
             long now = Stopwatch.GetTimestamp();
-            foreach (Entry entry in Entries.ToArray())
+            bool motionEnabled = Enabled;
+            TickBuffer.Clear();
+            TickBuffer.AddRange(Entries);
+            foreach (Entry entry in TickBuffer)
             {
                 if (!Entries.Contains(entry))
                 {
@@ -241,14 +725,35 @@ namespace BasaltLauncher
 
                 double step = (now - entry.LastTick) * 1000.0 / Stopwatch.Frequency;
                 entry.LastTick = now;
-                // A busy UI may miss a frame. Bound the next step instead of
-                // jumping several frames ahead as soon as painting resumes.
-                entry.Elapsed += Math.Max(0, Math.Min(step, MaxFrameMilliseconds));
-                float t = (float)Math.Min(1, entry.Elapsed / entry.Duration);
-                bool finished = t >= 1f || !entry.Owner.Visible;
-                if (finished) Entries.Remove(entry);
-                float eased = t * t * (3f - 2f * t);
-                entry.Last = finished ? entry.To : entry.From + (entry.To - entry.From) * eased;
+                double clampedMs = Math.Max(0.0, Math.Min(step, MaxFrameMilliseconds));
+
+                bool finished;
+                if (!motionEnabled || !entry.Owner.Visible)
+                {
+                    // Honour the system "Animation effects" switch even when it
+                    // is turned off while an animation is already in flight.
+                    finished = true;
+                    entry.Last = entry.To;
+                    entry.Velocity = 0.0;
+                }
+                else if (entry.IsSpring)
+                {
+                    finished = StepSpring(entry, clampedMs / 1000.0);
+                }
+                else
+                {
+                    entry.Elapsed += clampedMs;
+                    float t = (float)Math.Min(1.0, entry.Elapsed / entry.Duration);
+                    finished = t >= 1f;
+                    float eased = EvaluateCurve(t, entry.Curve);
+                    entry.Last = finished ? entry.To : entry.From + (entry.To - entry.From) * eased;
+                }
+
+                if (finished)
+                {
+                    Entries.Remove(entry);
+                }
+
                 try
                 {
                     entry.Apply(entry.Last);
@@ -259,10 +764,7 @@ namespace BasaltLauncher
                 }
             }
 
-            if (Entries.Count == 0)
-            {
-                Ticker.Stop();
-            }
+            RefreshTickerMode();
         }
     }
 }

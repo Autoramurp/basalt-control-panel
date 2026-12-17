@@ -6,8 +6,8 @@ using System.Windows.Forms;
 namespace BasaltLauncher
 {
     /// <summary>
-    /// Multi-state capsule selector. The orange thumb slides to the chosen
-    /// segment; clicking any segment selects it.
+    /// Multi-state capsule selector. The orange thumb glides with Apple-style
+    /// spring physics to the chosen segment; clicking any segment selects it.
     /// </summary>
     internal sealed class CapsuleChoice : Control
     {
@@ -15,6 +15,7 @@ namespace BasaltLauncher
         private int selectedIndex;
         private float slideT;
         private float hoverT;
+        private float pressT;
 
         public event EventHandler SelectedIndexChanged;
 
@@ -70,7 +71,7 @@ namespace BasaltLauncher
             Invalidate();
             if (animate)
             {
-                UiMotion.Animate(this, "capsule-slide", slideT, index, 150,
+                UiMotion.Spring(this, "capsule-slide", slideT, index, 0.20f, 1.0f,
                     delegate(float value)
                     {
                         slideT = value;
@@ -79,6 +80,7 @@ namespace BasaltLauncher
             }
             else
             {
+                UiMotion.Stop(this, "capsule-slide");
                 slideT = index;
                 Invalidate();
             }
@@ -86,6 +88,17 @@ namespace BasaltLauncher
             {
                 SelectedIndexChanged(this, EventArgs.Empty);
             }
+        }
+
+        private void AnimatePress(bool down)
+        {
+            UiMotion.Animate(this, "capsule-press", pressT, down ? 1f : 0f,
+                down ? UiMotion.PressDownMs : UiMotion.PressUpMs,
+                delegate(float value)
+                {
+                    pressT = UiMotion.Clamp01(value);
+                    Invalidate();
+                });
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -99,14 +112,24 @@ namespace BasaltLauncher
             {
                 Focus();
             }
+            AnimatePress(true);
             SetSelected(Math.Min(labels.Length - 1, Math.Max(0,
                 (int)Math.Floor((double)e.X * labels.Length / Math.Max(1, Width)))), true);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                AnimatePress(false);
+            }
         }
 
         protected override void OnMouseEnter(EventArgs e)
         {
             base.OnMouseEnter(e);
-            UiMotion.Animate(this, "capsule-hover", hoverT, 1f, 120,
+            UiMotion.Animate(this, "capsule-hover", hoverT, 1f, UiMotion.HoverInMs,
                 delegate(float value)
                 {
                     hoverT = value;
@@ -117,12 +140,13 @@ namespace BasaltLauncher
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            UiMotion.Animate(this, "capsule-hover", hoverT, 0f, 160,
+            UiMotion.Animate(this, "capsule-hover", hoverT, 0f, UiMotion.HoverOutMs,
                 delegate(float value)
                 {
                     hoverT = value;
                     Invalidate();
                 });
+            AnimatePress(false);
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -130,17 +154,17 @@ namespace BasaltLauncher
             base.OnKeyDown(e);
             if (e.KeyCode == Keys.Left)
             {
-                SetSelected(Math.Max(0, selectedIndex - 1), true);
+                SetSelected(Math.Max(0, selectedIndex - 1), false);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.Right)
             {
-                SetSelected(Math.Min(labels.Length - 1, selectedIndex + 1), true);
+                SetSelected(Math.Min(labels.Length - 1, selectedIndex + 1), false);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
             {
-                SetSelected((selectedIndex + 1) % labels.Length, true);
+                SetSelected((selectedIndex + 1) % labels.Length, false);
                 e.Handled = true;
                 e.SuppressKeyPress = true;
             }
@@ -161,10 +185,12 @@ namespace BasaltLauncher
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-            Rectangle track = new Rectangle(0, 0, Width - 1, Height - 1);
-            int radius = Math.Max(1, Height / 2);
+            float scale = UiScale.For(this);
+            RectangleF track = new RectangleF(0.5f, 0.5f, Math.Max(1f, Width - 1f), Math.Max(1f, Height - 1f));
+            float radius = Math.Max(1f, track.Height / 2f);
             Color baseBorder = UiTheme.IsLight
                 ? Color.FromArgb(196, 206, 219)
                 : Color.FromArgb(42, 55, 70);
@@ -179,9 +205,9 @@ namespace BasaltLauncher
             }
 
             Color trackFill = UiTheme.IsLight
-                ? Color.FromArgb(234, 239, 245)
+                ? Color.FromArgb(216, 224, 232)
                 : Color.FromArgb(13, 18, 25);
-            using (GraphicsPath path = CardPanel.RoundRect(track, radius))
+            using (GraphicsPath path = CardPanel.RoundRectF(track, radius))
             using (var fill = new SolidBrush(trackFill))
             using (var pen = new Pen(borderColor, 1f))
             {
@@ -190,20 +216,31 @@ namespace BasaltLauncher
             }
 
             int count = Math.Max(2, labels.Length);
-            int inset = 2;
-            float thumbWidth = (Width - inset * 2) / (float)count;
-            int thumbLeft = inset + (int)Math.Round(slideT * thumbWidth);
-            int thumbRight = inset + (int)Math.Round((slideT + 1f) * thumbWidth);
-            Rectangle thumb = new Rectangle(thumbLeft, inset,
-                Math.Max(4, thumbRight - thumbLeft), Height - inset * 2);
-            using (GraphicsPath path = CardPanel.RoundRect(thumb, Math.Max(1, thumb.Height / 2)))
-            using (var fill = new SolidBrush(Color.FromArgb(240, 166, 58)))
+            float inset = Math.Max(2f, 2f * scale);
+            float pressInset = 0.7f * scale * pressT;
+            float thumbWidth = (Width - inset * 2f) / count;
+            float clampedSlide = Math.Max(-0.08f, Math.Min(count - 1f + 0.08f, slideT));
+            float thumbLeft = inset + clampedSlide * thumbWidth + pressInset;
+            float thumbRight = inset + (clampedSlide + 1f) * thumbWidth - pressInset;
+            float minLeft = inset * 0.5f;
+            float maxRight = Width - inset * 0.5f;
+            thumbLeft = Math.Max(minLeft, thumbLeft);
+            thumbRight = Math.Min(maxRight, thumbRight);
+            RectangleF thumb = new RectangleF(
+                thumbLeft,
+                inset + pressInset * 0.6f,
+                Math.Max(4f, thumbRight - thumbLeft),
+                Math.Max(4f, Height - (inset + pressInset * 0.6f) * 2f));
+            Color pillTop = UiMotion.Blend(UiTheme.IsLight ? Color.FromArgb(247, 249, 251) : Color.FromArgb(55, 67, 82), UiTheme.IsLight ? Color.FromArgb(244, 247, 250) : Color.FromArgb(41, 52, 65), pressT);
+            Color pillBottom = UiMotion.Blend(UiTheme.IsLight ? Color.FromArgb(235, 240, 245) : Color.FromArgb(46, 57, 71), UiTheme.IsLight ? Color.FromArgb(230, 235, 240) : Color.FromArgb(35, 45, 57), pressT);
+            using (GraphicsPath path = CardPanel.RoundRectF(thumb, Math.Max(1f, thumb.Height / 2f)))
+            using (var fill = new LinearGradientBrush(thumb, pillTop, pillBottom, 90f))
             {
                 e.Graphics.FillPath(fill, path);
             }
 
             using (var font = UiScale.CreateFont(
-                       "Microsoft YaHei UI", 7.8F, FontStyle.Bold, UiScale.For(this)))
+                       "Microsoft YaHei UI", 8.5F, FontStyle.Bold, scale))
             {
                 TextFormatFlags flags = TextFormatFlags.HorizontalCenter |
                                         TextFormatFlags.VerticalCenter |
@@ -212,14 +249,14 @@ namespace BasaltLauncher
                 Color unselectedInk = UiTheme.IsLight
                     ? Color.FromArgb(74, 88, 106)
                     : Color.FromArgb(155, 170, 186);
+                Color selectedInk = UiTheme.IsLight ? Color.FromArgb(36, 58, 80) : Color.FromArgb(255, 208, 137);
                 for (int i = 0; i < count; i++)
                 {
-                    int segLeft = inset + (int)Math.Round(i * thumbWidth);
-                    int segRight = inset + (int)Math.Round((i + 1) * thumbWidth);
+                    int segLeft = (int)Math.Round(inset + i * thumbWidth);
+                    int segRight = (int)Math.Round(inset + (i + 1) * thumbWidth);
                     Rectangle area = new Rectangle(segLeft, 0, Math.Max(1, segRight - segLeft), Height);
-                    Color color = i == selectedIndex
-                        ? Color.FromArgb(24, 17, 8)
-                        : unselectedInk;
+                    float proximity = UiMotion.Clamp01(1f - Math.Abs(slideT - i));
+                    Color color = UiMotion.Blend(unselectedInk, selectedInk, proximity);
                     TextRenderer.DrawText(e.Graphics, labels[i], font, area, color, flags);
                 }
             }

@@ -10,11 +10,18 @@ namespace BasaltLauncher
         private bool english;
         private bool closeToTray;
         private bool performanceOverlay;
+        private bool originalEnglish;
         private bool originalCloseToTray;
+        private bool originalPerformanceOverlay;
         private int zoomPercent;
+        private int originalZoomPercent;
         private int overlayOpacity;
+        private int originalOverlayOpacity;
         private PerformanceOverlayMode overlayMode;
+        private PerformanceOverlayMode originalOverlayMode;
         private UiThemeMode themeMode;
+        private UiThemeMode originalThemeMode;
+        private bool syncingControls = true;
         private readonly CapsuleChoice languageSwitch;
         private readonly CapsuleChoice themeSwitch;
         private readonly CapsuleChoice closeSwitch;
@@ -34,6 +41,7 @@ namespace BasaltLauncher
         private readonly FlatButton saveButton;
 
         internal event Action<SettingsForm> SettingsSaved;
+        internal event Action<SettingsForm> SettingsPreviewed;
         internal bool HasSaved { get; private set; }
 
         public bool SelectedEnglish { get { return english; } }
@@ -43,6 +51,26 @@ namespace BasaltLauncher
         public PerformanceOverlayMode SelectedOverlayMode { get { return overlayMode; } }
         public int SelectedZoomPercent { get { return zoomPercent; } }
         internal UiThemeMode SelectedThemeMode { get { return themeMode; } }
+
+        internal static FlatButton CreateButton(int x, int y)
+        {
+            var button = new FlatButton {
+                Bounds = new Rectangle(x, y, 104, 32),
+                Text = UiLanguage.T("设置", "Settings"),
+                Icon = FlatIcon.Gear,
+                Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
+                NormalBack = Color.FromArgb(32, 42, 54),
+                HoverBack = Color.FromArgb(47, 61, 77),
+                PressedBack = Color.FromArgb(25, 34, 44),
+                BorderColor = Color.FromArgb(64, 79, 95),
+                ForeColor = Color.FromArgb(225, 234, 245),
+                AccessibleRole = AccessibleRole.PushButton,
+                Cursor = Cursors.Hand,
+                TabStop = true
+            };
+            button.AccessibleName = button.Text;
+            return button;
+        }
 
         public SettingsForm(bool currentEnglish, bool currentCloseToTray, int currentZoom,
             bool currentPerformanceOverlay = false)
@@ -55,6 +83,12 @@ namespace BasaltLauncher
             overlayOpacity = PerformanceOverlayPreference.Opacity;
             overlayMode = PerformanceOverlayPreference.Mode;
             themeMode = UiTheme.Mode;
+            originalEnglish = english;
+            originalZoomPercent = zoomPercent;
+            originalPerformanceOverlay = performanceOverlay;
+            originalOverlayOpacity = overlayOpacity;
+            originalOverlayMode = overlayMode;
+            originalThemeMode = themeMode;
 
             Text = UiLanguage.T("设置", "Settings");
             ClientSize = new Size(440, 414);
@@ -77,12 +111,6 @@ namespace BasaltLauncher
             catch
             {
             }
-
-            var accent = new Panel();
-            accent.Dock = DockStyle.Top;
-            accent.Height = 3;
-            accent.BackColor = Color.FromArgb(240, 166, 58);
-            Controls.Add(accent);
 
             var overlayCard = AddCard(12, UiLanguage.T("性能悬浮窗", "Performance overlay"), 140, 5, 230, out overlayCardHeading);
 
@@ -156,13 +184,20 @@ namespace BasaltLauncher
             overlayOpacitySlider.Value = overlayOpacity;
             overlayOpacitySlider.ValueChanged += delegate
             {
-                overlayOpacity = overlayOpacitySlider.Value;
+                int next = overlayOpacitySlider.Value;
+                bool changed = next != overlayOpacity;
+                overlayOpacity = next;
                 overlayOpacityValue.Text = overlayOpacity.ToString(CultureInfo.InvariantCulture) + "%";
+                // Live preview while dragging; the value is persisted only on Save.
+                if (changed && !syncingControls)
+                {
+                    PerformanceOverlayForm.Preview(performanceOverlay, overlayOpacity, overlayMode);
+                }
             };
             overlayCard.Controls.Add(overlayOpacitySlider);
 
             var languageZoomCard = AddCard(158, UiLanguage.T(
-                "界面语言 / 缩放比例", "Language / UI scale"), 68, 5, 372, out languageZoomHeading);
+                "语言与缩放", "Language / UI scale"), 68, 5, 372, out languageZoomHeading);
 
             languageSwitch = new CapsuleChoice("中文", "English");
             languageSwitch.Location = new Point(16, 30);
@@ -192,15 +227,15 @@ namespace BasaltLauncher
                 zoomButtons[i] = button;
             }
 
-            var themeCard = AddCard(232, UiLanguage.T("主题模式", "Theme"), 52, 16, 108, out themeHeading);
+            var themeCard = AddCard(232, UiLanguage.T("主题", "Theme"), 52, 16, 108, out themeHeading);
 
             themeSwitch = new CapsuleChoice(
                 UiLanguage.T("跟随系统", "System"),
-                UiLanguage.T("浅色模式", "Light"),
-                UiLanguage.T("暗色模式", "Dark"));
+                UiLanguage.T("浅色", "Light"),
+                UiLanguage.T("暗色", "Dark"));
             themeSwitch.Location = new Point(128, 12);
             themeSwitch.Size = new Size(260, 28);
-            themeSwitch.AccessibleName = UiLanguage.T("主题模式", "Theme");
+            themeSwitch.AccessibleName = UiLanguage.T("主题", "Theme");
             themeSwitch.SelectedIndexChanged += delegate
             {
                 SetThemeChoice(themeSwitch.SelectedIndex == 0 ? UiThemeMode.System
@@ -208,7 +243,7 @@ namespace BasaltLauncher
             };
             themeCard.Controls.Add(themeSwitch);
 
-            var closeCard = AddCard(290, UiLanguage.T("关闭主窗口（×）时",
+            var closeCard = AddCard(290, UiLanguage.T("关闭窗口时",
                 "When closed (×)"), 52, 16, 140, out closeHeading);
 
             closeSwitch = new CapsuleChoice(
@@ -235,11 +270,7 @@ namespace BasaltLauncher
             Controls.Add(statusLabel);
 
             closeButton = MakeActionButton(UiLanguage.T("关闭", "Close"), 254, 372, 80, 30, false);
-            closeButton.Click += delegate
-            {
-                DialogResult = HasSaved ? DialogResult.OK : DialogResult.Cancel;
-                Close();
-            };
+            closeButton.Click += delegate { Close(); };
             Controls.Add(closeButton);
 
             saveButton = MakeActionButton(UiLanguage.T("保存", "Save"), 344, 372, 78, 30, true);
@@ -254,12 +285,12 @@ namespace BasaltLauncher
             SetCloseChoice(closeToTray);
             SetOverlayChoice(performanceOverlay);
             SetOverlayMode(overlayMode);
+            syncingControls = false;
 
             KeyDown += delegate(object sender, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Escape)
                 {
-                    DialogResult = HasSaved ? DialogResult.OK : DialogResult.Cancel;
                     Close();
                 }
             };
@@ -280,7 +311,7 @@ namespace BasaltLauncher
             headingLabel.AutoSize = false;
             headingLabel.Location = new Point(16, headingY);
             headingLabel.Size = new Size(headingWidth, 18);
-            headingLabel.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Bold, GraphicsUnit.Point);
+            headingLabel.Font = new Font("Microsoft YaHei UI", 9.2F, FontStyle.Bold, GraphicsUnit.Point);
             headingLabel.ForeColor = Color.FromArgb(226, 233, 241);
             headingLabel.BackColor = Color.Transparent;
             headingLabel.Text = heading;
@@ -290,38 +321,140 @@ namespace BasaltLauncher
 
         private void SetLanguageChoice(bool value)
         {
+            bool changed = english != value;
             english = value;
             languageSwitch.SetSelected(value ? 1 : 0, true);
+            if (changed && !syncingControls)
+            {
+                ApplyLanguageLive();
+            }
         }
 
         private void SetZoomChoice(int value)
         {
-            zoomPercent = UiZoom.Normalize(value);
+            int normalized = UiZoom.Normalize(value);
+            bool changed = zoomPercent != normalized;
+            zoomPercent = normalized;
             int[] steps = UiZoom.Steps;
             for (int i = 0; i < steps.Length; i++)
             {
                 StyleChoiceButton(zoomButtons[i], steps[i] == zoomPercent);
             }
+            if (changed && !syncingControls)
+            {
+                UiZoom.Preview(zoomPercent);
+                ScaledForm.RefreshAllOpenForms();
+            }
         }
 
         private void SetThemeChoice(UiThemeMode value)
         {
+            bool changed = themeMode != value;
             themeMode = value;
             int idx = value == UiThemeMode.System ? 0 : (value == UiThemeMode.Light ? 1 : 2);
             themeSwitch.SetSelected(idx, true);
+            if (changed && !syncingControls)
+            {
+                UiTheme.Preview(themeMode);
+                UiTheme.ApplyToAllOpenForms();
+            }
         }
 
         private void SetCloseChoice(bool value)
         {
+            bool changed = closeToTray != value;
             closeToTray = value;
             closeSwitch.SetSelected(value ? 0 : 1, true);
+            if (changed && !syncingControls)
+            {
+                TrayHost.PreviewClosePreference(closeToTray);
+            }
         }
 
         private void SetOverlayChoice(bool value)
         {
+            bool changed = performanceOverlay != value;
             performanceOverlay = value;
             overlaySwitch.SetSelected(value ? 1 : 0, true);
             UpdateOverlaySubControls();
+            if (changed && !syncingControls)
+            {
+                PerformanceOverlayForm.Preview(performanceOverlay, overlayOpacity, overlayMode);
+            }
+        }
+
+        private void ApplyLanguageLive()
+        {
+            UiLanguage.English = english;
+            UpdateLocalizedTexts();
+            if (SettingsPreviewed != null)
+            {
+                SettingsPreviewed(this);
+            }
+            ApplyLanguageToControlForms();
+        }
+
+        private static void ApplyLanguageToControlForms()
+        {
+            var openForms = new System.Collections.Generic.List<Form>();
+            foreach (Form open in Application.OpenForms)
+            {
+                openForms.Add(open);
+            }
+            foreach (Form open in openForms)
+            {
+                var controlForm = open as ControlForm;
+                if (controlForm != null && !controlForm.IsDisposed && controlForm.IsHandleCreated)
+                {
+                    controlForm.ApplyLanguage();
+                }
+            }
+        }
+
+        private bool HasUnsavedChanges()
+        {
+            return english != originalEnglish ||
+                closeToTray != originalCloseToTray ||
+                zoomPercent != originalZoomPercent ||
+                performanceOverlay != originalPerformanceOverlay ||
+                overlayOpacity != originalOverlayOpacity ||
+                overlayMode != originalOverlayMode ||
+                themeMode != originalThemeMode;
+        }
+
+        private void RevertPreview()
+        {
+            bool previous = syncingControls;
+            syncingControls = true;
+            try
+            {
+                UiLanguage.English = originalEnglish;
+                SetLanguageChoice(originalEnglish);
+                SetZoomChoice(originalZoomPercent);
+                SetThemeChoice(originalThemeMode);
+                SetCloseChoice(originalCloseToTray);
+                SetOverlayChoice(originalPerformanceOverlay);
+                SetOverlayMode(originalOverlayMode);
+                overlayOpacity = originalOverlayOpacity;
+                overlayOpacitySlider.Value = overlayOpacity;
+                overlayOpacityValue.Text = overlayOpacity.ToString(CultureInfo.InvariantCulture) + "%";
+                UpdateLocalizedTexts();
+            }
+            finally
+            {
+                syncingControls = previous;
+            }
+            if (SettingsPreviewed != null)
+            {
+                SettingsPreviewed(this);
+            }
+            ApplyLanguageToControlForms();
+            TrayHost.PreviewClosePreference(originalCloseToTray);
+            UiZoom.Load();
+            UiTheme.Load();
+            PerformanceOverlayForm.ClearPreview();
+            UiTheme.ApplyToAllOpenForms();
+            ScaledForm.RefreshAllOpenForms();
         }
 
         private void UpdateOverlaySubControls()
@@ -347,13 +480,14 @@ namespace BasaltLauncher
             {
                 overlayOpacityValue.ForeColor = enabled
                     ? Color.FromArgb(240, 166, 58)
-                    : Color.FromArgb(106, 119, 133);
+                    : Color.FromArgb(136, 149, 164);
             }
             SetOverlayMode(overlayMode);
         }
 
         private void SetOverlayMode(PerformanceOverlayMode value)
         {
+            bool changed = overlayMode != value;
             overlayMode = value;
             PerformanceOverlayMode[] modes =
             {
@@ -371,7 +505,7 @@ namespace BasaltLauncher
                         selected ? Color.FromArgb(46, 52, 60) : Color.FromArgb(22, 28, 35),
                         Color.FromArgb(28, 35, 44),
                         Color.FromArgb(22, 28, 35),
-                        Color.FromArgb(106, 119, 133),
+                        Color.FromArgb(136, 149, 164),
                         Color.FromArgb(34, 43, 53),
                         120);
                 }
@@ -379,6 +513,10 @@ namespace BasaltLauncher
                 {
                     StyleChoiceButton(overlayModeButtons[i], selected);
                 }
+            }
+            if (changed && !syncingControls)
+            {
+                PerformanceOverlayForm.Preview(performanceOverlay, overlayOpacity, overlayMode);
             }
         }
 
@@ -398,14 +536,14 @@ namespace BasaltLauncher
             }
             opacityLabel.Text = UiLanguage.T("透明度", "Opacity");
             languageZoomHeading.Text = UiLanguage.T(
-                "界面语言 / 缩放比例", "Language / UI scale");
-            themeHeading.Text = UiLanguage.T("主题模式", "Theme");
+                "语言与缩放", "Language / UI scale");
+            themeHeading.Text = UiLanguage.T("主题", "Theme");
             themeSwitch.SetLabels(
                 UiLanguage.T("跟随系统", "System"),
-                UiLanguage.T("浅色模式", "Light"),
-                UiLanguage.T("暗色模式", "Dark"));
-            themeSwitch.AccessibleName = UiLanguage.T("主题模式", "Theme");
-            closeHeading.Text = UiLanguage.T("关闭主窗口（×）时", "When closed (×)");
+                UiLanguage.T("浅色", "Light"),
+                UiLanguage.T("暗色", "Dark"));
+            themeSwitch.AccessibleName = UiLanguage.T("主题", "Theme");
+            closeHeading.Text = UiLanguage.T("关闭窗口时", "When closed (×)");
             closeSwitch.SetLabels(
                 UiLanguage.T("最小化到托盘", "Minimize to tray"),
                 UiLanguage.T("关闭控制台", "Close console"));
@@ -414,7 +552,7 @@ namespace BasaltLauncher
             saveButton.Text = UiLanguage.T("保存", "Save");
         }
 
-        private void SaveSettings()
+        private bool SaveSettings()
         {
             if (!UiZoom.Save(zoomPercent))
             {
@@ -422,7 +560,7 @@ namespace BasaltLauncher
                 statusLabel.Text = UiLanguage.T(
                     "无法保存缩放比例，请检查配置目录是否可写。",
                     "Could not save the zoom level. Check that the config folder is writable.");
-                return;
+                return false;
             }
             bool saveClosePreference = TrayHost.ClosePreferenceKnown ||
                 closeToTray != originalCloseToTray;
@@ -432,9 +570,8 @@ namespace BasaltLauncher
                 statusLabel.Text = UiLanguage.T(
                     "无法保存设置，请检查配置目录是否可写。",
                     "Could not save settings. Check that the config folder is writable.");
-                return;
+                return false;
             }
-            originalCloseToTray = closeToTray;
             if (!PerformanceOverlayPreference.Save(
                 performanceOverlay, overlayOpacity, overlayMode))
             {
@@ -442,7 +579,7 @@ namespace BasaltLauncher
                 statusLabel.Text = UiLanguage.T(
                     "无法保存性能悬浮窗设置，请检查配置目录是否可写。",
                     "Could not save the performance overlay setting. Check the config folder.");
-                return;
+                return false;
             }
             if (!UiTheme.Save(themeMode))
             {
@@ -450,50 +587,72 @@ namespace BasaltLauncher
                 statusLabel.Text = UiLanguage.T(
                     "无法保存主题设置，请检查配置目录是否可写。",
                     "Could not save the theme setting. Check that the config folder is writable.");
-                return;
+                return false;
             }
             UiLanguage.English = english;
             UiLanguage.Save(LauncherStorage.PrefsWritePath);
             HasSaved = true;
+            originalEnglish = english;
+            originalCloseToTray = closeToTray;
+            originalZoomPercent = zoomPercent;
+            originalPerformanceOverlay = performanceOverlay;
+            originalOverlayOpacity = overlayOpacity;
+            originalOverlayMode = overlayMode;
+            originalThemeMode = themeMode;
+            PerformanceOverlayForm.ClearPreview();
             UpdateLocalizedTexts();
             statusLabel.ForeColor = Color.FromArgb(126, 204, 150);
             statusLabel.Text = UiLanguage.T("设置已保存", "Settings saved");
 
-            Form owner = Owner;
-            if (owner != null && !owner.IsDisposed && owner.IsHandleCreated)
-            {
-                try
-                {
-                    owner.BeginInvoke(new Action(PerformanceOverlayForm.ApplyPreference));
-                }
-                catch (InvalidOperationException)
-                {
-                    PerformanceOverlayForm.ApplyPreference();
-                }
-            }
-            else
-            {
-                PerformanceOverlayForm.ApplyPreference();
-            }
+            // ApplyToAllOpenForms below also refreshes the overlay. Do not
+            // enqueue a second preference read after the dialog has painted.
             if (SettingsSaved != null)
             {
                 SettingsSaved(this);
             }
-            var openForms = new System.Collections.Generic.List<Form>();
-            foreach (Form open in Application.OpenForms)
+            ApplyLanguageToControlForms();
+            UiTheme.ApplyToAllOpenForms();
+            ScaledForm.RefreshAllOpenForms();
+            return true;
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (e.CloseReason != CloseReason.WindowsShutDown && HasUnsavedChanges())
             {
-                openForms.Add(open);
-            }
-            foreach (Form open in openForms)
-            {
-                var controlForm = open as ControlForm;
-                if (controlForm != null && !controlForm.IsDisposed && controlForm.IsHandleCreated)
+                DialogResult choice = SettingsUnsavedPrompt.Show(this);
+                if (choice == DialogResult.Yes)
                 {
-                    controlForm.ApplyLanguage();
+                    if (!SaveSettings())
+                    {
+                        e.Cancel = true;
+                    }
+                }
+                else if (choice == DialogResult.No)
+                {
+                    RevertPreview();
+                }
+                else
+                {
+                    e.Cancel = true;
+                }
+                if (e.Cancel)
+                {
+                    return;
                 }
             }
-            ScaledForm.RefreshAllOpenForms();
-            UiTheme.ApplyToAllOpenForms();
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            base.OnFormClosed(e);
+            if (HasUnsavedChanges())
+            {
+                RevertPreview();
+            }
+            PerformanceOverlayForm.ClearPreview();
+            PerformanceOverlayForm.ApplyPreference();
         }
 
         private static FlatButton MakeChoiceButton(string text, int x, int y, int width,
@@ -517,7 +676,7 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(w, h);
-            button.Font = new Font("Microsoft YaHei UI", 8.1F,
+            button.Font = new Font("Microsoft YaHei UI", 9F,
                 accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
             if (accent)
             {

@@ -7,13 +7,17 @@ namespace BasaltLauncher
 {
     /// <summary>
     /// A compact, theme-matched opacity slider. It paints itself so the settings
-    /// card does not inherit the classic Windows trackbar chrome.
+    /// card does not inherit the classic Windows trackbar chrome, with smooth
+    /// Apple-style thumb feedback and spring-interpolated step changes.
     /// </summary>
     internal sealed class OpacitySlider : Control
     {
         private int minimum = 40;
         private int maximum = 100;
         private int value = 90;
+        private float visualValue = 90f;
+        private float hoverT;
+        private float pressT;
         private bool dragging;
 
         internal event EventHandler ValueChanged;
@@ -38,7 +42,7 @@ namespace BasaltLauncher
             set
             {
                 minimum = value;
-                Value = this.value;
+                SetValue(this.value, false);
             }
         }
 
@@ -48,25 +52,49 @@ namespace BasaltLauncher
             set
             {
                 maximum = Math.Max(minimum + 1, value);
-                Value = this.value;
+                SetValue(this.value, false);
             }
         }
 
         internal int Value
         {
             get { return value; }
-            set
+            // Programmatic values restore the thumb immediately. Only pointer
+            // clicks explicitly request a spring in SetFromX.
+            set { SetValue(value, false); }
+        }
+
+        private void SetValue(int target, bool animate)
+        {
+            int next = Math.Max(minimum, Math.Min(maximum, target));
+            if (next == this.value)
             {
-                int next = Math.Max(minimum, Math.Min(maximum, value));
-                if (next == this.value)
+                if (!animate)
                 {
-                    return;
+                    UiMotion.Stop(this, "slider-value");
+                    visualValue = next;
+                    Invalidate();
                 }
-                this.value = next;
-                Invalidate();
-                EventHandler handler = ValueChanged;
-                if (handler != null) handler(this, EventArgs.Empty);
+                return;
             }
+            this.value = next;
+            if (animate && Visible && UiMotion.Enabled)
+            {
+                UiMotion.Spring(this, "slider-value", visualValue, next, 0.20f, 1.0f,
+                    delegate(float current)
+                    {
+                        visualValue = current;
+                        Invalidate();
+                    }, 0.05f);
+            }
+            else
+            {
+                UiMotion.Stop(this, "slider-value");
+                visualValue = next;
+                Invalidate();
+            }
+            EventHandler handler = ValueChanged;
+            if (handler != null) handler(this, EventArgs.Empty);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -74,39 +102,58 @@ namespace BasaltLauncher
             base.OnPaint(e);
             Graphics graphics = e.Graphics;
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
             float scale = UiScale.For(this);
-            int left = Math.Max(4, (int)Math.Round(9f * scale));
-            int right = Math.Max(left + 1, Width - left);
-            int center = Height / 2;
-            int trackHeight = Math.Max(2, (int)Math.Round(4f * scale));
-            int top = center - trackHeight / 2;
+            float left = Math.Max(4f, 9f * scale);
+            float right = Math.Max(left + 1f, Width - left);
+            float center = Height / 2f;
+            float trackHeight = Math.Max(2f, 4f * scale);
+            float top = center - trackHeight / 2f;
+            float clampedVisual = Math.Max(minimum, Math.Min(maximum, visualValue));
             float ratio = maximum == minimum
                 ? 0F
-                : (value - minimum) / (float)(maximum - minimum);
+                : (clampedVisual - minimum) / (maximum - minimum);
 
+            RectangleF trackRect = new RectangleF(left, top, right - left, trackHeight);
+            using (var trackPath = CardPanel.RoundRectF(trackRect, trackHeight / 2f))
             using (var track = new SolidBrush(UiTheme.IsLight
                 ? Color.FromArgb(214, 222, 232)
                 : Color.FromArgb(40, 51, 63)))
             {
-                graphics.FillRectangle(track, left, top, right - left, trackHeight);
+                graphics.FillPath(track, trackPath);
             }
 
-            int fillWidth = (int)Math.Round((right - left) * ratio);
-            if (fillWidth > 0)
+            float fillWidth = (right - left) * ratio;
+            if (fillWidth > 0.5f)
             {
                 Color accent = UiTheme.IsLight
                     ? (Focused ? Color.FromArgb(225, 146, 28) : Color.FromArgb(214, 136, 22))
                     : (Focused ? Color.FromArgb(247, 183, 89) : Color.FromArgb(240, 166, 58));
+                RectangleF fillRect = new RectangleF(left, top, fillWidth, trackHeight);
+                using (var fillPath = CardPanel.RoundRectF(fillRect, trackHeight / 2f))
                 using (var fill = new SolidBrush(accent))
                 {
-                    graphics.FillRectangle(fill, left, top, fillWidth, trackHeight);
+                    graphics.FillPath(fill, fillPath);
                 }
             }
 
-            int thumbX = left + fillWidth;
-            int radius = Math.Max(3, (int)Math.Round(5f * scale));
-            int diameter = radius * 2;
+            float thumbX = left + fillWidth;
+            float baseRadius = Math.Max(3f, 5f * scale);
+            float radius = baseRadius * (1f + 0.08f * hoverT + 0.10f * pressT);
+            float haloStrength = Math.Max(hoverT * 0.45f, pressT);
+            if (haloStrength > 0.01f)
+            {
+                float haloRadius = radius + (3.2f * scale) * haloStrength;
+                int haloAlpha = (int)Math.Round((UiTheme.IsLight ? 44 : 58) * haloStrength);
+                using (var halo = new SolidBrush(Color.FromArgb(haloAlpha, 240, 166, 58)))
+                {
+                    graphics.FillEllipse(halo, thumbX - haloRadius, center - haloRadius,
+                        haloRadius * 2f, haloRadius * 2f);
+                }
+            }
+
+            float diameter = radius * 2f;
             using (var thumb = new SolidBrush(UiTheme.IsLight
                 ? Color.FromArgb(255, 255, 255)
                 : Color.FromArgb(235, 239, 244)))
@@ -119,6 +166,40 @@ namespace BasaltLauncher
             }
         }
 
+        private void AnimatePress(bool down)
+        {
+            UiMotion.Animate(this, "slider-press", pressT, down ? 1f : 0f,
+                down ? UiMotion.PressDownMs : UiMotion.PressUpMs,
+                delegate(float amount)
+                {
+                    pressT = UiMotion.Clamp01(amount);
+                    Invalidate();
+                });
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            UiMotion.Animate(this, "slider-hover", hoverT, 1f, UiMotion.HoverInMs, delegate(float amount)
+            {
+                hoverT = amount;
+                Invalidate();
+            });
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (!dragging)
+            {
+                UiMotion.Animate(this, "slider-hover", hoverT, 0f, UiMotion.HoverOutMs, delegate(float amount)
+                {
+                    hoverT = amount;
+                    Invalidate();
+                });
+            }
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Left)
@@ -126,7 +207,8 @@ namespace BasaltLauncher
                 dragging = true;
                 Capture = true;
                 Focus();
-                SetFromX(e.X);
+                AnimatePress(true);
+                SetFromX(e.X, true);
             }
             base.OnMouseDown(e);
         }
@@ -135,7 +217,7 @@ namespace BasaltLauncher
         {
             if (dragging)
             {
-                SetFromX(e.X);
+                SetFromX(e.X, false);
             }
             base.OnMouseMove(e);
         }
@@ -146,7 +228,16 @@ namespace BasaltLauncher
             {
                 dragging = false;
                 Capture = false;
-                SetFromX(e.X);
+                AnimatePress(false);
+                if (!ClientRectangle.Contains(e.Location))
+                {
+                    UiMotion.Animate(this, "slider-hover", hoverT, 0f, UiMotion.HoverOutMs, delegate(float amount)
+                    {
+                        hoverT = amount;
+                        Invalidate();
+                    });
+                }
+                SetFromX(e.X, false);
             }
             base.OnMouseUp(e);
         }
@@ -155,34 +246,34 @@ namespace BasaltLauncher
         {
             if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Down)
             {
-                Value -= 5;
+                SetValue(value - 5, false);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.Right || e.KeyCode == Keys.Up)
             {
-                Value += 5;
+                SetValue(value + 5, false);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.Home)
             {
-                Value = minimum;
+                SetValue(minimum, false);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.End)
             {
-                Value = maximum;
+                SetValue(maximum, false);
                 e.Handled = true;
             }
             base.OnKeyDown(e);
         }
 
-        private void SetFromX(int x)
+        private void SetFromX(int x, bool animate)
         {
             int left = Math.Max(4, (int)Math.Round(9f * UiScale.For(this)));
             int right = Math.Max(left + 1, Width - left);
             float ratio = (x - left) / (float)(right - left);
             ratio = Math.Max(0F, Math.Min(1F, ratio));
-            Value = minimum + (int)Math.Round((maximum - minimum) * ratio);
+            SetValue(minimum + (int)Math.Round((maximum - minimum) * ratio), animate);
         }
     }
 }

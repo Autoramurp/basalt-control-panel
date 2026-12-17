@@ -208,6 +208,11 @@ namespace BasaltLauncher
             return HideToTray(form);
         }
 
+        internal static void PreviewClosePreference(bool toTray)
+        {
+            CloseToTray = toTray;
+        }
+
         internal static bool SetClosePreference(bool toTray)
         {
             CloseToTray = toTray;

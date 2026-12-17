@@ -118,7 +118,7 @@ namespace BasaltLauncher
                     case InstallFailureKind.RestartRequired:
                         return "Microsoft 运行库已安装，需要重启 Windows 后才能继续。";
                     case InstallFailureKind.Unsupported:
-                        return "需要 Windows x64。";
+                        return UnsupportedArchitectureText();
                 }
                 string action = string.IsNullOrWhiteSpace(StageAction)
                     ? SetupSteps.FailedAction((int)Stage)
@@ -176,13 +176,29 @@ namespace BasaltLauncher
                     case InstallFailureKind.OfflinePolicy:
                         return "请关闭该设置或预先下载所需文件后重试。";
                     case InstallFailureKind.Unsupported:
-                        return "请使用 Windows x64。";
+                        return SupportedArchitectureText();
                     case InstallFailureKind.StageTimeout:
                         return "请稍后重试；若反复超时，请打开运行日志查看详细输出。";
                     default:
                         return "请打开运行日志查看详细输出。";
                 }
             }
+        }
+
+        private static string UnsupportedArchitectureText()
+        {
+            WindowsArchitectureKind os = WindowsArchitecture.CurrentOs;
+            if (os == WindowsArchitectureKind.X64 || os == WindowsArchitectureKind.Arm64)
+                return "需要 " + WindowsArchitecture.WindowsLabel(os) + "。";
+            return "需要 Windows x64 或 Windows ARM64。";
+        }
+
+        private static string SupportedArchitectureText()
+        {
+            WindowsArchitectureKind os = WindowsArchitecture.CurrentOs;
+            if (os == WindowsArchitectureKind.X64 || os == WindowsArchitectureKind.Arm64)
+                return "请使用 " + WindowsArchitecture.WindowsLabel(os) + "。";
+            return "请使用 Windows x64 或 Windows ARM64。";
         }
 
         private string ReasonText()

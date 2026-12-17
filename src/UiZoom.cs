@@ -47,6 +47,11 @@ namespace BasaltLauncher
             }
         }
 
+        internal static void Preview(int value)
+        {
+            percent = Normalize(value);
+        }
+
         internal static bool Save(int value)
         {
             int normalized = Normalize(value);

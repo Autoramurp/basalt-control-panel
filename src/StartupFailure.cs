@@ -23,6 +23,7 @@ namespace BasaltLauncher
         internal readonly List<string> Advice = new List<string>();
         internal string Detail = "";
         internal string Key = "";
+        internal string Category = "";
         internal bool TimedOut;
         internal double GpuTotalMib;
 
@@ -107,7 +108,8 @@ namespace BasaltLauncher
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         internal static StartupFailure FromLog(string root, string model, string context,
-            bool timedOut, int exitCode, long fromOffset = 0, DateTime? started = null)
+            bool timedOut, int exitCode, long fromOffset = 0, DateTime? started = null,
+            string lastStage = null, TimeSpan? waited = null)
         {
             var failure = new StartupFailure
             {
@@ -143,7 +145,7 @@ namespace BasaltLauncher
             failure.GpuTotalMib = LargestGpuTotalMib();
             failure.ExitStatus = timedOut ? "Timeout" : exitCode == -1 ? "ExitUnknown" :
                 "ServiceExit=" + exitCode + " (0x" + exitCode.ToString("X8") + ")";
-            failure.Classify(all, timedOut, exitCode);
+            failure.Classify(all, timedOut, exitCode, lastStage, waited);
             failure.Detail = failure.BuildDetail(logPath, enginePath, tail, engineTail, exitCode);
             if (unscoped.Length > 0)
                 failure.Detail += "\n引擎输出无时间戳，无法确认所属启动，未用于判断原因：\n" + unscoped;
@@ -151,6 +153,36 @@ namespace BasaltLauncher
                 ? failure.Cause.Substring(0, Math.Min(40, failure.Cause.Length))
                 : "startup";
             return failure;
+        }
+
+        /// <summary>
+        /// Bounded progress snapshot for the active startup attempt: launcher
+        /// output written after fromOffset plus the current engine log section.
+        /// Used only by StartupWatchdog to recognize real loading advancement.
+        /// </summary>
+        internal static string ReadAttemptLog(string root, long fromOffset, DateTime? started)
+        {
+            if (string.IsNullOrWhiteSpace(root)) return "";
+            string logPath = Path.Combine(root, "launcher_run.log");
+            string launcher = ReadTail(logPath, fromOffset, 64 * 1024, Encoding.Default);
+            string enginePath = "";
+            Match engineMatch = LastMatch(EngineLogPath, launcher);
+            if (!engineMatch.Success)
+                engineMatch = LastMatch(EngineLogPath, ReadTail(logPath, fromOffset, 32768, Encoding.Default, true));
+            if (engineMatch.Success) enginePath = engineMatch.Groups[1].Value.Trim();
+            string engine = enginePath.Length > 0
+                ? ReadTail(enginePath, 0, 128 * 1024, Encoding.UTF8)
+                : "";
+            if (started.HasValue && engine.Length > 0)
+            {
+                string scoped = CurrentEngineLog(engine, started.Value);
+                if (scoped.Length > 0) engine = scoped;
+                else if (Regex.IsMatch(engine, @"(?m)^\d\d-\d\d \d\d:\d\d:\d\d"))
+                    engine = "";
+                else if (engine.Length > 16384)
+                    engine = engine.Substring(engine.Length - 16384);
+            }
+            return launcher + "\n" + engine;
         }
 
         // engine.log is appended across runs, unlike the offset-scoped launcher output.
@@ -175,6 +207,50 @@ namespace BasaltLauncher
             return result.ToString();
         }
 
+        internal static StartupFailure FromConfigProblem(string model, string context,
+            string title, string message)
+        {
+            string clean = DiagnosticsLog.Redact(message ?? "").Trim();
+            var failure = new StartupFailure
+            {
+                Model = model ?? "",
+                Context = context ?? "",
+                Title = string.IsNullOrWhiteSpace(title) ? "配置失败" : title.Trim()
+            };
+            string cause;
+            List<string> advice;
+            string category;
+            if (StartupLogClassifier.TryClassify(clean, failure.Context, out cause, out advice,
+                out category))
+            {
+                failure.Category = category;
+                failure.Cause = cause;
+                if (advice != null) failure.Advice.AddRange(advice);
+            }
+            else if (Regex.IsMatch(clean, @"版本|version|不匹配|mismatch", RegexOptions.IgnoreCase) &&
+                     Regex.IsMatch(clean, @"配置|config", RegexOptions.IgnoreCase))
+            {
+                failure.Cause = "配置格式版本不匹配：" + clean;
+                failure.Advice.Add("先备份当前预设和配置文件，再用与引擎匹配的 Basalt 控制台或引擎重新生成配置；不要自动清空全部预设。");
+                failure.Advice.Add("确认控制台、引擎和配置文件没有混用不同版本；修正后重试，无需重新下载模型。");
+            }
+            else if (Regex.IsMatch(clean, @"字段|field|\bkey\b|参数|invalid value|out of range", RegexOptions.IgnoreCase))
+            {
+                failure.Cause = "配置文件字段错误：" + clean;
+                failure.Advice.Add("先备份当前预设，在“配置向导”或配置文件中核对该字段并恢复有效值；不要清空全部预设或删除模型。");
+                failure.Advice.Add("确认配置版本与控制台、引擎匹配，再重新生成该项配置。");
+            }
+            else
+            {
+                failure.Cause = "配置文件不可用：" + (clean.Length > 0 ? clean : "配置检查未通过。");
+                failure.Advice.Add("先备份当前预设，再用“配置向导”检查并重新生成配置；不要自动清空全部预设。");
+                failure.Advice.Add("确认 Basalt 目录可写且控制台与引擎版本匹配；无需重新下载模型。");
+            }
+            failure.Detail = "配置问题: " + clean;
+            failure.Key = failure.Cause.Substring(0, Math.Min(40, failure.Cause.Length));
+            return failure;
+        }
+
         internal static StartupFailure FromException(string model, string context, Exception error)
         {
             var failure = new StartupFailure
@@ -188,7 +264,17 @@ namespace BasaltLauncher
             int output = message.IndexOf("引擎输出：", StringComparison.Ordinal);
             string summary = output > 0 ? message.Substring(0, output) : message;
             if (output > 0) failure.Cause = summary.Trim();
-            if (failure.SpecificFailure(summary, 0))
+            string classifierCause;
+            List<string> classifierAdvice;
+            string classifierCategory;
+            if (StartupLogClassifier.TryClassify(summary, failure.Context,
+                out classifierCause, out classifierAdvice, out classifierCategory))
+            {
+                failure.Category = classifierCategory;
+                failure.Cause = classifierCause;
+                if (classifierAdvice != null) failure.Advice.AddRange(classifierAdvice);
+            }
+            else if (failure.SpecificFailure(summary, 0))
             {
                 // Keep the original exception and raw output in the detailed log below.
             }
@@ -261,8 +347,8 @@ namespace BasaltLauncher
             else if (message.IndexOf("模型", StringComparison.Ordinal) >= 0 ||
                      lower.IndexOf("model", StringComparison.Ordinal) >= 0)
             {
-                failure.Advice.Add(UiLanguage.T("重新选择模型文件，或重新下载该模型",
-                    "Pick the model again, or download it again"));
+                failure.Advice.Add(UiLanguage.T("重新选择模型文件，并核对模型是否完整；优先使用同版本完整备份或从原来源补齐缺失分片，避免直接用其它版本文件覆盖。",
+                    "Pick the model again and verify its completeness; prefer a complete same-revision backup or restore missing parts from the original source."));
             }
             if (failure.Advice.Count == 0 && error != null)
             {
@@ -380,8 +466,9 @@ namespace BasaltLauncher
                     "A runtime or engine DLL is corrupted or mismatched (0xC000007B).");
                 Advice.Add(UiLanguage.T("配置向导 → 在线修复，重新部署 64 位引擎与 CUDA 运行库。",
                     "Setup wizard → repair online to restore 64-bit engine and CUDA DLLs."));
-                Advice.Add(UiLanguage.T("若仍出现，请安装最新的 Microsoft VC++ x64 运行库。",
-                    "If it persists, install the latest Microsoft VC++ x64 redistributable."));
+                string archLabel = RuntimeArchitectureLabel();
+                Advice.Add(UiLanguage.T("若仍出现，请安装最新的 Microsoft VC++ " + archLabel + " 运行库。",
+                    "If it persists, install the latest Microsoft VC++ " + archLabel + " redistributable."));
                 return true;
             }
             if (Regex.IsMatch(text, @"(?:No module named ['""]model_file['""])"))
@@ -496,7 +583,8 @@ namespace BasaltLauncher
                 "Close dynamic wallpapers, GPU-accelerated browsers and retry"));
         }
 
-        private bool ClassifyKnownReason(string text, bool timedOut, int exitCode)
+        private bool ClassifyKnownReason(string text, bool timedOut, int exitCode,
+            string lastStage = null, TimeSpan? waited = null)
         {
             if (CudaRuntime.IsMatch(text) && !OutOfMemory.IsMatch(text) && !CudaMismatch.IsMatch(text) && !NoDevice.IsMatch(text))
             {
@@ -540,8 +628,7 @@ namespace BasaltLauncher
                     "The engine cannot see a usable NVIDIA card.");
                 Advice.Add(UiLanguage.T("打开“多卡配置”确认显卡已选中",
                     "Open the multi-GPU settings and select the card"));
-                Advice.Add(UiLanguage.T("更新 NVIDIA 驱动",
-                    "Update the NVIDIA driver"));
+                Advice.Add(DriverUpdateAdvice());
                 Advice.Add(UiLanguage.T("检查 CUDA_VISIBLE_DEVICES 是否屏蔽了显卡",
                     "Check whether CUDA_VISIBLE_DEVICES hides the card"));
                 return true;
@@ -559,8 +646,8 @@ namespace BasaltLauncher
                     : UiLanguage.T("配置向导 → 在线修复，补回运行库",
                         "Setup wizard → repair online to restore the runtime"));
                 if (!cudaDll)
-                    Advice.Add(UiLanguage.T("安装最新 VC++ x64 运行库后重试",
-                        "Install the latest VC++ x64 runtime and retry"));
+                    Advice.Add(UiLanguage.T("安装最新 VC++ " + RuntimeArchitectureLabel() + " 运行库后重试",
+                        "Install the latest VC++ " + RuntimeArchitectureLabel() + " runtime and retry"));
                 return true;
             }
 
@@ -568,8 +655,7 @@ namespace BasaltLauncher
             {
                 Cause = UiLanguage.T("显卡驱动或引擎与当前显卡不匹配。",
                     "The GPU driver or engine does not match this card.");
-                Advice.Add(UiLanguage.T("更新 NVIDIA 驱动到较新版本",
-                    "Update the NVIDIA driver to a recent version"));
+                Advice.Add(DriverUpdateAdvice());
                 Advice.Add(UiLanguage.T("配置向导 → 在线修复，更新引擎",
                     "Setup wizard → repair online to update the engine"));
                 return true;
@@ -612,9 +698,9 @@ namespace BasaltLauncher
             {
                 Cause = UiLanguage.T("模型文件无法读取或已损坏。",
                     "The model file cannot be read or is damaged.");
-                Advice.Add(UiLanguage.T("重新下载或校验这个模型文件",
-                    "Download or verify this model file again"));
-                Advice.Add(UiLanguage.T("换一个模型启动，确认是否只有它有问题",
+                Advice.Add(UiLanguage.T("优先使用同一模型的完整备份，或从原来源核对文件完整性；分片模型只需补齐缺失或异常分片，不要用其它版本文件替代。",
+                    "Prefer a complete same-revision backup or verify/restore the affected part from the original source."));
+                Advice.Add(UiLanguage.T("换一个模型启动，确认是否只有它有问题。",
                     "Start another model to see whether only this file fails"));
                 return true;
             }
@@ -672,36 +758,25 @@ namespace BasaltLauncher
                 return true;
             }
 
-            if (VisionFail.IsMatch(text))
+            if (VisionFail.IsMatch(text) && !ComponentFallbackLine(text, "vision"))
             {
                 Cause = UiLanguage.T("视觉组件（投影模型）加载失败。",
                     "The vision projector failed to load.");
-                Advice.Add(UiLanguage.T("在“高级”里关闭视觉功能后重试",
-                    "Turn off vision under Advanced and retry"));
-                Advice.Add(UiLanguage.T("配置向导 → 在线修复，更新引擎",
-                    "Setup wizard → repair online to update the engine"));
+                Advice.Add(UiLanguage.T("核对视觉组件文件与路径，并确认引擎版本支持该视觉架构。",
+                    "Check the vision component file/path and confirm the engine supports it."));
+                Advice.Add(UiLanguage.T("仅当该模型支持纯文本启动时，可在“高级”里关闭视觉功能后重试；不要误判为主模型损坏。",
+                    "If the model supports text-only startup, turn off vision under Advanced; do not assume the main model is damaged."));
                 return true;
             }
 
-            if (SpecFail.IsMatch(text))
+            if (SpecFail.IsMatch(text) && !ComponentFallbackLine(text, "draft"))
             {
-                Cause = UiLanguage.T("投机解码组件不被当前模型或引擎支持。",
-                    "The speculative-decoding draft is not supported here.");
-                Advice.Add(UiLanguage.T("在“高级”里关闭投机解码后重试",
-                    "Turn off speculative decoding under Advanced and retry"));
-                Advice.Add(UiLanguage.T("配置向导 → 在线修复，更新引擎",
-                    "Setup wizard → repair online to update the engine"));
-                return true;
-            }
-
-            if (ExpertBudget.IsMatch(text))
-            {
-                Cause = UiLanguage.T("专家驻留预算或 RAM 预留超出可用内存，被引擎拒绝。",
-                    "The expert resident budget or RAM floor exceeds available memory.");
-                Advice.Add(UiLanguage.T("在“高级”里降低专家驻留预算",
-                    "Lower the expert resident budget under Advanced"));
-                Advice.Add(UiLanguage.T("降低 RAM 预留档位后重试",
-                    "Lower the RAM reserve preset and retry"));
+                Cause = UiLanguage.T("投机解码或草稿组件与当前模型或引擎不兼容或加载失败。",
+                    "The speculative-decoding draft failed or is incompatible.");
+                Advice.Add(UiLanguage.T("在“高级”里关闭投机解码，或换用与当前模型匹配的草稿模型后重试。",
+                    "Turn off speculative decoding under Advanced or use a matching draft model."));
+                Advice.Add(UiLanguage.T("这是投机解码组件问题，不表示主模型权重损坏，无需仅因此重新下载主模型。",
+                    "This is a draft-component issue, not main-model weight corruption; do not re-download the main model for it."));
                 return true;
             }
 
@@ -718,19 +793,41 @@ namespace BasaltLauncher
 
             if (timedOut)
             {
-                // Reached either by the 120 s silence check or by the 300 s cap,
-                // so the wording must not promise one specific duration.
-                Cause = UiLanguage.T("等待服务就绪超时：加载可能卡住、被占用或过慢。",
-                    "Timed out waiting for the service: loading may be stuck, busy or too slow.");
-                Advice.Add(UiLanguage.T("打开“查看日志”确认停在哪一步",
-                    "Open the log to see which step stalls"));
-                Advice.Add(UiLanguage.T("检查模型所在磁盘的读取速度和可用内存，确认加载是否仍在进行。", "Check disk activity and available memory during model loading."));
+                string duration = waited.HasValue && waited.Value.TotalSeconds >= 1
+                    ? ((int)Math.Round(waited.Value.TotalSeconds)).ToString(CultureInfo.InvariantCulture) + " 秒"
+                    : "一段时间";
+                string stage = string.IsNullOrWhiteSpace(lastStage) ? "未知（未取得加载阶段）" : lastStage.Trim();
+                Cause = UiLanguage.T(
+                    "等待服务就绪超时：已等待 " + duration + "，最后阶段：" + stage + "。加载可能卡住、被占用或过慢。",
+                    "Timed out after " + duration + " waiting for the service. Last stage: " + stage +
+                    ". Loading may be stuck, busy or too slow.");
+                Advice.Add(UiLanguage.T("查看运行日志中的最后加载阶段，确认是否仍有真实读取或加载进展。",
+                    "Check the last loading stage in the log and whether real progress is still occurring."));
+                Advice.Add(UiLanguage.T("检查模型所在磁盘读取速度、连接和可用内存；大型模型首次加载请避免同时运行其它重负载程序后重试。",
+                    "Check disk speed/connection and available memory; retry large first-time loads without other heavy apps."));
+                Advice.Add(UiLanguage.T("若长时间没有任何加载进展，再重启服务或检查磁盘/引擎日志；仍失败可导出日志。",
+                    "If no progress appears for a long time, restart or inspect disk/engine logs; export the log if it persists."));
                 return true;
             }
             return false;
         }
 
-        private void Classify(string text, bool timedOut, int exitCode)
+        private static bool ComponentFallbackLine(string text, string kind)
+        {
+            Regex word = kind == "vision" ? VisionFail : SpecFail;
+            foreach (string raw in (text ?? "").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || !word.IsMatch(line)) continue;
+                if (Regex.IsMatch(line, @"\b(?:disabled|falling\s+back|fall\s+back|skipping|skipped|warning)\b|已关闭|回退|跳过|警告", RegexOptions.IgnoreCase))
+                    continue;
+                return false;
+            }
+            return true;
+        }
+
+        private void Classify(string text, bool timedOut, int exitCode,
+            string lastStage = null, TimeSpan? waited = null)
         {
             text = text ?? "";
             if (KvPool.IsMatch(text))
@@ -739,8 +836,19 @@ namespace BasaltLauncher
                 return;
             }
 
+            string scopedCause;
+            List<string> scopedAdvice;
+            string scopedCategory;
+            if (StartupLogClassifier.TryClassify(text, Context, out scopedCause,
+                out scopedAdvice, out scopedCategory))
+            {
+                Category = scopedCategory;
+                Cause = scopedCause;
+                if (scopedAdvice != null) Advice.AddRange(scopedAdvice);
+                return;
+            }
             if (SpecificFailure(text, exitCode)) return;
-            if (ClassifyKnownReason(text, timedOut, exitCode)) return;
+            if (ClassifyKnownReason(text, timedOut, exitCode, lastStage, waited)) return;
 
             Match flags = Regex.Match(text, @"could not check this model's flags \(exit code (-?\d+)\)", RegexOptions.IgnoreCase);
             if (flags.Success)
@@ -1021,6 +1129,24 @@ namespace BasaltLauncher
             {
                 return 0;
             }
+        }
+
+        private static string DriverUpdateAdvice()
+        {
+            return WindowsArchitecture.CurrentOs == WindowsArchitectureKind.Arm64
+                ? UiLanguage.T(
+                    "更新 NVIDIA 驱动到 R616 分支或更新版本（RTX Spark / CUDA 13.5）",
+                    "Update the NVIDIA driver to R616 or newer (RTX Spark / CUDA 13.5)")
+                : UiLanguage.T("更新 NVIDIA 驱动到较新版本",
+                    "Update the NVIDIA driver to a recent version");
+        }
+
+        private static string RuntimeArchitectureLabel()
+        {
+            WindowsArchitectureKind os = WindowsArchitecture.CurrentOs;
+            if (os == WindowsArchitectureKind.Arm64) return "ARM64";
+            if (os == WindowsArchitectureKind.X64) return "x64";
+            return "x64/ARM64";
         }
 
         internal static string ExitCodeText(int code)

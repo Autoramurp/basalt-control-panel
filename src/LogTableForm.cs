@@ -74,12 +74,6 @@ namespace BasaltLauncher
             {
             }
 
-            var accent = new Panel();
-            accent.Location = new Point(0, 0);
-            accent.Size = new Size(1000, 3);
-            accent.BackColor = Color.FromArgb(240, 166, 58);
-            Controls.Add(accent);
-
             AddLabel(this, "运行日志", 24, 16, 360, 34, 18F, true,
                 Color.FromArgb(246, 248, 251));
             AddLabel(this,
@@ -295,6 +289,9 @@ namespace BasaltLauncher
             autoTimer.Tick += delegate { Reload(false); };
 
             ApplyGridMetrics();
+            // Load the first page before the window becomes visible so the
+            // table never first paints empty and then fills in afterwards.
+            Reload(true);
         }
 
         internal static void Show(IWin32Window owner, string operationId, string launcherLogPath)
@@ -308,7 +305,6 @@ namespace BasaltLauncher
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            Reload(true);
             autoTimer.Start();
         }
 
@@ -821,7 +817,7 @@ namespace BasaltLauncher
         {
             if (grid.Rows.Count == 0)
             {
-                MessageBox.Show(this, "当前没有可导出的日志。", "运行日志",
+                UiPrompt.Show(this, "当前没有可导出的日志。", "运行日志",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -846,7 +842,7 @@ namespace BasaltLauncher
                     {
                         WriteText(dialog.FileName);
                     }
-                    MessageBox.Show(this,
+                    UiPrompt.Show(this,
                         "已导出 " + grid.Rows.Count + " 条日志：\r\n" + dialog.FileName,
                         "运行日志", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }

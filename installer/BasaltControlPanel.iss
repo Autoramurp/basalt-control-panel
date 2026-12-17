@@ -4,10 +4,38 @@
 ; Basalt runtime, Python environment and models are installed by the app wizard.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.1.18"
+  #define MyAppVersion "3.1.20"
 #endif
 #ifndef MyAppFileVersion
-  #define MyAppFileVersion "3.1.18.0"
+  #define MyAppFileVersion "3.1.20.0"
+#endif
+; Target architecture must be explicit: x64 (legacy Setup name) or arm64 (Install name).
+#ifndef MyArch
+  #define MyArch "x64"
+#endif
+
+#if MyArch == "arm64"
+  #define MyOutputName "BasaltControlPanel-Install-" + MyAppVersion + "-arm64"
+  #define MyArchAllowed "arm64"
+  #define MyInstall64Mode "arm64"
+  #define MyNetRelease 533320
+  #define MyNetName ".NET Framework 4.8.1"
+  #define MyNetDownload "https://dotnet.microsoft.com/download/dotnet-framework/net481"
+  #define MyArchMarker "installer\install-arch-arm64.txt"
+  #define MyArchLabel "Windows ARM64"
+#else
+  #if MyArch != "x64"
+    #error MyArch must be x64 or arm64
+  #endif
+  #define MyOutputName "BasaltControlPanel-Setup-" + MyAppVersion
+  ; Keep old x64 users on x64; never let x64compatible install over native ARM64.
+  #define MyArchAllowed "x64compatible and not arm64"
+  #define MyInstall64Mode "x64compatible"
+  #define MyNetRelease 528040
+  #define MyNetName ".NET Framework 4.8"
+  #define MyNetDownload "https://dotnet.microsoft.com/download/dotnet-framework/net48"
+  #define MyArchMarker "installer\install-arch-x64.txt"
+  #define MyArchLabel "Windows x64"
 #endif
 
 #define MyAppName "Basalt 控制台"
@@ -30,13 +58,13 @@ DisableDirPage=no
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
 OutputDir=..\dist
-OutputBaseFilename=BasaltControlPanel-Setup-{#MyAppVersion}
+OutputBaseFilename={#MyOutputName}
 SetupIconFile=..\assets\Basalt512.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#MyArchAllowed}
+ArchitecturesInstallIn64BitMode={#MyInstall64Mode}
 MinVersion=10.0
 Compression=lzma2/max
 SolidCompression=yes
@@ -63,24 +91,30 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\Basalt控制台.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\assets\guide.html"; DestDir: "{app}"; DestName: "guide.html"; Flags: ignoreversion
+Source: "..\{#MyArchMarker}"; DestDir: "{app}"; DestName: "install-arch.txt"; Flags: ignoreversion
+; Bundled documentation lives in {app}\Docs. No default INI, history or log
+; is shipped, so an upgrade never overwrites user data.
+Source: "..\README.md"; DestDir: "{app}\Docs"; DestName: "README.md"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}\Docs"; DestName: "LICENSE"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}\Docs"; DestName: "THIRD_PARTY_NOTICES.md"; Flags: ignoreversion
+Source: "..\assets\guide.html"; DestDir: "{app}\Docs"; DestName: "guide.html"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+; Cleanup removes only old install-root documentation whose SHA-256 matches a
+; known released package original and only after the new Docs copy is readable.
+; User-modified README files, backups, preferences, history and other files
+; are kept. There is intentionally no wildcard [InstallDelete].
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--cleanup-legacy-docs"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; StatusMsg: "正在整理旧版说明文件…"
 Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall
 
-[UninstallDelete]
-Type: files; Name: "{app}\launcher_paths.ini"
-Type: files; Name: "{app}\control_prefs.ini"
-Type: files; Name: "{app}\launcher_run.log"
-Type: files; Name: "{app}\launcher_run.log.1"
-Type: files; Name: "{app}\control_error.log"
+; [UninstallDelete] is intentionally omitted: preferences, paths, history,
+; logs and the user's Basalt runtime/models must survive uninstall. Inno
+; still removes the files it installed (launcher, marker, Docs, uninstaller)
+; and never recursively deletes Config, Data, Logs, Docs or {app}.
 
 [Code]
 function InitializeSetup(): Boolean;
@@ -88,16 +122,28 @@ var
   Release: Cardinal;
 begin
   Result := False;
-  if RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full', 'Release', Release) then
+  if IsArm64 then
   begin
-    if Release >= 528040 then
-      Result := True;
+    if RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full', 'Release', Release) then
+    begin
+      if Release >= {#MyNetRelease} then
+        Result := True;
+    end;
+  end
+  else
+  begin
+    if RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full', 'Release', Release) then
+    begin
+      if Release >= {#MyNetRelease} then
+        Result := True;
+    end;
   end;
 
   if not Result then
   begin
-    MsgBox('Basalt 控制台需要 .NET Framework 4.8 或更高版本。' + #13#10 +
-      'Windows 10/11 通常已经自带；如果系统较旧，请先安装 .NET Framework 4.8 后重新运行安装程序。',
+    MsgBox('Basalt 控制台（{#MyArchLabel}）需要 {#MyNetName} 或更高版本。' + #13#10 +
+      'Windows 10/11 通常已经自带；如果系统较旧，请先安装 {#MyNetName} 后重新运行安装程序：' + #13#10 +
+      '{#MyNetDownload}',
       mbError, MB_OK);
   end;
 end;

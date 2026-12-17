@@ -9,7 +9,8 @@ namespace BasaltLauncher
     /// A slim scrollbar painted in the same dark palette as the console.
     /// Native WinForms scrollbars stay light even on dark forms, which made the
     /// model library and the run log look broken against the rest of the window.
-    /// Both vertical and horizontal orientations use the same thumb maths.
+    /// Both vertical and horizontal orientations use the same thumb maths, with
+    /// Apple-style smooth momentum wheel scrolling and fluid hover/drag feedback.
     /// </summary>
     internal sealed class DarkScrollBar : Control
     {
@@ -17,8 +18,13 @@ namespace BasaltLauncher
         private int maximum;
         private int viewport = 1;
         private int value;
+        private float smoothValue;
+        private float wheelTarget;
+        private bool wheelAnimating;
         private bool dragging;
         private bool hover;
+        private float hoverT;
+        private float dragT;
         private int dragStart;
         private int dragStartValue;
 
@@ -43,7 +49,11 @@ namespace BasaltLauncher
         internal int Value
         {
             get { return value; }
-            set { SetValue(value, true); }
+            set
+            {
+                StopWheelSmooth();
+                SetValue(value, true);
+            }
         }
 
         internal int Maximum
@@ -53,9 +63,12 @@ namespace BasaltLauncher
 
         internal void Configure(int maximumValue, int viewportValue, int currentValue)
         {
+            StopWheelSmooth();
             maximum = Math.Max(0, maximumValue);
             viewport = Math.Max(1, viewportValue);
             value = Math.Max(0, Math.Min(maximum, currentValue));
+            smoothValue = value;
+            wheelTarget = value;
             Visible = maximum > 0;
             Invalidate();
         }
@@ -63,8 +76,10 @@ namespace BasaltLauncher
         private void SetValue(int newValue, bool raiseEvent)
         {
             int next = Math.Max(0, Math.Min(maximum, newValue));
+            smoothValue = next;
             if (next == value)
             {
+                Invalidate();
                 return;
             }
 
@@ -74,6 +89,35 @@ namespace BasaltLauncher
             {
                 ValueChanged(this, EventArgs.Empty);
             }
+        }
+
+        private void StopWheelSmooth()
+        {
+            if (wheelAnimating)
+            {
+                wheelAnimating = false;
+                UiMotion.Stop(this, "scroll-wheel");
+            }
+        }
+
+        private void AnimateHover(bool active)
+        {
+            UiMotion.Animate(this, "scroll-hover", hoverT, active ? 1f : 0f,
+                active ? UiMotion.HoverInMs : UiMotion.HoverOutMs, delegate(float amount)
+                {
+                    hoverT = amount;
+                    Invalidate();
+                });
+        }
+
+        private void AnimateDrag(bool active)
+        {
+            UiMotion.Animate(this, "scroll-drag", dragT, active ? 1f : 0f,
+                active ? 110 : 180, delegate(float amount)
+                {
+                    dragT = amount;
+                    Invalidate();
+                });
         }
 
         private int ScalePx(int value)
@@ -97,7 +141,7 @@ namespace BasaltLauncher
             }
         }
 
-        private Rectangle ThumbBounds
+        private RectangleF ThumbBoundsF
         {
             get
             {
@@ -105,13 +149,19 @@ namespace BasaltLauncher
                 int thumb = ThumbLength;
                 int pad = ScalePx(2);
                 int span = Math.Max(0, track - thumb);
-                int offset = maximum <= 0 ? 0 : (int)Math.Round(span * value / (float)maximum);
+                float pos = Math.Max(0f, Math.Min(maximum, smoothValue));
+                float offset = maximum <= 0 ? 0f : span * pos / maximum;
                 if (horizontal)
                 {
-                    return new Rectangle(pad + offset, pad, thumb, Math.Max(1, Height - pad * 2));
+                    return new RectangleF(pad + offset, pad, thumb, Math.Max(1, Height - pad * 2));
                 }
-                return new Rectangle(pad, pad + offset, Math.Max(1, Width - pad * 2), thumb);
+                return new RectangleF(pad, pad + offset, Math.Max(1, Width - pad * 2), thumb);
             }
+        }
+
+        private Rectangle ThumbBounds
+        {
+            get { return Rectangle.Round(ThumbBoundsF); }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -126,11 +176,11 @@ namespace BasaltLauncher
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
             int pad = ScalePx(2);
-            int radius = ScalePx(3);
-            Rectangle trackRect = horizontal
-                ? new Rectangle(pad, pad, TrackLength, Math.Max(1, Height - pad * 2))
-                : new Rectangle(pad, pad, Math.Max(1, Width - pad * 2), TrackLength);
-            using (var trackPath = RoundedRect(trackRect, radius))
+            float radius = ScalePx(3);
+            RectangleF trackRect = horizontal
+                ? new RectangleF(pad, pad, TrackLength, Math.Max(1, Height - pad * 2))
+                : new RectangleF(pad, pad, Math.Max(1, Width - pad * 2), TrackLength);
+            using (var trackPath = CardPanel.RoundRectF(trackRect, radius))
             using (var trackBrush = new SolidBrush(UiTheme.IsLight
                 ? Color.FromArgb(232, 237, 244)
                 : Color.FromArgb(23, 30, 38)))
@@ -138,18 +188,19 @@ namespace BasaltLauncher
                 e.Graphics.FillPath(trackBrush, trackPath);
             }
 
-            var thumbRect = ThumbBounds;
+            RectangleF thumbRect = ThumbBoundsF;
             if (thumbRect.Width <= 0 || thumbRect.Height <= 0)
             {
                 return;
             }
 
-            Color thumbColor = dragging
-                ? (UiTheme.IsLight ? Color.FromArgb(217, 138, 22) : Color.FromArgb(226, 158, 52))
-                : hover
-                    ? (UiTheme.IsLight ? Color.FromArgb(164, 142, 108) : Color.FromArgb(110, 91, 58))
-                    : (UiTheme.IsLight ? Color.FromArgb(182, 192, 205) : Color.FromArgb(58, 72, 86));
-            using (var thumbPath = RoundedRect(thumbRect, radius))
+            Color idleColor = UiTheme.IsLight ? Color.FromArgb(182, 192, 205) : Color.FromArgb(58, 72, 86);
+            Color hoverColor = UiTheme.IsLight ? Color.FromArgb(164, 142, 108) : Color.FromArgb(110, 91, 58);
+            Color dragColor = UiTheme.IsLight ? Color.FromArgb(217, 138, 22) : Color.FromArgb(226, 158, 52);
+            Color thumbColor = UiMotion.Blend(idleColor, hoverColor, hoverT);
+            thumbColor = UiMotion.Blend(thumbColor, dragColor, dragT);
+
+            using (var thumbPath = CardPanel.RoundRectF(thumbRect, radius))
             using (var thumbBrush = new SolidBrush(thumbColor))
             {
                 e.Graphics.FillPath(thumbBrush, thumbPath);
@@ -164,6 +215,7 @@ namespace BasaltLauncher
                 return;
             }
 
+            StopWheelSmooth();
             Rectangle thumb = ThumbBounds;
             int position = horizontal ? e.X : e.Y;
             if (thumb.Contains(e.Location))
@@ -173,13 +225,15 @@ namespace BasaltLauncher
                 dragStart = position;
                 dragStartValue = value;
                 Capture = true;
+                AnimateHover(true);
+                AnimateDrag(true);
                 Invalidate();
                 return;
             }
 
             int page = LineMode ? Math.Max(1, viewport - 1) : Math.Max(24, viewport);
             int start = horizontal ? thumb.Left : thumb.Top;
-            Value = position < start ? value - page : value + page;
+            SmoothScrollTo(position < start ? value - page : value + page);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -191,7 +245,7 @@ namespace BasaltLauncher
                 if (nextHover != hover)
                 {
                     hover = nextHover;
-                    Invalidate();
+                    AnimateHover(hover);
                 }
                 return;
             }
@@ -201,7 +255,7 @@ namespace BasaltLauncher
             int span = Math.Max(1, track - thumb);
             int position = horizontal ? e.X : e.Y;
             int delta = position - dragStart;
-            Value = dragStartValue + (int)Math.Round(delta * maximum / (float)span);
+            SetValue(dragStartValue + (int)Math.Round(delta * maximum / (float)span), true);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -211,6 +265,13 @@ namespace BasaltLauncher
             {
                 dragging = false;
                 Capture = false;
+                AnimateDrag(false);
+                bool stillOver = ThumbBounds.Contains(e.Location);
+                if (hover != stillOver)
+                {
+                    hover = stillOver;
+                    AnimateHover(hover);
+                }
                 Invalidate();
             }
         }
@@ -219,7 +280,7 @@ namespace BasaltLauncher
         {
             base.OnMouseEnter(e);
             hover = true;
-            Invalidate();
+            AnimateHover(true);
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -228,7 +289,7 @@ namespace BasaltLauncher
             if (!dragging)
             {
                 hover = false;
-                Invalidate();
+                AnimateHover(false);
             }
         }
 
@@ -244,7 +305,8 @@ namespace BasaltLauncher
             int distance = LineMode
                 ? (lines > 0 ? Math.Max(1, lines) : Math.Max(1, viewport - 1))
                 : (lines > 0 ? Math.Max(24, lines * 24) : Math.Max(24, viewport));
-            Value = value - Math.Sign(e.Delta) * distance;
+            float baseTarget = wheelAnimating ? wheelTarget : value;
+            SmoothScrollTo(baseTarget - Math.Sign(e.Delta) * distance);
 
             var handled = e as HandledMouseEventArgs;
             if (handled != null)
@@ -253,26 +315,36 @@ namespace BasaltLauncher
             }
         }
 
-        private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
+        private void SmoothScrollTo(float target)
         {
-            int diameter = Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height));
-            var path = new GraphicsPath();
-            if (diameter <= 0)
+            wheelTarget = Math.Max(0f, Math.Min(maximum, target));
+            if (!UiMotion.Enabled || !Visible)
             {
-                path.AddRectangle(bounds);
-                return path;
+                SetValue((int)Math.Round(wheelTarget), true);
+                return;
             }
 
-            var arc = new Rectangle(bounds.X, bounds.Y, diameter, diameter);
-            path.AddArc(arc, 180, 90);
-            arc.X = bounds.Right - diameter;
-            path.AddArc(arc, 270, 90);
-            arc.Y = bounds.Bottom - diameter;
-            path.AddArc(arc, 0, 90);
-            arc.X = bounds.X;
-            path.AddArc(arc, 90, 90);
-            path.CloseFigure();
-            return path;
+            wheelAnimating = true;
+            float epsilon = LineMode ? 0.15f : 0.45f;
+            UiMotion.Spring(this, "scroll-wheel", smoothValue, wheelTarget, 0.22f, 1.0f,
+                delegate(float current)
+                {
+                    smoothValue = Math.Max(0f, Math.Min(maximum, current));
+                    int rounded = Math.Max(0, Math.Min(maximum, (int)Math.Round(smoothValue)));
+                    if (Math.Abs(smoothValue - wheelTarget) <= epsilon)
+                    {
+                        wheelAnimating = false;
+                    }
+                    if (rounded != value)
+                    {
+                        value = rounded;
+                        if (ValueChanged != null)
+                        {
+                            ValueChanged(this, EventArgs.Empty);
+                        }
+                    }
+                    Invalidate();
+                }, epsilon);
         }
     }
 }

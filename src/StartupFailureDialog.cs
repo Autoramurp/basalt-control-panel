@@ -46,7 +46,6 @@ namespace BasaltLauncher
         internal readonly NoticeText Body;
         internal readonly string NoticeTitle;
         private readonly FlatButton ok, log, copy;
-        private readonly Panel accent;
 
         internal NoticeDialog(int width, int height, string title, string subtitle, string hardware,
             string cause, IList<string> advice)
@@ -63,9 +62,7 @@ namespace BasaltLauncher
             Font = new Font("Microsoft YaHei UI", 9F);
             AutoScaleMode = AutoScaleMode.None;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-            accent = new Panel { BackColor = Color.FromArgb(224, 108, 117) };
-            Controls.Add(accent);
-            Body = new NoticeText(title, subtitle, hardware, cause, advice) { BackColor = BackColor };
+            Body = new NoticeText(title, subtitle, hardware, cause, advice) { BackColor = Color.Transparent };
             Controls.Add(Body);
             copy = MakeButton(this, UiLanguage.T("复制信息", "Copy"), false);
             copy.Click += delegate { CopyNotice(); };
@@ -75,7 +72,7 @@ namespace BasaltLauncher
                 if (LogRequested != null) LogRequested(this, EventArgs.Empty);
                 else LogTableForm.Show(this, null, null);
             };
-            ok = MakeButton(this, UiLanguage.T("知道了", "OK"), true);
+            ok = MakeButton(this, UiLanguage.T("确定", "OK"), true);
             ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
             AcceptButton = ok;
             CancelButton = ok;
@@ -94,6 +91,11 @@ namespace BasaltLauncher
             {
                 copy.Text = UiLanguage.T("请重试", "Retry");
             }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            UiTheme.PaintNoticeBackground(e.Graphics, ClientRectangle);
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
@@ -125,7 +127,6 @@ namespace BasaltLauncher
         {
             Func<int,int> px = v => (int)Math.Round(v * EffectiveScale);
             int bottom = ClientSize.Height - px(42);
-            accent.SetBounds(0, 0, ClientSize.Width, px(2));
             Body.SetBounds(px(20), px(9), ClientSize.Width - px(28), bottom - px(16));
             copy.SetBounds(px(20), bottom, px(94), px(30));
             ok.SetBounds(ClientSize.Width - px(102), bottom, px(82), px(30));
@@ -133,12 +134,12 @@ namespace BasaltLauncher
             Body.Reflow(EffectiveScale);
         }
 
-        private static FlatButton MakeButton(Control parent, string text, bool accent)
+        internal static FlatButton MakeButton(Control parent, string text, bool accent)
         {
             var button = new FlatButton();
             button.Text = text;
             button.Size = new Size(96, 30);
-            button.Font = new Font("Microsoft YaHei UI", 8.2F,
+            button.Font = new Font("Microsoft YaHei UI", 9F,
                 accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
             if (accent)
             {

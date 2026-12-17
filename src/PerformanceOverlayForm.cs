@@ -24,6 +24,8 @@ namespace BasaltLauncher
         internal double GpuPercent = -1;
         internal double GpuTemp = -1;
         internal double GpuPower = -1;
+        internal string Status;
+        internal double RamUsedMib, RamTotalMib;
         internal double GpuUsedMib;
         internal double GpuTotalMib;
         internal long ContextUsed;
@@ -126,19 +128,25 @@ namespace BasaltLauncher
     {
         private static PerformanceOverlayForm current;
         private static Form anchorForm;
+        // Reuse the console's last poll when enabling the overlay between ticks.
+        private static PerformanceOverlaySnapshot latest;
+        // Settings dialog preview state: takes effect immediately but is not
+        // persisted until the user clicks Save.
+        private static bool previewActive;
+        private static bool previewEnabled;
+        private static int previewOpacity = 90;
+        private static PerformanceOverlayMode previewMode = PerformanceOverlayMode.All;
 
-        private static readonly Font TitleFont =
-            new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Pixel);
-        private static readonly Font CaptionFont =
-            new Font("Microsoft YaHei UI", 11F, FontStyle.Regular, GraphicsUnit.Pixel);
-        private static readonly Font SpeedFont =
-            new Font("Microsoft YaHei UI", 38F, FontStyle.Bold, GraphicsUnit.Pixel);
-        private static readonly Font UnitFont =
-            new Font("Microsoft YaHei UI", 11F, FontStyle.Regular, GraphicsUnit.Pixel);
-        private static readonly Font RowLabelFont =
-            new Font("Microsoft YaHei UI", 11.5F, FontStyle.Regular, GraphicsUnit.Pixel);
-        private static readonly Font RowValueFont =
-            new Font("Microsoft YaHei UI", 12F, FontStyle.Bold, GraphicsUnit.Pixel);
+        private const float CornerRadius = 19f;
+        private const int Samples = 24;
+        private readonly float[] rates = new float[Samples + 1];
+        private readonly float[] levels = new float[5];
+        private float scroll = 1f;
+        private bool sampled;
+        private static readonly Font TitleFont = new Font("Segoe UI", 14F, FontStyle.Bold, GraphicsUnit.Pixel);
+        private static readonly Font CaptionFont = new Font("Microsoft YaHei UI", 11F, FontStyle.Regular, GraphicsUnit.Pixel);
+        private static readonly Font SpeedFont = new Font("Segoe UI", 39F, FontStyle.Bold, GraphicsUnit.Pixel);
+        private static readonly Font RowValueFont = new Font("Segoe UI", 13F, FontStyle.Bold, GraphicsUnit.Pixel);
 
         private PerformanceOverlaySnapshot snapshot = new PerformanceOverlaySnapshot();
         private PerformanceOverlayMode mode;
@@ -148,8 +156,8 @@ namespace BasaltLauncher
 
         private PerformanceOverlayForm()
         {
-            mode = PerformanceOverlayPreference.Mode;
-            opacityPercent = PerformanceOverlayPreference.Opacity;
+            mode = previewActive ? previewMode : PerformanceOverlayPreference.Mode;
+            opacityPercent = previewActive ? previewOpacity : PerformanceOverlayPreference.Opacity;
 
             Text = UiLanguage.T("Basalt 性能", "Basalt Perf");
             FormBorderStyle = FormBorderStyle.None;
@@ -160,7 +168,7 @@ namespace BasaltLauncher
             MinimizeBox = false;
             AutoScaleMode = AutoScaleMode.None;
             ClientSize = new Size(DesignWidth, DesignHeight);
-            BackColor = Color.FromArgb(12, 16, 22);
+            BackColor = UiTheme.WindowBack;
             ForeColor = Color.FromArgb(235, 239, 244);
             DoubleBuffered = true;
             Opacity = opacityPercent / 100.0;
@@ -177,7 +185,8 @@ namespace BasaltLauncher
                 {
                     return 144;
                 }
-                return mode == PerformanceOverlayMode.Compact ? 154 : 164;
+                return mode == PerformanceOverlayMode.Compact ? 148 :
+                    mode == PerformanceOverlayMode.Hardware ? 158 : 164;
             }
         }
 
@@ -187,10 +196,10 @@ namespace BasaltLauncher
             {
                 switch (mode)
                 {
-                    case PerformanceOverlayMode.Speed: return 164;
-                    case PerformanceOverlayMode.Hardware: return 184;
-                    case PerformanceOverlayMode.Compact: return 174;
-                    default: return 318;
+                    case PerformanceOverlayMode.Speed: return 190;
+                    case PerformanceOverlayMode.Hardware: return 228;
+                    case PerformanceOverlayMode.Compact: return 218;
+                    default: return 396;
                 }
             }
         }
@@ -216,16 +225,11 @@ namespace BasaltLauncher
             ApplyDeviceScale();
         }
 
-        protected override void OnShown(EventArgs e)
+        protected override void OnLoad(EventArgs e)
         {
-            // A DPI-virtualized handle can grow by the non-client frame during
-            // its first show; enforce the design surface once more before
-            // placing it beside the console.
-            ClientSize = new Size(
-                (int)Math.Round(DesignWidth * scale),
-                (int)Math.Round(DesignHeight * scale));
+            base.OnLoad(e);
+            ApplyDeviceScale();
             PlaceBesideConsole();
-            base.OnShown(e);
         }
 
         private void PlaceBesideConsole()
@@ -256,40 +260,61 @@ namespace BasaltLauncher
             anchorForm = form;
         }
 
+        private float FitScale(float dpi, Rectangle work)
+        {
+            return Math.Min(Math.Max(1f, dpi / 96f),
+                Math.Max(0.5f, (work.Height - 24f) / DesignHeight));
+        }
+
         private void ApplyDeviceScale()
         {
-            try
-            {
-                using (Graphics graphics = CreateGraphics())
-                {
-                    scale = Math.Max(1F, graphics.DpiX / 96F);
-                }
-            }
-            catch
-            {
-                scale = Math.Max(1F, DeviceDpi / 96F);
-            }
+            scale = FitScale(UiScale.Dpi(this), Screen.FromControl(this).WorkingArea);
             ClientSize = new Size(
                 (int)Math.Round(DesignWidth * scale),
                 (int)Math.Round(DesignHeight * scale));
             Invalidate();
         }
 
-        /// <summary>
-        /// Returns true when the window size changed and the caller should
-        /// re-place the overlay beside the console.
-        /// </summary>
+        private void KeepOnScreen()
+        {
+            Rectangle work = Screen.FromControl(this).WorkingArea;
+            Location = new Point(Math.Max(work.Left, Math.Min(Left, work.Right - Width)),
+                Math.Max(work.Top, Math.Min(Top, work.Bottom - Height)));
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            const int DpiChanged = 0x02E0;
+            if (m.Msg == DpiChanged && m.LParam != IntPtr.Zero)
+            {
+                Point next = new Point(Marshal.ReadInt32(m.LParam), Marshal.ReadInt32(m.LParam, 4));
+                scale = FitScale(m.WParam.ToInt64() & 0xffff, Screen.FromPoint(next).WorkingArea);
+                SetBounds(next.X, next.Y,
+                    (int)Math.Round(DesignWidth * scale), (int)Math.Round(DesignHeight * scale));
+                KeepOnScreen();
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+            if ((m.Msg == 0x007E || m.Msg == 0x001A) && IsHandleCreated && Visible)
+            {
+                ApplyDeviceScale();
+                KeepOnScreen();
+            }
+        }
+
         private bool ApplyPreferences()
         {
-            int newOpacity = PerformanceOverlayPreference.Opacity;
+            Text = UiLanguage.T("Basalt 性能", "Basalt Perf");
+            int newOpacity = previewActive ? previewOpacity : PerformanceOverlayPreference.Opacity;
             if (newOpacity != opacityPercent)
             {
                 opacityPercent = newOpacity;
                 Opacity = opacityPercent / 100.0;
             }
 
-            BackColor = UiTheme.IsLight ? Color.FromArgb(248, 250, 253) : Color.FromArgb(12, 16, 22);
-            PerformanceOverlayMode newMode = PerformanceOverlayPreference.Mode;
+            BackColor = UiTheme.WindowBack;
+            PerformanceOverlayMode newMode = previewActive ? previewMode : PerformanceOverlayPreference.Mode;
             if (newMode == mode)
             {
                 Invalidate();
@@ -301,32 +326,56 @@ namespace BasaltLauncher
             return true;
         }
 
+        internal static void Preview(bool enabled, int opacity, PerformanceOverlayMode mode)
+        {
+            previewActive = true;
+            previewEnabled = enabled;
+            previewOpacity = Math.Max(40, Math.Min(100, opacity));
+            previewMode = mode;
+            ApplyPreference();
+        }
+
+        internal static void ClearPreview()
+        {
+            previewActive = false;
+        }
+
+        internal static void PreviewOpacity(int percent)
+        {
+            PerformanceOverlayForm form = current;
+            if (form == null || form.IsDisposed)
+            {
+                return;
+            }
+            int clamped = Math.Max(40, Math.Min(100, percent));
+            form.opacityPercent = clamped;
+            form.Opacity = clamped / 100.0;
+        }
+
         internal static void ApplyPreference()
         {
-            if (!PerformanceOverlayPreference.Enabled)
+            if (!(previewActive ? previewEnabled : PerformanceOverlayPreference.Enabled))
             {
                 Shutdown();
                 return;
             }
             try
             {
-                bool created = false;
                 if (current == null || current.IsDisposed)
                 {
                     current = new PerformanceOverlayForm();
+                    if (latest != null) current.ApplySnapshot(latest);
                     current.Show();
-                    created = true;
-                }
-                else if (!current.Visible)
-                {
-                    current.Show();
-                    created = true;
+                    return;
                 }
 
                 bool resized = current.ApplyPreferences();
-                if (created || (resized && !current.userMoved))
+                if (resized && !current.userMoved) current.PlaceBesideConsole();
+                else if (resized) current.KeepOnScreen();
+                if (!current.Visible)
                 {
-                    current.PlaceBesideConsole();
+                    if (latest != null) current.ApplySnapshot(latest);
+                    current.Show();
                 }
             }
             catch
@@ -337,11 +386,17 @@ namespace BasaltLauncher
 
         internal static void UpdateSnapshot(PerformanceOverlaySnapshot snapshot)
         {
+            latest = snapshot;
             if (current == null || current.IsDisposed || !current.Visible)
             {
                 return;
             }
             current.ApplySnapshot(snapshot);
+        }
+
+        internal static void ShowStarting()
+        {
+            UpdateSnapshot(new PerformanceOverlaySnapshot { Status = "starting" });
         }
 
         internal static void Shutdown()
@@ -368,13 +423,58 @@ namespace BasaltLauncher
             {
                 return;
             }
+            // Keep painting independent of system queries and polling. A missing
+            // server RAM sample falls back to one local read per snapshot.
+            double total, free;
+            if (value.RamTotalMib <= 0 && SystemMemory.TryRead(out total, out free))
+            {
+                value.RamTotalMib = total;
+                value.RamUsedMib = Math.Max(0, total - free);
+            }
+            bool reset = !value.Loaded || !value.ServiceRunning || snapshot.ModelName != value.ModelName;
             snapshot = value;
+            if (reset) Array.Clear(rates, 0, rates.Length);
+            Array.Copy(rates, 1, rates, 0, Samples);
+            rates[Samples] = value.ServiceRunning && value.Loaded && value.DecodeLive && value.DecodeTokS > 0 && value.DecodeTokS < float.MaxValue
+                ? (float)value.DecodeTokS : 0;
+            float[] targets = {
+                Ratio(value.GpuPercent, 100), Ratio(value.CpuPercent, 100),
+                Ratio(value.GpuUsedMib, value.GpuTotalMib), Ratio(value.RamUsedMib, value.RamTotalMib),
+                Ratio(value.ContextUsed, value.ContextMax)
+            };
+            bool changed = false;
+            for (int i = 0; i < targets.Length; i++)
+                changed |= Math.Abs(targets[i] - levels[i]) > 0.001f;
+            UiMotion.Stop(this, "overlay-sample");
+            bool plot = mode == PerformanceOverlayMode.All || mode == PerformanceOverlayMode.Speed;
+            if (sampled && (changed || (plot && Array.Exists(rates, x => x > 0))))
+            {
+                var from = (float[])levels.Clone();
+                scroll = 0;
+                UiMotion.Animate(this, "overlay-sample", 0, 1, 220, delegate(float t)
+                {
+                    scroll = t;
+                    for (int i = 0; i < levels.Length; i++) levels[i] = from[i] + (targets[i] - from[i]) * t;
+                    Invalidate();
+                }, UiMotionCurve.Windows11Standard);
+            }
+            else
+            {
+                Array.Copy(targets, levels, levels.Length);
+                scroll = 1;
+            }
+            sampled = true;
             Invalidate();
+        }
+
+        private static float Ratio(double used, double total)
+        {
+            return total > 0 && used > 0 ? (float)Math.Min(1d, used / total) : 0;
         }
 
         private static string FormatRate(double value)
         {
-            if (value <= 0)
+            if (value <= 0 || double.IsNaN(value) || double.IsInfinity(value))
             {
                 return "—";
             }
@@ -394,74 +494,33 @@ namespace BasaltLauncher
 
         private static string FormatMemory(double usedMib, double totalMib)
         {
-            if (totalMib <= 0)
+            if (totalMib <= 0 || usedMib < 0)
             {
                 return "—";
             }
             double usedGb = Math.Max(0, usedMib) / 1024.0;
             double totalGb = totalMib / 1024.0;
-            return usedGb.ToString("0.0", CultureInfo.InvariantCulture) + "/" +
-                   totalGb.ToString("0.0", CultureInfo.InvariantCulture) + "G";
+            string format = totalGb >= 100 ? "0.#" : "0.0";
+            return usedGb.ToString(format, CultureInfo.InvariantCulture) + " / " +
+                   totalGb.ToString("0.#", CultureInfo.InvariantCulture) + "G";
+        }
+
+        private bool Failed
+        {
+            get { return snapshot.Status == "failed" || snapshot.Status == "error"; }
         }
 
         private string StateText()
         {
-            if (!snapshot.ServiceRunning)
-            {
-                return UiLanguage.T("服务未运行", "Stopped");
-            }
-            if (!snapshot.Loaded)
-            {
-                return UiLanguage.T("模型加载中", "Loading model");
-            }
-            if (snapshot.DecodeLive)
-            {
-                return UiLanguage.T("生成中", "Generating");
-            }
-            if (snapshot.PrefillLive)
-            {
-                return UiLanguage.T("预填充中", "Prefilling");
-            }
+            if (snapshot.Status == "starting") return UiLanguage.T("启动中", "Starting");
+            if (!snapshot.ServiceRunning) return UiLanguage.T("未运行", "Offline");
+            if (snapshot.Status == "unresponsive") return UiLanguage.T("未响应", "No reply");
+            if (Failed) return UiLanguage.T("加载失败", "Failed");
+            if (snapshot.Status == "loading") return UiLanguage.T("加载中", "Loading");
+            if (!snapshot.Loaded) return UiLanguage.T("已卸载", "Unloaded");
+            if (snapshot.DecodeLive) return UiLanguage.T("解码中", "Decoding");
+            if (snapshot.PrefillLive) return UiLanguage.T("预填充中", "Prefilling");
             return UiLanguage.T("空闲", "Idle");
-        }
-
-        private Color StateColor()
-        {
-            if (!snapshot.ServiceRunning || (!snapshot.Loaded && !snapshot.DecodeLive))
-            {
-                return UiTheme.Ink(Color.FromArgb(125, 138, 153));
-            }
-            if (snapshot.DecodeLive || snapshot.PrefillLive)
-            {
-                return UiTheme.Ink(Color.FromArgb(246, 183, 89));
-            }
-            return UiTheme.Ink(Color.FromArgb(137, 150, 164));
-        }
-
-        private static string RamText()
-        {
-            double totalMib;
-            double freeMib;
-            if (!SystemMemory.TryRead(out totalMib, out freeMib))
-            {
-                return "—";
-            }
-            return FormatMemory(totalMib - freeMib, totalMib);
-        }
-
-        private static string PowerText(PerformanceOverlaySnapshot value)
-        {
-            string text = "";
-            if (value.GpuTemp >= 0)
-            {
-                text = Math.Round(value.GpuTemp).ToString("0", CultureInfo.InvariantCulture) + "°C";
-            }
-            if (value.GpuPower >= 0)
-            {
-                if (text.Length > 0) text += " · ";
-                text += Math.Round(value.GpuPower).ToString("0", CultureInfo.InvariantCulture) + "W";
-            }
-            return text.Length == 0 ? "—" : text;
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -474,6 +533,7 @@ namespace BasaltLauncher
                 if (Location != before)
                 {
                     userMoved = true;
+                    KeepOnScreen();
                 }
             }
             base.OnMouseDown(e);
@@ -485,110 +545,133 @@ namespace BasaltLauncher
             base.OnMouseMove(e);
         }
 
+        private static Color Ink { get { return UiTheme.TitleBarText; } }
+        private static Color Muted { get { return UiTheme.TextMuted; } }
+        private static Color Signal
+        {
+            get { return UiTheme.IsLight ? Color.FromArgb(28, 102, 141) : Color.FromArgb(247, 182, 95); }
+        }
+        private static Color Track
+        {
+            get { return UiTheme.IsLight ? Color.FromArgb(205, 214, 224) : Color.FromArgb(48, 59, 73); }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
-            base.OnPaint(e);
-            Graphics graphics = e.Graphics;
-            graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            graphics.ScaleTransform(scale, scale);
-            graphics.Clear(UiTheme.IsLight ? Color.FromArgb(248, 250, 253) : Color.FromArgb(12, 16, 22));
-
-            using (GraphicsPath border = Rounded(
-                new RectangleF(0, 0, DesignWidth - 1, DesignHeight - 1), 12))
-            using (var pen = new Pen(UiTheme.Border(Color.FromArgb(62, 75, 89))))
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.ScaleTransform(scale, scale);
+            var face = new RectangleF(0.55f, 0.55f, DesignWidth - 1.1f, DesignHeight - 1.1f);
+            g.Clear(UiTheme.WindowBack);
+            using (var path = Rounded(face, CornerRadius - 0.5f))
+            using (var fill = new LinearGradientBrush(face, UiTheme.CardTopBack, UiTheme.WindowBack, 82f))
+            using (var edge = new Pen(UiTheme.CardBorderDefault))
             {
-                graphics.DrawPath(pen, border);
+                fill.InterpolationColors = new ColorBlend {
+                    Positions = new[] { 0f, 0.38f, 1f },
+                    Colors = UiTheme.IsLight
+                        ? new[] { UiTheme.CardTopBack, UiTheme.CardBottomBack, UiTheme.WindowBack }
+                        : new[] { Color.FromArgb(39, 38, 38), Color.FromArgb(23, 30, 40), Color.FromArgb(15, 20, 28) }
+                };
+                g.FillPath(fill, path);
+                g.DrawPath(edge, path);
             }
-
-            if (mode != PerformanceOverlayMode.Compact)
+            DrawHeader(g);
+            if (mode == PerformanceOverlayMode.Hardware)
             {
-                using (var accent = new Pen(
-                    UiTheme.IsLight ? Color.FromArgb(217, 138, 22) : Color.FromArgb(240, 166, 58), 2F))
+                Hardware(g, 50);
+                return;
+            }
+            bool compact = mode == PerformanceOverlayMode.Compact;
+            DrawSpeed(g, compact);
+            if (compact)
+            {
+                Rule(g, 137);
+                Meter(g, 2, 146);
+                Meter(g, 3, 178);
+            }
+            else if (mode == PerformanceOverlayMode.All)
+            {
+                Pair(g, UiLanguage.T("上下文", "Context"), snapshot.ContextMax > 0
+                    ? FormatTokenCompact(snapshot.ContextUsed) + " / " + FormatContextMax(snapshot.ContextMax)
+                    : "—", 178, Ink);
+                Gauge(g, 201, levels[4], Signal);
+                Rule(g, 217);
+                Hardware(g, 226);
+            }
+        }
+
+        private void DrawHeader(Graphics g)
+        {
+            Color dot = snapshot.Status == "starting" ? Signal : !snapshot.ServiceRunning ? Muted :
+                Failed || snapshot.Status == "unresponsive" ? (UiTheme.IsLight ? Color.Firebrick : Color.LightCoral) :
+                !snapshot.Loaded ? Muted : (UiTheme.IsLight ? Color.FromArgb(19, 120, 92) : Color.FromArgb(99, 207, 163));
+            using (var outer = new SolidBrush(Color.FromArgb(30, dot)))
+            using (var inner = new SolidBrush(dot))
+            {
+                g.FillEllipse(outer, 11, 15, 12, 12);
+                g.FillEllipse(inner, 14, 18, 6, 6);
+            }
+            TextLine(g, "Basalt", TitleFont, Ink, 27, 10, 45, 21, false);
+            TextLine(g, StateText(), CaptionFont, Muted, 74, 11, DesignWidth - 87, 20, true);
+            Rule(g, 39);
+        }
+
+        private void Rule(Graphics g, float y)
+        {
+            using (var pen = new Pen(Track)) g.DrawLine(pen, 14, y, DesignWidth - 14, y);
+        }
+
+        private void DrawSpeed(Graphics g, bool compact)
+        {
+            bool live = snapshot.DecodeLive && snapshot.Loaded && snapshot.ServiceRunning;
+            string caption = !live && snapshot.DecodeTokS > 0
+                ? UiLanguage.T("上次解码", "Last decode") : UiLanguage.T("解码速度", "Decode");
+            TextLine(g, caption, CaptionFont, Muted, 14, 47, DesignWidth - 66, 17, false);
+            TextLine(g, "tok/s", CaptionFont, Muted, DesignWidth - 53, 47, 39, 17, true);
+            TextLine(g, FormatRate(snapshot.DecodeTokS), SpeedFont, live ? Signal : Ink,
+                12, 59, DesignWidth - 24, 48, false);
+            if (!compact) Plot(g, 113, 32);
+            Pair(g, UiLanguage.T("预填充", "Prefill"),
+                snapshot.PrefillAvailable ? FormatRate(snapshot.PrefillTokS) + " tok/s" : "—",
+                compact ? 110 : 155, snapshot.PrefillLive ? Signal : Ink);
+        }
+
+        private void Plot(Graphics g, float top, float height)
+        {
+            float width = DesignWidth - 28f, bottom = top + height;
+            Rule(g, bottom);
+            float peak = 0;
+            foreach (float v in rates) peak = Math.Max(peak, v);
+            if (peak <= 0) return;
+            float dx = width / (Samples - 1);
+            float x = 14 - dx * scroll;
+            GraphicsState saved = g.Save();
+            try
+            {
+                g.SetClip(new RectangleF(14, top - 2, width, height + 3), CombineMode.Intersect);
+                using (var path = new GraphicsPath())
+                using (var pen = new Pen(Signal, 1.65f))
+                using (var wash = new LinearGradientBrush(new RectangleF(14, top, width, height + 1),
+                    Color.FromArgb(76, Signal), Color.FromArgb(0, Signal), 90f))
                 {
-                    graphics.DrawLine(accent, 14, 38, DesignWidth - 14, 38);
-                }
-                Draw(graphics, UiLanguage.T("Basalt 性能", "Basalt Perf"), TitleFont,
-                    UiTheme.Ink(Color.FromArgb(235, 239, 244)), 14, 9, DesignWidth - 28);
-            }
-
-            switch (mode)
-            {
-                case PerformanceOverlayMode.Speed:
-                    DrawSpeedBlock(graphics, true, true, 48, 63, 110, 132);
-                    break;
-                case PerformanceOverlayMode.Hardware:
-                    DrawRows(graphics, 54, 0, 5);
-                    break;
-                case PerformanceOverlayMode.Compact:
-                    DrawSpeedBlock(graphics, true, true, 12, 27, 76, 100);
-                    DrawRows(graphics, 122, 2, 2);
-                    break;
-                default:
-                    DrawSpeedBlock(graphics, true, true, 48, 63, 110, 154);
-                    DrawContextLine(graphics, 132);
-                    using (var divider = new Pen(UiTheme.Border(Color.FromArgb(38, 47, 58))))
+                    float y = bottom - height * rates[0] / peak;
+                    for (int i = 1; i < rates.Length; i++)
                     {
-                        graphics.DrawLine(divider, 14, 178, DesignWidth - 14, 178);
+                        float next = bottom - height * rates[i] / peak;
+                        path.AddBezier(x, y, x + dx * 0.45f, y, x + dx * 0.55f, next, x + dx, next);
+                        x += dx;
+                        y = next;
                     }
-                    DrawRows(graphics, 190, 0, 5);
-                    break;
+                    g.DrawPath(pen, path);
+                    path.AddLine(x, y, x, bottom);
+                    path.AddLine(x, bottom, 14 - dx * scroll, bottom);
+                    path.CloseFigure();
+                    g.FillPath(wash, path);
+                }
             }
-        }
-
-        private void DrawSpeedBlock(Graphics graphics, bool includePrefill, bool includeState,
-            float captionY, float speedY, float prefillY, float stateY)
-        {
-            double decode = snapshot.DecodeTokS;
-            bool decodeLive = snapshot.DecodeLive && decode > 0;
-            string decodeText = FormatRate(decode);
-            Draw(graphics,
-                decodeLive
-                    ? UiLanguage.T("生成速度", "Decode")
-                    : (decode > 0 ? UiLanguage.T("上次生成速度", "Last decode") : UiLanguage.T("生成速度", "Decode")),
-                CaptionFont, UiTheme.Ink(Color.FromArgb(137, 150, 164)), 14, captionY, DesignWidth - 28);
-
-            Color speedColor = decodeLive
-                ? UiTheme.Ink(Color.FromArgb(246, 183, 89))
-                : (decode > 0 ? UiTheme.Ink(Color.FromArgb(226, 232, 240)) : UiTheme.Ink(Color.FromArgb(125, 138, 153)));
-            Draw(graphics, decodeText, SpeedFont, speedColor, 13, speedY, DesignWidth - 40);
-            if (decode > 0)
-            {
-                SizeF measured = graphics.MeasureString(decodeText, SpeedFont);
-                Draw(graphics, "tok/s", UnitFont, UiTheme.Ink(Color.FromArgb(137, 150, 164)),
-                    18 + measured.Width, speedY + 20, 54);
-            }
-
-            if (includePrefill)
-            {
-                string prefillPrefix = UiLanguage.T("预填充  ", "Prefill  ");
-                Draw(graphics,
-                    snapshot.PrefillAvailable
-                        ? prefillPrefix + FormatRate(snapshot.PrefillTokS) + " tok/s"
-                        : prefillPrefix + "—",
-                    CaptionFont,
-                    snapshot.PrefillLive
-                        ? UiTheme.Ink(Color.FromArgb(246, 183, 89))
-                        : UiTheme.Ink(Color.FromArgb(137, 150, 164)),
-                    14, prefillY, DesignWidth - 28);
-            }
-
-            if (includeState)
-            {
-                Draw(graphics, StateText(), CaptionFont, StateColor(), 14, stateY,
-                    DesignWidth - 28);
-            }
-        }
-
-        private void DrawContextLine(Graphics graphics, float y)
-        {
-            string prefix = UiLanguage.T("上下文  ", "Context  ");
-            string text = snapshot.ContextMax > 0
-                ? prefix + FormatTokenCompact(snapshot.ContextUsed) + " / " +
-                    FormatContextMax(snapshot.ContextMax)
-                : prefix + "—";
-            Draw(graphics, text, CaptionFont, UiTheme.Ink(Color.FromArgb(137, 150, 164)),
-                14, y, DesignWidth - 28);
+            finally { g.Restore(saved); }
         }
 
         private static string FormatTokenCompact(long value)
@@ -629,55 +712,68 @@ namespace BasaltLauncher
             return value.ToString("N0", CultureInfo.InvariantCulture);
         }
 
-        private void DrawRows(Graphics graphics, float startY, int firstIndex, int count)
+        private void Hardware(Graphics g, float y)
         {
-            string[] labels =
+            for (int i = 0; i < 4; i++) Meter(g, i, y + i * 30);
+            Pair(g, UiLanguage.T("温度", "Temp"), snapshot.GpuTemp < 0 ? "—" :
+                Math.Round(snapshot.GpuTemp).ToString(CultureInfo.InvariantCulture) + " °C", y + 120, Ink);
+            Pair(g, UiLanguage.T("功耗", "Power"), snapshot.GpuPower < 0 ? "—" :
+                Math.Round(snapshot.GpuPower).ToString(CultureInfo.InvariantCulture) + " W", y + 141, Ink);
+        }
+
+        private void Meter(Graphics g, int index, float y)
+        {
+            string label = index == 0 ? "GPU" : index == 1 ? "CPU" :
+                index == 2 ? UiLanguage.T("显存", "VRAM") : UiLanguage.T("内存", "RAM");
+            string text = index == 0 ? FormatPercent(snapshot.GpuPercent) :
+                index == 1 ? FormatPercent(snapshot.CpuPercent) :
+                index == 2 ? FormatMemory(snapshot.GpuUsedMib, snapshot.GpuTotalMib) :
+                FormatMemory(snapshot.RamUsedMib, snapshot.RamTotalMib);
+            Pair(g, label, text, y, Ink);
+            Color normal = UiTheme.IsLight ? Color.FromArgb(72, 111, 143) : Color.FromArgb(132, 171, 200);
+            Gauge(g, y + 20, levels[index], index == 0 || index == 2 ? Signal : normal);
+        }
+
+        private void Gauge(Graphics g, float y, float amount, Color color)
+        {
+            float width = DesignWidth - 28;
+            using (var pen = new Pen(Track, 2.6f))
             {
-                "GPU",
-                "CPU",
-                UiLanguage.T("显存", "VRAM"),
-                UiLanguage.T("内存", "RAM"),
-                UiLanguage.T("温度", "Temp")
-            };
-            string[] values =
-            {
-                FormatPercent(snapshot.GpuPercent),
-                FormatPercent(snapshot.CpuPercent),
-                FormatMemory(snapshot.GpuUsedMib, snapshot.GpuTotalMib),
-                RamText(),
-                PowerText(snapshot)
-            };
-            for (int i = 0; i < count; i++)
-            {
-                int index = firstIndex + i;
-                DrawRow(graphics, labels[index], values[index], startY + i * 26);
+                pen.StartCap = pen.EndCap = LineCap.Round;
+                g.DrawLine(pen, 15, y, 13 + width, y);
+                if (amount <= 0) return;
+                pen.Color = color;
+                g.DrawLine(pen, 15, y, 15 + amount * (width - 2), y);
             }
         }
 
-        private void DrawRow(Graphics graphics, string label, string value, float y)
+        private void Pair(Graphics g, string label, string value, float y, Color color)
         {
-            Draw(graphics, label, RowLabelFont, UiTheme.Ink(Color.FromArgb(137, 150, 164)), 14, y, 58);
-            Draw(graphics, value, RowValueFont, UiTheme.Ink(Color.FromArgb(218, 226, 235)),
-                64, y, DesignWidth - 78, StringAlignment.Far);
+            float split = UiLanguage.English ? 58 : 51;
+            TextLine(g, label, CaptionFont, Muted, 14, y, split - 16, 17, false);
+            TextLine(g, value, RowValueFont, color, split, y, DesignWidth - 14 - split, 17, true);
         }
 
-        private static void Draw(Graphics graphics, string text, Font font, Color color,
-            float x, float y, float width)
+        // Fit the entire value, including its unit. Ellipses on telemetry can
+        // turn 1234 into 12 and are especially misleading on a tiny display.
+        private static void TextLine(Graphics g, string text, Font font, Color color,
+            float x, float y, float width, float height, bool right)
         {
-            Draw(graphics, text, font, color, x, y, width, StringAlignment.Near);
-        }
-
-        private static void Draw(Graphics graphics, string text, Font font, Color color,
-            float x, float y, float width, StringAlignment alignment)
-        {
-            using (var brush = new SolidBrush(color))
-            using (var format = new StringFormat(StringFormatFlags.NoWrap))
+            using (var ink = new SolidBrush(color))
+            using (var format = new StringFormat(StringFormat.GenericTypographic))
             {
-                format.Alignment = alignment;
-                format.LineAlignment = StringAlignment.Near;
-                format.Trimming = StringTrimming.EllipsisCharacter;
-                graphics.DrawString(text, font, brush,
-                    new RectangleF(x, y, width, 64), format);
+                format.FormatFlags |= StringFormatFlags.NoWrap;
+                format.Alignment = right ? StringAlignment.Far : StringAlignment.Near;
+                format.LineAlignment = StringAlignment.Center;
+                SizeF measured = g.MeasureString(text, font, PointF.Empty, format);
+                var box = new RectangleF(x, y, width, height);
+                float fit = Math.Min(width / Math.Max(1, measured.Width), height / Math.Max(1, measured.Height));
+                if (fit >= 1) g.DrawString(text, font, ink, box, format);
+                else
+                {
+                    using (var small = new Font(font.FontFamily, font.Size * fit * 0.98f, font.Style, GraphicsUnit.Pixel))
+                        g.DrawString(text, small, ink, box, format);
+                }
             }
         }
 
@@ -690,7 +786,7 @@ namespace BasaltLauncher
             }
             Region old = Region;
             using (GraphicsPath path = Rounded(
-                new RectangleF(0, 0, Width, Height), 12F * scale))
+                new RectangleF(0, 0, Width, Height), CornerRadius * scale))
             {
                 Region = new Region(path);
             }

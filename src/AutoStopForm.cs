@@ -38,12 +38,6 @@ namespace BasaltLauncher
             {
             }
 
-            var accent = new Panel();
-            accent.Dock = DockStyle.Top;
-            accent.Height = 3;
-            accent.BackColor = Color.FromArgb(240, 166, 58);
-            Controls.Add(accent);
-
             var title = new Label();
             title.AutoSize = false;
             title.Location = new Point(20, 10);
@@ -124,7 +118,7 @@ namespace BasaltLauncher
             note.Location = new Point(16, 86);
             note.Size = new Size(292, 24);
             note.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
-            note.ForeColor = Color.FromArgb(106, 119, 133);
+            note.ForeColor = Color.FromArgb(136, 149, 164);
             note.BackColor = Color.Transparent;
             note.Text = UiLanguage.T("关闭：不停止；按分钟：空闲后停止（1–10080）。",
                 "Off: never; minutes: stop after idle (1–10080).");
@@ -176,7 +170,7 @@ namespace BasaltLauncher
             autoStopOff = off;
             statusLabel.Text = "";
             minutesLabel.ForeColor = off
-                ? Color.FromArgb(106, 119, 133) : Color.FromArgb(226, 233, 241);
+                ? Color.FromArgb(136, 149, 164) : Color.FromArgb(226, 233, 241);
             minutesInput.Enabled = !off;
             unitLabel.ForeColor = off
                 ? Color.FromArgb(84, 97, 111) : Color.FromArgb(126, 139, 153);

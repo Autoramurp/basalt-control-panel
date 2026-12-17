@@ -105,6 +105,8 @@ namespace BasaltLauncher
                 DraftExperts == other.DraftExperts &&
                 MtpMaxT == other.MtpMaxT && MtpWindow == other.MtpWindow &&
                 PoolWorkers == other.PoolWorkers &&
+                ConversationSlots == other.ConversationSlots &&
+                ConversationMinFreeMib == other.ConversationMinFreeMib &&
                 ConversationCacheMib == other.ConversationCacheMib &&
                 ConversationCacheDiskMib == other.ConversationCacheDiskMib;
         }
@@ -464,7 +466,7 @@ namespace BasaltLauncher
                     }
                     else
                     {
-                        int clamped = Math.Max(0, Math.Min(16, mtpMaxT));
+                        int clamped = Math.Max(0, Math.Min(BasaltModelInspector.MaxMtpWindowTokens(info), mtpMaxT));
                         if (clamped != mtpMaxT) adaptedCount++;
                         next.MtpMaxT = clamped;
                     }
@@ -822,7 +824,8 @@ namespace BasaltLauncher
             }
             string scope = rootPath.ToLowerInvariant() + "|" +
                 model.ToLowerInvariant() + "|" +
-                EffectiveAlias(root, info, alias).ToLowerInvariant();
+                EffectiveAlias(root, info, alias).ToLowerInvariant() +
+                EngineRootIdentitySuffix(root);
             return HashScope(scope);
         }
 
@@ -1016,6 +1019,10 @@ namespace BasaltLauncher
                 tuning.ConversationCacheMib.ToString(CultureInfo.InvariantCulture),
                 tuning.ConversationCacheDiskMib.ToString(CultureInfo.InvariantCulture)
             });
+            // Preserve existing signatures when both options follow the engine.
+            if (tuning.ConversationSlots >= 0 || tuning.ConversationMinFreeMib >= 0)
+                raw += "|" + tuning.ConversationSlots.ToString(CultureInfo.InvariantCulture) +
+                    "|" + tuning.ConversationMinFreeMib.ToString(CultureInfo.InvariantCulture);
             return HashScope(raw);
         }
 
@@ -1183,25 +1190,75 @@ namespace BasaltLauncher
 
         public static EngineTuning Load(string root, string modelPath, string alias)
         {
+            string path = FindConfigForModel(root, modelPath, alias);
+            EngineTuning tuning = LoadFromPath(root, modelPath, alias, path, true);
+            return tuning;
+        }
+
+        /// <summary>
+        /// Reads the installation-source record channel without hashing the exe.
+        /// Only community roots get conservative Spec limits and identity-aware
+        /// cache scopes; official paths stay byte-for-byte compatible.
+        /// </summary>
+        internal static EngineChannelKind RootCommunityKind(string root)
+        {
+            try
+            {
+                EngineChannelSnapshot snapshot = EngineChannelDetector.Detect(root, false);
+                return snapshot.State == EngineChannelState.Confirmed && snapshot.IsCommunity
+                    ? snapshot.Kind : EngineChannelKind.Unknown;
+            }
+            catch
+            {
+                return EngineChannelKind.Unknown;
+            }
+        }
+
+        internal static string EngineRootIdentitySuffix(string root)
+        {
+            if (RootCommunityKind(root) == EngineChannelKind.Unknown) return "";
+            try
+            {
+                string exe = RuntimeLayout.Engine(root);
+                if (!File.Exists(exe)) return "";
+                string sha = EngineFileIdentity.HashFile(exe);
+                if (string.IsNullOrWhiteSpace(sha)) return "";
+                return "|" + sha.ToLowerInvariant();
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        internal static EngineTuning LoadForLaunchEvidence(string root, string modelPath,
+            string alias, string path)
+        {
+            return LoadFromPath(root, modelPath, alias, path, false);
+        }
+
+        private static EngineTuning LoadFromPath(string root, string modelPath, string alias,
+            string path, bool applySavedKvResident)
+        {
             var tuning = new EngineTuning();
             tuning.ModelAlias = alias;
-            string path = FindConfigForModel(root, modelPath, alias);
             if (path == null)
             {
                 // No preset for this model yet. Use its own capabilities and
                 // defaults without creating or replacing any config: the
                 // dialog may still be cancelled.
                 var defaults = CreateDefaults(root, modelPath, alias);
-                ApplySavedKvResident(defaults, root);
+                if (applySavedKvResident) ApplySavedKvResident(defaults, root);
                 return defaults;
             }
             var doc = LauncherConfig.Read(path);
             var engine = LauncherConfig.Section(doc, "engine");
-            var model = SelectModel(root, doc["models"] as IList, modelPath, alias);
+            IList modelList = doc["models"] as IList;
+            var model = SelectModel(root, modelList, modelPath, alias);
             if (model == null)
             {
                 var defaults = CreateDefaults(root, modelPath, alias);
-                ApplySavedKvResident(defaults, root);
+                if (applySavedKvResident) ApplySavedKvResident(defaults, root);
                 return defaults;
             }
             BasaltModelInfo modelInfo = BasaltModelInspector.Inspect(
@@ -1233,14 +1290,14 @@ namespace BasaltLauncher
             tuning.SupportsConversationCache = modelInfo != null && modelInfo.Valid;
             var effective = new Dictionary<string, object>(engine);
             foreach (var pair in model) effective[pair.Key] = pair.Value;
-            bool savedAuto;
-            int savedTokens;
-            bool hasSavedMode = ReadSavedKvResident(root, modelInfo,
+            bool savedAuto = false;
+            int savedTokens = 0;
+            bool hasSavedMode = applySavedKvResident && ReadSavedKvResident(root, modelInfo,
                 tuning.ModelAlias, out savedAuto, out savedTokens);
             string residentMode = hasSavedMode
                 ? (savedAuto ? "auto" : "fixed")
                 : "";
-            if (!hasSavedMode)
+            if (!hasSavedMode && applySavedKvResident)
             {
                 // Global mode is the pre-scope format. It has no model or alias
                 // identity, so adopt it only while the presets contain exactly
@@ -1406,7 +1463,7 @@ namespace BasaltLauncher
                 if (int.TryParse(Convert.ToString(value), NumberStyles.Integer,
                         CultureInfo.InvariantCulture, out maxT))
                 {
-                    tuning.MtpMaxT = Math.Max(0, Math.Min(16, maxT));
+                    tuning.MtpMaxT = Math.Max(0, Math.Min(BasaltModelInspector.MaxMtpWindowTokens(modelInfo), maxT));
                 }
             }
             if (tuning.SupportsMtpWindow &&
@@ -1677,6 +1734,82 @@ namespace BasaltLauncher
             return tuning;
         }
 
+        internal static bool PresetMatchesAutoProfile(string root, string preset,
+            string modelPath, string alias, BasaltModelInfo info, EngineTuning expected,
+            long contextCap)
+        {
+            if (expected == null || info == null || !info.Valid) return false;
+            string path = ResolvePresetPath(root, preset);
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            try
+            {
+                // A model row missing from the target preset has no manually
+                // edited values to protect: DocumentForLaunch creates a fresh
+                // entry and may apply the auto plan there.
+                var doc = LauncherConfig.Read(path);
+                IList models = doc.ContainsKey("models") ? doc["models"] as IList : null;
+                if (ModelIdentity.Find(models, root, Path.GetFullPath(modelPath), alias) == null)
+                {
+                    return true;
+                }
+                EngineTuning actual = LoadFromPath(root, modelPath, alias, path, false);
+                int expectedResident = 0;
+                bool canResident = BasaltModelInspector.CanUseKvResident(info, expected.Kv);
+                if (canResident)
+                {
+                    expectedResident = expected.KvResidentAuto
+                        ? expected.ResolveKvResidentTokens(expected.Kv)
+                        : Math.Max(0, expected.KvResidentTokens);
+                    int minimumResident = BasaltModelInspector.MinKvResident(info);
+                    if (expectedResident > 0 && minimumResident > 0)
+                        expectedResident = Math.Max(expectedResident, minimumResident);
+                    if (expectedResident > 0 && contextCap > 0)
+                        expectedResident = (int)Math.Min((long)expectedResident, contextCap);
+                    if (expectedResident > 0 && minimumResident > 0 &&
+                        expectedResident < minimumResident)
+                        expectedResident = 0;
+                }
+                if (expectedResident <= 0) expectedResident = 0;
+                if (actual.KvResidentTokens != expectedResident)
+                {
+                    return false;
+                }
+                EngineTuning normalizedExpected = expected.Copy();
+                EngineTuning normalizedActual = actual.Copy();
+                normalizedActual.KvResidentAuto = expected.KvResidentAuto;
+                if (expected.KvResidentAuto)
+                {
+                    normalizedExpected.KvResidentTokens = -1;
+                    normalizedActual.KvResidentTokens = -1;
+                }
+                else
+                {
+                    normalizedExpected.KvResidentTokens = expectedResident;
+                    normalizedActual.KvResidentTokens = expectedResident;
+                }
+                return normalizedActual.SameAutoTunedSettings(normalizedExpected);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string ResolvePresetPath(string root, string preset)
+        {
+            string name = (preset ?? "").Trim();
+            if (name.Length == 0) return null;
+            try
+            {
+                return Path.GetFullPath(Path.IsPathRooted(name)
+                    ? name : Path.Combine(root ?? "", name));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         internal static bool SupportsPoolWorkers(BasaltModelInfo info, string root)
         {
             return BasaltModelInspector.IsKnownArchitecture(info) && info.HasExperts &&
@@ -1694,6 +1827,11 @@ namespace BasaltLauncher
         }
 
         public int Save(string root, string modelPath, string alias)
+        {
+            return SaveCore(root, modelPath, alias);
+        }
+
+        private int SaveCore(string root, string modelPath, string alias)
         {
             string prefillText = NormalizePrefillValue(Prefill);
             int prefillValue;
@@ -1841,7 +1979,7 @@ namespace BasaltLauncher
                     {
                         // 0 is a legal value ("follow --spec"), not "unset":
                         // keep the key so a later save does not erase it.
-                        target.Set("mtp-max-t", Math.Max(0, Math.Min(16, MtpMaxT)));
+                        target.Set("mtp-max-t", Math.Max(0, Math.Min(BasaltModelInspector.MaxMtpWindowTokens(info), MtpMaxT)));
                     }
                     else
                     {
@@ -2339,6 +2477,18 @@ namespace BasaltLauncher
         private readonly EngineTuning source;
         internal EngineTuning InitialValues { get; private set; }
         internal EngineTuning EditedValues { get; private set; }
+        internal string StagedAutoProfile { get; private set; }
+        internal EngineTuning StagedAutoProfileTuning { get; private set; }
+        // Test seam only; production leaves this null and plans against live hardware.
+        internal AutoTuningEnvironment TuningEnvironmentForTests;
+        private string EvidenceModelPath
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(modelPath)) return modelPath;
+                return modelInfo != null ? modelInfo.Path : null;
+            }
+        }
         private readonly BasaltModelInfo modelInfo;
         private readonly bool supportsSpec;
         private readonly bool supportsPrefill;
@@ -2427,12 +2577,6 @@ namespace BasaltLauncher
             catch
             {
             }
-
-            var accent = new Panel();
-            accent.Dock = DockStyle.Top;
-            accent.Height = 3;
-            accent.BackColor = Color.FromArgb(240, 166, 58);
-            Controls.Add(accent);
 
             AddLabel(this, UiLanguage.T("性能调优", "Performance tuning"),
                 18, 8, 400, 30, 15.5F, Color.FromArgb(246, 248, 251), true);
@@ -2543,7 +2687,7 @@ namespace BasaltLauncher
             };
             memoryCard.Controls.Add(kvSelect);
             AddLabel(memoryCard, UiLanguage.T("质量 / 显存取舍", "Quality vs VRAM"),
-                154, 63, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 63, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
 
             AddLabel(memoryCard, UiLanguage.T("KV 驻留", "KV resident"),
                 14, 100, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -2569,7 +2713,7 @@ namespace BasaltLauncher
             };
             memoryCard.Controls.Add(residentSelect);
             residentDetailLabel = AddLabel(memoryCard, "", 154, 123, 146, 30, 6.8F,
-                Color.FromArgb(106, 119, 133), false);
+                Color.FromArgb(136, 149, 164), false);
 
             AddLabel(memoryCard, UiLanguage.T("显存预留 (MiB)", "VRAM reserve (MiB)"),
                 14, 160, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -2580,7 +2724,7 @@ namespace BasaltLauncher
             vramInput.Text = tuning.VramReserveMib.ToString(CultureInfo.InvariantCulture);
             memoryCard.Controls.Add(vramInput);
             AddLabel(memoryCard, UiLanguage.T("越低越偏向专家缓存", "Lower favors expert cache"),
-                154, 183, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 183, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
 
             AddLabel(memoryCard, UiLanguage.T("内存预留 (MiB)", "RAM reserve (MiB)"),
                 14, 220, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -2591,7 +2735,7 @@ namespace BasaltLauncher
             ramInput.Text = tuning.RamReserveMib.ToString(CultureInfo.InvariantCulture);
             memoryCard.Controls.Add(ramInput);
             AddLabel(memoryCard, UiLanguage.T("给系统和浏览器留出", "RAM left for apps"),
-                154, 243, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 243, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
 
             string cacheTitle = UiLanguage.T("专家缓存", "Expert cache");
             var cacheTitleLabel = AddLabel(memoryCard, cacheTitle, 14, 256, 214, 16, 9.2F,
@@ -2633,7 +2777,7 @@ namespace BasaltLauncher
             var cacheDetailLabel = AddLabel(memoryCard, supportsExpertCache
                     ? UiLanguage.T("常驻更快 / 映射更省内存", "Resident faster / mapping saves RAM")
                     : UiLanguage.T("当前模型不支持", "Unsupported by this model"),
-                154, 279, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 279, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
             cacheDetailLabel.Visible = false;
 
             AddLabel(speedCard, UiLanguage.T("投机解码", "Speculative decoding"),
@@ -2659,7 +2803,7 @@ namespace BasaltLauncher
             };
             speedCard.Controls.Add(specSelect);
             AddLabel(speedCard, UiLanguage.T("解码吞吐 / 验证开销", "Decode / verification"),
-                154, 63, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 63, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
             autoButton = MakeButton("", 462, 10, 106, 26, true);
             autoButton.Font = new Font("Microsoft YaHei UI", 8.2F,
                 FontStyle.Bold, GraphicsUnit.Point);
@@ -2757,7 +2901,7 @@ namespace BasaltLauncher
             };
             speedCard.Controls.Add(prefillSelect);
             prefillDetailLabel = AddLabel(speedCard, "", 154, 123, 146, 30, 6.8F,
-                Color.FromArgb(106, 119, 133), false);
+                Color.FromArgb(136, 149, 164), false);
             UpdatePrefillDetail();
 
             string shareTitle = UiLanguage.T("预填充 CPU 分担 (%)", "Prefill CPU share (%)");
@@ -2777,7 +2921,7 @@ namespace BasaltLauncher
             AddLabel(speedCard, supportsPrefillCpuShare
                     ? UiLanguage.T("0–100；0 = 全 GPU", "0–100; 0 = all GPU")
                     : UiLanguage.T("当前模型不支持", "Unsupported by this model"),
-                154, 183, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 183, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
 
             AddLabel(speedCard, UiLanguage.T("最大并发", "Max running"),
                 14, 220, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -2791,7 +2935,7 @@ namespace BasaltLauncher
             AddLabel(speedCard, maxRunningLimit <= 1
                     ? UiLanguage.T("该模型仅支持单序列", "This model runs one slot")
                     : UiLanguage.T("1–" + maxRunningLimit + "；同时请求", "1–" + maxRunningLimit + "; simultaneous"),
-                154, 243, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 243, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
 
             string swapTitle = UiLanguage.T("换入批量", "Swap batch");
             var swapTitleLabel = AddLabel(speedCard, swapTitle, 14, 256, 214, 16, 9.2F,
@@ -2826,7 +2970,7 @@ namespace BasaltLauncher
             var swapDetailLabel = AddLabel(speedCard, supportsExpertCache
                     ? UiLanguage.T("0 = 关闭；默认 96", "0 = off; default 96")
                     : UiLanguage.T("当前模型不支持", "Unsupported by this model"),
-                154, 279, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+                154, 279, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
             swapDetailLabel.Visible = false;
 
             UpdateKvResidentUi();
@@ -2893,9 +3037,15 @@ namespace BasaltLauncher
                 AutoTuningProfile.Quality,
                 AutoTuningProfile.Speed
             };
+            // Read the channel and hardware snapshot once instead of once per
+            // candidate profile. Each Detect used to re-hash the engine
+            // executable, making the tuning dialog slow to open.
+            EngineChannelSnapshot channel = EngineChannelDetector.Detect(root, false);
+            AutoTuningEnvironment environment = TuningEnvironmentForTests ?? AutoTuningEnvironment.ReadLive(channel);
             foreach (AutoTuningProfile candidate in candidates)
             {
-                AutoTuningPlan plan = AutoTuning.Recommend(tuning, candidate);
+                AutoTuningPlan plan = AutoTuning.Recommend(tuning, candidate, root,
+                    EvidenceModelPath, environment, channel);
                 if (!plan.CanApply) continue;
                 EngineTuning probe = ApplyPlanToCopy(tuning, plan);
                 if (tuning.SameAutoTunedSettings(probe))
@@ -2928,7 +3078,11 @@ namespace BasaltLauncher
             copy.DraftExperts = baseline.SupportsDraftExperts ? plan.DraftExperts : 0;
             copy.MtpMaxT = baseline.SupportsMtpMaxT ? plan.MtpMaxT : 0;
             copy.MtpWindow = baseline.SupportsMtpWindow ? plan.MtpWindow : 32768;
-            copy.PoolWorkers = plan.PoolWorkers;
+            copy.PoolWorkers = EngineTuning.SupportsPoolWorkers(baseline.ModelInfo, root)
+                ? plan.PoolWorkers : baseline.PoolWorkers;
+            // A previous manual parking limit must not override the new cache policy.
+            copy.ConversationSlots = -1;
+            copy.ConversationMinFreeMib = -1;
             copy.ConversationCacheMib = baseline.SupportsConversationCache
                 ? plan.ConversationCacheMib : 0;
             copy.ConversationCacheDiskMib = baseline.SupportsConversationCache
@@ -3056,7 +3210,9 @@ namespace BasaltLauncher
 
         private void AutoTune(AutoTuningProfile profile)
         {
-            AutoTuningPlan plan = AutoTuning.Recommend(source, profile);
+            AutoTuningPlan plan = AutoTuning.Recommend(source, profile, root,
+                EvidenceModelPath, TuningEnvironmentForTests,
+                EngineChannelDetector.Detect(root, false));
             if (!plan.CanApply)
             {
                 ShowAutoStatus(plan);
@@ -3406,18 +3562,12 @@ namespace BasaltLauncher
                 return;
             }
             EditedValues = ReadValues(vram, ram, maxRunning, prefillCpuShare);
-            try
-            {
-                if (modelInfo != null && modelInfo.Valid)
-                {
-                    EngineTuning.SaveAutoProfileSelection(root, modelInfo, modelAlias,
-                        ProfileKey(autoProfile), EditedValues);
-                }
-            }
-            catch
-            {
-                // The label preference is cosmetic; never block "apply".
-            }
+            // C3: only stage the profile label here. The wizard commits it in
+            // ApplyConfiguration after the edited tuning has been saved, so
+            // cancelling or rolling back the outer wizard leaves preferences
+            // untouched.
+            StagedAutoProfile = ProfileKey(autoProfile);
+            StagedAutoProfileTuning = EditedValues.Copy();
             DialogResult = DialogResult.OK;
             Close();
         }
@@ -3779,15 +3929,15 @@ namespace BasaltLauncher
         {
             int precisionIndex = Math.Max(0, Math.Min(kvValues.Length - 1, kvIndex));
             string precision = kvValues[precisionIndex];
-            string vram = GpuMemory.FormatVram(GpuMemory.TotalMib());
+            string vram = GpuMemory.FormatVram(GpuMemory.TotalMib(modelInfo));
             var details = new string[residentValues.Length];
             for (int i = 0; i < details.Length; i++)
             {
                 if (i == 0)
                 {
                     details[i] = UiLanguage.English
-                        ? vram + "; suggested ceiling from the VRAM tier"
-                        : vram + "，按显存档位推荐上限";
+                        ? vram + "; single-item suggestion from main-card VRAM tier"
+                        : vram + "，按主显卡档位的单项建议上限";
                 }
                 else if (i == 1)
                 {
@@ -3856,14 +4006,14 @@ namespace BasaltLauncher
                 residentDetailLabel.Text = BasaltModelInspector.IsPackedKv(precision)
                     ? UiLanguage.T("该模型此精度不支持 KV 驻留", "This model cannot pin this KV layout")
                     : UiLanguage.T("该模型不支持 KV 驻留", "KV resident not supported");
-                residentDetailLabel.ForeColor = Color.FromArgb(106, 119, 133);
+                residentDetailLabel.ForeColor = Color.FromArgb(136, 149, 164);
                 return;
             }
             int tokens = EffectiveResidentTokens();
             if (tokens <= 0)
             {
                 residentDetailLabel.Text = UiLanguage.T("不预留 KV 驻留", "No resident KV");
-                residentDetailLabel.ForeColor = Color.FromArgb(106, 119, 133);
+                residentDetailLabel.ForeColor = Color.FromArgb(136, 149, 164);
                 return;
             }
             int normalized = Math.Max(0, Math.Min(residentLabels.Length - 1, residentIndex));
@@ -3881,14 +4031,17 @@ namespace BasaltLauncher
                     : tokens + " 个位置";
             if (normalized == 0)
             {
-                residentDetailLabel.Text = GpuMemory.FormatVram(GpuMemory.TotalMib()) +
-                    UiLanguage.T(" · 按档位推荐上限", " · tier suggestion");
+                residentDetailLabel.Text = GpuMemory.FormatVram(GpuMemory.TotalMib(modelInfo)) +
+                    UiLanguage.T(" · 按主显卡档位推荐上限", " · main-card tier suggestion");
                 return;
             }
             bool autoSelected = autoResidentTokens > 0 && tokens == autoResidentTokens;
             int recommendedFloor = GpuMemory.RecommendKvResidentTokens(precision, modelInfo);
+            double totalRamMib = 0;
+            double freeRamMib = 0;
+            SystemMemory.TryRead(out totalRamMib, out freeRamMib);
             int safeCeiling = ResidentSafeCeiling(source, precision, recommendedFloor,
-                null, 0);
+                GpuMemory.CachedReadings(), totalRamMib);
             bool aboveRecommended = !autoSelected && safeCeiling > 0 && tokens > safeCeiling;
             string text = amount + (mib > 0
                 ? UiLanguage.T(" 主模型 KV", " KV")
@@ -3920,7 +4073,7 @@ namespace BasaltLauncher
             residentDetailLabel.Text = text;
             residentDetailLabel.ForeColor = aboveRecommended
                 ? Color.FromArgb(219, 132, 132)
-                : Color.FromArgb(106, 119, 133);
+                : Color.FromArgb(136, 149, 164);
         }
 
         /// <summary>
@@ -4449,19 +4602,155 @@ namespace BasaltLauncher
         }
     }
 
-    internal static class GpuMemory
+internal static class GpuMemory
     {
-        private static int cachedTotalMib = int.MinValue;
+        private const int CacheMs = 30000;
+        private static readonly object Sync = new object();
+        private static List<GpuReading> cachedReadings = new List<GpuReading>();
+        private static string cachedKey = "";
+        private static DateTime cachedAt = DateTime.MinValue;
+        private static int lastKnownMib;
+
+        private static List<GpuReading> ReadSnapshot(bool force)
+        {
+            string key = CurrentSelectionKey();
+            lock (Sync)
+            {
+                bool fresh = cachedReadings.Count > 0 && string.Equals(key, cachedKey, StringComparison.Ordinal);
+                if (!force && fresh && (DateTime.UtcNow - cachedAt).TotalMilliseconds < CacheMs)
+                {
+                    return cachedReadings;
+                }
+            }
+            List<GpuReading> readings = null;
+            try { readings = GpuInfo.Read(); }
+            catch { readings = null; }
+            lock (Sync)
+            {
+                if (readings != null && readings.Count > 0)
+                {
+                    cachedReadings = readings;
+                    cachedKey = key;
+                    cachedAt = DateTime.UtcNow;
+                }
+                // Keep the last good snapshot if the driver query fails. A
+                // transient failure must not flatten the recommendation to 0.
+                return cachedReadings;
+            }
+        }
+
+        private static string CurrentSelectionKey()
+        {
+            try
+            {
+                string path = LauncherStorage.PrefsReadPath;
+                string preferred = LauncherStorage.ReadValue(path, "gpu_preferred_index");
+                if (string.IsNullOrWhiteSpace(preferred))
+                    preferred = LauncherStorage.ReadValue(path, "gpu_preferred_uuid");
+                return (preferred ?? "").Trim();
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        /// <summary>
+        /// Picks the main GPU for tuning: explicit preference first (UUID or
+        /// index), otherwise GpuInfo's automatic primary card. Keeping the
+        /// selection in one place lets the visible card and the plan agree.
+        /// </summary>
+        internal static GpuReading SelectPrimary(List<GpuReading> readings)
+        {
+            if (readings == null || readings.Count == 0)
+            {
+                return null;
+            }
+            try
+            {
+                IList<GpuReading> list = readings;
+                var preferred = GpuInfo.ReadPreferredCardIndices(list);
+                if (preferred != null && preferred.Count > 0)
+                {
+                    int index = preferred[0];
+                    for (int i = 0; i < readings.Count; i++)
+                    {
+                        if (readings[i] != null && readings[i].Index == index)
+                        {
+                            return readings[i];
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return readings[0];
+        }
+
+        internal static List<GpuReading> CachedReadings()
+        {
+            lock (Sync)
+            {
+                return cachedReadings.Count > 0 ? cachedReadings : null;
+            }
+        }
+
+        internal static void Prewarm()
+        {
+            try { ReadSnapshot(false); } catch { }
+        }
+
+        internal static int TotalMib(BasaltModelInfo info)
+        {
+            int total = 0;
+            try
+            {
+                List<GpuReading> readings = ReadSnapshot(false);
+                GpuReading primary = SelectPrimary(readings);
+                if (primary != null && primary.MemoryTotalMib > 0)
+                {
+                    total = (int)Math.Round(primary.MemoryTotalMib, MidpointRounding.AwayFromZero);
+                }
+            }
+            catch
+            {
+                total = 0;
+            }
+            lock (Sync)
+            {
+                if (total > 0)
+                {
+                    lastKnownMib = total;
+                }
+                else if (lastKnownMib > 0)
+                {
+                    total = lastKnownMib;
+                }
+            }
+            return total;
+        }
 
         internal static int TotalMib()
         {
-            if (cachedTotalMib != int.MinValue)
-            {
-                return cachedTotalMib;
-            }
-            int total = QueryNvidiaSmi();
-            cachedTotalMib = total > 0 ? total : 0;
-            return cachedTotalMib;
+            return TotalMib(null);
+        }
+
+        /// <summary>Nominal VRAM tier, tolerating driver-reserved MiB.</summary>
+        internal static int NominalVramGiB(int reportedMib)
+        {
+            if (reportedMib <= 0) return 0;
+            double gib = reportedMib / 1024.0;
+            if (gib <= 5.5) return 4;
+            if (gib <= 9.0) return 8;
+            if (gib <= 14.0) return 12;
+            if (gib <= 20.5) return 16;
+            if (gib <= 26.0) return 24;
+            if (gib <= 34.0) return 32;
+            if (gib <= 44.0) return 40;
+            if (gib <= 56.0) return 48;
+            if (gib <= 72.0) return 64;
+            return 80;
         }
 
         internal static int RecommendKvResidentTokens(string kv)
@@ -4484,34 +4773,33 @@ namespace BasaltLauncher
             {
                 return 0;
             }
-            int mib = TotalMib();
+            int mib = TotalMib(info);
             int tokens;
             if (mib <= 0)
             {
-                // Without a reliable driver query, use the 16 GB default.
                 tokens = 32768;
             }
-            else if (mib < 13 * 1024)
+            else if (NominalVramGiB(mib) < 9)
             {
                 tokens = 16384;
             }
-            else if (mib < 20 * 1024)
+            else if (NominalVramGiB(mib) < 12)
             {
                 tokens = 32768;
             }
-            else if (mib < 24 * 1024)
+            else if (NominalVramGiB(mib) < 16)
             {
                 tokens = 65536;
             }
-            else if (mib < 30 * 1024)
+            else if (NominalVramGiB(mib) < 24)
             {
                 tokens = 131072;
             }
-            else if (mib < 40 * 1024)
+            else if (NominalVramGiB(mib) < 32)
             {
                 tokens = 262144;
             }
-            else if (mib < 80 * 1024)
+            else if (NominalVramGiB(mib) < 48)
             {
                 tokens = 524288;
             }
@@ -4695,55 +4983,6 @@ namespace BasaltLauncher
             return string.Equals((kv ?? "").Trim(), "fp16", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static int QueryNvidiaSmi()
-        {
-            string system32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
-            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            string[] candidates =
-            {
-                "nvidia-smi",
-                "nvidia-smi.exe",
-                Path.Combine(system32, "nvidia-smi.exe"),
-                Path.Combine(programFiles, "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe")
-            };
-            foreach (string candidate in candidates)
-            {
-                try
-                {
-                    var psi = new ProcessStartInfo(candidate,
-                        "--query-gpu=memory.total --format=csv,noheader,nounits")
-                    {
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    };
-                    using (var process = Process.Start(psi))
-                    {
-                        if (process == null)
-                        {
-                            continue;
-                        }
-                        if (!process.WaitForExit(1500))
-                        {
-                            try { process.Kill(); } catch { }
-                            continue;
-                        }
-                        string text = process.StandardOutput.ReadToEnd();
-                        Match match = Regex.Match(text, @"\d+");
-                        int value;
-                        if (match.Success && int.TryParse(match.Value, out value) && value > 0)
-                        {
-                            return value;
-                        }
-                    }
-                }
-                catch
-                {
-                }
-            }
-            return 0;
-        }
     }
 
     internal sealed class OptionPopup : Form
@@ -4998,25 +5237,8 @@ namespace BasaltLauncher
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             e.Graphics.Clear(UiTheme.Surface(BackColor));
 
-            Rectangle bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+            UiTheme.PaintMenu(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), S(13));
             bool light = UiTheme.IsLight;
-            using (GraphicsPath path = CardPanel.RoundRect(bounds, S(13)))
-            using (var fill = new System.Drawing.Drawing2D.LinearGradientBrush(
-                       bounds,
-                       light ? Color.FromArgb(255, 255, 255) : Color.FromArgb(29, 36, 46),
-                       light ? Color.FromArgb(247, 249, 252) : Color.FromArgb(13, 18, 24), 90f))
-            using (var border = new Pen(UiTheme.Border(Color.FromArgb(62, 76, 91)), Math.Max(1f, scale * 0.8f)))
-            {
-                e.Graphics.FillPath(fill, path);
-                e.Graphics.DrawPath(border, path);
-            }
-
-            using (var topLight = new Pen(light ? Color.FromArgb(255, 255, 255) : Color.FromArgb(44, 55, 68),
-                Math.Max(1f, scale * 0.7f)))
-            {
-                e.Graphics.DrawLine(topLight, S(16), S(1), Width - S(16), S(1));
-            }
-
             int top = S(8);
             for (int i = 0; i < labels.Length; i++)
             {
@@ -5027,18 +5249,7 @@ namespace BasaltLauncher
 
                 if (active || isSelected)
                 {
-                    Color rowStart = light
-                        ? (active ? Color.FromArgb(254, 244, 224) : Color.FromArgb(247, 242, 232))
-                        : (active ? Color.FromArgb(51, 42, 27) : Color.FromArgb(33, 38, 35));
-                    Color rowEnd = light
-                        ? (active ? Color.FromArgb(252, 238, 212) : Color.FromArgb(242, 245, 249))
-                        : (active ? Color.FromArgb(34, 30, 23) : Color.FromArgb(22, 28, 32));
-                    using (GraphicsPath rowPath = CardPanel.RoundRect(row, S(8)))
-                    using (var rowFill = new System.Drawing.Drawing2D.LinearGradientBrush(
-                               row, rowStart, rowEnd, 0f))
-                    {
-                        e.Graphics.FillPath(rowFill, rowPath);
-                    }
+                    UiTheme.PaintMenuSelection(e.Graphics, row, S(8), active);
                     Color accentColor = isSelected
                         ? (light ? Color.FromArgb(217, 138, 22) : Color.FromArgb(240, 166, 58))
                         : (light ? Color.FromArgb(204, 152, 72) : Color.FromArgb(132, 103, 60));

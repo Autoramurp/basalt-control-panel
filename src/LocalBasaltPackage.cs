@@ -13,6 +13,7 @@ namespace BasaltLauncher
     internal sealed class LocalBasaltPackage
     {
         private const string EngineSuffix = "bin/basalt.exe";
+        internal static string LastRejectReason = "";
 
         internal readonly string ZipPath;
         internal readonly string RootPrefix;
@@ -27,6 +28,7 @@ namespace BasaltLauncher
 
         internal static LocalBasaltPackage Find(string selected)
         {
+            LastRejectReason = "";
             try
             {
                 if (string.IsNullOrWhiteSpace(selected)) return null;
@@ -44,22 +46,26 @@ namespace BasaltLauncher
                     AddZips(child, candidates);
                 }
 
-                LocalBasaltPackage best = null;
-                long bestTime = long.MinValue;
+                var valid = new List<LocalBasaltPackage>();
                 for (int i = 0; i < candidates.Count; i++)
                 {
                     LocalBasaltPackage package = Inspect(candidates[i]);
                     if (package == null) continue;
-                    long time = 0;
-                    try { time = File.GetLastWriteTimeUtc(candidates[i]).Ticks; }
-                    catch { }
-                    if (best == null || time > bestTime)
-                    {
-                        best = package;
-                        bestTime = time;
-                    }
+                    valid.Add(package);
                 }
-                return best;
+                if (valid.Count == 0)
+                {
+                    return null;
+                }
+                if (valid.Count > 1)
+                {
+                    // Never pick by file timestamp: several packages (or
+                    // different channels) in one folder require an explicit
+                    // "Import local ZIP" choice.
+                    LastRejectReason = "目录中发现多个 Basalt ZIP 安装包，已停止自动选择；请点击“导入本地 ZIP”直接选择要安装的压缩包。";
+                    return null;
+                }
+                return valid[0];
             }
             catch
             {
@@ -86,6 +92,31 @@ namespace BasaltLauncher
             return target;
         }
 
+        /// <summary>Actual folder that Extract will create under destination (before collision suffixing).</summary>
+        internal string PredictExtractPath(string destination)
+        {
+            string dest = Path.GetFullPath(destination);
+            string name;
+            if (RootPrefix.Length == 0)
+            {
+                name = Path.GetFileNameWithoutExtension(ZipPath);
+            }
+            else
+            {
+                string trimmed = RootPrefix.Replace('/', Path.DirectorySeparatorChar)
+                    .TrimEnd(Path.DirectorySeparatorChar);
+                name = Path.GetFileName(trimmed);
+            }
+            if (string.IsNullOrWhiteSpace(name)) name = "Basalt";
+            string target = Path.Combine(dest, name);
+            int suffix = 2;
+            while (Directory.Exists(target) || File.Exists(target))
+            {
+                target = Path.Combine(dest, name + "-" + suffix++);
+            }
+            return target;
+        }
+
         internal string Extract(string destination)
         {
             Directory.CreateDirectory(destination);
@@ -95,11 +126,23 @@ namespace BasaltLauncher
             {
                 BasaltUpdater.ExtractZipSafely(ZipPath, staging);
                 string root = Path.Combine(staging, RootPrefix.Replace('/', Path.DirectorySeparatorChar));
-                if (!File.Exists(Path.Combine(root, "bin", "basalt.exe")) ||
+                string stagedEngine = Path.Combine(root, "bin", "basalt.exe");
+                if (!File.Exists(stagedEngine) ||
                     !RuntimeLayout.HasServer(root) ||
                     !File.Exists(RuntimeEnvironment.RequirementsPath(root)))
                 {
                     throw new InvalidDataException("压缩包缺少 bin\\basalt.exe、serve 或 Python 依赖清单。");
+                }
+                WindowsArchitectureKind expected = WindowsArchitecture.CurrentOs;
+                if (expected == WindowsArchitectureKind.X64 || expected == WindowsArchitectureKind.Arm64)
+                {
+                    WindowsArchitectureKind engineArch = WindowsArchitecture.PeArchitecture(stagedEngine);
+                    if (engineArch != expected)
+                    {
+                        throw new InvalidDataException(
+                            "压缩包内的 basalt.exe 架构为 " + WindowsArchitecture.Label(engineArch) +
+                            "，与当前系统 " + WindowsArchitecture.Label(expected) + " 不匹配，已拒绝替换。");
+                    }
                 }
 
                 string name = RootPrefix.Length == 0
@@ -149,6 +192,7 @@ namespace BasaltLauncher
                 using (ZipArchive archive = ZipFile.OpenRead(zipPath))
                 {
                     string engine = null;
+                    ZipArchiveEntry engineEntry = null;
                     int bestDepth = int.MaxValue;
                     foreach (ZipArchiveEntry entry in archive.Entries)
                     {
@@ -167,9 +211,27 @@ namespace BasaltLauncher
                         {
                             bestDepth = depth;
                             engine = name;
+                            engineEntry = entry;
                         }
                     }
-                    if (string.IsNullOrWhiteSpace(engine)) return null;
+                    if (string.IsNullOrWhiteSpace(engine) || engineEntry == null) return null;
+
+                    WindowsArchitectureKind expected = WindowsArchitecture.CurrentOs;
+                    if (expected == WindowsArchitectureKind.X64 ||
+                        expected == WindowsArchitectureKind.Arm64)
+                    {
+                        WindowsArchitectureKind engineArch = WindowsArchitecture.PeArchitecture(
+                            ReadEntryHeader(engineEntry, 65536));
+                        if (engineArch != expected)
+                        {
+                            LastRejectReason = engineArch == WindowsArchitectureKind.Unknown
+                                ? "所选 ZIP 中的 bin\\basalt.exe 不是有效的 Windows 可执行文件，无法确认架构。"
+                                : "所选 ZIP 中的 basalt.exe 架构为 " +
+                                  WindowsArchitecture.Label(engineArch) + "，当前系统是 " +
+                                  WindowsArchitecture.Label(expected) + "，架构不匹配。";
+                            return null;
+                        }
+                    }
 
                     string prefix = engine.Substring(0,
                         engine.Length - EngineSuffix.Length).TrimEnd('/');
@@ -195,6 +257,30 @@ namespace BasaltLauncher
             catch
             {
                 return null;
+            }
+        }
+
+        private static byte[] ReadEntryHeader(ZipArchiveEntry entry, int maxBytes)
+        {
+            try
+            {
+                using (Stream stream = entry.Open())
+                using (var memory = new MemoryStream())
+                {
+                    var buffer = new byte[4096];
+                    int read;
+                    while (memory.Length < maxBytes &&
+                           (read = stream.Read(buffer, 0,
+                               (int)Math.Min(buffer.Length, maxBytes - memory.Length))) > 0)
+                    {
+                        memory.Write(buffer, 0, read);
+                    }
+                    return memory.ToArray();
+                }
+            }
+            catch
+            {
+                return new byte[0];
             }
         }
 

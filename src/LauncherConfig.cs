@@ -26,6 +26,23 @@ namespace BasaltLauncher
             try
             {
                 var doc = Read(file);
+                object versionObject;
+                if (!doc.TryGetValue("version", out versionObject))
+                {
+                    error = "配置缺少 version 字段";
+                    return false;
+                }
+                int configVersion;
+                if (!int.TryParse(Convert.ToString(versionObject), out configVersion))
+                {
+                    error = "配置字段 version 的值无效：" + Convert.ToString(versionObject);
+                    return false;
+                }
+                if (configVersion != 2)
+                {
+                    error = "配置版本不受支持：当前配置为 v" + configVersion + "，需要 v2 配置";
+                    return false;
+                }
                 var models = doc["models"] as IList;
                 if (models == null || models.Count == 0)
                 {
@@ -157,9 +174,9 @@ namespace BasaltLauncher
         }
 
         internal static string ForLaunch(string root, string preset, string model, string alias,
-            int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0)
+            int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0, IList<int> physicalCards = null)
         {
-            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards, useYarn, peerReserveMib);
+            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards, useYarn, peerReserveMib, null, physicalCards);
             string file = Path.Combine(root, ".basalt-launch.json");
             Write(file, Serialize(doc));
             return file;
@@ -170,15 +187,35 @@ namespace BasaltLauncher
         /// can validate exactly the settings that will be written on start.
         /// </summary>
         internal static Dictionary<string, object> DocumentForLaunch(string root, string preset, string model,
-            string alias, int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0)
+            string alias, int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0,
+            AutoTuningEnvironment environment = null, IList<int> physicalCards = null)
         {
             if (port < 1 || port > 65535)
             {
                 throw new InvalidDataException("控制台端口无效：" + port);
             }
             var doc = Read(Path.Combine(root, preset));
-            if (string.IsNullOrEmpty(model) || !BasaltModelValidator.IsUsable(model))
+            if (string.IsNullOrWhiteSpace(model))
                 throw new InvalidDataException("请选择可用的 .basalt 模型。");
+            EngineChannelSnapshot launchChannel = EngineChannelDetector.Detect(root, false);
+            String launchEngineVersion = null;
+            if (launchChannel.CompatibleVersion.Length > 0) launchEngineVersion = launchChannel.CompatibleVersion;
+            BasaltModelInfo launchModelInfo = BasaltModelInspector.Inspect(model);
+            if (launchModelInfo != null && launchModelInfo.Valid &&
+                launchChannel.IsCommunity &&
+                !BasaltModelInspector.EngineSupportsPack(null, launchModelInfo, launchChannel))
+            {
+                ModelValidationResult communityCheck = ModelValidation.Describe(launchModelInfo, root, model,
+                    null, launchChannel);
+                throw new InvalidDataException(communityCheck.Cause +
+                    (communityCheck.Advice.Count > 0 ? " " + communityCheck.Advice[0] : ""));
+            }
+            if (launchModelInfo == null || !launchModelInfo.Valid)
+            {
+                ModelValidationResult modelCheck = ModelValidation.Describe(launchModelInfo, root, model);
+                throw new InvalidDataException(modelCheck.Cause +
+                    (modelCheck.Advice.Count > 0 ? " " + modelCheck.Advice[0] : ""));
+            }
             var models = (IList)doc["models"];
             Dictionary<string, object> selected = ModelIdentity.Find(models, root, model, alias);
             if (selected == null)
@@ -214,7 +251,8 @@ namespace BasaltLauncher
             // write it into the launch config.
             selected.Remove("idle-unload");
             engine.Remove("idle-unload");
-            foreach (string flag in new[] { "pool-workers", "conversation-cache-slots", "conversation-cache-min-free-mib" })
+            foreach (string flag in new[] { "pool-workers", "conversation-cache-slots", "conversation-cache-min-free-mib",
+                "conversation-cache-mib", "conversation-cache-disk-mib" })
             {
                 if (!selected.ContainsKey(flag) && !engine.ContainsKey(flag)) continue;
                 bool supported = flag == "pool-workers"
@@ -224,6 +262,11 @@ namespace BasaltLauncher
                 selected.Remove(flag);
                 engine.Remove(flag);
             }
+            // C2: auto profiles are tied to the context they were chosen for.
+            // Recompute the transient launch copy when the requested context
+            // (or main-card selection) differs, without touching stored presets.
+            RecomputeAutoProfileForLaunch(root, preset, selected, engine, tunedInfo,
+                physicalCards ?? gpuCards, useYarn, environment, launchChannel);
             doc["models"] = new[] { selected };
             // Defaults are chosen when creating presets. An existing 1024 MiB value
             // may have been chosen explicitly, so preserve it on launch.
@@ -413,6 +456,193 @@ namespace BasaltLauncher
                     flag == "rope-scaling" || flag == "rope-scale" ||
                     flag == "rope-freq-scale" || flag == "max-context")
                     section.Remove(key);
+            }
+        }
+
+        private static void SetEngineValue(Dictionary<string, object> selected,
+            Dictionary<string, object> engine, string key, object value)
+        {
+            selected.Remove(key);
+            if (value == null) engine.Remove(key);
+            else engine[key] = value;
+        }
+
+        private static void SetSelectedValue(Dictionary<string, object> selected,
+            Dictionary<string, object> engine, string key, object value)
+        {
+            engine.Remove(key);
+            if (value == null) selected.Remove(key);
+            else selected[key] = value;
+        }
+
+        internal static void RecomputeAutoProfileForLaunch(string root, string preset,
+            Dictionary<string, object> selected, Dictionary<string, object> engine,
+            BasaltModelInfo info, IList<int> gpuCards, bool useYarn,
+            AutoTuningEnvironment environment = null, EngineChannelSnapshot channel = null)
+        {
+            if (info == null || !info.Valid || selected == null || engine == null) return;
+            try
+            {
+                string alias = Convert.ToString(selected["alias"]);
+                string modelPath = Convert.ToString(selected["model"]);
+                long launchContext = 0;
+                object contextValue;
+                if (selected.TryGetValue("max-context", out contextValue))
+                {
+                    long.TryParse(Convert.ToString(contextValue, CultureInfo.InvariantCulture),
+                        NumberStyles.Integer, CultureInfo.InvariantCulture, out launchContext);
+                }
+                if (launchContext <= 0)
+                {
+                    launchContext = SetupWizardForm.ContextTokensForConfig(preset);
+                }
+                EngineTuning baseline = EngineTuning.Load(root, modelPath, alias);
+                if (launchContext > 0) baseline.TuningContext = launchContext;
+                string label = EngineTuning.ReadSavedAutoProfile(root, info, alias, baseline);
+                AutoTuningProfile profile;
+                if (string.Equals(label, "quality", StringComparison.OrdinalIgnoreCase))
+                    profile = AutoTuningProfile.Quality;
+                else if (string.Equals(label, "balanced", StringComparison.OrdinalIgnoreCase))
+                    profile = AutoTuningProfile.Balanced;
+                else if (string.Equals(label, "speed", StringComparison.OrdinalIgnoreCase))
+                    profile = AutoTuningProfile.Speed;
+                else
+                    return; // custom, hand-edited or old signature: keep values
+                if (!EngineTuning.PresetMatchesAutoProfile(root, preset, modelPath, alias,
+                        info, baseline, launchContext))
+                    return; // target preset was hand-edited: keep its values for this context
+
+                EngineChannelSnapshot effectiveChannel = channel ?? EngineChannelDetector.Detect(root, false);
+                AutoTuningEnvironment env = environment ?? AutoTuningEnvironment.ReadLive(effectiveChannel);
+                List<int> preferred = gpuCards != null && gpuCards.Count > 0
+                    ? new List<int>(gpuCards)
+                    : env.PreferredCards != null ? new List<int>(env.PreferredCards) : new List<int>();
+                bool poolAffinitySet = selected.ContainsKey("pool-affinity") ||
+                    engine.ContainsKey("pool-affinity");
+                AutoTuningPlan plan = AutoTuning.Recommend(baseline, env.Gpus, env.TotalRamMib,
+                    profile, preferred, env.FreeRamMib, env.TotalCommitMib,
+                    env.AvailableCommitMib, env.Cpu, poolAffinitySet ? null : root, modelPath,
+                    effectiveChannel);
+                if (plan == null || !plan.CanApply) return;
+
+                // KV and max-running live on the model row; runtime tuning
+                // keys stay in the engine section like saved presets.
+                if (string.IsNullOrWhiteSpace(BasaltModelInspector.DefaultKv(info)))
+                    SetSelectedValue(selected, engine, "kv", null);
+                else if (BasaltModelInspector.SupportsKv(info, plan.Kv))
+                    SetSelectedValue(selected, engine, "kv", plan.Kv);
+                SetSelectedValue(selected, engine, "max-running",
+                    Math.Max(1, Math.Min(BasaltModelInspector.MaxRunning(info), plan.MaxRunning)));
+                SetEngineValue(selected, engine, "spec", plan.Spec);
+                if (info.HasDrafter && BasaltModelInspector.SupportsSuffixDraft(info))
+                    SetEngineValue(selected, engine, "suffix-draft", Math.Max(0, plan.SuffixDraft));
+                else
+                    SetEngineValue(selected, engine, "suffix-draft", null);
+
+                SetEngineValue(selected, engine, "vram-reserve-mib", plan.VramReserveMib);
+                SetEngineValue(selected, engine, "ram-reserve-mib", plan.RamReserveMib);
+                if (BasaltModelInspector.SupportsPrefill(info))
+                {
+                    SetEngineValue(selected, engine, "prefill", plan.Prefill);
+                    if (BasaltModelInspector.SupportsPrefillCpuShare(info))
+                        SetEngineValue(selected, engine, "prefill-cpu-share",
+                            plan.PrefillCpuSharePercent / 100.0);
+                    else
+                        SetEngineValue(selected, engine, "prefill-cpu-share", null);
+                }
+                else
+                {
+                    SetEngineValue(selected, engine, "prefill", null);
+                    SetEngineValue(selected, engine, "prefill-cpu-share", null);
+                }
+
+                bool canResident = BasaltModelInspector.CanUseKvResident(info, plan.Kv);
+                int resident = canResident ? plan.KvResidentTokens : 0;
+                if (resident > 0 && launchContext > 0 && resident > launchContext)
+                {
+                    resident = (int)Math.Min(launchContext, int.MaxValue);
+                }
+                if (resident > 0)
+                {
+                    int minimum = BasaltModelInspector.MinKvResident(info);
+                    if (minimum > 0) resident = Math.Max(resident, minimum);
+                    bool peerPair;
+                    object gpuMode;
+                    peerPair = selected.TryGetValue("gpu-mode", out gpuMode) &&
+                        string.Equals(Convert.ToString(gpuMode), "peer", StringComparison.OrdinalIgnoreCase) &&
+                        launchContext > 0 && resident < launchContext &&
+                        string.Equals((info.Architecture ?? "").Trim(), "qwen35", StringComparison.OrdinalIgnoreCase);
+                    if (peerPair) resident = 0;
+                }
+                if (resident > 0) SetEngineValue(selected, engine, "kv-resident", resident);
+                else SetEngineValue(selected, engine, "kv-resident", null);
+
+                if (BasaltModelInspector.SupportsExpertResidency(info))
+                {
+                    SetEngineValue(selected, engine, "resident-experts", plan.ResidentExperts);
+                    SetEngineValue(selected, engine, "mmap-experts",
+                        plan.ResidentExperts ? (object)null : (object)true);
+                    SetEngineValue(selected, engine, "adapt-swaps",
+                        plan.ResidentExperts && plan.AdaptSwaps > 0
+                            ? (object)Math.Max(0, plan.AdaptSwaps) : null);
+                    SetEngineValue(selected, engine, "resident-budget-gib",
+                        plan.ResidentExperts && plan.ResidentBudgetGib > 0
+                            ? (object)Math.Max(0, plan.ResidentBudgetGib) : null);
+                }
+                if (BasaltModelInspector.SupportsPleIo(info))
+                {
+                    SetEngineValue(selected, engine, "ple-io", plan.PleIo);
+                    if (BasaltModelInspector.SupportsPleInflight(info) &&
+                        !string.Equals(plan.PleIo, "ram", StringComparison.OrdinalIgnoreCase))
+                        SetEngineValue(selected, engine, "ple-inflight",
+                            plan.PleInflight > 0 ? (object)plan.PleInflight : null);
+                    else
+                        SetEngineValue(selected, engine, "ple-inflight", null);
+                }
+                if (info.HasDrafter)
+                {
+                    if (!string.IsNullOrWhiteSpace(plan.Drafter) &&
+                        EngineTuning.IsDrafterChoice(plan.Drafter) &&
+                        BasaltModelInspector.HasDrafter(info, plan.Drafter))
+                        SetEngineValue(selected, engine, "drafter", plan.Drafter.Trim().ToLowerInvariant());
+                    else
+                        SetEngineValue(selected, engine, "drafter", null);
+                    if (plan.Spec > 0 && BasaltModelInspector.SupportsDraftExperts(info))
+                        SetEngineValue(selected, engine, "draft-experts", Math.Max(0, plan.DraftExperts));
+                    else
+                        SetEngineValue(selected, engine, "draft-experts", null);
+                    if (plan.Spec > 0 && BasaltModelInspector.SupportsMtpMaxT(info))
+                        SetEngineValue(selected, engine, "mtp-max-t", Math.Max(0, plan.MtpMaxT));
+                    else
+                        SetEngineValue(selected, engine, "mtp-max-t", null);
+                    if (plan.Spec > 0 && BasaltModelInspector.SupportsMtpWindow(info))
+                        SetEngineValue(selected, engine, "mtp-window", Math.Max(0, plan.MtpWindow));
+                    else
+                        SetEngineValue(selected, engine, "mtp-window", null);
+                }
+                else
+                {
+                    SetEngineValue(selected, engine, "spec", null);
+                    SetEngineValue(selected, engine, "suffix-draft", null);
+                    SetEngineValue(selected, engine, "drafter", null);
+                    SetEngineValue(selected, engine, "draft-experts", null);
+                    SetEngineValue(selected, engine, "mtp-max-t", null);
+                    SetEngineValue(selected, engine, "mtp-window", null);
+                }
+                if (EngineTuning.SupportsPoolWorkers(info, root))
+                    SetEngineValue(selected, engine, "pool-workers",
+                        plan.PoolWorkers > 0 ? (object)plan.PoolWorkers : null);
+                if (EngineCapabilities.SupportsFlag(root, "conversation-cache-mib"))
+                    SetEngineValue(selected, engine, "conversation-cache-mib",
+                        Math.Max(0, plan.ConversationCacheMib));
+                if (EngineCapabilities.SupportsFlag(root, "conversation-cache-disk-mib"))
+                    SetEngineValue(selected, engine, "conversation-cache-disk-mib",
+                        Math.Max(0, plan.ConversationCacheDiskMib));
+            }
+            catch
+            {
+                // A failed re-plan must never break launch; the existing
+                // sanitized values above remain in effect.
             }
         }
 
@@ -770,6 +1000,7 @@ namespace BasaltLauncher
             {
                 object mtpMaxValue;
                 int mtpMax;
+                int mtpLimit = BasaltModelInspector.MaxMtpWindowTokens(info);
                 if (engine.TryGetValue("mtp-max-t", out mtpMaxValue))
                 {
                     if (!int.TryParse(Convert.ToString(mtpMaxValue), NumberStyles.Integer,
@@ -777,9 +1008,9 @@ namespace BasaltLauncher
                     {
                         engine.Remove("mtp-max-t");
                     }
-                    else if (mtpMax > 16)
+                    else if (mtpMax > mtpLimit)
                     {
-                        engine["mtp-max-t"] = 16;
+                        engine["mtp-max-t"] = mtpLimit;
                     }
                 }
                 if (selected.TryGetValue("mtp-max-t", out mtpMaxValue))
@@ -789,9 +1020,9 @@ namespace BasaltLauncher
                     {
                         selected.Remove("mtp-max-t");
                     }
-                    else if (mtpMax > 16)
+                    else if (mtpMax > mtpLimit)
                     {
-                        selected["mtp-max-t"] = 16;
+                        selected["mtp-max-t"] = mtpLimit;
                     }
                 }
             }

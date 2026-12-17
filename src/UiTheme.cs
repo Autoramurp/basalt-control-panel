@@ -81,6 +81,12 @@ namespace BasaltLauncher
             }
         }
 
+        internal static void Preview(UiThemeMode nextMode)
+        {
+            mode = nextMode;
+            systemIsLight = ReadSystemLight();
+        }
+
         internal static bool Save(UiThemeMode nextMode)
         {
             mode = nextMode;
@@ -174,17 +180,108 @@ namespace BasaltLauncher
 
         internal static Color WindowBack
         {
-            get { return IsLight ? Color.FromArgb(243, 245, 248) : Color.FromArgb(12, 16, 22); }
+            get { return IsLight ? Color.FromArgb(225, 230, 235) : Color.FromArgb(12, 16, 22); }
+        }
+
+        /// <summary>Shared semantic tokens for custom-painted controls.</summary>
+        internal static Color Accent
+        {
+            get { return IsLight ? Color.FromArgb(196, 118, 20) : Color.FromArgb(240, 166, 58); }
+        }
+
+        internal static Color FocusRing
+        {
+            get { return IsLight ? Color.FromArgb(172, 96, 8) : Color.FromArgb(255, 196, 106); }
+        }
+
+        internal static Color TextMuted
+        {
+            get { return IsLight ? Color.FromArgb(76, 92, 112) : Color.FromArgb(164, 177, 193); }
+        }
+
+        internal static Color TextFaint
+        {
+            get { return IsLight ? Color.FromArgb(94, 110, 128) : Color.FromArgb(136, 149, 164); }
+        }
+
+        internal static Color CardBorderDefault
+        {
+            get { return IsLight ? Color.FromArgb(206, 215, 226) : Color.FromArgb(46, 57, 71); }
         }
 
         internal static Color CardTopBack
         {
-            get { return IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(22, 28, 37); }
+            get { return IsLight ? Color.FromArgb(241, 244, 246) : Color.FromArgb(27, 34, 44); }
         }
 
         internal static Color CardBottomBack
         {
-            get { return IsLight ? Color.FromArgb(250, 252, 254) : Color.FromArgb(16, 21, 29); }
+            get { return IsLight ? Color.FromArgb(232, 237, 241) : Color.FromArgb(23, 29, 38); }
+        }
+
+        internal static void PaintNoticeBackground(Graphics g, Rectangle bounds,
+            MessageBoxIcon kind = MessageBoxIcon.Error)
+        {
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+            bool error = kind == MessageBoxIcon.Error;
+            Color tint = kind == MessageBoxIcon.Information
+                ? (IsLight ? Color.FromArgb(234, 239, 244) : Color.FromArgb(26, 39, 54))
+                : error ? (IsLight ? Color.FromArgb(235, 230, 232) : Color.FromArgb(39, 30, 30))
+                : (IsLight ? Color.FromArgb(238, 240, 242) : Color.FromArgb(33, 30, 27));
+            using (var brush = new System.Drawing.Drawing2D.LinearGradientBrush(
+                bounds, tint, WindowBack, error ? 148f : 46f))
+            {
+                brush.InterpolationColors = new System.Drawing.Drawing2D.ColorBlend {
+                    Positions = new[] { 0f, 0.54f, 1f },
+                    Colors = new[] { tint, WindowBack, WindowBack }
+                };
+                g.FillRectangle(brush, bounds);
+            }
+        }
+
+        internal static Brush CardBrush(CardPanel card, Rectangle bounds)
+        {
+            // Siblings sample the same light in parent coordinates. This keeps
+            // a stacked group from repeating a bright corner on every row.
+            Control parent = card.Parent;
+            bool dashboard = parent is ControlForm;
+            bool fromRight = parent is SettingsForm || parent is SetupWizardForm;
+            if (!dashboard && parent != null && parent.ClientSize.Width > 0 && parent.ClientSize.Height > 0)
+            {
+                bounds = Rectangle.Union(bounds, new Rectangle(-card.Left, -card.Top,
+                    parent.ClientSize.Width, parent.ClientSize.Height));
+            }
+            float angle = dashboard ? 62f : fromRight ? 127f : 37f;
+            var brush = new System.Drawing.Drawing2D.LinearGradientBrush(bounds, CardTopBack, CardBottomBack, angle);
+            Color reflected = IsLight ? Color.FromArgb(236, 239, 242) : Color.FromArgb(37, 36, 36);
+            Color slate = IsLight ? Color.FromArgb(232, 237, 242) : Color.FromArgb(19, 27, 38);
+            brush.InterpolationColors = new System.Drawing.Drawing2D.ColorBlend {
+                Positions = new[] { 0f, dashboard ? 0.32f : 0.39f, 0.78f, 1f },
+                Colors = new[] { reflected, CardTopBack, slate, CardBottomBack }
+            };
+            return brush;
+        }
+
+        internal static void PaintMenu(Graphics g, Rectangle bounds, int radius)
+        {
+            using (var path = CardPanel.RoundRect(bounds, radius))
+            using (var fill = new System.Drawing.Drawing2D.LinearGradientBrush(
+                bounds, CardTopBack, CardBottomBack, 90f))
+            using (var edge = new Pen(CardBorderDefault))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(edge, path);
+            }
+        }
+
+        internal static void PaintMenuSelection(Graphics g, Rectangle row, int radius, bool active)
+        {
+            Color fill = IsLight
+                ? (active ? Color.FromArgb(216, 225, 235) : Color.FromArgb(228, 233, 239))
+                : (active ? Color.FromArgb(59, 51, 41) : Color.FromArgb(39, 48, 60));
+            using (var path = CardPanel.RoundRect(row, radius))
+            using (var brush = new SolidBrush(fill))
+                g.FillPath(brush, path);
         }
 
         internal static Color TitleBarText
@@ -240,11 +337,11 @@ namespace BasaltLauncher
             int lum = (r * 299 + g * 587 + b * 114) / 1000;
             if (lum <= 16)
             {
-                return Color.FromArgb(darkColor.A, 243, 245, 248);
+                return Color.FromArgb(darkColor.A, WindowBack);
             }
             if (lum <= 24)
             {
-                return Color.FromArgb(darkColor.A, 255, 255, 255);
+                return Color.FromArgb(darkColor.A, CardTopBack);
             }
             if (lum <= 35)
             {
@@ -379,14 +476,20 @@ namespace BasaltLauncher
         {
             if (form == null || form.IsDisposed) return;
 
+            // Snapshot overlays and palette tweens hold colours/bitmaps from
+            // the previous theme. Finish them before recolouring so no old
+            // frame can briefly stay on top of the new theme (ghosting).
+            UiPageTransition.Finish(form);
             var scaled = form as ScaledForm;
             if (scaled != null && scaled.IsHandleCreated)
             {
+                scaled.FinishZoomForTheme();
                 scaled.ApplyWindowTheme();
             }
 
             bool previous = applyingTree;
             applyingTree = true;
+            UiPaint.Suspend(form);
             try
             {
                 ApplyControlRecursive(form, true);
@@ -395,6 +498,7 @@ namespace BasaltLauncher
             finally
             {
                 applyingTree = previous;
+                UiPaint.Resume(form);
             }
         }
 
@@ -432,7 +536,12 @@ namespace BasaltLauncher
         {
             if (control == null || control.IsDisposed) return;
 
-            if (control is FlatButton || control is CardPanel)
+            if (control is FlatButton)
+            {
+                ((FlatButton)control).FinishPalette();
+                control.Invalidate();
+            }
+            else if (control is CardPanel)
             {
                 control.Invalidate();
             }
@@ -590,14 +699,14 @@ namespace BasaltLauncher
 
         private static void ApplyGridTheme(DataGridView grid)
         {
-            grid.BackgroundColor = IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(15, 21, 29);
+            grid.BackgroundColor = IsLight ? CardTopBack : Color.FromArgb(15, 21, 29);
             grid.GridColor = IsLight ? Color.FromArgb(226, 232, 240) : Color.FromArgb(30, 40, 52);
-            grid.DefaultCellStyle.BackColor = IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(17, 23, 31);
+            grid.DefaultCellStyle.BackColor = IsLight ? CardTopBack : Color.FromArgb(17, 23, 31);
             grid.DefaultCellStyle.ForeColor = IsLight ? Color.FromArgb(24, 32, 42) : Color.FromArgb(226, 233, 241);
             grid.DefaultCellStyle.SelectionBackColor = IsLight ? Color.FromArgb(232, 240, 250) : Color.FromArgb(34, 46, 61);
             grid.DefaultCellStyle.SelectionForeColor = IsLight ? Color.FromArgb(18, 25, 34) : Color.FromArgb(245, 248, 251);
-            grid.AlternatingRowsDefaultCellStyle.BackColor = IsLight ? Color.FromArgb(247, 249, 252) : Color.FromArgb(20, 27, 36);
-            grid.ColumnHeadersDefaultCellStyle.BackColor = IsLight ? Color.FromArgb(241, 245, 249) : Color.FromArgb(21, 29, 39);
+            grid.AlternatingRowsDefaultCellStyle.BackColor = IsLight ? Color.FromArgb(235, 239, 243) : Color.FromArgb(20, 27, 36);
+            grid.ColumnHeadersDefaultCellStyle.BackColor = IsLight ? Color.FromArgb(226, 232, 238) : Color.FromArgb(21, 29, 39);
             grid.ColumnHeadersDefaultCellStyle.ForeColor = IsLight ? Color.FromArgb(64, 78, 96) : Color.FromArgb(148, 161, 175);
             grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = grid.ColumnHeadersDefaultCellStyle.BackColor;
             grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = grid.ColumnHeadersDefaultCellStyle.ForeColor;

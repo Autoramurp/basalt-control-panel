@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -67,7 +68,11 @@ namespace BasaltLauncher
         private bool fitPositionOnRefresh;
         private bool applyingScale;
         private bool windowShown;
+        internal bool HasBeenShown { get { return windowShown; } }
         private int layoutEpoch;
+        private UiScaleSnapshotOverlay zoomOverlay;
+        private Rectangle zoomTargetBounds;
+        private bool zoomAnimating;
         internal float EffectiveScale { get; private set; }
         internal string TrayStatus;
         protected internal virtual bool AllowCloseToTray { get { return true; } }
@@ -102,17 +107,14 @@ namespace BasaltLauncher
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            // A recreated handle loses the DWM attribute: keep the first
-            // frame transition-free, but restore the minimize animation for
-            // an already visible main window.
-            if (windowShown && ShowInTaskbar)
-            {
-                UiMotion.EnableWindowTransitions(Handle);
-            }
-            else
-            {
-                UiMotion.DisableWindowTransitions(Handle);
-            }
+            // Keep DWM transitions off for top-level forms while they are being
+            // shown or dismissed. Windows 11's fade/scale transition reveals a
+            // window's DWM surface before WinForms has finished its first paint
+            // (and fades it back in place on close), which shows up as partial
+            // content and semi-transparent ghosts over the owner window.
+            // The main window explicitly enables the native collapse transition
+            // just before minimizing instead (see ControlForm.WndProc/TrayHost).
+            UiMotion.DisableWindowTransitions(Handle);
             ApplyWindowTheme();
         }
 
@@ -174,17 +176,16 @@ namespace BasaltLauncher
             refreshQueued = false;
             fitPositionOnRefresh = false;
             windowShown = true;
-            // The first frame must appear without a DWM fade, so the
-            // transition stays disabled until the window is already on
-            // screen. From then on the main window keeps the native
-            // minimize/restore transition: that is the animation which
-            // visibly collapses it into its own taskbar button.
-            if (ShowInTaskbar)
-            {
-                UiMotion.EnableWindowTransitions(Handle);
-            }
+            // Recreated handles lose the attribute; keep DWM open/close
+            // transitions disabled so the first frame and closing frame are
+            // clean and complete.
+            UiMotion.DisableWindowTransitions(Handle);
             TrayHost.Shown(this);
             base.OnShown(e);
+            // Force the queued first paint through now, before returning to the
+            // modal loop, so the first composited frame contains every child
+            // control instead of showing an empty card/header for one frame.
+            if (IsHandleCreated && Visible) Update();
         }
 
         internal Font ScaledFont(Font source)
@@ -227,21 +228,21 @@ namespace BasaltLauncher
                 var scaled = form as ScaledForm;
                 if (scaled != null && !scaled.IsDisposed && scaled.IsHandleCreated)
                 {
-                    scaled.RefreshUiScale(true);
+                    scaled.RefreshUiScale(true, true);
                 }
             }
         }
 
         internal void RefreshUiScale()
         {
-            RefreshUiScale(false);
+            RefreshUiScale(false, false);
         }
 
-        private void RefreshUiScale(bool fitPosition)
+        private void RefreshUiScale(bool fitPosition, bool animate = false)
         {
             if (designFont != null && IsHandleCreated && WindowState != FormWindowState.Minimized)
             {
-                ApplyUiScale(this, false, null, null, fitPosition);
+                ApplyUiScale(this, false, null, null, fitPosition, animate);
             }
         }
 
@@ -255,7 +256,7 @@ namespace BasaltLauncher
         }
 
         private void ApplyUiScale(Control monitorSource, bool initial, int? newDpi,
-            Point? suggestedLocation, bool fitPosition = false)
+            Point? suggestedLocation, bool fitPosition = false, bool animate = false)
         {
             Rectangle work;
             float scale = ComputeTargetScale(monitorSource, newDpi, out work);
@@ -265,8 +266,30 @@ namespace BasaltLauncher
                 return;
             }
 
+            UiPageTransition.Finish(this);
+            if (zoomAnimating)
+            {
+                FinishUiZoomAnimation(true);
+            }
+
+            bool animateZoom = animate && !initial && sizeChanged && windowShown &&
+                IsHandleCreated && Visible && !IsDisposed &&
+                WindowState == FormWindowState.Normal && UiMotion.Enabled &&
+                ClientSize.Width > 0 && ClientSize.Height > 0;
+            Bitmap oldFrame = null;
+            Size oldClientSize = ClientSize;
+            if (animateZoom)
+            {
+                oldFrame = CaptureClientSnapshot();
+                if (oldFrame == null)
+                {
+                    animateZoom = false;
+                }
+            }
+
             Size oldSize = Size;
             applyingScale = true;
+            UiPaint.Suspend(this);
             try
             {
                 if (sizeChanged)
@@ -308,11 +331,172 @@ namespace BasaltLauncher
                 Location = new Point(
                     Math.Max(work.Left, Math.Min(origin.X, work.Right - Width)),
                     Math.Max(work.Top, Math.Min(origin.Y, work.Bottom - Height)));
+
+                if (animateZoom && oldFrame != null)
+                {
+                    StartUiZoomAnimation(oldFrame, oldClientSize, Bounds);
+                    oldFrame = null;
+                }
             }
             finally
             {
+                if (oldFrame != null)
+                {
+                    oldFrame.Dispose();
+                }
                 applyingScale = false;
+                UiPaint.Resume(this);
             }
+        }
+
+        private Bitmap CaptureClientSnapshot()
+        {
+            try
+            {
+                var bitmap = new Bitmap(ClientSize.Width, ClientSize.Height,
+                    PixelFormat.Format32bppPArgb);
+                bool captured;
+                using (Graphics graphics = Graphics.FromImage(bitmap))
+                {
+                    IntPtr hdc = graphics.GetHdc();
+                    try
+                    {
+                        // PW_CLIENTONLY: print the live client content without
+                        // the title bar or border, so the zoom overlay has no
+                        // frame pixels to double up or jump at the end.
+                        captured = PrintWindow(Handle, hdc, 1);
+                    }
+                    finally
+                    {
+                        graphics.ReleaseHdc(hdc);
+                    }
+                }
+                if (!captured)
+                {
+                    bitmap.Dispose();
+                    return null;
+                }
+                return bitmap;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint flags);
+
+        private void StartUiZoomAnimation(Bitmap oldFrame, Size fromClientSize,
+            Rectangle targetBounds)
+        {
+            // The window is already at its final bounds; only the captured
+            // content zooms in place inside the new client area. Animating the
+            // top-level Bounds every frame made Windows repaint the caption
+            // and frame each tick and caused a soft-to-sharp snap at the end.
+            var overlay = new UiScaleSnapshotOverlay(oldFrame, BackColor, fromClientSize);
+            overlay.Location = Point.Empty;
+            overlay.Size = ClientSize;
+            overlay.Visible = true;
+            Controls.Add(overlay);
+            overlay.BringToFront();
+
+            zoomOverlay = overlay;
+            zoomTargetBounds = targetBounds;
+            zoomAnimating = true;
+
+            UiMotion.Animate(overlay, "form-zoom", 0f, 1f, UiMotion.ZoomMs,
+                delegate(float amount)
+                {
+                    if (IsDisposed)
+                    {
+                        return;
+                    }
+                    if (WindowState != FormWindowState.Normal)
+                    {
+                        FinishUiZoomAnimation(false);
+                        return;
+                    }
+                    if (zoomOverlay != null && !zoomOverlay.IsDisposed)
+                    {
+                        zoomOverlay.SetProgress(amount);
+                    }
+                    if (amount >= 0.999f)
+                    {
+                        FinishUiZoomAnimation(false);
+                    }
+                }, UiMotionCurve.Windows11Decelerate, true);
+        }
+
+        internal void FinishZoomForTheme()
+        {
+            FinishUiZoomAnimation(false);
+        }
+
+        private void FinishUiZoomAnimation(bool snapToTarget)
+        {
+            if (!zoomAnimating && zoomOverlay == null)
+            {
+                return;
+            }
+            Control overlay = zoomOverlay;
+            zoomOverlay = null;
+            zoomAnimating = false;
+            if (overlay != null)
+            {
+                try { UiMotion.Stop(overlay, "form-zoom"); }
+                catch { }
+                try
+                {
+                    Control parent = overlay.Parent;
+                    if (parent != null) parent.Controls.Remove(overlay);
+                    overlay.Dispose();
+                }
+                catch { }
+            }
+            if (IsDisposed || !IsHandleCreated)
+            {
+                return;
+            }
+            if (snapToTarget && !Bounds.Equals(zoomTargetBounds))
+            {
+                bool previousApplying = applyingScale;
+                applyingScale = true;
+                try
+                {
+                    Bounds = zoomTargetBounds;
+                }
+                finally
+                {
+                    applyingScale = previousApplying;
+                }
+            }
+            Invalidate(true);
+        }
+
+        private void CancelUiZoomAnimation()
+        {
+            if (!zoomAnimating && zoomOverlay == null)
+            {
+                return;
+            }
+            Control overlay = zoomOverlay;
+            zoomOverlay = null;
+            zoomAnimating = false;
+            if (overlay != null)
+            {
+                try { UiMotion.Stop(overlay, "form-zoom"); }
+                catch { }
+                try
+                {
+                    Control parent = overlay.Parent;
+                    if (parent != null) parent.Controls.Remove(overlay);
+                    overlay.Dispose();
+                }
+                catch { }
+            }
+            zoomOverlay = null;
+            zoomAnimating = false;
         }
 
         private void RescaleControls(float scale)
@@ -369,7 +553,14 @@ namespace BasaltLauncher
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            if (windowShown && !applyingScale && designFont != null &&
+            if (windowShown && !applyingScale && zoomAnimating)
+            {
+                // A user resize during the short zoom gesture wins immediately;
+                // otherwise the overlay would keep covering the old rectangle
+                // and the scale refresh could be skipped until the next resize.
+                FinishUiZoomAnimation(false);
+            }
+            if (windowShown && !applyingScale && !zoomAnimating && designFont != null &&
                 IsHandleCreated && WindowState != FormWindowState.Minimized)
             {
                 Rectangle work;
@@ -383,7 +574,7 @@ namespace BasaltLauncher
 
         private void QueueScaleRefresh(bool fitPosition)
         {
-            if (!windowShown || applyingScale || designFont == null ||
+            if (!windowShown || applyingScale || zoomAnimating || designFont == null ||
                 !IsHandleCreated || IsDisposed)
             {
                 return;
@@ -417,6 +608,10 @@ namespace BasaltLauncher
             if (message.Msg == dpiChanged && designFont != null && !applyingScale &&
                 WindowState != FormWindowState.Minimized)
             {
+                if (zoomAnimating)
+                {
+                    FinishUiZoomAnimation(true);
+                }
                 int dpi = (int)(message.WParam.ToInt64() & 0xffff);
                 Point location = new Point(Marshal.ReadInt32(message.LParam), Marshal.ReadInt32(message.LParam, 4));
                 ApplyUiScale(this, false, dpi, location);
@@ -444,6 +639,7 @@ namespace BasaltLauncher
                 e.Cancel = true;
                 return;
             }
+            CancelUiZoomAnimation();
             base.OnFormClosing(e);
         }
 
@@ -455,6 +651,10 @@ namespace BasaltLauncher
 
         protected override void Dispose(bool disposing)
         {
+            if (disposing)
+            {
+                CancelUiZoomAnimation();
+            }
             base.Dispose(disposing);
             if (disposing)
             {

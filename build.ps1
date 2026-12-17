@@ -17,6 +17,7 @@ $sources = @(Get-ChildItem -LiteralPath (Join-Path $root 'src') -Filter '*.cs' |
 $args = @(
     '/nologo'
     '/target:winexe'
+    '/platform:anycpu'
     '/optimize+'
     '/codepage:65001'
     ('/out:' + $out)
@@ -25,6 +26,7 @@ $args = @(
     ('/resource:' + $windowIcon + ',BasaltLauncher.icon.png')
     ('/resource:' + (Join-Path $root 'assets\guide.html') + ',BasaltLauncher.guide.html')
     '/r:System.Web.Extensions.dll'
+    '/r:System.Numerics.dll'
     '/r:System.Management.dll'
     '/r:System.Security.dll'
     '/r:System.Drawing.dll'
