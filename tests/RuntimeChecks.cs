@@ -9252,6 +9252,8 @@ internal static class RuntimeChecks
             EngineTuning editedTuning;
             using (var form = new EngineTuningForm(featRoot, featModel, null, "feat"))
             {
+                form.TuningEnvironmentForTests = MakePoolEnvironment(
+                    invariantCards.ToArray(), 49152, invariantCpu);
                 typeof(EngineTuningForm).GetMethod("AutoTune", flags).Invoke(form, new object[] { AutoTuningProfile.Quality });
                 typeof(EngineTuningForm).GetMethod("SaveAndClose", flags).Invoke(form, null);
                 stagedProfile = form.StagedAutoProfile;
