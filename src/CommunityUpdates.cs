@@ -63,6 +63,12 @@ namespace BasaltLauncher
         {
             string repo = Repository(kind);
             BasaltUpdateChecker.ConfigureTls();
+            return DownloadRetry.Run(delegate { return LatestOnce(kind, repo, cancel); }, cancel);
+        }
+
+        private static CommunityEngineRelease LatestOnce(EngineChannelKind kind, string repo,
+            CancellationToken cancel)
+        {
             string url = "https://api.github.com/repos/" + repo.Substring("https://github.com/".Length) + "/releases/latest";
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.UserAgent = "Basalt-Control-Panel";

@@ -12913,6 +12913,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         public static BasaltReleaseInfo FetchLatestRelease(CancellationToken cancel = default(CancellationToken))
         {
             ConfigureTls();
+            return DownloadRetry.Run(delegate { return FetchLatestReleaseOnce(cancel); }, cancel);
+        }
+
+        private static BasaltReleaseInfo FetchLatestReleaseOnce(CancellationToken cancel)
+        {
             // GitHub's Atom feed includes unsigned test builds. Both latest
             // endpoints below refer to the repository's designated release.
             try { return FetchFromApi(cancel); }
@@ -13025,6 +13030,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             CancellationToken cancel = default(CancellationToken))
         {
             ConfigureTls();
+            return DownloadRetry.Run(delegate { return FetchBytesOnce(url, cancel); }, cancel);
+        }
+
+        private static byte[] FetchBytesOnce(string url, CancellationToken cancel)
+        {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/3.0";
             request.Accept = "application/octet-stream,*/*";
@@ -13077,6 +13087,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         }
 
         private static DateTime? FetchRepositoryPushedAtFromApi()
+        {
+            return DownloadRetry.Run(FetchRepositoryPushedAtFromApiOnce, CancellationToken.None);
+        }
+
+        private static DateTime? FetchRepositoryPushedAtFromApiOnce()
         {
             var request = (HttpWebRequest)WebRequest.Create(RepositoryApi);
             request.UserAgent = "Basalt-Control-Panel/3.0";
@@ -13146,6 +13161,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         }
 
         private static string FetchText(string url, CancellationToken cancel = default(CancellationToken))
+        {
+            return DownloadRetry.Run(delegate { return FetchTextOnce(url, cancel); }, cancel);
+        }
+
+        private static string FetchTextOnce(string url, CancellationToken cancel)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/3.0";
@@ -13308,6 +13328,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         public string RuntimeSelection;
         private string runtimeRoot;
         private string ownedRuntime;
+        private bool createdRuntimeHome;
 
         // Only register a newly allocated, unique directory. Never infer ownership
         // from the active selector, the downloaded package or an existing venv.
@@ -13323,26 +13344,52 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             ownedRuntime = full;
         }
 
+        // A fresh online provisioning target starts empty. Remember when this
+        // prepare created .basalt-runtime so a failed or cancelled attempt can
+        // return the folder to its original empty state and be retried.
+        internal void TrackRuntimeHome(string root)
+        {
+            runtimeRoot = Path.GetFullPath(root);
+            createdRuntimeHome = true;
+        }
+
         internal void CommitRuntime()
         {
             ownedRuntime = null;
+            createdRuntimeHome = false;
         }
 
         internal void ReleaseRuntime()
         {
-            if (ownedRuntime == null) return;
             try
             {
-                string selector = Path.Combine(runtimeRoot, RuntimeEnvironment.Selector);
-                if (File.Exists(selector) && string.Equals(File.ReadAllText(selector).Trim(),
-                    Path.GetFileName(ownedRuntime), StringComparison.OrdinalIgnoreCase)) return;
-                RemoveTemporaryDirectory(ownedRuntime);
-                ownedRuntime = null;
+                if (ownedRuntime != null)
+                {
+                    string selector = Path.Combine(runtimeRoot, RuntimeEnvironment.Selector);
+                    if (File.Exists(selector) && string.Equals(File.ReadAllText(selector).Trim(),
+                        Path.GetFileName(ownedRuntime), StringComparison.OrdinalIgnoreCase))
+                    {
+                        createdRuntimeHome = false;
+                        return;
+                    }
+                    RemoveTemporaryDirectory(ownedRuntime);
+                    ownedRuntime = null;
+                }
+                if (createdRuntimeHome && !string.IsNullOrWhiteSpace(runtimeRoot))
+                {
+                    string home = RuntimeEnvironment.RuntimeRoot(runtimeRoot);
+                    if (Directory.Exists(home) &&
+                        !File.Exists(Path.Combine(runtimeRoot, RuntimeEnvironment.Selector)))
+                    {
+                        RemoveTemporaryDirectory(home);
+                        createdRuntimeHome = false;
+                    }
+                }
             }
             catch (Exception ex)
             {
                 DiagnosticsLog.Warn(DiagnosticsArea.Environment, "清理更新环境", "保留未使用的目录",
-                    ownedRuntime, ex.Message);
+                    ownedRuntime ?? runtimeRoot, ex.Message);
             }
         }
         public string StagingDirectory;
@@ -13977,7 +14024,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         }
 
         private const int DownloadMaxAttempts = 30;
-        private const int DownloadMaxStalled = 3;
+        // Timeouts without new bytes use the shared 5-attempt network policy
+        // before the download reports failure.
+        private const int DownloadMaxStalled = DownloadRetry.MaxAttempts;
 
         private static long FileLength(string path)
         {

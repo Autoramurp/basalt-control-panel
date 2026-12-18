@@ -138,8 +138,12 @@ namespace BasaltLauncher
                 try
                 {
                     if (status != null) status("正在下载控制台更新包…");
-                    DownloadFile(url, targetPath, selection.SizeKnown ? selection.ExpectedSize : 0,
-                        progress, cancel);
+                    DownloadRetry.Run(delegate
+                    {
+                        DownloadFile(url, targetPath, selection.SizeKnown ? selection.ExpectedSize : 0,
+                            progress, cancel);
+                        return true;
+                    }, cancel);
                     cancel.ThrowIfCancellationRequested();
 
                     if (status != null) status("正在校验控制台更新包…");

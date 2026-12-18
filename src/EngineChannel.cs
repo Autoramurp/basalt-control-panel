@@ -882,6 +882,37 @@ namespace BasaltLauncher
             }
         }
 
+        /// <summary>
+        /// Before commit an online provisioning target may contain only the
+        /// launcher-managed .basalt-runtime folder created while preparing the
+        /// Python/CUDA environment. Any engine or user entry still means the
+        /// folder is no longer a clean provisioning target.
+        /// </summary>
+        internal static bool IsProvisionTargetClean(string root)
+        {
+            try
+            {
+                string full = NormalizeRoot(root);
+                if (full.Length == 0) return false;
+                if (!Directory.Exists(full)) return true;
+                string runtimeRoot = Path.GetFullPath(RuntimeEnvironment.RuntimeRoot(full))
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                foreach (string entry in Directory.GetFileSystemEntries(full))
+                {
+                    if (!Directory.Exists(entry)) return false;
+                    string entryPath = Path.GetFullPath(entry)
+                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (!string.Equals(entryPath, runtimeRoot, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         internal static EngineChannelSnapshot Detect(string root, bool allowProbe)
         {
             return Detect(root, new EngineDetectionOptions { AllowProbe = allowProbe });
@@ -1913,11 +1944,7 @@ namespace BasaltLauncher
             EngineChannelSnapshot snapshot = Detect(normalized, new EngineDetectionOptions { AllowProbe = false });
             if (kind == EngineWriteKind.OnlineProvision)
             {
-                if (snapshot.HasEngine || (!snapshot.RootExists && !IsDirectoryEmpty(normalized)))
-                {
-                    throw new EngineChannelRejectedException("目标目录不是空目录，禁止作为在线安装目标覆盖已有引擎");
-                }
-                if (snapshot.RootExists && !IsDirectoryEmpty(normalized))
+                if (snapshot.HasEngine || !IsProvisionTargetClean(normalized))
                 {
                     throw new EngineChannelRejectedException("目标目录不是空目录，禁止作为在线安装目标覆盖已有文件");
                 }
@@ -2046,7 +2073,7 @@ namespace BasaltLauncher
             }
             if (kind == EngineWriteKind.OnlineProvision)
             {
-                if (fresh.HasEngine || !EngineChannelDetector.IsDirectoryEmpty(root))
+                if (fresh.HasEngine || !EngineChannelDetector.IsProvisionTargetClean(root))
                 {
                     throw new EngineChannelRejectedException("目标目录已不再是空目录，已中止写入");
                 }

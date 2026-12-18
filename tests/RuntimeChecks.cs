@@ -7887,6 +7887,158 @@ internal static class RuntimeChecks
         }
     }
 
+    private static void DownloadTimeoutRetryChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        int savedDelay = DownloadRetry.RetryDelayMs;
+        DownloadRetry.RetryDelayMs = 1;
+        try
+        {
+            int calls = 0;
+            try
+            {
+                DownloadRetry.Run<bool>(delegate
+                {
+                    calls++;
+                    throw new WebException("timeout", WebExceptionStatus.Timeout);
+                }, CancellationToken.None);
+                Assert(false, "transient failures must eventually throw");
+            }
+            catch (WebException) { }
+            Assert(calls == DownloadRetry.MaxAttempts && DownloadRetry.MaxAttempts == 5,
+                "transient download failures are attempted 5 times in total");
+
+            calls = 0;
+            string recovered = DownloadRetry.Run(delegate
+            {
+                calls++;
+                if (calls < 3) throw new WebException("reset", WebExceptionStatus.ConnectionClosed);
+                return "ok";
+            }, CancellationToken.None);
+            Assert(recovered == "ok" && calls == 3,
+                "transient download failure retries until the connection succeeds");
+
+            calls = 0;
+            try
+            {
+                DownloadRetry.Run<bool>(delegate
+                {
+                    calls++;
+                    throw new InvalidDataException("bad hash");
+                }, CancellationToken.None);
+            }
+            catch (InvalidDataException) { }
+            Assert(calls == 1, "non-transient download errors are not retried");
+
+            byte[] payload = new byte[64 * 1024];
+            for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(i * 7 + 3);
+            string hash = HexHashBytes(payload);
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            var listener = new HttpListener();
+            listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
+            listener.Start();
+            int flakyHits = 0;
+            int deadHits = 0;
+            bool stop = false;
+            var worker = new Thread(delegate()
+            {
+                while (!stop)
+                {
+                    HttpListenerContext context;
+                    try { context = listener.GetContext(); }
+                    catch { return; }
+                    try
+                    {
+                        string path = context.Request.Url.AbsolutePath;
+                        if (path == "/flaky")
+                        {
+                            if (Interlocked.Increment(ref flakyHits) == 1)
+                            {
+                                context.Response.StatusCode = 503;
+                                context.Response.ContentLength64 = 0;
+                                context.Response.Close();
+                                continue;
+                            }
+                            context.Response.StatusCode = 200;
+                            context.Response.ContentLength64 = payload.Length;
+                            context.Response.OutputStream.Write(payload, 0, payload.Length);
+                        }
+                        else if (path == "/dead")
+                        {
+                            Interlocked.Increment(ref deadHits);
+                            context.Response.StatusCode = 503;
+                            context.Response.ContentLength64 = 0;
+                            context.Response.Close();
+                            continue;
+                        }
+                        else
+                        {
+                            context.Response.StatusCode = 404;
+                        }
+                        context.Response.Close();
+                    }
+                    catch { }
+                }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+            try
+            {
+                string flakyTarget = Path.Combine(root, "flaky.bin");
+                DownloadOutcome outcome = FileDownloader.Download(new[] {
+                    new DownloadEndpoint("恢复源", "http://127.0.0.1:" + port + "/flaky", false)
+                }, flakyTarget, hash, payload.Length, CancellationToken.None, null);
+                Assert(flakyHits == 2 && outcome.SourceName == "恢复源" &&
+                    RuntimeEnvironment.Hash(flakyTarget) == hash,
+                    "FileDownloader reconnects a dropped endpoint and completes the download");
+
+                string deadTarget = Path.Combine(root, "dead.bin");
+                bool failed = false;
+                try
+                {
+                    FileDownloader.Download(new[] {
+                        new DownloadEndpoint("断开源", "http://127.0.0.1:" + port + "/dead", false)
+                    }, deadTarget, hash, payload.Length, CancellationToken.None, null);
+                }
+                catch (DownloadFailedException ex)
+                {
+                    failed = ex.Attempts.Count == 1 &&
+                        ex.Attempts[0].IndexOf("已尝试 5 次", StringComparison.Ordinal) >= 0;
+                }
+                Assert(failed && deadHits == 5 && !File.Exists(deadTarget),
+                    "FileDownloader attempts a dropping source 5 times before reporting failure (hits=" +
+                    deadHits + ")");
+
+                deadHits = 0;
+                string updateTarget = Path.Combine(root, "update-dead.zip");
+                Exception updateFailure = null;
+                try
+                {
+                    BasaltUpdater.DownloadFile("http://127.0.0.1:" + port + "/dead", updateTarget,
+                        null, CancellationToken.None);
+                }
+                catch (Exception ex) { updateFailure = ex; }
+                Assert(updateFailure != null && deadHits == 5 &&
+                    updateFailure.Message.IndexOf("已重试 4 次", StringComparison.Ordinal) >= 0,
+                    "engine package download stops after 5 stalled attempts (hits=" + deadHits +
+                    ", error=" + (updateFailure == null ? "none" : updateFailure.Message) + ")");
+            }
+            finally
+            {
+                stop = true;
+                try { listener.Stop(); } catch { }
+                worker.Join(2000);
+            }
+        }
+        finally
+        {
+            DownloadRetry.RetryDelayMs = savedDelay;
+        }
+    }
+
     private static void UpdateDownloadChecks(string root)
     {
         Directory.CreateDirectory(root);
@@ -14265,6 +14417,63 @@ private static string[] BenchFixtureLines(string profile)
             "authenticated official engine keeps update permissions");
         EngineChannelDetector.AssertWriteAllowed(official, EngineWriteKind.OfficialUpdate);
 
+        // 5b. Online provisioning creates the launcher-managed .basalt-runtime
+        //     (uv cache, managed Python and the new venv) after the write token
+        //     is captured but before BasaltUpdater.Install commits the engine.
+        //     That managed folder alone must stay acceptable; any other entry
+        //     still rejects the commit with zero writes.
+        string provisionTarget = Path.Combine(fixtureRoot, "provision-with-runtime");
+        Directory.CreateDirectory(provisionTarget);
+        EngineOperationToken provisionToken = EngineOperationTokens.Create(provisionTarget,
+            EngineWriteKind.OnlineProvision, EngineChannelDetector.Detect(provisionTarget, false),
+            WindowsArchitecture.CurrentOs);
+        string provisionedRuntime = RuntimeEnvironment.RuntimeRoot(provisionTarget);
+        Directory.CreateDirectory(Path.Combine(provisionedRuntime, "cache"));
+        Directory.CreateDirectory(Path.Combine(provisionedRuntime, "v1-1234567890abcdef-" + Guid.NewGuid().ToString("N")));
+        File.WriteAllText(Path.Combine(provisionedRuntime, "install.lock"), "");
+        EngineChannelDetector.AssertWriteAllowed(provisionTarget, EngineWriteKind.OnlineProvision);
+        EngineOperationTokens.VerifyForWrite(provisionToken, provisionTarget,
+            EngineWriteKind.OnlineProvision, WindowsArchitecture.CurrentOs);
+        BasaltUpdater.Install(BuildVerifiedOfficialFixtureUpdate(provisionTarget, pkg1,
+            "v0.8.0", new string('9', 64), EngineWriteKind.OnlineProvision), provisionTarget, null);
+        Assert(File.Exists(RuntimeLayout.Engine(provisionTarget)) &&
+            Directory.Exists(provisionedRuntime) &&
+            EngineChannelDetector.Detect(provisionTarget, false).OfficialAuthenticated,
+            "online provisioning must commit with only .basalt-runtime present");
+
+        string provisionStray = Path.Combine(fixtureRoot, "provision-stray");
+        Directory.CreateDirectory(provisionStray);
+        EngineOperationToken strayToken = EngineOperationTokens.Create(provisionStray,
+            EngineWriteKind.OnlineProvision, EngineChannelDetector.Detect(provisionStray, false),
+            WindowsArchitecture.CurrentOs);
+        Directory.CreateDirectory(RuntimeEnvironment.RuntimeRoot(provisionStray));
+        File.WriteAllText(Path.Combine(provisionStray, "user.txt"), "keep");
+        bool strayStartRejected = false;
+        try { EngineChannelDetector.AssertWriteAllowed(provisionStray, EngineWriteKind.OnlineProvision); }
+        catch (EngineChannelRejectedException) { strayStartRejected = true; }
+        string strayBefore = SnapshotDirectory(provisionStray);
+        bool strayRejected = false;
+        try
+        {
+            EngineOperationTokens.VerifyForWrite(strayToken, provisionStray,
+                EngineWriteKind.OnlineProvision, WindowsArchitecture.CurrentOs);
+        }
+        catch (EngineChannelRejectedException) { strayRejected = true; }
+        Assert(strayStartRejected && strayRejected && SnapshotDirectory(provisionStray) == strayBefore,
+            "online provisioning must still reject a target with user files beside .basalt-runtime");
+
+        string provisionCleanup = Path.Combine(fixtureRoot, "provision-cleanup");
+        Directory.CreateDirectory(provisionCleanup);
+        var preparedCleanup = new BasaltPreparedUpdate();
+        preparedCleanup.TrackRuntimeHome(provisionCleanup);
+        string cleanupRuntime = RuntimeEnvironment.RuntimeRoot(provisionCleanup);
+        Directory.CreateDirectory(Path.Combine(cleanupRuntime, "cache"));
+        File.WriteAllText(Path.Combine(cleanupRuntime, "install.lock"), "");
+        preparedCleanup.Cleanup();
+        Assert(!Directory.Exists(cleanupRuntime) &&
+            EngineChannelDetector.IsDirectoryEmpty(provisionCleanup),
+            "failed first prepare must remove launcher-created runtime and leave the folder empty");
+
         // Copied folder + copied record is a different normalized target and
         // must not inherit the original credential.
         Action<string, string> copyTree = null;
@@ -17547,6 +17756,7 @@ private static string[] BenchFixtureLines(string profile)
                 RuntimeFallback(Path.Combine(root, "runtime"));
                 RuntimeManifestChecks(Path.Combine(root, "manifest"));
                 UpdateDownloadChecks(Path.Combine(root, "update-download"));
+                DownloadTimeoutRetryChecks(Path.Combine(root, "download-retry"));
                 UpdateNoticeLinkChecks();
                 UpdateSourceFallbackChecks();
                 Update(Path.Combine(root, "update"));
@@ -17592,6 +17802,7 @@ private static string[] BenchFixtureLines(string profile)
             RuntimeFallback(Path.Combine(root, "runtime"));
             RuntimeManifestChecks(Path.Combine(root, "manifest"));
             UpdateDownloadChecks(Path.Combine(root, "update-download"));
+            DownloadTimeoutRetryChecks(Path.Combine(root, "download-retry"));
             UpdateNoticeLinkChecks();
             UpdateSourceFallbackChecks();
             Update(Path.Combine(root, "update"));

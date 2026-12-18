@@ -2595,7 +2595,7 @@ namespace BasaltLauncher
             }
             else
             {
-                if (!EngineChannelDetector.IsDirectoryEmpty(target))
+                if (!EngineChannelDetector.IsProvisionTargetClean(target))
                 {
                     if (!resume)
                     {
@@ -3599,7 +3599,7 @@ namespace BasaltLauncher
                     else
                     {
                         int entries = Directory.GetFileSystemEntries(target).Length;
-                        if (entries > 0)
+                        if (entries > 0 && !EngineChannelDetector.IsProvisionTargetClean(target))
                         {
                             DialogResult answer = UiPrompt.Show(this,
                                 "所选目录不是空的，也不是 Basalt 目录：\n" + target +

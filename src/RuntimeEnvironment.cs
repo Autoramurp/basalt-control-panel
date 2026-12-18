@@ -448,6 +448,7 @@ namespace BasaltLauncher
 
             EnsureWritable(root);
             string home = RuntimeRoot(root);
+            bool createdHome = !Directory.Exists(home);
             Directory.CreateDirectory(home);
             FileStream installLock = null;
             try
@@ -460,6 +461,7 @@ namespace BasaltLauncher
                 throw new SetupException(InstallFailureKind.InstallLocked, SetupStage.Check,
                     "另一个安装进程正在使用该目录。", ex, ex.ToString(), null, 0, 0);
             }
+            if (createdHome && update != null) update.TrackRuntimeHome(root);
             try
             {
                 return PrepareLocked(root, requirements, home, progress, cancel, update);

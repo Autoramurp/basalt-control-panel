@@ -414,9 +414,95 @@ namespace BasaltLauncher
     }
 
     /// <summary>
+    /// Shared transient-network policy for downloads and the metadata requests
+    /// that precede them: a timeout or dropped connection is attempted up to
+    /// MaxAttempts times in total before the caller reports failure. Ordinary
+    /// HTTP errors (404/403/...), integrity failures and disk errors never
+    /// trigger retries.
+    /// </summary>
+    internal static class DownloadRetry
+    {
+        internal const int MaxAttempts = 5;
+        internal static int RetryDelayMs = 600;
+
+        internal static bool IsTransient(Exception error)
+        {
+            if (error == null) return false;
+            var web = error as WebException;
+            if (web != null)
+            {
+                var response = web.Response as HttpWebResponse;
+                if (response != null)
+                {
+                    int status = (int)response.StatusCode;
+                    return status == 408 || status == 429 || (status >= 500 && status <= 599);
+                }
+                switch (web.Status)
+                {
+                    case WebExceptionStatus.Timeout:
+                    case WebExceptionStatus.ConnectFailure:
+                    case WebExceptionStatus.SendFailure:
+                    case WebExceptionStatus.ReceiveFailure:
+                    case WebExceptionStatus.ConnectionClosed:
+                    case WebExceptionStatus.KeepAliveFailure:
+                    case WebExceptionStatus.PipelineFailure:
+                        return true;
+                }
+                return false;
+            }
+            if (error is TimeoutException || error is EndOfStreamException) return true;
+            if (error is IOException)
+            {
+                int hr = ((IOException)error).HResult & 0xFFFF;
+                string text = error.Message ?? "";
+                // Disk problems must be reported, not retried as if the link dropped.
+                if (hr == 0x27 || hr == 0x70 || hr == 0x20 || hr == 0x21 ||
+                    text.IndexOf("空间不足", StringComparison.Ordinal) >= 0 ||
+                    text.IndexOf("disk full", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return false;
+                return true;
+            }
+            return false;
+        }
+
+        internal static T Run<T>(Func<T> attempt, CancellationToken cancel)
+        {
+            Exception last = null;
+            for (int index = 1; index <= MaxAttempts; index++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                try
+                {
+                    return attempt();
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    if (!IsTransient(ex) || index >= MaxAttempts) throw;
+                    last = ex;
+                    DiagnosticsLog.Info(DiagnosticsArea.Download, "网络重试", "连接失败",
+                        "第 " + index + " / " + MaxAttempts + " 次尝试失败（" +
+                        FileDownloader.ShortReason(ex) + "），准备重连");
+                    if (cancel.CanBeCanceled &&
+                        cancel.WaitHandle.WaitOne(RetryDelayMs * index))
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                    }
+                }
+            }
+            throw last ?? new IOException("下载重试失败。");
+        }
+    }
+
+    /// <summary>
     /// Resumable HTTP file download with mirror fallback and hash
-    /// verification. Each candidate gets one bounded attempt, so a dead
-    /// mirror falls through quickly instead of hanging the wizard.
+    /// verification. Each candidate is attempted up to
+    /// DownloadRetry.MaxAttempts times on timeout or a dropped connection;
+    /// other failures fall through to the next source immediately.
     /// </summary>
     internal static class FileDownloader
     {
@@ -473,35 +559,54 @@ namespace BasaltLauncher
                         ? "前一个来源未完成，正在切换到" + endpoint.Name
                         : "正在切换到" + endpoint.Name + "（官方源）";
                 }
-                try
-                {
-                    DownloadOutcome outcome = DownloadOne(endpoint, targetPath, partial, meta,
-                        expectedSha256, expectedLength, cancel, tick, attempts);
-                    if (validate != null && !validate(outcome.Path))
-                    {
-                        DeleteQuiet(outcome.Path);
-                        throw new InvalidDataException("下载文件未通过完整性或签名校验。");
-                    }
-                    outcome.Attempts.AddRange(attempts);
-                    outcome.SwitchedReason = switched ? switchReason : "";
-                    return outcome;
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
+                for (int attempt = 1; attempt <= DownloadRetry.MaxAttempts; attempt++)
                 {
                     cancel.ThrowIfCancellationRequested();
-                    if (IsDiskFull(ex)) throw;
-                    lastError = ex;
-                    var web = ex as WebException;
-                    if (web != null && web.Response is HttpWebResponse)
+                    try
                     {
-                        lastStatus = (int)((HttpWebResponse)web.Response).StatusCode;
+                        DownloadOutcome outcome = DownloadOne(endpoint, targetPath, partial, meta,
+                            expectedSha256, expectedLength, cancel, tick, attempts);
+                        if (validate != null && !validate(outcome.Path))
+                        {
+                            DeleteQuiet(outcome.Path);
+                            throw new InvalidDataException("下载文件未通过完整性或签名校验。");
+                        }
+                        outcome.Attempts.AddRange(attempts);
+                        outcome.SwitchedReason = switched ? switchReason : "";
+                        return outcome;
                     }
-                    lastDomain = HostOf(endpoint.Url);
-                    attempts.Add(endpoint.Name + ": " + ShortReason(ex));
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        if (IsDiskFull(ex)) throw;
+                        if (DownloadRetry.IsTransient(ex) && attempt < DownloadRetry.MaxAttempts)
+                        {
+                            DiagnosticsLog.Info(DiagnosticsArea.Download, "下载重试", endpoint.Name,
+                                "第 " + attempt + " / " + DownloadRetry.MaxAttempts +
+                                " 次尝试失败（" + ShortReason(ex) + "），准备重连");
+                            if (cancel.CanBeCanceled &&
+                                cancel.WaitHandle.WaitOne(DownloadRetry.RetryDelayMs * attempt))
+                            {
+                                cancel.ThrowIfCancellationRequested();
+                            }
+                            continue;
+                        }
+                        lastError = ex;
+                        var web = ex as WebException;
+                        if (web != null && web.Response is HttpWebResponse)
+                        {
+                            lastStatus = (int)((HttpWebResponse)web.Response).StatusCode;
+                        }
+                        lastDomain = HostOf(endpoint.Url);
+                        string reason = ShortReason(ex);
+                        if (attempt > 1) reason += "（已尝试 " + attempt + " 次）";
+                        attempts.Add(endpoint.Name + ": " + reason);
+                        break;
+                    }
                 }
             }
 

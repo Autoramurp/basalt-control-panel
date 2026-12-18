@@ -352,6 +352,11 @@ namespace BasaltLauncher
 
         private static LauncherReleaseInfo FetchLatestFromPage(CancellationToken cancel)
         {
+            return DownloadRetry.Run(delegate { return FetchLatestFromPageOnce(cancel); }, cancel);
+        }
+
+        private static LauncherReleaseInfo FetchLatestFromPageOnce(CancellationToken cancel)
+        {
             var request = (HttpWebRequest)WebRequest.Create(RepositoryUrl + "/releases/latest");
             request.UserAgent = "Basalt-Control-Panel/" + CurrentVersion;
             request.Accept = "text/html,application/xhtml+xml";
@@ -626,6 +631,11 @@ namespace BasaltLauncher
         }
 
         private static string FetchText(string url, string accept, CancellationToken cancel = default(CancellationToken))
+        {
+            return DownloadRetry.Run(delegate { return FetchTextOnce(url, accept, cancel); }, cancel);
+        }
+
+        private static string FetchTextOnce(string url, string accept, CancellationToken cancel)
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             var request = (HttpWebRequest)WebRequest.Create(url);
