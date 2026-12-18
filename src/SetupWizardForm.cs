@@ -75,9 +75,7 @@ namespace BasaltLauncher
         private string pinnedCommunityTarget = "";
         internal static Func<string, Action<SetupProgressUpdate>, CancellationToken, string> CommunityRuntimePrepareOverride { get; set; }
         internal static Func<string, string, Action<SetupProgressUpdate>, CancellationToken, string> EnvironmentPrepareOverride { get; set; }
-        internal static Func<string, string, EngineChannelKind> LocalChannelPromptOverride { get; set; }
-        internal static Func<string, string, EngineChannelKind> ExistingChannelPromptOverride { get; set; }
-        internal static Action<Exception, string, string> FailureReportOverride { get; set; }
+                internal static Action<Exception, string, string> FailureReportOverride { get; set; }
         public bool WizardReidentifiedEngine { get; private set; }
         private Label envNoteLabel;
         private Label envDownloadLink;
@@ -89,7 +87,6 @@ namespace BasaltLauncher
         private readonly FlatButton resetModelsDirButton;
         private readonly FlatButton rescanButton;
         private readonly FlatButton openRootButton;
-        private FlatButton channelButton;
         private readonly FlatButton settingsButton;
         private readonly ToolTip settingsTip;
         private readonly FlatButton tuningButton;
@@ -226,11 +223,6 @@ namespace BasaltLauncher
             openRootButton = MakeButton("打开目录", 326, 128, 92, 30, false);
             openRootButton.Click += delegate { OpenFolder(EffectiveRootDirectory(rootBox.Text.Trim())); };
             envCard.Controls.Add(openRootButton);
-
-            channelButton = MakeButton("识别渠道", 424, 128, 108, 30, false);
-            channelButton.Click += async delegate { await IdentifyExistingChannelAsync(); };
-            channelButton.Visible = false;
-            envCard.Controls.Add(channelButton);
 
             progressLabel = AddLabel(envCard, "", 56, 123, 464, 18,
                 7.5F, Color.FromArgb(198, 209, 222), false);
@@ -606,11 +598,13 @@ namespace BasaltLauncher
         }
 
         private int environmentGeneration;
-        private const int RuntimeStatusRecheckSeconds = 300;
+        private const int RuntimeStatusRecheckSeconds = 24 * 3600;
+        private const string RuntimeStatusCachePrefix = "runtime_status_v1_";
         private static string runtimeStatusCacheRoot;
         private static RuntimeEnvironmentStatus runtimeStatusCache;
         private static DateTime runtimeStatusCacheUtc;
         private static string runtimeStatusFiles;
+        private static bool runtimeStatusCacheLoaded;
 
         private static string RuntimeFiles(string root)
         {
@@ -628,12 +622,82 @@ namespace BasaltLauncher
             catch { return null; }
         }
 
+        private static string RuntimeStatusCacheKey(string root)
+        {
+            string normalized = root ?? "";
+            try { normalized = Path.GetFullPath(root).TrimEnd('\\').ToLowerInvariant(); }
+            catch { }
+            return RuntimeStatusCachePrefix + EngineFileIdentity.HashText(normalized);
+        }
+
+        private static string RuntimeFingerprint(string root)
+        {
+            string files = RuntimeFiles(root);
+            return files == null ? "" : EngineFileIdentity.HashText(files);
+        }
+
+        private static bool TryLoadPersistedRuntimeStatus(string root,
+            out RuntimeEnvironmentStatus status, out int ageSeconds)
+        {
+            status = null;
+            ageSeconds = 0;
+            try
+            {
+                string value = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath,
+                    RuntimeStatusCacheKey(root));
+                if (string.IsNullOrWhiteSpace(value)) return false;
+                string[] parts = value.Split('|');
+                if (parts.Length < 5) return false;
+                long ticks;
+                if (!long.TryParse(parts[0], out ticks) || ticks <= 0) return false;
+                DateTime utc = new DateTime(ticks, DateTimeKind.Utc);
+                int age = Math.Max(0, (int)(DateTime.UtcNow - utc).TotalSeconds);
+                if (age >= RuntimeStatusRecheckSeconds) return false;
+                string fingerprint = RuntimeFingerprint(root);
+                if (string.IsNullOrWhiteSpace(fingerprint) || !string.Equals(parts[1], fingerprint,
+                    StringComparison.OrdinalIgnoreCase)) return false;
+                var parsed = new RuntimeEnvironmentStatus();
+                parsed.RootExists = true;
+                parsed.HasEngine = true;
+                parsed.HasServe = true;
+                parsed.HasRequirements = true;
+                parsed.HasPython = true;
+                parsed.PythonCompatible = parts[2].StartsWith("1");
+                parsed.CudaReady = parts[3].StartsWith("1");
+                parsed.EngineReady = parts[4].StartsWith("1");
+                parsed.PythonVersion = parts.Length > 5
+                    ? Encoding.UTF8.GetString(Convert.FromBase64String(parts[5])) : "";
+                if (!parsed.PythonCompatible || !parsed.CudaReady || !parsed.EngineReady) return false;
+                status = parsed;
+                ageSeconds = age;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static bool TryGetRuntimeStatusCache(string root,
             out RuntimeEnvironmentStatus status, out int ageSeconds)
         {
             status = null;
             ageSeconds = 0;
-            if (string.IsNullOrWhiteSpace(root) || runtimeStatusCache == null ||
+            if (string.IsNullOrWhiteSpace(root)) return false;
+            if (runtimeStatusCache == null && !runtimeStatusCacheLoaded)
+            {
+                runtimeStatusCacheLoaded = true;
+                RuntimeEnvironmentStatus persisted;
+                int persistedAge;
+                if (TryLoadPersistedRuntimeStatus(root, out persisted, out persistedAge))
+                {
+                    runtimeStatusCacheRoot = root.Trim();
+                    runtimeStatusFiles = RuntimeFiles(root);
+                    runtimeStatusCache = persisted;
+                    runtimeStatusCacheUtc = DateTime.UtcNow.AddSeconds(-persistedAge);
+                }
+            }
+            if (runtimeStatusCache == null ||
                 string.IsNullOrWhiteSpace(runtimeStatusCacheRoot))
             {
                 return false;
@@ -660,14 +724,36 @@ namespace BasaltLauncher
         private static void StoreRuntimeStatusCache(string root, RuntimeEnvironmentStatus status)
         {
             if (string.IsNullOrWhiteSpace(root) || status == null) return;
+            runtimeStatusCacheLoaded = true;
             runtimeStatusCacheRoot = root.Trim();
             runtimeStatusFiles = RuntimeFiles(root);
             runtimeStatusCache = status;
             runtimeStatusCacheUtc = DateTime.UtcNow;
+            if (!status.PythonCompatible || !status.CudaReady || !status.EngineReady) return;
+            try
+            {
+                string fingerprint = RuntimeFingerprint(root);
+                if (string.IsNullOrWhiteSpace(fingerprint)) return;
+                string version = Convert.ToBase64String(
+                    Encoding.UTF8.GetBytes(status.PythonVersion ?? ""));
+                string payload = DateTime.UtcNow.Ticks.ToString(
+                    System.Globalization.CultureInfo.InvariantCulture) +
+                    "|" + fingerprint +
+                    "|" + (status.PythonCompatible ? "1" : "0") +
+                    "|" + (status.CudaReady ? "1" : "0") +
+                    "|" + (status.EngineReady ? "1" : "0") +
+                    "|" + version;
+                LauncherStorage.WriteValue(LauncherStorage.PrefsWritePath,
+                    RuntimeStatusCacheKey(root), payload);
+            }
+            catch
+            {
+            }
         }
 
         private static void InvalidateRuntimeStatusCache()
         {
+            runtimeStatusCacheLoaded = true;
             runtimeStatusCacheRoot = null;
             runtimeStatusCache = null;
             runtimeStatusCacheUtc = default(DateTime);
@@ -687,6 +773,43 @@ namespace BasaltLauncher
             if (!status.EngineReady)
                 DiagnosticsLog.Error(DiagnosticsArea.Environment, "检查运行环境", "验证失败",
                     status.MissingModelReader ? "缺少模型读取模块" : "环境检查未通过", status.Note);
+            else
+            {
+                // Automatically identify the engine channel once the runtime
+                // can launch it. Skip the extra launch when the saved
+                // identity and version are already available.
+                try
+                {
+                    EngineChannelSnapshot current = EngineChannelDetector.Detect(root, false);
+                    if (current.State != EngineChannelState.Conflict &&
+                        (current.State != EngineChannelState.Confirmed ||
+                         string.IsNullOrWhiteSpace(current.DisplayVersion) ||
+                         string.IsNullOrWhiteSpace(current.CompatibleVersion)))
+                    {
+                        string hint = Path.GetFileName(root.TrimEnd('\\', '/'));
+                        EngineChannelSnapshot probed = await Task.Run(
+                            () => EngineChannelDetector.Detect(root, new EngineDetectionOptions
+                            {
+                                AllowProbe = true,
+                                HintName = hint
+                            }));
+                        if (IsDisposed || Disposing || generation != environmentGeneration) return;
+                        if (probed.HasEngine && probed.State != EngineChannelState.Conflict)
+                        {
+                            string autoZh, autoEn;
+                            if (EngineChannelDetector.AutoPersistChannel(probed, out autoZh, out autoEn))
+                            {
+                                WizardReidentifiedEngine = true;
+                                EngineCapabilities.Invalidate(root);
+                                GpuInfo.Invalidate();
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
             StoreRuntimeStatusCache(root, status);
             ApplyEnvironmentStatus(status, true);
         }
@@ -746,8 +869,8 @@ namespace BasaltLauncher
                     EngineChannelSnapshot shown = EngineChannelDetector.Detect(shownRoot, false);
                     if (shown.State == EngineChannelState.Conflict)
                     {
-                        envNoteLabel.Text = UiLanguage.T("引擎渠道存在冲突，未确认前不会自动更新",
-                            "Engine channel conflict: automatic updates are blocked until confirmed");
+                        envNoteLabel.Text = UiLanguage.T("引擎渠道存在冲突，已暂停自动更新",
+                            "Engine channel conflict: automatic updates are paused");
                         envNoteLabel.ForeColor = Color.FromArgb(240, 188, 116);
                     }
                     else if (!string.IsNullOrWhiteSpace(shown.DisplayVersion))
@@ -873,7 +996,6 @@ namespace BasaltLauncher
             localPackage = importedMatch
                 ? importedPackage
                 : (valid || editing || ambiguous ? null : LocalBasaltPackage.Find(root));
-            UpdateChannelButtonState(root, valid && basic.HasEngine);
             int configs = 0;
             int invalid = 0;
             if (basic.RootExists)
@@ -1949,9 +2071,10 @@ namespace BasaltLauncher
                 }
                 if (detected.State != EngineChannelState.Confirmed)
                 {
-                    // Missing dependency DLLs (or an unconfirmed plain version)
-                    // need one explicit channel confirmation before runtime
-                    // setup; the channel is re-verified after Prepare.
+                    // Identify the channel automatically from the package
+                    // markers or the probe result. If dependencies are still
+                    // missing, the post-prepare probe will finalize it; never
+                    // ask the user to choose a channel for an existing engine.
                     EngineChannelSnapshot staticCheck = detected.State == EngineChannelState.ProbeFailed
                         ? await Task.Run(() => EngineChannelDetector.Detect(root,
                             new EngineDetectionOptions { AllowProbe = false, HintName = package.FileName }))
@@ -1962,30 +2085,26 @@ namespace BasaltLauncher
                             "检测到互相矛盾的引擎渠道证据（" + staticCheck.ConflictReason + "）。",
                             "Conflicting engine channel evidence (" + staticCheck.ConflictReason + ")."));
                     }
-                    if (staticCheck.State != EngineChannelState.Confirmed)
+                    if (staticCheck.State == EngineChannelState.Confirmed)
                     {
-                        EngineChannelKind picked = PromptLocalChannel(root, package.FileName);
-                        if (picked == EngineChannelKind.Unknown)
-                        {
-                            throw new OperationCanceledException(UiLanguage.T("已取消本地包渠道确认。",
-                                "Local package channel confirmation was cancelled."));
-                        }
-                        string errZh, errEn;
-                        if (!EngineChannelDetector.ConfirmChannel(root, picked, out errZh, out errEn))
-                        {
-                            throw new InvalidDataException(UiLanguage.T(errZh, errEn));
-                        }
-                        detected = await Task.Run(() => EngineChannelDetector.Detect(root, false));
-                        if (detected.State == EngineChannelState.Conflict)
-                        {
-                            throw new InvalidDataException(UiLanguage.T(
-                                "已确认的渠道与检测结果冲突（" + detected.ConflictReason + "）。",
-                                "The confirmed channel conflicts with detection (" + detected.ConflictReason + ")."));
-                        }
+                        detected = staticCheck;
                     }
                     else
                     {
-                        detected = staticCheck;
+                        string autoZh, autoEn;
+                        if (!EngineChannelDetector.AutoPersistChannel(detected, out autoZh, out autoEn) &&
+                            !string.IsNullOrWhiteSpace(autoZh))
+                        {
+                            throw new InvalidDataException(UiLanguage.T(autoZh, autoEn));
+                        }
+                        detected = await Task.Run(() => EngineChannelDetector.Detect(root,
+                            new EngineDetectionOptions { AllowProbe = false, HintName = package.FileName }));
+                        if (detected.State == EngineChannelState.Conflict)
+                        {
+                            throw new InvalidDataException(UiLanguage.T(
+                                "检测到的引擎渠道与来源记录冲突（" + detected.ConflictReason + "）。",
+                                "The detected engine channel conflicts with its source record (" + detected.ConflictReason + ")."));
+                        }
                     }
                 }
                 if (detected.IsCommunity)
@@ -2030,57 +2149,10 @@ namespace BasaltLauncher
             }
         }
 
-        private EngineChannelKind PromptLocalChannel(string root, string packageName)
-        {
-            if (LocalChannelPromptOverride != null)
-            {
-                return LocalChannelPromptOverride(root, packageName);
-            }
-            return EngineLocalChannelForm.Ask(this, root, packageName);
-        }
-
-        private EngineChannelKind PromptExistingChannel(string root, string folderName)
-        {
-            if (ExistingChannelPromptOverride != null)
-            {
-                return ExistingChannelPromptOverride(root, folderName);
-            }
-            if (LocalChannelPromptOverride != null)
-            {
-                return LocalChannelPromptOverride(root, folderName);
-            }
-            return EngineLocalChannelForm.Ask(this, root, folderName);
-        }
-
-        private void UpdateChannelButtonState(string root, bool valid)
-        {
-            if (channelButton == null) return;
-            bool show = valid && !installing && !installPaused &&
-                !string.IsNullOrWhiteSpace(root) && RuntimeLayout.IsRoot(root);
-            channelButton.Visible = show;
-            if (!show) return;
-            channelButton.Enabled = !installing && !installPaused;
-            EngineChannelSnapshot snapshot = EngineChannelDetector.Detect(root, false);
-            if (snapshot.State == EngineChannelState.Conflict)
-            {
-                channelButton.Text = UiLanguage.T("处理冲突", "Resolve channel");
-            }
-            else if (snapshot.IsCommunity || (snapshot.IsOfficial && snapshot.OfficialAuthenticated))
-            {
-                channelButton.Text = UiLanguage.T("重新识别", "Re-identify");
-            }
-            else
-            {
-                channelButton.Text = UiLanguage.T("确认渠道", "Confirm channel");
-            }
-        }
-
         /// <summary>
-        /// Explicit user-triggered channel identification for an existing
-        /// folder. Never called from directory scans or RefreshEnvironment.
-        /// The stored confirmation is bound to this root and exe SHA-256, so
-        /// replacing the exe or switching folders drops the old choice; it
-        /// also never grants official update overwrite permission.
+        /// Automatically identifies and remembers the channel of an existing
+        /// engine folder. Never prompts the user; ambiguous or conflicting
+        /// evidence is reported inline instead of blocking configuration.
         /// </summary>
         internal async Task<bool> ConfirmExistingDirectoryAsync(string targetRoot)
         {
@@ -2104,31 +2176,18 @@ namespace BasaltLauncher
                 if (envNoteLabel != null)
                 {
                     envNoteLabel.Text = UiLanguage.T(
-                        "引擎渠道冲突：" + probe.ConflictReason + "。请先处理冲突",
-                        "Engine channel conflict: " + probe.ConflictReason + ". Resolve it first");
+                        "引擎渠道冲突：" + probe.ConflictReason,
+                        "Engine channel conflict: " + probe.ConflictReason);
                 }
                 return false;
             }
-            if (probe.IsOfficial && probe.OfficialAuthenticated)
+            if (probe.OfficialAuthenticated)
             {
                 return true;
             }
-            EngineChannelKind chosen = EngineChannelKind.Unknown;
-            if (probe.State == EngineChannelState.Confirmed && probe.Kind != EngineChannelKind.Unknown)
-            {
-                chosen = probe.Kind;
-            }
-            else
-            {
-                chosen = PromptExistingChannel(root, Path.GetFileName(root.TrimEnd('\\', '/')));
-                if (chosen == EngineChannelKind.Unknown)
-                {
-                    return false;
-                }
-            }
             string errorZh, errorEn;
-            if (!EngineChannelDetector.ConfirmChannelFromSnapshot(probe, chosen,
-                out errorZh, out errorEn))
+            bool identified = EngineChannelDetector.AutoPersistChannel(probe, out errorZh, out errorEn);
+            if (!identified && !string.IsNullOrWhiteSpace(errorZh))
             {
                 if (envNoteLabel != null) envNoteLabel.Text = UiLanguage.T(errorZh, errorEn);
                 return false;
@@ -2137,25 +2196,6 @@ namespace BasaltLauncher
             EngineCapabilities.Invalidate(root);
             GpuInfo.Invalidate();
             return true;
-        }
-
-        private async Task IdentifyExistingChannelAsync()
-        {
-            if (installing || installPaused) return;
-            string root = EffectiveRootDirectory(rootBox == null ? "" : rootBox.Text.Trim());
-            if (!RuntimeLayout.IsRoot(root)) return;
-            if (channelButton != null) channelButton.Enabled = false;
-            try
-            {
-                await ConfirmExistingDirectoryAsync(root);
-                InvalidateRuntimeStatusCache();
-                RefreshEnvironment(true);
-                RefreshModelChoices();
-            }
-            finally
-            {
-                if (channelButton != null) channelButton.Enabled = !installing && !installPaused;
-            }
         }
 
         private async Task<bool> ExtractLocalPackageAsync(LocalBasaltPackage package)
@@ -2195,25 +2235,21 @@ namespace BasaltLauncher
             EngineChannelSnapshot packageHint = EngineChannelDetector.Detect(destination,
                 new EngineDetectionOptions { AllowProbe = false, HintName = package.FileName });
             string hintLine = packageHint.HintKind == EngineChannelKind.Unknown
-                ? UiLanguage.T("渠道线索：未能从包名/目录名判断，解压后将执行一次受限探测并请你确认渠道。",
-                    "Channel hint: not identifiable from the package name; a bounded probe runs after extraction and asks you to confirm.")
+                ? UiLanguage.T("渠道线索：未能从包名/目录名判断，解压后将自动探测引擎渠道。",
+                    "Channel hint: not identifiable from the package name; the channel will be detected automatically after extraction.")
                 : UiLanguage.T("目录/包名线索：" + EngineChannelSnapshot.KindLabel(packageHint.HintKind) + "（仅作佐证）",
                     "Folder/package name hint: " + EngineChannelSnapshot.KindLabel(packageHint.HintKind) + " (corroboration only)");
             DialogResult answer = UiPrompt.Show(this,
                 UiLanguage.T(
-                    "检测到本地 Basalt 安装包：\n" + package.FileName +
-                    "\n\n第三方来源确认：该 ZIP 可能是第三方社区构建或官方安装包，不保证为官方发行版。\n" +
-                    "验证范围：仅检查压缩包结构、bin\\basalt.exe 的 Windows 原生架构、serve 入口与 Python 依赖清单；不验证官方 MiniSign 签名。" +
+                    "检测到本地安装包：" + package.FileName +
+                    "\n解压到新目录：" + actualPath +
                     "\n" + hintLine +
-                    "\n\n实际解压路径（新建独立子目录，不覆盖已有目录）：\n" + actualPath +
-                    "\n\n解压后会继续配置 Python 和 CUDA 环境，不会重新下载 Basalt 引擎。继续吗？",
-                    "Local Basalt ZIP detected:\n" + package.FileName +
-                    "\n\nThird-party notice: this ZIP may be a community build or an official archive; it is not guaranteed to be an official release.\n" +
-                    "Verification scope: archive structure, Windows native PE architecture of bin\\basalt.exe, serve entry and Python dependency manifest only; the official MiniSign signature is not checked." +
+                    "\n第三方构建不受官方签名保护；解压后继续配置 Python/CUDA，不会重新下载引擎。",
+                    "Local package: " + package.FileName +
+                    "\nExtract to new folder: " + actualPath +
                     "\n" + hintLine +
-                    "\n\nActual extraction path (a new isolated subfolder, never overwrites existing folders):\n" + actualPath +
-                    "\n\nPython and CUDA setup continues afterwards without re-downloading the engine. Continue?"),
-                UiLanguage.T("配置 Basalt · 本地安装包（第三方确认）", "Basalt Setup · Local ZIP (third-party notice)"),
+                    "\nThird-party builds are not covered by the official signature; Python/CUDA setup follows without re-downloading the engine."),
+                UiLanguage.T("配置 Basalt · 本地安装包", "Basalt Setup · Local package"),
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (answer != DialogResult.Yes || installing) return false;
 
@@ -2311,8 +2347,8 @@ namespace BasaltLauncher
                     !resumedIdentity.SameFileIdentity(pausedEnvironmentIdentity))
                 {
                     ShowFailure(new InvalidDataException(UiLanguage.T(
-                        "暂停期间引擎目录或程序在磁盘上发生变化，已停止恢复配置。请重新确认渠道后再继续。",
-                        "The engine folder or executable changed while setup was paused. Resume stopped; confirm the channel again before continuing.")),
+                        "暂停期间引擎目录或程序在磁盘上发生变化，已停止恢复配置，请重新选择目录后再继续。",
+                        "The engine folder or executable changed while setup was paused. Resume stopped; choose the folder again.")),
                         SetupStage.Check, null, null);
                     return;
                 }
@@ -2322,9 +2358,25 @@ namespace BasaltLauncher
                 preChannel.Authentication != "official-record")
             {
                 EngineFileIdentity promptIdentity = preChannel.Identity;
-                if (!await ConfirmExistingDirectoryAsync(target))
+                EngineChannelSnapshot autoDetected = await Task.Run(
+                    () => EngineChannelDetector.Detect(target, new EngineDetectionOptions
+                    {
+                        AllowProbe = true,
+                        HintName = Path.GetFileName(target.TrimEnd('\\', '/'))
+                    }));
+                if (autoDetected.State == EngineChannelState.Conflict)
                 {
-                    RestoreEnvironmentActions();
+                    ShowFailure(new InvalidDataException(
+                        ChannelConflictMessage(autoDetected.ConflictReason, true)),
+                        SetupStage.Check, null, null);
+                    return;
+                }
+                string autoZh, autoEn;
+                if (!EngineChannelDetector.AutoPersistChannel(autoDetected, out autoZh, out autoEn) &&
+                    !string.IsNullOrWhiteSpace(autoZh))
+                {
+                    ShowFailure(new InvalidDataException(UiLanguage.T(autoZh, autoEn)),
+                        SetupStage.Check, null, null);
                     return;
                 }
                 preChannel = EngineChannelDetector.Detect(target, false);
@@ -2339,18 +2391,18 @@ namespace BasaltLauncher
                     (!preChannel.HasEngine || !preChannel.Identity.SameFileIdentity(promptIdentity)))
                 {
                     ShowFailure(new InvalidDataException(UiLanguage.T(
-                        "引擎程序在渠道确认期间发生变化，已停止配置。请重新确认渠道后再继续。",
-                        "The engine executable changed during channel confirmation. Setup stopped; confirm the channel again before continuing.")),
+                        "引擎程序在自动识别期间发生变化，已停止配置，请重试。",
+                        "The engine executable changed during automatic channel detection. Setup stopped; try again.")),
                         SetupStage.Check, null, null);
                     return;
                 }
-                string selectedAfterConfirm = rootBox == null ? target : rootBox.Text.Trim();
-                if (!string.Equals(EngineChannelDetector.NormalizeRoot(selectedAfterConfirm),
+                string selectedAfterDetect = rootBox == null ? target : rootBox.Text.Trim();
+                if (!string.Equals(EngineChannelDetector.NormalizeRoot(selectedAfterDetect),
                     EngineChannelDetector.NormalizeRoot(target), StringComparison.OrdinalIgnoreCase))
                 {
                     ShowFailure(new InvalidDataException(UiLanguage.T(
-                        "配置目标目录在渠道确认期间发生变化，已停止配置。请重新选择目录后再继续。",
-                        "The setup target folder changed during channel confirmation. Setup stopped; choose the folder again.")),
+                        "配置目标目录在自动识别期间发生变化，已停止配置。请重新选择目录后再继续。",
+                        "The setup target folder changed during automatic channel detection. Setup stopped; choose the folder again.")),
                         SetupStage.Check, null, null);
                     return;
                 }
@@ -2372,13 +2424,11 @@ namespace BasaltLauncher
                     {
                         UiPrompt.Show(this,
                             UiLanguage.T(
-                                "当前目录不是已验证的官方 Basalt（社区引擎或来源未确认）。\n" +
-                                "检测到缺少 tools/model_file.py 的模型读取器，但不能自动下载官方安装包来补齐，以免跨渠道覆盖。\n\n" +
-                                "请从原社区发布页或对应本地 ZIP 补齐该文件，再重新点击配置。",
-                                "This folder is not verified official Basalt (community or unconfirmed engine).\n" +
-                                "The model reader tools/model_file.py is missing, but downloading the official package to repair it is blocked to prevent cross-channel overwrite.\n\n" +
-                                "Restore that file from the original community release or matched local ZIP, then run setup again."),
-                            UiLanguage.T("配置 Basalt · 渠道隔离", "Basalt Setup · Channel isolation"),
+                                "缺少 tools/model_file.py，无法自动补齐。\n" +
+                                "为避免跨渠道覆盖，请从原发布页或对应本地 ZIP 补齐。",
+                                "tools/model_file.py is missing and cannot be auto-restored.\n" +
+                                "To avoid cross-channel overwrite, restore it from the original release or matching local ZIP."),
+                            UiLanguage.T("配置 Basalt", "Basalt Setup"),
                             MessageBoxButtons.OK, MessageBoxIcon.Information);
                         return;
                     }
@@ -2397,10 +2447,12 @@ namespace BasaltLauncher
             if (!resume && !extractedLocal)
             {
                 DialogResult answer = UiPrompt.Show(this,
-                    "将检查并配置这个 Basalt 目录的 Python 与 CUDA 环境：\n" + target +
-                    "\n\n会检查 Python、服务依赖和 CUDA。环境不兼容时将另建独立环境（可能下载数百 MB），" +
-                    "会验证引擎启动。如发现引擎目录内有冲突的 CUDA 13 DLL，将移至 .basalt-runtime\\dll-backups 备份。修复失败会尝试还原。\n\n保留你的 .venv、模型和模型配置。\n\n继续吗？",
-                    "配置 Basalt · Python 环境",
+                    UiLanguage.T(
+                        "将检查并配置 Python、依赖和 CUDA。\n" +
+                        "环境不兼容时会新建独立环境（可能下载数百 MB）；修复失败会还原，模型和配置保持不变。",
+                        "Checks and configures Python, dependencies and CUDA.\n" +
+                        "An incompatible environment is rebuilt separately (may download a few hundred MB); failed repairs roll back. Models and settings stay unchanged."),
+                    UiLanguage.T("配置 Basalt 环境", "Configure Basalt runtime"),
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (answer != DialogResult.Yes) return;
             }
@@ -2430,8 +2482,8 @@ namespace BasaltLauncher
                 (!latestChannel.HasEngine || !latestChannel.Identity.SameFileIdentity(expectedPrepareIdentity)))
             {
                 ShowFailure(new InvalidDataException(UiLanguage.T(
-                    "引擎程序在环境准备前发生变化，已停止配置，未改动目录内文件与渠道偏好。请重新确认渠道后再继续。",
-                    "The engine executable changed before runtime setup. Prepare stopped without changing files or channel preferences; confirm the channel again before continuing.")),
+                    "引擎程序在环境准备前发生变化，已停止配置，未改动目录内文件与渠道偏好。请重试。",
+                    "The engine executable changed before runtime setup. Prepare stopped without changing files or channel preferences; try again.")),
                     SetupStage.Check, null, null);
                 return;
             }
@@ -2496,6 +2548,7 @@ namespace BasaltLauncher
                         "环境配置后复验发现目标目录或引擎程序与本次操作开始时不一致，已保留目录与选择，未显示“环境已就绪”。",
                         "Post-setup verification found that the target folder or engine executable no longer matches the start of this operation. The folder and selection are kept; setup is not marked ready."));
                 }
+                bool channelIdentitySaved = false;
                 if (postChannel.State == EngineChannelState.Confirmed && postChannel.IsCommunity)
                 {
                     string persistZh, persistEn;
@@ -2513,6 +2566,21 @@ namespace BasaltLauncher
                             "Runtime verification succeeded, but saving the confirmed engine version failed: " +
                             detailEn + " The folder and selection are kept; setup is not marked ready."));
                     }
+                    channelIdentitySaved = true;
+                }
+                else if (postChannel.ProbeSucceeded &&
+                    (OfficialEngineRecovery.IsLegacyOfficialUpdatable(postChannel) ||
+                     (postChannel.State == EngineChannelState.Confirmed && postChannel.IsOfficial &&
+                      !postChannel.OfficialAuthenticated)))
+                {
+                    string autoZh, autoEn;
+                    if (EngineChannelDetector.AutoPersistChannel(postChannel, out autoZh, out autoEn))
+                    {
+                        channelIdentitySaved = true;
+                    }
+                }
+                if (channelIdentitySaved)
+                {
                     WizardReidentifiedEngine = true;
                     EngineCapabilities.Invalidate(target);
                     GpuInfo.Invalidate();
@@ -2579,15 +2647,15 @@ namespace BasaltLauncher
             {
                 return UiLanguage.T(
                     "检测到引擎渠道冲突：" + reason +
-                    "。已停止配置，未启动环境准备，也未改动目录内文件与渠道偏好。请先处理来源记录、目录标记或程序输出之间的矛盾，再重新确认渠道。",
+                    "。已停止配置，未启动环境准备，也未改动目录内文件与渠道偏好。请先处理来源记录、目录标记或程序输出之间的矛盾。",
                     "Engine channel conflict detected: " + reason +
-                    ". Setup stopped before runtime preparation; folder files and channel preferences were not changed. Resolve the conflict between source records, markers or program output, then confirm the channel again.");
+                    ". Setup stopped before runtime preparation; folder files and channel preferences were not changed. Resolve the conflict between source records, markers or program output.");
             }
             return UiLanguage.T(
                 "环境配置后复验发现引擎渠道冲突：" + reason +
-                "。已停止配置并保留当前目录与选择；环境准备阶段可能已经创建或调整 Python/CUDA 运行环境，请确认渠道后再继续。",
+                "。已停止配置并保留当前目录与选择；环境准备阶段可能已经创建或调整 Python/CUDA 运行环境。",
                 "Channel conflict found after environment setup: " + reason +
-                ". Setup stopped and the folder and selection are kept; runtime preparation may already have created or adjusted the Python/CUDA environment, so verify the channel before continuing.");
+                ". Setup stopped and the folder and selection are kept; runtime preparation may already have created or adjusted the Python/CUDA environment.");
         }
 
         private async Task InstallOnlineAsync()
@@ -2687,13 +2755,13 @@ namespace BasaltLauncher
                     {
                         string warning = choice == EngineChannelKind.OfficialBlackwell
                             ? UiLanguage.T(
-                                "当前显卡与官方 Basalt 不兼容，或算力信息仍待检测：\n无明确主卡时要求已有兼容 Blackwell 显卡；ARM64 仅支持 sm_121 兼容设备。\n\n仍要按你的显式选择继续配置官方 Basalt 吗？实际启动预检若发现主卡不兼容会拒绝启动。",
-                                "The current GPU is incompatible with official Basalt, or its capability is still pending:\nwithout an explicit main card a compatible Blackwell GPU is required; ARM64 only supports sm_121 devices.\n\nContinue provisioning official Basalt with your explicit choice? Launch preflight will still reject an incompatible main card.")
+                                "当前显卡可能不兼容官方 Basalt。\n仍继续配置吗？启动时若主卡不兼容会拒绝启动。",
+                                "The current GPU may not support official Basalt.\nContinue setup? Launch preflight still checks GPU compatibility.")
                             : UiLanguage.T(
-                                "当前显卡与该社区渠道不兼容，或算力信息仍待检测：\n社区 Windows 渠道仅支持 x64 上已确认的 sm_89 主卡，不能猜测未知算力。\n\n仍要按你的显式选择继续配置 " + EngineChannelSnapshot.KindLabel(choice) + " 吗？实际启动预检若发现主卡不兼容会拒绝启动。",
-                                "The current GPU is incompatible with this community channel, or its capability is still pending:\ncommunity Windows channels only accept a confirmed sm_89 main card on x64 and never guess unknown capability.\n\nContinue provisioning " + EngineChannelSnapshot.KindLabel(choice) + " with your explicit choice? Launch preflight will still reject an incompatible main card.");
+                                "当前显卡可能不兼容 " + EngineChannelSnapshot.KindLabel(choice) + "。\n仍继续配置吗？启动时若主卡不兼容会拒绝启动。",
+                                "The current GPU may not support " + EngineChannelSnapshot.KindLabel(choice) + ".\nContinue setup? Launch preflight still checks GPU compatibility.");
                         if (UiPrompt.Show(this, warning,
-                                UiLanguage.T("配置 Basalt · 显卡兼容提示", "Basalt Setup · GPU compatibility"),
+                                UiLanguage.T("配置 Basalt · 显卡提示", "Basalt Setup · GPU notice"),
                                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                         {
                             RestoreEnvironmentActions();
@@ -2718,28 +2786,16 @@ namespace BasaltLauncher
                         DialogResult communityConfirm = UiPrompt.Show(this,
                             UiLanguage.T(
                                 "即将在线下载第三方社区引擎：\n" +
-                                EngineChannelSnapshot.KindLabel(choice) +
-                                "\n作者：" + community.Author +
+                                EngineChannelSnapshot.KindLabel(choice) + " · " + community.Author +
                                 "\n仓库：" + community.RepositoryUrl +
-                                "\n固定标签：" + community.Tag +
-                                "\n资产：" + community.AssetName + "（" + community.Size + " bytes）" +
-                                "\n架构：" + WindowsArchitecture.Label(community.Architecture) +
-                                "\nSHA-256：" + community.Sha256 +
-                                "\n\n第三方声明：这不是官方 Basalt，不受官方 MiniSign 签名保护；只进行固定版本的 SHA-256 完整性校验，后续只检查此社区版的更新。" +
-                                "\n安装位置：" + target +
-                                "\n\n确认下载并配置 Python/CUDA 环境吗？",
-                                "About to download a third-party community engine online:\n" +
-                                EngineChannelSnapshot.KindLabel(choice) +
-                                "\nAuthor: " + community.Author +
+                                "\n版本：" + community.Tag +
+                                "\n仅校验固定版本的 SHA-256，不受官方签名保护。",
+                                "About to download a third-party community engine:\n" +
+                                EngineChannelSnapshot.KindLabel(choice) + " · " + community.Author +
                                 "\nRepo: " + community.RepositoryUrl +
-                                "\nPinned tag: " + community.Tag +
-                                "\nAsset: " + community.AssetName + " (" + community.Size + " bytes)" +
-                                "\nArchitecture: " + WindowsArchitecture.Label(community.Architecture) +
-                                "\nSHA-256: " + community.Sha256 +
-                                "\n\nThird-party notice: not official Basalt, not covered by MiniSign; only the pinned SHA-256 is checked, and updates are checked only for this community build." +
-                                "\nInstall folder: " + target +
-                                "\n\nDownload and configure Python/CUDA now?"),
-                            UiLanguage.T("配置 Basalt · 第三方社区引擎确认", "Basalt Setup · Third-party community engine"),
+                                "\nVersion: " + community.Tag +
+                                "\nOnly the pinned SHA-256 is checked; not covered by the official signature."),
+                            UiLanguage.T("配置 Basalt · 社区引擎", "Basalt Setup · Community engine"),
                             MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                         if (communityConfirm != DialogResult.Yes)
                         {
@@ -2778,14 +2834,12 @@ namespace BasaltLauncher
                 string confirmAction = isUpdate ? "更新" : "安装";
                 DialogResult answer = UiPrompt.Show(this,
                     UiLanguage.T(
-                        "安装目录：" + target + "\n" +
-                        "校验官方安装包及 Python / CUDA 环境，仅下载缺失组件（首次约数百 MB）。\n" +
-                        "仅写入引擎文件，不会改动模型或现有配置。\n" +
-                        "模型可在下一步下载，也可使用本地模型。",
-                        "Install folder: " + target + "\n" +
-                        "Verify the official package and check Python / CUDA; only missing components are downloaded (a few hundred MB on first run).\n" +
+                        "安装到：" + target + "\n" +
+                        "仅写入引擎文件，不改动模型和现有配置。\n" +
+                        "检查 Python / CUDA，仅下载缺失组件（首次约数百 MB）。",
+                        "Install to: " + target + "\n" +
                         "Only engine files are written; models and existing settings stay untouched.\n" +
-                        "Download a model in the next step or use a local model."),
+                        "Checks Python / CUDA and downloads only missing components (a few hundred MB on first run)."),
                     UiLanguage.T(confirmAction + " Basalt " + release.Tag + "？",
                         (isUpdate ? "Update" : "Install") + " Basalt " + release.Tag + "?"),
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question);
@@ -3361,7 +3415,6 @@ namespace BasaltLauncher
                 installButton.Visible = false;
                 if (checkButton != null) checkButton.Visible = false;
                 if (openRootButton != null) openRootButton.Visible = false;
-                if (channelButton != null) channelButton.Visible = false;
                 if (envNoteLabel != null) envNoteLabel.Visible = false;
                 if (envDownloadLink != null) envDownloadLink.Visible = false;
 
@@ -3425,12 +3478,6 @@ namespace BasaltLauncher
                 if (openRootButton != null) openRootButton.Visible = true;
                 if (envNoteLabel != null) envNoteLabel.Visible = true;
                 if (envDownloadLink != null) envDownloadLink.Visible = true;
-                if (!installing && !installPaused)
-                {
-                    string target = rootBox == null ? "" : EffectiveRootDirectory(rootBox.Text.Trim());
-                    bool valid = RuntimeLayout.IsRoot(target);
-                    UpdateChannelButtonState(target, valid);
-                }
             });
         }
 
@@ -3732,7 +3779,6 @@ namespace BasaltLauncher
             if (installButton != null) installButton.Enabled = !value;
             if (rescanButton != null) rescanButton.Enabled = !value;
             if (openRootButton != null) openRootButton.Enabled = !value;
-            if (channelButton != null) channelButton.Enabled = !value;
             if (modelSelect != null) modelSelect.Enabled = !value;
             if (value)
             {

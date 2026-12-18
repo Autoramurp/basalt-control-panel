@@ -352,6 +352,39 @@ namespace BasaltLauncher
             return snapshot.State == EngineChannelState.InstalledUnconfirmed;
         }
 
+        // Existing engine folders from older versions have no source record.
+        // When the engine probes successfully and shows no community markers,
+        // keep treating it as the official channel instead of asking the user
+        // to verify the channel again.
+        internal static bool IsLegacyOfficialUpdatable(EngineChannelSnapshot snapshot)
+        {
+            if (snapshot == null || !snapshot.HasEngine || snapshot.OfficialAuthenticated) return false;
+            if (snapshot.IsCommunity) return false;
+            if (snapshot.HintKind == EngineChannelKind.BasaltAda ||
+                snapshot.HintKind == EngineChannelKind.BasaltRtx40) return false;
+            if (snapshot.State == EngineChannelState.Conflict ||
+                snapshot.State == EngineChannelState.ProbeFailed) return false;
+            if (!snapshot.ProbeAttempted || !snapshot.ProbeSucceeded ||
+                string.IsNullOrWhiteSpace(snapshot.ProbeVersion)) return false;
+            for (int i = 0; i < snapshot.ProbeOutputChannels.Count; i++)
+            {
+                EngineChannelKind kind = snapshot.ProbeOutputChannels[i];
+                if (kind == EngineChannelKind.BasaltAda || kind == EngineChannelKind.BasaltRtx40)
+                    return false;
+            }
+            try
+            {
+                string root = EngineChannelDetector.NormalizeRoot(snapshot.Root);
+                if (root.Length == 0 || File.Exists(Path.Combine(root, EngineChannelDetector.SourceRecordName)))
+                    return false;
+            }
+            catch
+            {
+                return false;
+            }
+            return snapshot.State == EngineChannelState.InstalledUnconfirmed || snapshot.IsOfficial;
+        }
+
         internal static string SuggestedRecoveryTag(EngineChannelSnapshot snapshot)
         {
             if (snapshot == null) return "";

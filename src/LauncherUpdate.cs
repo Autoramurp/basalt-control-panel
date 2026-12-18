@@ -231,7 +231,7 @@ namespace BasaltLauncher
                 Version version = typeof(LauncherUpdateChecker).Assembly.GetName().Version;
                 if (version == null)
                 {
-                    return "3.1.22";
+                    return "3.1.23";
                 }
                 return version.Major + "." + version.Minor + "." + Math.Max(0, version.Build);
             }

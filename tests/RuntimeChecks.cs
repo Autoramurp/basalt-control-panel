@@ -2259,7 +2259,7 @@ internal static class RuntimeChecks
             Action<bool> refresh = force => type.GetMethod("RefreshEnvironment", flags)
                 .Invoke(form, new object[] { force });
             Assert(save.Enabled && library.Enabled, "Fresh successful cache enables both actions");
-            type.GetField("runtimeStatusCacheUtc", flags).SetValue(null, DateTime.UtcNow.AddMinutes(-6));
+            type.GetField("runtimeStatusCacheUtc", flags).SetValue(null, DateTime.UtcNow.AddHours(-25));
             refresh(false);
             Assert(!save.Enabled && library.Enabled && label.Text.Contains("3.12"), "Expired result is display only");
             cache();
@@ -14450,8 +14450,6 @@ private static string[] BenchFixtureLines(string profile)
         }
         finally
         {
-            SetupWizardForm.LocalChannelPromptOverride = null;
-            SetupWizardForm.ExistingChannelPromptOverride = null;
             SetupWizardForm.CommunityRuntimePrepareOverride = null;
             SetupWizardForm.EnvironmentPrepareOverride = null;
             SetupWizardForm.FailureReportOverride = null;
@@ -14481,8 +14479,8 @@ private static string[] BenchFixtureLines(string profile)
         Assert(emptySnap.State == EngineChannelState.EmptyDirectory && emptySnap.IsEmptyDirectory,
             "empty directory must be detected as EmptyDirectory");
 
-        // 2. Legacy engine without any channel evidence: probe works, but no
-        //    official authentication and no official overwrite permission.
+        // 2. Legacy engine without any channel evidence: probe works, so it stays
+        //    on the official channel without manual channel confirmation.
         string legacy = makeRoot("legacy");
         EngineChannelSnapshot legacySnap = EngineChannelDetector.Detect(legacy,
             new EngineDetectionOptions { AllowProbe = true });
@@ -14491,8 +14489,9 @@ private static string[] BenchFixtureLines(string profile)
         Assert(!legacySnap.IsOfficial && legacySnap.Authentication == "none",
             "plain numeric version must not authenticate official");
         EngineUpdatePolicy legacyPolicy = EngineChannelDetector.PolicyFor(legacySnap);
-        Assert(!legacyPolicy.AllowOfficialOverwrite && !legacyPolicy.AllowOfficialCheck &&
-            !legacyPolicy.AllowAutomatic, "unconfirmed engine must block official writes");
+        Assert(legacyPolicy.AllowOfficialCheck && legacyPolicy.AllowOfficialOverwrite &&
+            legacyPolicy.AllowAutomatic, "probed legacy official engine should keep updating as official");
+        EngineChannelDetector.AssertWriteAllowed(legacy, EngineWriteKind.OfficialUpdate);
         Assert(legacySnap.CompatibleVersion.StartsWith("0.7.3"),
             "legacy probe should read version v0.7.3, got " + legacySnap.CompatibleVersion);
 
@@ -14743,25 +14742,20 @@ private static string[] BenchFixtureLines(string profile)
         catch (EngineChannelRejectedException) { copiedRejected = true; }
         Assert(copiedRejected, "copied official folder must reject PrepareForChannel");
 
-        // Manual channel choice on an unverified folder never grants official overwrite.
+        // Manual channel choice persists and continues using the official
+        // channel without asking for confirmation again.
         string manualOfficial = makeRoot("official-manual-choice");
         string manualZh, manualEn;
         Assert(EngineChannelDetector.ConfirmChannel(manualOfficial,
             EngineChannelKind.OfficialBlackwell, out manualZh, out manualEn),
             "manual channel confirmation for a legacy folder should save a bound preference");
-        EngineChannelSnapshot manualSnap = EngineChannelDetector.Detect(manualOfficial, false);
+        EngineChannelSnapshot manualSnap = EngineChannelDetector.Detect(manualOfficial,
+            new EngineDetectionOptions { AllowProbe = true });
         Assert(manualSnap.State == EngineChannelState.Confirmed && manualSnap.IsOfficial &&
-            manualSnap.Authentication == "user" && !manualSnap.OfficialAuthenticated &&
-            !EngineChannelDetector.PolicyFor(manualSnap).AllowOfficialOverwrite,
-            "manual official choice must not authorize official overwrite");
-        bool manualRejected = false;
-        try
-        {
-            BasaltUpdater.PrepareForChannel("v9.9.9", null, manualOfficial, null,
-                CancellationToken.None, EngineWriteKind.OfficialUpdate);
-        }
-        catch (EngineChannelRejectedException) { manualRejected = true; }
-        Assert(manualRejected, "manual official choice must not satisfy PrepareForChannel");
+            manualSnap.Authentication == "user" &&
+            EngineChannelDetector.PolicyFor(manualSnap).AllowOfficialOverwrite &&
+            EngineChannelDetector.PolicyFor(manualSnap).AllowOfficialCheck,
+            "manual official choice should keep official updates without re-confirmation");
 
         // A failed first official install commits no credential.
         string failedOfficial = Path.Combine(fixtureRoot, "failed-first");
@@ -15325,20 +15319,11 @@ private static string[] BenchFixtureLines(string profile)
             LocalBasaltPackage adaPackage = LocalBasaltPackage.Find(localAdaZip);
             Assert(adaPackage != null, "Ada local ZIP fixture must be a valid package: " +
                 LocalBasaltPackage.LastRejectReason);
-            string promptZipSeen = "";
-            int adaPrompts = 0;
-            SetupWizardForm.LocalChannelPromptOverride = delegate(string r, string packageName)
-            {
-                adaPrompts++;
-                promptZipSeen = packageName;
-                return EngineChannelKind.BasaltAda;
-            };
             string importedAdaRoot = null;
             using (var wizard = new SetupWizardForm("", 0))
             {
                 importedAdaRoot = WaitWithPump(wizard.ExtractLocalPackageCoreAsync(adaPackage, localAdaDest));
             }
-            Assert(adaPrompts == 1, "missing-DLL local Ada import should prompt once for channel confirmation");
             Assert(Directory.Exists(importedAdaRoot) &&
                 File.Exists(RuntimeLayout.Engine(importedAdaRoot)),
                 "missing-DLL local ZIP import must keep the extracted folder for runtime setup");
@@ -15358,10 +15343,6 @@ private static string[] BenchFixtureLines(string profile)
             // Same clean-machine condition for an official local ZIP: user
             // confirms official, folder survives, no official authentication
             // record is fabricated and official overwrite stays blocked.
-            SetupWizardForm.LocalChannelPromptOverride = delegate(string r, string packageName)
-            {
-                return EngineChannelKind.OfficialBlackwell;
-            };
             string localOfficialZip = makeZip(Path.Combine(root, "local-official",
                 "basalt-v0.8.0-windows-x64.zip"), "basalt-v0.8.0-windows-x64",
                 exeBytes, null);
@@ -15406,10 +15387,6 @@ private static string[] BenchFixtureLines(string profile)
             LocalBasaltPackage embeddedPackage = LocalBasaltPackage.Find(embeddedZipPath);
             Assert(embeddedPackage != null, "embedded-record ZIP fixture must be valid: " +
                 LocalBasaltPackage.LastRejectReason);
-            SetupWizardForm.LocalChannelPromptOverride = delegate(string r, string packageName)
-            {
-                return EngineChannelKind.OfficialBlackwell;
-            };
             string embeddedRoot = null;
             using (var wizard = new SetupWizardForm("", 0))
             {
@@ -15699,9 +15676,16 @@ private static string[] BenchFixtureLines(string profile)
                 "v0.8.0-ada.1", "https://example.invalid/ada", "v0.8.0-ada.1", "a.zip", new string('2', 64));
             File.WriteAllText(Path.Combine(conflictRoot, "basalt-channel.txt"), "Basalt-RTX40");
             string unconfirmedRoot = makeOfficialRoot("unconfirmed");
+            string invalidProbeRoot = Path.Combine(root, "update-guard", "probe-failed");
+            Directory.CreateDirectory(Path.Combine(invalidProbeRoot, "bin"));
+            File.WriteAllText(Path.Combine(invalidProbeRoot, "bin", "basalt.exe"), "not-an-exe");
+            EngineChannelSnapshot unconfirmedSnap = EngineChannelDetector.Detect(unconfirmedRoot,
+                new EngineDetectionOptions { AllowProbe = true });
+            Assert(EngineChannelDetector.PolicyFor(unconfirmedSnap).AllowOfficialOverwrite,
+                "legacy unconfirmed official engine with successful probe keeps official updates");
             string prefsBefore = File.Exists(LauncherStorage.PrefsWritePath)
                 ? Convert.ToBase64String(File.ReadAllBytes(LauncherStorage.PrefsWritePath)) : "";
-            foreach (string blockedRoot in new[] { communityRoot, conflictRoot, unconfirmedRoot })
+            foreach (string blockedRoot in new[] { communityRoot, conflictRoot, invalidProbeRoot })
             {
                 string before = SnapshotDirectory(blockedRoot);
                 bool rejected = false;
@@ -15785,10 +15769,6 @@ private static string[] BenchFixtureLines(string profile)
                 LocalBasaltPackage localPkg = LocalBasaltPackage.Find(zip);
                 Assert(localPkg != null, "environment fixture ZIP should be valid: " +
                     LocalBasaltPackage.LastRejectReason);
-                SetupWizardForm.LocalChannelPromptOverride = delegate(string r, string packageName)
-                {
-                    return EngineChannelKind.BasaltAda;
-                };
                 using (var extractWizard = new SetupWizardForm("", 0))
                 {
                     string extracted = WaitWithPump(extractWizard.ExtractLocalPackageCoreAsync(
@@ -15941,12 +15921,14 @@ private static string[] BenchFixtureLines(string profile)
                 return folder;
             };
             string adaExisting = makeExistingRoot("ada-numeric", "0.8.0\n", null);
+            File.WriteAllText(Path.Combine(adaExisting, "basalt-channel.txt"), "Basalt-Ada\n");
             File.WriteAllText(RuntimeLayout.Engine(adaExisting) + ".version-calls", "");
             EngineChannelSnapshot adaInitial = EngineChannelDetector.Detect(adaExisting, false);
             Assert(adaInitial.State == EngineChannelState.InstalledUnconfirmed &&
                 adaInitial.Kind == EngineChannelKind.Unknown &&
+                adaInitial.HintKind == EngineChannelKind.BasaltAda &&
                 adaInitial.Authentication == "none",
-                "plain numeric existing folder must start unconfirmed without probing");
+                "existing Ada folder with local marker must start unconfirmed without probing");
             var scopeModel = new BasaltModelInfo
             {
                 Valid = true,
@@ -15960,26 +15942,6 @@ private static string[] BenchFixtureLines(string profile)
                 Assert(!File.Exists(callsPath) || new FileInfo(callsPath).Length == 0,
                     "wizard directory scan must not launch basalt.exe --version");
             }
-            // Cancellation leaves prefs and identity unchanged.
-            string prefsBeforeCancel = File.Exists(LauncherStorage.PrefsWritePath)
-                ? Convert.ToBase64String(File.ReadAllBytes(LauncherStorage.PrefsWritePath)) : "";
-            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
-            {
-                return EngineChannelKind.Unknown;
-            };
-            using (var cancelWizard = new SetupWizardForm("", 0))
-            {
-                Assert(!WaitWithPump(cancelWizard.ConfirmExistingDirectoryAsync(adaExisting)),
-                    "cancelled existing-folder confirmation must return false");
-            }
-            string prefsAfterCancel = File.Exists(LauncherStorage.PrefsWritePath)
-                ? Convert.ToBase64String(File.ReadAllBytes(LauncherStorage.PrefsWritePath)) : "";
-            Assert(prefsBeforeCancel == prefsAfterCancel,
-                "cancelled confirmation must not change channel preferences");
-            Assert(EngineChannelDetector.Detect(adaExisting, false).State ==
-                EngineChannelState.InstalledUnconfirmed,
-                "cancelled confirmation must keep the folder unconfirmed");
-
             // Old length+timestamp key from earlier builds is stale and ignored.
             FileInfo adaExeInfo = new FileInfo(RuntimeLayout.Engine(adaExisting));
             string oldKey = "engine_channel_" + EngineFileIdentity.HashText(
@@ -15996,18 +15958,11 @@ private static string[] BenchFixtureLines(string profile)
             Assert(EngineTuning.KvResidentScope(adaExisting, scopeModel, "scope") == adaScopeInitial,
                 "stale preference key must not alter preset/KV resident binding");
 
-            int existingPromptCalls = 0;
-            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
-            {
-                existingPromptCalls++;
-                return EngineChannelKind.BasaltAda;
-            };
             using (var confirmWizard = new SetupWizardForm("", 0))
             {
                 Assert(WaitWithPump(confirmWizard.ConfirmExistingDirectoryAsync(adaExisting)),
-                    "explicit Ada confirmation for numeric existing folder should succeed");
+                    "automatic Ada detection for a marked existing folder should succeed");
             }
-            Assert(existingPromptCalls == 1, "numeric existing folder should prompt once");
             EngineFileIdentity adaIdentity = EngineFileIdentity.Capture(RuntimeLayout.Engine(adaExisting));
             string boundKey = EngineChannelDetector.ChannelPreferenceKey(adaExisting, adaIdentity);
             string boundPrefs = File.ReadAllText(LauncherStorage.PrefsWritePath);
@@ -16051,10 +16006,6 @@ private static string[] BenchFixtureLines(string profile)
             // Branded RTX40 existing folder is detected by explicit probe and
             // persists as a hash-bound confirmation across reopen.
             string rtxExisting = makeExistingRoot("rtx40-branded", "Basalt-RTX40 0.3.12\n", null);
-            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
-            {
-                throw new InvalidOperationException("branded RTX40 should not need manual prompt");
-            };
             using (var rtxWizard = new SetupWizardForm("", 0))
             {
                 Assert(WaitWithPump(rtxWizard.ConfirmExistingDirectoryAsync(rtxExisting)),
@@ -16075,23 +16026,20 @@ private static string[] BenchFixtureLines(string profile)
                 "reopened RTX40 existing folder must still be able to select sm_89 main card");
 
             // Existing directory path: first probe fails on missing dependency,
-            // explicit confirmation persists only the channel, then a later
-            // successful environment setup persists the real probed version so
-            // static reopen and launch document generation accept v3.
+            // automatic detection persists only the local Ada marker channel,
+            // then a later successful environment setup persists the real probed
+            // version so static reopen and launch document generation accept v3.
             string adaRepairExisting = makeExistingRoot("ada-repair-missing-dll", null, null);
+            File.WriteAllText(Path.Combine(adaRepairExisting, "basalt-channel.txt"), "Basalt-Ada\n");
             var repairFailures = new List<Exception>();
             SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
             {
                 repairFailures.Add(ex);
             };
-            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
-            {
-                return EngineChannelKind.BasaltAda;
-            };
             using (var repairConfirm = new SetupWizardForm("", 0))
             {
                 Assert(WaitWithPump(repairConfirm.ConfirmExistingDirectoryAsync(adaRepairExisting)),
-                    "missing-DLL existing Ada folder should confirm through prompt");
+                    "missing-DLL existing Ada folder should identify automatically from its marker");
             }
             EngineChannelSnapshot adaRepairBefore = EngineChannelDetector.Detect(adaRepairExisting, false);
             Assert(adaRepairBefore.State == EngineChannelState.Confirmed &&
@@ -16147,7 +16095,7 @@ private static string[] BenchFixtureLines(string profile)
                 "stale preference records must not keep the replaced exe on the old preset binding");
 
             // Legacy official install without credential still starts locally
-            // under official rules but never gets in-place overwrite.
+            // and automatically stays on the official update channel.
             string legacyOfficial = makeExistingRoot("legacy-official", null, null);
             File.WriteAllText(Path.Combine(legacyOfficial, "bin", "basalt.exe.repair"), "");
             Assert(File.Exists(Path.Combine(legacyOfficial, "bin", "basalt.exe.repair")),
@@ -16159,9 +16107,9 @@ private static string[] BenchFixtureLines(string profile)
                 "legacy official folder must still launch/probe for local start");
             Assert(legacySnap.State == EngineChannelState.InstalledUnconfirmed &&
                 !legacySnap.OfficialAuthenticated &&
-                !EngineChannelDetector.PolicyFor(legacySnap).AllowOfficialOverwrite &&
-                EngineChannelDetector.PolicyFor(legacySnap).MigrationZh.Contains("空目录"),
-                "legacy official folder must keep local start while blocking in-place overwrite with recovery steps");
+                EngineChannelDetector.PolicyFor(legacySnap).AllowOfficialCheck &&
+                EngineChannelDetector.PolicyFor(legacySnap).AllowOfficialOverwrite,
+                "legacy official folder should keep official updates without channel confirmation");
             OfficialInstallCredential legacyCredential;
             Assert(!OfficialInstallCredentialStore.TryGet(legacyOfficial, out legacyCredential),
                 "legacy official folder without verified commit has no credential");
@@ -16230,64 +16178,20 @@ private static string[] BenchFixtureLines(string profile)
             runPrePrepareConflict("conflict-initial", false);
             runPrePrepareConflict("conflict-resume", true);
 
-            // Conflict appearing while the channel confirmation prompt was open
-            // must be caught right after confirmation returns, before Prepare.
-            string conflictAfterConfirmRoot = makeExistingRoot("conflict-after-confirm", "0.8.0\n", null);
-            int afterConfirmPrepareCalls = 0;
-            var afterConfirmFailures = new List<Exception>();
-            string afterConfirmTree = "";
-            SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
-            {
-                afterConfirmFailures.Add(ex);
-            };
-            SetupWizardForm.EnvironmentPrepareOverride = delegate(string r, string t,
-                Action<SetupProgressUpdate> progress, CancellationToken token)
-            {
-                afterConfirmPrepareCalls++;
-                throw new Exception("prepare must not run after confirmation-time conflict");
-            };
-            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
-            {
-                File.WriteAllText(Path.Combine(r, ".basalt-channel"), "Basalt-Ada\n");
-                File.WriteAllText(Path.Combine(r, "version-rtx40.txt"), "Basalt-RTX40\n");
-                afterConfirmTree = SnapshotDirectory(r);
-                return EngineChannelKind.BasaltAda;
-            };
-            using (var afterConfirmWizard = new SetupWizardForm(conflictAfterConfirmRoot, 0))
-            {
-                string selectedBefore = readWizardRoot(afterConfirmWizard);
-                Task afterConfirmTask = (Task)envInstallMethod.Invoke(afterConfirmWizard,
-                    new object[] { false });
-                WaitWithPump(afterConfirmTask);
-                Assert(readWizardRoot(afterConfirmWizard) == selectedBefore,
-                    "confirmation-return conflict must keep original folder selection");
-            }
-            Assert(afterConfirmPrepareCalls == 0,
-                "conflict appearing after confirmation return must not call runtime prepare");
-            Assert(afterConfirmFailures.Count == 1 &&
-                afterConfirmFailures[0].Message.Contains("渠道冲突"),
-                "confirmation-return conflict must report explicit channel conflict, got: " +
-                (afterConfirmFailures.Count > 0 ? afterConfirmFailures[0].Message : "none"));
-            Assert(afterConfirmTree.Length > 0 && SnapshotDirectory(conflictAfterConfirmRoot) == afterConfirmTree,
-                "confirmation-return conflict must leave target files unchanged after the conflict appears");
-
             // Conflict introduced during Prepare is reported with honest wording
             // (runtime preparation may already have changed the environment).
             string conflictDuringPrepareRoot = makeExistingRoot("conflict-during-prepare", "0.8.0\n", null);
+            File.WriteAllText(Path.Combine(conflictDuringPrepareRoot, "basalt-channel.txt"), "Basalt-Ada\n");
             var duringPrepareFailures = new List<Exception>();
             int duringPrepareCalls = 0;
             SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
             {
                 duringPrepareFailures.Add(ex);
             };
-            SetupWizardForm.ExistingChannelPromptOverride = delegate(string r, string name)
-            {
-                return EngineChannelKind.BasaltAda;
-            };
             using (var duringConfirm = new SetupWizardForm("", 0))
             {
                 Assert(WaitWithPump(duringConfirm.ConfirmExistingDirectoryAsync(conflictDuringPrepareRoot)),
-                    "conflict-during-prepare fixture should confirm first");
+                    "conflict-during-prepare fixture should auto-detect first");
             }
             SetupWizardForm.EnvironmentPrepareOverride = delegate(string r, string t,
                 Action<SetupProgressUpdate> progress, CancellationToken token)
@@ -16411,8 +16315,8 @@ private static string[] BenchFixtureLines(string profile)
                 EngineChannelSnapshot recoverSnap = EngineChannelDetector.Detect(recoveredRoot,
                     new EngineDetectionOptions { AllowProbe = true });
                 Assert(OfficialEngineRecovery.IsEligibleCandidate(recoverSnap) &&
-                    EngineChannelDetector.PolicyFor(recoverSnap).MigrationZh.Contains("验证当前官方版本"),
-                    "old official candidate must be eligible and expose the manual verification entry");
+                    EngineChannelDetector.PolicyFor(recoverSnap).AllowOfficialOverwrite,
+                    "old official candidate should stay on the official update channel without manual verification");
                 int fetchCalls = 0;
                 BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
                     delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
@@ -17845,8 +17749,6 @@ private static string[] BenchFixtureLines(string profile)
         }
         finally
         {
-            SetupWizardForm.LocalChannelPromptOverride = null;
-            SetupWizardForm.ExistingChannelPromptOverride = null;
             SetupWizardForm.CommunityRuntimePrepareOverride = null;
             SetupWizardForm.EnvironmentPrepareOverride = null;
             SetupWizardForm.FailureReportOverride = null;

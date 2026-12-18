@@ -23,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.22.0")]
-[assembly: AssemblyFileVersion("3.1.22.0")]
+[assembly: AssemblyVersion("3.1.23.0")]
+[assembly: AssemblyFileVersion("3.1.23.0")]
 
 namespace BasaltLauncher
 {
@@ -5895,7 +5895,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             if (pendingLauncherUpdate != null)
             {
-                await PromptAndStartLauncherUpdateAsync();
+                await StartLauncherUpdateAsync();
                 return;
             }
 
@@ -5910,7 +5910,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 found = await CheckLauncherUpdateAsync(true);
                 if (found)
                 {
-                    await PromptAndStartLauncherUpdateAsync();
+                    await StartLauncherUpdateAsync();
                 }
             }
             finally
@@ -5935,8 +5935,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         }
 
         /// <summary>
-        /// Checks the launcher's own public release feed. A newer launcher is
-        /// offered as a browser download; it is never installed silently.
+        /// Checks the launcher's own public release feed. Clicking the update
+        /// entry starts the update directly; manual-install cases are handled
+        /// only when the installation target cannot be updated automatically.
         /// Returns true when a newer release was found.
         /// </summary>
         private async Task<bool> CheckLauncherUpdateAsync(bool manual)
@@ -6222,7 +6223,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
         }
 
-        private async Task PromptAndStartLauncherUpdateAsync()
+        private async Task StartLauncherUpdateAsync()
         {
             LauncherReleaseInfo release = pendingLauncherUpdate;
             if (release == null || launcherUpdateInProgress || busy || setupOpen || updateCheckRunning)
@@ -6240,20 +6241,6 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 return;
             }
 
-            DialogResult answer = UiPrompt.Show(this,
-                "发现 Basalt 控制台新版本 " + release.Tag + "。\n" +
-                "当前版本 " + LauncherUpdateChecker.CurrentVersion + "。\n" +
-                ReleaseDateLine(release.PublishedAt) +
-                "\n" +
-                "更新说明可在主界面顶部点版本号查看。\n\n" +
-                "是否现在下载并更新？更新完成后会自动重新启动控制台。",
-                "Basalt 控制台 · 软件更新",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question);
-            if (answer != DialogResult.Yes)
-            {
-                return;
-            }
             await RunLauncherUpdateAsync(release);
         }
 
@@ -7273,50 +7260,27 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         Message = channelPolicy.ReasonZh,
                         Detail = channel.DiagnosticSummary()
                     });
-                    if (manual && OfficialEngineRecovery.IsEligibleCandidate(channel) &&
-                        IsEngineContextCurrent(checkRoot, contextGeneration))
+                    latestReleaseTag = null;
+                    latestBasaltPublishedAt = null;
+                    basaltUpdateAvailable = false;
+                    lastBasaltUpdateCheckUtc = DateTime.UtcNow;
+                    SavePreferences();
+                    RefreshUpdateNotice();
+                    if (manual)
                     {
-                        EngineChannelSnapshot recovered = await OfferManualOfficialRecoveryAsync(
-                            channel, channelPolicy, revision, contextGeneration);
-                        if (IsDisposed || !IsEngineContextCurrent(checkRoot, contextGeneration)) return;
-                        if (recovered != null && recovered.OfficialAuthenticated)
+                        ApplyBasaltVersionLabel();
+                        string reason = UiLanguage.T(channelPolicy.ReasonZh, channelPolicy.ReasonEn);
+                        if (!string.IsNullOrWhiteSpace(channel.SourceRepository))
                         {
-                            channel = recovered;
-                            channelPolicy = EngineChannelDetector.PolicyFor(channel);
-                            local = localBasaltVersion;
+                            reason += "（" + channel.SourceRepository + (string.IsNullOrWhiteSpace(channel.SourceTag)
+                                ? "" : " · " + channel.SourceTag) + "）";
                         }
+                        footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                        footerLabel.Text = reason;
+                        updateButton.ForeColor = Color.FromArgb(146, 158, 172);
+                        updateButton.BorderColor = Color.Transparent;
                     }
-                    if (!channelPolicy.AllowOfficialCheck)
-                    {
-                        latestReleaseTag = null;
-                        latestBasaltPublishedAt = null;
-                        basaltUpdateAvailable = false;
-                        lastBasaltUpdateCheckUtc = DateTime.UtcNow;
-                        SavePreferences();
-                        RefreshUpdateNotice();
-                        if (manual)
-                        {
-                            ApplyBasaltVersionLabel();
-                            string reason = UiLanguage.T(channelPolicy.ReasonZh, channelPolicy.ReasonEn);
-                            if (!string.IsNullOrWhiteSpace(channel.SourceRepository))
-                            {
-                                reason += "（" + channel.SourceRepository + (string.IsNullOrWhiteSpace(channel.SourceTag)
-                                    ? "" : " · " + channel.SourceTag) + "）";
-                            }
-                            footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
-                            footerLabel.Text = reason;
-                            updateButton.ForeColor = Color.FromArgb(146, 158, 172);
-                            updateButton.BorderColor = Color.Transparent;
-                            if (!OfficialEngineRecovery.IsEligibleCandidate(channel))
-                            {
-                                UiPrompt.Show(this,
-                                    reason + "\n\n" + UiLanguage.T(channelPolicy.MigrationZh, channelPolicy.MigrationEn),
-                                    UiLanguage.T("Basalt 控制台 · 引擎渠道", "Basalt Control Panel · Engine channel"),
-                                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-                            }
-                        }
-                        return;
-                    }
+                    return;
                 }
 
                 if (!IsEngineContextCurrent(checkRoot, contextGeneration)) return;
@@ -7446,6 +7410,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             if (community == null && !updatePolicy.AllowOfficialOverwrite)
             {
+                updateChannel = await Task.Run(() => BasaltUpdateChecker.DetectChannel(root, true));
+                updatePolicy = EngineChannelDetector.PolicyFor(updateChannel);
+            }
+            if (community == null && !updatePolicy.AllowOfficialOverwrite)
+            {
                 UiPrompt.Show(this,
                     UiLanguage.T(updatePolicy.ReasonZh, updatePolicy.ReasonEn) + "\n\n" +
                     UiLanguage.T(updatePolicy.MigrationZh, updatePolicy.MigrationEn),
@@ -7454,23 +7423,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 return;
             }
 
-            DialogResult confirm = UiPrompt.Show(this,
-                community != null ? UiLanguage.T(
-                    "更新 " + updateChannel.LabelZh + " 到 " + tag + "？\n" + community.RepositoryUrl +
-                    "\n\n这是第三方版本，下载后会校验 GitHub 提供的 SHA-256，没有官方签名。",
-                    "Update " + updateChannel.LabelEn + " to " + tag + "?\n" + community.RepositoryUrl +
-                    "\n\nThis third-party update uses GitHub’s SHA-256 digest, without an official signature.") :
-                "将从官方 Release 下载并安装 " + tag + "。\n" +
-                ReleaseDateLine(latestBasaltPublishedAt) + "\n" +
-                "只替换 bin、serve 等运行时文件，不会改动 models、模型文件或已有配置；" +
-                "更新包会校验 SHA-256。\n\n继续吗？",
-                "Basalt 控制台 · 在线更新",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (confirm != DialogResult.Yes)
-            {
-                return;
-            }
-
+            // Clicking the update entry is already the user's confirmation:
+            // start the one-click update directly without a second dialog.
             updateInProgress = true;
             SetOperationBusy(true);
             bool wasRunning = running || HasBasaltListener();
@@ -7559,21 +7513,6 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 if (wasRunning)
                 {
                     TrayHost.RestoreIfBackground();
-                    DialogResult answer = UiPrompt.Show(
-                        this,
-                        "在线更新需要停止当前 Basalt 服务，更新完成后会自动重启。继续吗？",
-                        "Basalt 控制台 · 在线更新",
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Question);
-                    if (answer != DialogResult.Yes)
-                    {
-                        updateButton.Text = "Basalt " + tag + " 可更新";
-                        updateButton.ForeColor = Color.FromArgb(246, 183, 89);
-                        updateButton.BorderColor = Color.FromArgb(92, 68, 35);
-                        SetUpdateBusy("已取消更新", "更新包已校验通过，服务没有改动。");
-                        return;
-                    }
-
                     SetUpdateBusy("正在停止旧服务", "更新完成后会自动重启 " +
                         Contexts[selectedContext].Label + "。");
                     stopReasonHint = "restart";
@@ -13466,20 +13405,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             CancellationToken cancel, EngineWriteKind operation)
         {
             string root = EngineChannelDetector.NormalizeRoot(target);
-            EngineChannelSnapshot snapshot = EngineChannelDetector.Detect(root, false);
-            EngineUpdatePolicy policy = EngineChannelDetector.PolicyFor(snapshot);
-            if (operation == EngineWriteKind.OnlineProvision)
-            {
-                EngineChannelDetector.AssertWriteAllowed(root, EngineWriteKind.OnlineProvision);
-            }
-            else
-            {
-                if (!policy.AllowOfficialOverwrite)
-                {
-                    throw new EngineChannelRejectedException(policy.ReasonZh);
-                }
-                EngineChannelDetector.AssertWriteAllowed(root, operation);
-            }
+            EngineChannelDetector.AssertWriteAllowed(root, operation);
+            EngineChannelSnapshot snapshot = EngineChannelDetector.Detect(root,
+                new EngineDetectionOptions { AllowProbe = operation != EngineWriteKind.OnlineProvision });
             EngineOperationToken token = EngineOperationTokens.Create(root, operation, snapshot,
                 WindowsArchitecture.CurrentOs);
             return PrepareCore(tag, progress, target, dependencyProgress, cancel, token);

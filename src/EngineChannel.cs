@@ -1593,6 +1593,82 @@ namespace BasaltLauncher
         }
 
         /// <summary>
+        /// Automatically resolves the channel of an existing engine folder
+        /// without asking the user. A single detected channel, a clear local
+        /// marker, or a probed legacy official install is enough; ambiguous or
+        /// conflicting evidence is left alone.
+        /// </summary>
+        internal static bool AutoIdentifyChannel(EngineChannelSnapshot snapshot,
+            out EngineChannelKind kind, out string errorZh, out string errorEn)
+        {
+            kind = EngineChannelKind.Unknown;
+            errorZh = errorEn = "";
+            if (snapshot == null || !snapshot.HasEngine) return false;
+            if (snapshot.State == EngineChannelState.Conflict)
+            {
+                errorZh = snapshot.ConflictReason.Length > 0
+                    ? snapshot.ConflictReason : "检测到互相矛盾的渠道证据";
+                errorEn = "Conflicting engine channel evidence.";
+                return false;
+            }
+            if (snapshot.OfficialAuthenticated)
+            {
+                kind = EngineChannelKind.OfficialBlackwell;
+                return true;
+            }
+            if (snapshot.Kind != EngineChannelKind.Unknown)
+            {
+                kind = snapshot.Kind;
+                return true;
+            }
+            if (snapshot.HintKind != EngineChannelKind.Unknown)
+            {
+                kind = snapshot.HintKind;
+                return true;
+            }
+            if (OfficialEngineRecovery.IsLegacyOfficialUpdatable(snapshot))
+            {
+                kind = EngineChannelKind.OfficialBlackwell;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Saves the automatically identified channel (and probed version) so
+        /// later launches keep using the same engine without another prompt.
+        /// </summary>
+        internal static bool AutoPersistChannel(EngineChannelSnapshot snapshot,
+            out string errorZh, out string errorEn)
+        {
+            EngineChannelKind kind;
+            if (!AutoIdentifyChannel(snapshot, out kind, out errorZh, out errorEn))
+            {
+                return false;
+            }
+            if (snapshot.OfficialAuthenticated)
+            {
+                return true;
+            }
+            return ConfirmChannelFromSnapshot(snapshot, kind, out errorZh, out errorEn);
+        }
+
+        internal static EngineChannelSnapshot DetectAndAutoPersist(string root, string hintName)
+        {
+            EngineChannelSnapshot snapshot = Detect(root, new EngineDetectionOptions
+            {
+                AllowProbe = true,
+                HintName = hintName ?? ""
+            });
+            if (snapshot.HasEngine && snapshot.State != EngineChannelState.Conflict)
+            {
+                string errorZh, errorEn;
+                AutoPersistChannel(snapshot, out errorZh, out errorEn);
+            }
+            return snapshot;
+        }
+
+        /// <summary>
         /// One-time channel confirmation for a package that cannot be
         /// auto-distinguished. Refuses to override contradicting probe/record
         /// evidence; it only drives compatibility policy, never authentication.
@@ -1887,6 +1963,16 @@ namespace BasaltLauncher
                 policy.AllowAutomatic = true;
                 return policy;
             }
+            if (OfficialEngineRecovery.IsLegacyOfficialUpdatable(snapshot))
+            {
+                // Keep existing legacy official folders on the official channel:
+                // no manual channel confirmation is needed when the engine
+                // probes successfully as official.
+                policy.AllowOfficialCheck = true;
+                policy.AllowOfficialOverwrite = true;
+                policy.AllowAutomatic = true;
+                return policy;
+            }
             if (snapshot.IsOfficial && !snapshot.OfficialAuthenticated)
             {
                 policy.ReasonZh = "此目录声称官方 Basalt，但缺少控制台登记的官方安装凭据（可能来自旧版本、复制或本地 ZIP），禁止原位覆盖；本地启动不受影响";
@@ -1951,6 +2037,14 @@ namespace BasaltLauncher
                 return;
             }
             EngineUpdatePolicy policy = PolicyFor(snapshot);
+            if (!policy.AllowOfficialOverwrite &&
+                !snapshot.IsCommunity &&
+                (snapshot.State == EngineChannelState.InstalledUnconfirmed ||
+                 (snapshot.IsOfficial && !snapshot.OfficialAuthenticated)))
+            {
+                snapshot = Detect(normalized, new EngineDetectionOptions { AllowProbe = true });
+                policy = PolicyFor(snapshot);
+            }
             if (!policy.AllowOfficialOverwrite)
             {
                 throw new EngineChannelRejectedException(policy.ReasonZh);
@@ -2087,7 +2181,15 @@ namespace BasaltLauncher
                 return fresh;
             }
             EngineUpdatePolicy policy = EngineChannelDetector.PolicyFor(fresh);
-            if (!policy.AllowOfficialOverwrite || !token.OfficialAuthenticated ||
+            if (!policy.AllowOfficialOverwrite)
+            {
+                fresh = EngineChannelDetector.Detect(root,
+                    new EngineDetectionOptions { AllowProbe = true, FreshIdentity = true });
+                policy = EngineChannelDetector.PolicyFor(fresh);
+            }
+            if (!policy.AllowOfficialOverwrite ||
+                (!token.OfficialAuthenticated &&
+                 !OfficialEngineRecovery.IsLegacyOfficialUpdatable(fresh)) ||
                 fresh.Kind != token.Channel)
             {
                 throw new EngineChannelRejectedException(policy.AllowOfficialOverwrite
