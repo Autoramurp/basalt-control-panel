@@ -4,10 +4,10 @@
 ; Basalt runtime, Python environment and models are installed by the app wizard.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.1.20"
+  #define MyAppVersion "3.1.21"
 #endif
 #ifndef MyAppFileVersion
-  #define MyAppFileVersion "3.1.20.0"
+  #define MyAppFileVersion "3.1.21.0"
 #endif
 ; Target architecture must be explicit: x64 (legacy Setup name) or arm64 (Install name).
 #ifndef MyArch
