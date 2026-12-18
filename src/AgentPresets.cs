@@ -53,6 +53,23 @@ namespace BasaltLauncher
         private static readonly Regex DshProvidersLine = new Regex(
             @"(?m)^(?<indent>[ \t]*)providers:\s*$", RegexOptions.Compiled);
 
+        private static readonly Regex DshPiAiEntry = new Regex(
+            @"(?m)^- id:[ \t]*llm-pi-ai[ \t]*(?:#[^\r\n]*)?\r?$", RegexOptions.Compiled);
+
+        private static readonly Regex DshEmptyProvidersInItem = new Regex(
+            @"(?m)^(?<indent>[ \t]*)providers:[ \t]*\{\s*\}[ \t]*(?:#[^\r\n]*)?\r?$",
+            RegexOptions.Compiled);
+
+        private static readonly Regex DshProvidersLineInItem = new Regex(
+            @"(?m)^(?<indent>[ \t]*)providers:[ \t]*(?:#[^\r\n]*)?\r?$", RegexOptions.Compiled);
+
+        private static readonly Regex DshConfigLine = new Regex(
+            @"(?m)^(?<indent>[ \t]*)config:[ \t]*(?<inline>\{\s*\})?[ \t]*(?:#[^\r\n]*)?\r?$",
+            RegexOptions.Compiled);
+
+        private static readonly Regex DshEmptyTopLevelArray = new Regex(
+            @"(?m)^[ \t]*\[[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$", RegexOptions.Compiled);
+
         private static string Home
         {
             get { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
@@ -63,9 +80,52 @@ namespace BasaltLauncher
             get
             {
                 string configured = Environment.GetEnvironmentVariable("DSH_HOME");
-                return string.IsNullOrWhiteSpace(configured)
-                    ? Path.Combine(Home, ".dsh")
-                    : configured;
+                string expanded = ExpandHomePath(configured);
+                if (expanded != null)
+                {
+                    return expanded;
+                }
+                string standard = Path.Combine(Home, ".dsh");
+                if (Directory.Exists(standard))
+                {
+                    return standard;
+                }
+                string legacy = Path.Combine(Home, ".dsh-cc");
+                return Directory.Exists(legacy) ? legacy : standard;
+            }
+        }
+
+        private static string ExpandHomePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return null;
+            }
+            string value = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim('\''));
+            if (value.Length == 0)
+            {
+                return null;
+            }
+            if (value == "~")
+            {
+                return Home;
+            }
+            if (value.StartsWith("~\\", StringComparison.Ordinal) ||
+                value.StartsWith("~/", StringComparison.Ordinal))
+            {
+                value = Path.Combine(Home, value.Substring(2));
+            }
+            try
+            {
+                if (!Path.IsPathRooted(value))
+                {
+                    value = Path.Combine(Home, value);
+                }
+                return Path.GetFullPath(value);
+            }
+            catch
+            {
+                return value;
             }
         }
 
@@ -86,13 +146,13 @@ namespace BasaltLauncher
             {
                 case AgentPresetKind.DeepSeekHarness:
                 {
-                    string config = FindDshConfig();
+                    List<string> configs = FindDshConfigTargets();
                     info.Installed = Directory.Exists(DshHome) ||
                                      FindShortcut("DeepSeek Harness") != null;
                     bool hasBasalt;
                     bool providerReady;
                     bool isDefault;
-                    InspectDshState(config, out hasBasalt, out providerReady, out isDefault);
+                    InspectDshConfigs(configs, out hasBasalt, out providerReady, out isDefault);
                     info.HasBasalt = hasBasalt;
                     info.Ready = providerReady;
                     info.State = info.Ready ? "已配置" : (info.HasBasalt ? "待更新" : "未配置");
@@ -112,11 +172,19 @@ namespace BasaltLauncher
                 }
                 default:
                 {
-                    string root = Path.Combine(Home, ".workbuddy");
-                    string config = Path.Combine(root, "models.json");
-                    info.Installed = Directory.Exists(root) || FindShortcut("WorkBuddy") != null;
-                    bool hasBasalt;
-                    info.Ready = IsWorkBuddyConfigured(config, out hasBasalt);
+                    info.Installed = WorkBuddyInstalled();
+                    bool hasBasalt = false;
+                    bool ready = false;
+                    foreach (string file in FindWorkBuddyConfigFiles())
+                    {
+                        bool fileHasBasalt;
+                        if (IsWorkBuddyConfigured(file, out fileHasBasalt))
+                        {
+                            ready = true;
+                        }
+                        hasBasalt |= fileHasBasalt;
+                    }
+                    info.Ready = ready;
                     info.HasBasalt = hasBasalt;
                     info.State = info.Ready ? "已配置" : (info.HasBasalt ? "待更新" : "未配置");
                     info.Detail = info.Ready
@@ -217,8 +285,14 @@ namespace BasaltLauncher
                 return;
             }
 
-            RetargetFile(FindDshConfig(), oldPort, newPort);
-            RetargetWorkBuddy(Path.Combine(Home, ".workbuddy", "models.json"), oldPort, newPort);
+            foreach (string dshConfig in FindDshConfigTargets())
+            {
+                RetargetFile(dshConfig, oldPort, newPort);
+            }
+            foreach (string workBuddyConfig in FindWorkBuddyConfigFiles())
+            {
+                RetargetWorkBuddy(workBuddyConfig, oldPort, newPort);
+            }
         }
 
         private const string ManagedByConsole = "_basaltConsoleManaged";
@@ -287,8 +361,8 @@ namespace BasaltLauncher
         private static AgentPresetOutcome ConfigureDsh(string baseUrl, string apiKey,
             string model, long contextWindow)
         {
-            string config = FindDshConfig();
-            if (config == null)
+            List<string> configs = FindDshConfigTargets();
+            if (configs.Count == 0)
             {
                 if (!Directory.Exists(DshHome) &&
                     FindShortcut("DeepSeek Harness") == null)
@@ -303,20 +377,27 @@ namespace BasaltLauncher
             }
 
             string dshModel = model ?? "";
-
-            string original = File.ReadAllText(config);
-            string updated = PatchDshDefaultModel(original, dshModel);
-            updated = PatchDshProvider(updated, baseUrl, dshModel, contextWindow);
-            if (!Regex.IsMatch(updated, @"(?m)^\s*basalt-qwen:\s*$"))
+            var updates = new List<KeyValuePair<string, string>>();
+            foreach (string config in configs)
             {
-                return new AgentPresetOutcome
+                string original = File.ReadAllText(config);
+                string updated = PatchDshProvider(original, baseUrl, dshModel, contextWindow);
+                updated = PatchDshDefaultModel(updated, dshModel);
+                if (!Regex.IsMatch(updated, @"(?m)^\s*basalt-qwen:\s*$"))
                 {
-                    Applied = false,
-                    Message = "DeepSeek Harness 的 providers 配置无法自动写入，请先在软件里确认模型提供方配置。"
-                };
+                    return new AgentPresetOutcome
+                    {
+                        Applied = false,
+                        Message = "DeepSeek Harness 的 providers 配置无法自动写入，请先在软件里确认模型提供方配置。"
+                    };
+                }
+                updates.Add(new KeyValuePair<string, string>(config, updated));
             }
-            Backup(config);
-            WriteUtf8(config, updated);
+            foreach (KeyValuePair<string, string> update in updates)
+            {
+                Backup(update.Key);
+                WriteUtf8(update.Key, update.Value);
+            }
             EnsureDshCredential(apiKey);
 
             return new AgentPresetOutcome
@@ -328,35 +409,77 @@ namespace BasaltLauncher
 
         private static AgentPresetOutcome ConfigureWorkBuddy(string baseUrl, string apiKey, string model)
         {
-            string root = Path.Combine(Home, ".workbuddy");
-            if (!Directory.Exists(root) && FindShortcut("WorkBuddy") == null)
+            List<string> files = FindWorkBuddyConfigFiles();
+            if (files.Count == 0)
             {
-                return NotInstalled("WorkBuddy");
-            }
-
-            string file = Path.Combine(root, "models.json");
-            if (!Directory.Exists(root))
-            {
-                return new AgentPresetOutcome
+                List<string> roots = FindWorkBuddyCreateRoots();
+                if (roots.Count == 0)
                 {
-                    Applied = false,
-                    Message = "WorkBuddy 还没生成配置，请先启动一次软件再试。"
-                };
-            }
-
-            var serializer = new JavaScriptSerializer();
-            var models = new ArrayList();
-            if (File.Exists(file))
-            {
-                object parsed = serializer.DeserializeObject(File.ReadAllText(file));
-                IList parsedList = parsed as IList;
-                if (parsedList == null)
-                {
+                    if (!WorkBuddyInstalled())
+                    {
+                        return NotInstalled("WorkBuddy");
+                    }
                     return new AgentPresetOutcome
                     {
                         Applied = false,
-                        Message = "WorkBuddy 配置格式异常，未修改原文件。"
+                        Message = "WorkBuddy 还没生成配置，请先启动一次软件再试。"
                     };
+                }
+                foreach (string root in roots)
+                {
+                    files.Add(Path.Combine(root, "models.json"));
+                }
+            }
+
+            var serializer = new JavaScriptSerializer();
+            var updates = new List<KeyValuePair<string, string>>();
+            foreach (string file in files)
+            {
+                string original = File.Exists(file) ? File.ReadAllText(file) : null;
+                string updated;
+                string error;
+                if (!TryBuildWorkBuddyConfig(serializer, original, baseUrl, apiKey, model,
+                        out updated, out error))
+                {
+                    return new AgentPresetOutcome { Applied = false, Message = error };
+                }
+                updates.Add(new KeyValuePair<string, string>(file, updated));
+            }
+            foreach (KeyValuePair<string, string> update in updates)
+            {
+                string directory = Path.GetDirectoryName(update.Key);
+                if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+                if (File.Exists(update.Key))
+                {
+                    Backup(update.Key);
+                }
+                WriteUtf8(update.Key, update.Value);
+            }
+
+            return new AgentPresetOutcome
+            {
+                Applied = true,
+                Message = "WorkBuddy 已配置：图片识别、思考已开启，默认最高思考等级；重启软件后生效。"
+            };
+        }
+
+        private static bool TryBuildWorkBuddyConfig(JavaScriptSerializer serializer, string original,
+            string baseUrl, string apiKey, string model, out string updated, out string error)
+        {
+            updated = null;
+            error = null;
+            var models = new ArrayList();
+            if (original != null)
+            {
+                object parsed = serializer.DeserializeObject(original);
+                IList parsedList = parsed as IList;
+                if (parsedList == null)
+                {
+                    error = "WorkBuddy 配置格式异常，未修改原文件。";
+                    return false;
                 }
                 foreach (object item in parsedList)
                 {
@@ -385,8 +508,8 @@ namespace BasaltLauncher
                     }
                     else
                     {
-                        return new AgentPresetOutcome { Applied = false,
-                            Message = "WorkBuddy 中已有同名模型，无法确认归属。已保留原配置，请手动配置。" };
+                        error = "WorkBuddy 中已有同名模型，无法确认归属。已保留原配置，请手动配置。";
+                        return false;
                     }
                 }
             }
@@ -421,21 +544,8 @@ namespace BasaltLauncher
             target["maxInputTokens"] = 524000;
             target["maxOutputTokens"] = 65536;
 
-            if (File.Exists(file))
-            {
-                Backup(file);
-            }
-            else
-            {
-                Directory.CreateDirectory(root);
-            }
-            WriteUtf8(file, serializer.Serialize(models));
-
-            return new AgentPresetOutcome
-            {
-                Applied = true,
-                Message = "WorkBuddy 已配置：图片识别、思考已开启，默认最高思考等级；重启软件后生效。"
-            };
+            updated = serializer.Serialize(models);
+            return true;
         }
 
         private static AgentPresetOutcome PrepareQoder(string baseUrl, string apiKey, string model)
@@ -500,39 +610,174 @@ namespace BasaltLauncher
 
         private static string FindDshConfig()
         {
+            List<string> targets = FindDshConfigTargets();
+            return targets.Count > 0 ? targets[0] : null;
+        }
+
+        private static List<string> FindDshConfigTargets()
+        {
+            var targets = new List<string>();
             string root = DshHome;
             if (!Directory.Exists(root))
             {
-                return null;
+                return targets;
             }
 
-            string preferred = Path.Combine(root, "profiles", "desktop", "cordis.patch.yml");
-            if (File.Exists(preferred))
+            string profile = FindDshProfileConfig(root);
+            if (profile != null)
             {
-                return preferred;
+                targets.Add(profile);
             }
 
-            string web = Path.Combine(root, "profiles", "web", "cordis.patch.yml");
-            if (File.Exists(web))
+            string homePatch = Path.Combine(root, "cordis.patch.yml");
+            if (File.Exists(homePatch) &&
+                (profile == null || !SamePath(profile, homePatch)) &&
+                (profile == null || DshPatchTouchesModels(SafeRead(homePatch))))
             {
-                return web;
+                targets.Add(homePatch);
             }
 
+            if (targets.Count == 0)
+            {
+                string settings = Path.Combine(root, "settings.yaml");
+                if (File.Exists(settings))
+                {
+                    targets.Add(settings);
+                }
+            }
+            return targets;
+        }
+
+        private static string FindDshProfileConfig(string root)
+        {
+            foreach (string preferred in new[] { "desktop", "web", "headless" })
+            {
+                string path = Path.Combine(root, "profiles", preferred, "cordis.patch.yml");
+                if (File.Exists(path))
+                {
+                    return path;
+                }
+            }
+            string profiles = Path.Combine(root, "profiles");
+            if (Directory.Exists(profiles))
+            {
+                try
+                {
+                    string[] dirs = Directory.GetDirectories(profiles);
+                    Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+                    foreach (string dir in dirs)
+                    {
+                        string path = Path.Combine(dir, "cordis.patch.yml");
+                        if (File.Exists(path))
+                        {
+                            return path;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return null;
+        }
+
+        private static bool DshPatchTouchesModels(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+            return Regex.IsMatch(text, @"(?m)^\s*-\s*id:\s*llm-pi-ai\s*(?:#.*)?$") ||
+                   Regex.IsMatch(text, @"(?m)^\s*-\s*id:\s*agent-default-model\s*(?:#.*)?$") ||
+                   Regex.IsMatch(text, @"(?m)^\s*basalt(?:-qwen)?:\s*$") ||
+                   Regex.IsMatch(text, @"(?m)^\s*llm-pi-ai:\s*$");
+        }
+
+        private static string SafeRead(string file)
+        {
             try
             {
-                string[] matches = Directory.GetFiles(root, "cordis.patch.yml",
-                    SearchOption.AllDirectories);
-                if (matches.Length > 0)
-                {
-                    return matches[0];
-                }
+                return File.ReadAllText(file);
             }
             catch
             {
+                return "";
             }
+        }
 
-            string settings = Path.Combine(root, "settings.yaml");
-            return File.Exists(settings) ? settings : null;
+        private static bool SamePath(string a, string b)
+        {
+            try
+            {
+                return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        private static bool WorkBuddyInstalled()
+        {
+            return Directory.Exists(Path.Combine(Home, ".workbuddy")) ||
+                   Directory.Exists(Path.Combine(Home, ".workbuddy-ai")) ||
+                   FindWorkBuddyConfigFiles().Count > 0 ||
+                   FindShortcut("WorkBuddy", "WorkBuddy AI") != null;
+        }
+
+        private static List<string> FindWorkBuddyCreateRoots()
+        {
+            var roots = new List<string>();
+            foreach (string name in new[] { ".workbuddy", ".workbuddy-ai" })
+            {
+                string root = Path.Combine(Home, name);
+                if (Directory.Exists(root))
+                {
+                    roots.Add(root);
+                }
+            }
+            return roots;
+        }
+
+        private static List<string> FindWorkBuddyConfigFiles()
+        {
+            return FindWorkBuddyConfigFiles(Home);
+        }
+
+        internal static List<string> FindWorkBuddyConfigFiles(string home)
+        {
+            var files = new List<string>();
+            foreach (string name in new[] { ".workbuddy", ".workbuddy-ai" })
+            {
+                string file = Path.Combine(home, name, "models.json");
+                if (File.Exists(file))
+                {
+                    files.Add(file);
+                }
+            }
+            if (files.Count == 0)
+            {
+                string compatibility = Path.Combine(home, ".codebuddy", "models.json");
+                if (File.Exists(compatibility) && IsWorkBuddyArrayFile(compatibility))
+                {
+                    files.Add(compatibility);
+                }
+            }
+            return files;
+        }
+
+        private static bool IsWorkBuddyArrayFile(string file)
+        {
+            try
+            {
+                return new JavaScriptSerializer().DeserializeObject(
+                    File.ReadAllText(file)) is IList;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static string PatchDshDefaultModel(string text, string model)
@@ -548,6 +793,17 @@ namespace BasaltLauncher
             Match match = DshDefaultBlock.Match(normalized);
             if (!match.Success)
             {
+                Match emptyArray = DshEmptyTopLevelArray.Match(normalized);
+                if (emptyArray.Success)
+                {
+                    string before = normalized.Substring(0, emptyArray.Index);
+                    string after = normalized.Substring(emptyArray.Index + emptyArray.Length);
+                    if (after.StartsWith("\n", StringComparison.Ordinal))
+                    {
+                        return before + block + after;
+                    }
+                    return before + block + (after.Length > 0 ? "\n" + after : "\n");
+                }
                 return normalized.TrimEnd('\n') + "\n" + block + "\n";
             }
 
@@ -565,6 +821,7 @@ namespace BasaltLauncher
         internal static string PatchDshProvider(string text, string baseUrl, string model,
             long contextWindow)
         {
+            text = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
             text = NormalizeDshProviderLayout(text);
             Match provider = DshBasaltProvider.Match(text);
             if (provider.Success)
@@ -580,36 +837,138 @@ namespace BasaltLauncher
                        (end < text.Length ? "\n" : "") + text.Substring(end);
             }
 
-            Match empty = DshEmptyProviders.Match(text);
-            if (empty.Success)
+            Match entry = DshPiAiEntry.Match(text);
+            if (entry.Success)
             {
-                string parent = empty.Groups[1].Value;
-                string replacement = parent + "providers:\n" +
-                                     BuildDshProviderBlock(parent, baseUrl, model, contextWindow);
-                string suffix = text.Substring(empty.Index + empty.Length);
-                if (suffix.Length > 0 && !suffix.StartsWith("\n", StringComparison.Ordinal) &&
-                    !suffix.StartsWith("\r", StringComparison.Ordinal))
+                int entryStart = entry.Index;
+                int entryEnd = FindDshYamlBlockEnd(text, entryStart, 0);
+                string segment = text.Substring(entryStart, entryEnd - entryStart);
+
+                Match emptyProviders = DshEmptyProvidersInItem.Match(segment);
+                if (emptyProviders.Success)
                 {
-                    suffix = "\n" + suffix;
+                    int lineEnd = segment.IndexOf('\n', emptyProviders.Index);
+                    if (lineEnd < 0) lineEnd = segment.Length;
+                    string indent = emptyProviders.Groups["indent"].Value;
+                    string replacement = indent + "providers:\n" +
+                                         BuildDshProviderBlock(indent, baseUrl, model, contextWindow);
+                    string newSegment = segment.Substring(0, emptyProviders.Index) +
+                                        replacement + segment.Substring(lineEnd);
+                    return text.Substring(0, entryStart) + newSegment + text.Substring(entryEnd);
                 }
-                return text.Substring(0, empty.Index) + replacement + suffix;
+
+                Match providersLine = DshProvidersLineInItem.Match(segment);
+                if (providersLine.Success)
+                {
+                    int lineEnd = segment.IndexOf('\n', providersLine.Index);
+                    if (lineEnd < 0) lineEnd = segment.Length;
+                    string indent = providersLine.Groups["indent"].Value;
+                    string block = BuildDshProviderBlock(indent, baseUrl, model, contextWindow);
+                    string newSegment = segment.Substring(0, lineEnd) + "\n" + block +
+                                        segment.Substring(lineEnd);
+                    return text.Substring(0, entryStart) + newSegment + text.Substring(entryEnd);
+                }
+
+                Match configLine = DshConfigLine.Match(segment);
+                if (configLine.Success)
+                {
+                    int lineEnd = segment.IndexOf('\n', configLine.Index);
+                    if (lineEnd < 0) lineEnd = segment.Length;
+                    string indent = configLine.Groups["indent"].Value;
+                    string replacement = indent + "config:\n" +
+                                         indent + "  providers:\n" +
+                                         BuildDshProviderBlock(indent + "  ", baseUrl, model, contextWindow);
+                    string newSegment = segment.Substring(0, configLine.Index) +
+                                        replacement + segment.Substring(lineEnd);
+                    return text.Substring(0, entryStart) + newSegment + text.Substring(entryEnd);
+                }
+
+                // The llm-pi-ai entry exists but has no config/providers fields yet.
+                string childIndent = "  ";
+                int firstNewline = segment.IndexOf('\n');
+                if (firstNewline >= 0)
+                {
+                    Match child = Regex.Match(segment.Substring(firstNewline + 1),
+                        @"(?m)^([ \t]+)\S");
+                    if (child.Success)
+                    {
+                        childIndent = child.Groups[1].Value;
+                    }
+                }
+                string added = childIndent + "config:\n" +
+                               childIndent + "  providers:\n" +
+                               BuildDshProviderBlock(childIndent + "  ", baseUrl, model, contextWindow);
+                string rebuilt = segment.TrimEnd('\n') + "\n" + added + "\n";
+                return text.Substring(0, entryStart) + rebuilt + text.Substring(entryEnd);
             }
 
-            Match providers = DshProvidersLine.Match(text);
-            if (providers.Success)
+            bool topLevelList = Regex.IsMatch(text, @"(?m)^-[ \t]");
+            if (!topLevelList)
             {
-                string parent = providers.Groups["indent"].Value;
-                string block = BuildDshProviderBlock(parent, baseUrl, model, contextWindow);
-                string suffix = text.Substring(providers.Index + providers.Length);
-                if (suffix.Length > 0 && !suffix.StartsWith("\n", StringComparison.Ordinal) &&
-                    !suffix.StartsWith("\r", StringComparison.Ordinal))
+                Match empty = DshEmptyProviders.Match(text);
+                if (empty.Success)
                 {
-                    suffix = "\n" + suffix;
+                    string parent = empty.Groups[1].Value;
+                    string replacement = parent + "providers:\n" +
+                                         BuildDshProviderBlock(parent, baseUrl, model, contextWindow);
+                    string suffix = text.Substring(empty.Index + empty.Length);
+                    if (suffix.Length > 0 && !suffix.StartsWith("\n", StringComparison.Ordinal) &&
+                        !suffix.StartsWith("\r", StringComparison.Ordinal))
+                    {
+                        suffix = "\n" + suffix;
+                    }
+                    return text.Substring(0, empty.Index) + replacement + suffix;
                 }
-                return text.Substring(0, providers.Index + providers.Length) +
-                       "\n" + block + suffix;
+
+                Match providers = DshProvidersLine.Match(text);
+                if (providers.Success)
+                {
+                    string parent = providers.Groups["indent"].Value;
+                    string block = BuildDshProviderBlock(parent, baseUrl, model, contextWindow);
+                    string suffix = text.Substring(providers.Index + providers.Length);
+                    if (suffix.Length > 0 && !suffix.StartsWith("\n", StringComparison.Ordinal) &&
+                        !suffix.StartsWith("\r", StringComparison.Ordinal))
+                    {
+                        suffix = "\n" + suffix;
+                    }
+                    return text.Substring(0, providers.Index + providers.Length) +
+                           "\n" + block + suffix;
+                }
             }
-            return text;
+
+            bool commentsOnly = Regex.IsMatch(text, @"\A(?:[ \t]*(?:#[^\n]*)?\n?)*\z");
+            if (!topLevelList && !commentsOnly && !DshEmptyTopLevelArray.IsMatch(text))
+            {
+                return text;
+            }
+
+            string entryBlock = BuildDshPiAiEntry(baseUrl, model, contextWindow).TrimEnd('\n');
+            Match emptyArray = DshEmptyTopLevelArray.Match(text);
+            if (emptyArray.Success)
+            {
+                string before = text.Substring(0, emptyArray.Index);
+                string after = text.Substring(emptyArray.Index + emptyArray.Length);
+                if (after.StartsWith("\n", StringComparison.Ordinal))
+                {
+                    return before + entryBlock + after;
+                }
+                return before + entryBlock + (after.Length > 0 ? "\n" + after : "\n");
+            }
+            string trimmed = text.TrimEnd('\n');
+            if (trimmed.Length == 0)
+            {
+                return entryBlock + "\n";
+            }
+            return trimmed + "\n" + entryBlock + "\n";
+        }
+
+        private static string BuildDshPiAiEntry(string baseUrl, string model, long contextWindow)
+        {
+            return "- id: llm-pi-ai\n" +
+                   "  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n" +
+                   "  config:\n" +
+                   "    providers:\n" +
+                   BuildDshProviderBlock("    ", baseUrl, model, contextWindow) + "\n";
         }
 
         private static string NormalizeDshProviderLayout(string text)
@@ -817,27 +1176,7 @@ namespace BasaltLauncher
             try
             {
                 string text = (File.ReadAllText(config) ?? "").Replace("\r\n", "\n");
-                string block = GetDshDefaultBlock(text);
-                bool defaultIsBasalt = !string.IsNullOrEmpty(block) &&
-                    Regex.IsMatch(block, @"(?m)^\s*provider:\s*basalt(?:-qwen)?\s*$");
-                bool hasModel = !string.IsNullOrEmpty(block) &&
-                    Regex.IsMatch(block, @"(?m)^\s*model:\s*\S.+$");
-                isDefault = defaultIsBasalt && hasModel;
-
-                string provider = GetDshProviderBlock(text);
-                hasBasalt = !string.IsNullOrEmpty(provider) || defaultIsBasalt;
-                if (string.IsNullOrEmpty(provider))
-                {
-                    return;
-                }
-                bool hasImages = Regex.IsMatch(provider,
-                    @"(?m)^\s*input:\s*\[[^\]]*\bimage\b[^\]]*\]\s*$|^\s*-\s*image\s*$");
-                bool hasReasoning = Regex.IsMatch(provider,
-                    @"(?m)^\s*reasoningEfforts:\s*$");
-                bool hasCurrentUrl = Regex.IsMatch(provider,
-                    @"(?im)^\s*baseURL:\s*[""']?https?://(?:127\.0\.0\.1|localhost):" +
-                    ServerEndpoint.Port + @"(?:[/""']|$)");
-                providerReady = hasImages && hasReasoning && hasCurrentUrl;
+                InspectDshTexts(new[] { text }, out hasBasalt, out providerReady, out isDefault);
             }
             catch
             {
@@ -845,6 +1184,115 @@ namespace BasaltLauncher
                 providerReady = false;
                 isDefault = false;
             }
+        }
+
+        private static void InspectDshConfigs(IList<string> configs, out bool hasBasalt,
+            out bool providerReady, out bool isDefault)
+        {
+            hasBasalt = false;
+            providerReady = false;
+            isDefault = false;
+            var texts = new List<string>();
+            if (configs != null)
+            {
+                foreach (string config in configs)
+                {
+                    if (string.IsNullOrWhiteSpace(config) || !File.Exists(config))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        texts.Add((File.ReadAllText(config) ?? "").Replace("\r\n", "\n"));
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            InspectDshTexts(texts, out hasBasalt, out providerReady, out isDefault);
+        }
+
+        private static void InspectDshTexts(IList<string> texts, out bool hasBasalt,
+            out bool providerReady, out bool isDefault)
+        {
+            hasBasalt = false;
+            providerReady = false;
+            isDefault = false;
+            if (texts == null || texts.Count == 0)
+            {
+                return;
+            }
+            string providerBlock = null;
+            bool entryFound = false;
+            for (int i = texts.Count - 1; i >= 0; i--)
+            {
+                string entry = GetDshPiAiEntryBlock(texts[i]);
+                if (entry == null)
+                {
+                    continue;
+                }
+                entryFound = true;
+                providerBlock = GetDshProviderBlock(entry);
+                break;
+            }
+            if (!entryFound)
+            {
+                for (int i = texts.Count - 1; i >= 0; i--)
+                {
+                    providerBlock = GetDshProviderBlock(texts[i]);
+                    if (providerBlock != null)
+                    {
+                        break;
+                    }
+                }
+            }
+            hasBasalt = !string.IsNullOrEmpty(providerBlock);
+            if (hasBasalt)
+            {
+                bool hasImages = Regex.IsMatch(providerBlock,
+                    @"(?m)^\s*input:\s*\[[^\]]*\bimage\b[^\]]*\]\s*$|^\s*-\s*image\s*$");
+                bool hasReasoning = Regex.IsMatch(providerBlock,
+                    @"(?m)^\s*reasoningEfforts:\s*$");
+                bool hasCurrentUrl = Regex.IsMatch(providerBlock,
+                    @"(?im)^\s*baseURL:\s*[""']?https?://(?:127\.0\.0\.1|localhost):" +
+                    ServerEndpoint.Port + @"(?:[/""']|$)");
+                providerReady = hasImages && hasReasoning && hasCurrentUrl;
+            }
+
+            string defaultBlock = null;
+            for (int i = texts.Count - 1; i >= 0; i--)
+            {
+                defaultBlock = GetDshDefaultBlock(texts[i]);
+                if (!string.IsNullOrEmpty(defaultBlock))
+                {
+                    break;
+                }
+            }
+            bool defaultIsBasalt = !string.IsNullOrEmpty(defaultBlock) &&
+                Regex.IsMatch(defaultBlock, @"(?m)^\s*provider:\s*basalt(?:-qwen)?\s*$");
+            bool hasModel = !string.IsNullOrEmpty(defaultBlock) &&
+                Regex.IsMatch(defaultBlock, @"(?m)^\s*model:\s*\S.+$");
+            isDefault = defaultIsBasalt && hasModel;
+            if (!hasBasalt && defaultIsBasalt)
+            {
+                hasBasalt = true;
+            }
+        }
+
+        private static string GetDshPiAiEntryBlock(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return null;
+            }
+            Match match = DshPiAiEntry.Match(text);
+            if (!match.Success)
+            {
+                return null;
+            }
+            int end = FindDshYamlBlockEnd(text, match.Index, 0);
+            return text.Substring(match.Index, end - match.Index);
         }
 
         private static bool IsDshBasaltPresent(string config)
@@ -901,8 +1349,8 @@ namespace BasaltLauncher
 
         private static AgentPresetOutcome UndoDsh()
         {
-            string config = FindDshConfig();
-            if (config == null)
+            List<string> configs = FindDshConfigTargets();
+            if (configs.Count == 0)
             {
                 return new AgentPresetOutcome
                 {
@@ -911,19 +1359,22 @@ namespace BasaltLauncher
                 };
             }
 
-            string original = File.ReadAllText(config);
-            string text = original.Replace("\r\n", "\n");
-            bool configChanged = false;
-            bool providerRemoved;
-            bool defaultRemoved;
-
-            text = RemoveDshBasaltProvider(text, out providerRemoved);
-            configChanged |= providerRemoved;
-            text = RemoveDshDefaultBasaltBlock(text, out defaultRemoved);
-            configChanged |= defaultRemoved;
+            var updates = new List<KeyValuePair<string, string>>();
+            foreach (string config in configs)
+            {
+                string original = File.ReadAllText(config);
+                string text = original.Replace("\r\n", "\n");
+                bool providerRemoved;
+                bool defaultRemoved;
+                text = RemoveDshBasaltProvider(text, out providerRemoved);
+                text = RemoveDshDefaultBasaltBlock(text, out defaultRemoved);
+                if (providerRemoved || defaultRemoved)
+                {
+                    updates.Add(new KeyValuePair<string, string>(config, text));
+                }
+            }
             bool credentialRemoved = RemoveDshCredential();
-
-            if (!configChanged && !credentialRemoved)
+            if (updates.Count == 0 && !credentialRemoved)
             {
                 return new AgentPresetOutcome
                 {
@@ -932,10 +1383,10 @@ namespace BasaltLauncher
                 };
             }
 
-            if (configChanged)
+            foreach (KeyValuePair<string, string> update in updates)
             {
-                Backup(config);
-                WriteUtf8(config, text);
+                Backup(update.Key);
+                WriteUtf8(update.Key, update.Value);
             }
             return new AgentPresetOutcome
             {
@@ -1197,8 +1648,8 @@ namespace BasaltLauncher
 
         private static AgentPresetOutcome UndoWorkBuddy()
         {
-            string file = Path.Combine(Home, ".workbuddy", "models.json");
-            if (!File.Exists(file))
+            List<string> files = FindWorkBuddyConfigFiles();
+            if (files.Count == 0)
             {
                 return new AgentPresetOutcome
                 {
@@ -1208,50 +1659,58 @@ namespace BasaltLauncher
             }
 
             var serializer = new JavaScriptSerializer();
-            var parsed = serializer.DeserializeObject(File.ReadAllText(file)) as IList;
-            if (parsed == null)
+            var updates = new List<KeyValuePair<string, string>>();
+            foreach (string file in files)
             {
-                return new AgentPresetOutcome
+                var parsed = serializer.DeserializeObject(File.ReadAllText(file)) as IList;
+                if (parsed == null)
                 {
-                    Applied = false,
-                    Message = "WorkBuddy 配置格式异常，未做修改。"
-                };
-            }
+                    return new AgentPresetOutcome
+                    {
+                        Applied = false,
+                        Message = "WorkBuddy 配置格式异常，未做修改。"
+                    };
+                }
 
-            bool anyManaged = false;
-            foreach (object item in parsed)
-            {
-                var entry = item as Dictionary<string, object>;
-                string url = entry != null && entry.ContainsKey("url")
-                    ? Convert.ToString(entry["url"])
-                    : "";
-                if (ManagedModel(entry) && IsBasaltUrl(url))
+                bool anyManaged = false;
+                foreach (object item in parsed)
                 {
-                    anyManaged = true;
-                    break;
+                    var entry = item as Dictionary<string, object>;
+                    string url = entry != null && entry.ContainsKey("url")
+                        ? Convert.ToString(entry["url"])
+                        : "";
+                    if (ManagedModel(entry) && IsBasaltUrl(url))
+                    {
+                        anyManaged = true;
+                        break;
+                    }
+                }
+
+                var kept = new ArrayList();
+                bool removed = false;
+                foreach (object item in parsed)
+                {
+                    var entry = item as Dictionary<string, object>;
+                    string url = entry != null && entry.ContainsKey("url")
+                        ? Convert.ToString(entry["url"])
+                        : "";
+                    bool isTarget = anyManaged
+                        ? (ManagedModel(entry) && IsBasaltUrl(url))
+                        : IsBasaltUrl(url);
+                    if (isTarget)
+                    {
+                        removed = true;
+                        continue;
+                    }
+                    kept.Add(item);
+                }
+                if (removed)
+                {
+                    updates.Add(new KeyValuePair<string, string>(file, serializer.Serialize(kept)));
                 }
             }
 
-            var kept = new ArrayList();
-            bool removed = false;
-            foreach (object item in parsed)
-            {
-                var entry = item as Dictionary<string, object>;
-                string url = entry != null && entry.ContainsKey("url")
-                    ? Convert.ToString(entry["url"])
-                    : "";
-                bool isTarget = anyManaged
-                    ? (ManagedModel(entry) && IsBasaltUrl(url))
-                    : IsBasaltUrl(url);
-                if (isTarget)
-                {
-                    removed = true;
-                    continue;
-                }
-                kept.Add(item);
-            }
-
-            if (!removed)
+            if (updates.Count == 0)
             {
                 return new AgentPresetOutcome
                 {
@@ -1260,8 +1719,11 @@ namespace BasaltLauncher
                 };
             }
 
-            Backup(file);
-            WriteUtf8(file, serializer.Serialize(kept));
+            foreach (KeyValuePair<string, string> update in updates)
+            {
+                Backup(update.Key);
+                WriteUtf8(update.Key, update.Value);
+            }
             return new AgentPresetOutcome
             {
                 Applied = true,

@@ -26,6 +26,7 @@ namespace BasaltLauncher
         private const TextFormatFlags DrawFlags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding |
             TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping;
         internal int LineCount { get { return lines.Count; } }
+        internal int ContentHeight { get; private set; }
         internal int FirstLine { get { return bar.Value; } }
 
         internal NoticeText(string title, string subtitle, string hardware, string cause, IList<string> advice)
@@ -76,6 +77,16 @@ namespace BasaltLauncher
                         if (!string.IsNullOrWhiteSpace(tip)) Add("· " + tip, normal, Color.FromArgb(198, 210, 223), 3, measure);
                 }
             }
+            int contentHeight = 0;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                if (i > 0)
+                {
+                    contentHeight += lines[i].Gap;
+                }
+                contentHeight += lines[i].Font.Height;
+            }
+            ContentHeight = contentHeight;
             int start = lines.Count, used = 0;
             while (start > 0)
             {

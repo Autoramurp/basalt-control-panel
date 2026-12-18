@@ -2775,12 +2775,19 @@ namespace BasaltLauncher
             string action = isUpdate ? "更新 / 修复" : "安装";
             if (!resume)
             {
+                string confirmAction = isUpdate ? "更新" : "安装";
                 DialogResult answer = UiPrompt.Show(this,
-                    "将" + action + " Basalt " + release.Tag + " 到：\n" + target +
-                    "\n\n将校验官方引擎包，并检查已有的 Python、CUDA 环境；只下载缺失的组件（首次数百 MB）。" +
-                    "\n只替换 bin、serve 等引擎文件，不会修改 models、模型文件或已有配置。" +
-                    "\n模型可在向导第二步下载，也可使用本地模型。\n\n继续吗？",
-                    "配置 Basalt · 在线安装",
+                    UiLanguage.T(
+                        "安装目录：" + target + "\n" +
+                        "校验官方安装包及 Python / CUDA 环境，仅下载缺失组件（首次约数百 MB）。\n" +
+                        "仅写入引擎文件，不会改动模型或现有配置。\n" +
+                        "模型可在下一步下载，也可使用本地模型。",
+                        "Install folder: " + target + "\n" +
+                        "Verify the official package and check Python / CUDA; only missing components are downloaded (a few hundred MB on first run).\n" +
+                        "Only engine files are written; models and existing settings stay untouched.\n" +
+                        "Download a model in the next step or use a local model."),
+                    UiLanguage.T(confirmAction + " Basalt " + release.Tag + "？",
+                        (isUpdate ? "Update" : "Install") + " Basalt " + release.Tag + "?"),
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (answer != DialogResult.Yes)
                 {

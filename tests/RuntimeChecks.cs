@@ -2758,6 +2758,124 @@ internal static class RuntimeChecks
             movedDsh.Contains("contextWindow: 262144"),
             "Changing tiers replaces the existing DSH context window once");
 
+        string dshUrl = "http://127.0.0.1:" + ServerEndpoint.Port + "/v1";
+        string emptyDshTemplate =
+            "# Your patch layer for this dsh profile, applied after every bundle layer:\n" +
+            "# a top-level YAML array of loader patch entries (id-targeted config\n" +
+            "# overrides, disables, and insert lists; `!!js` expressions allowed).\n[]\n";
+        string patchedEmpty = AgentPresets.PatchDshProvider(emptyDshTemplate,
+            dshUrl, "Qwen4-35B-A3B", 524288);
+        Assert(patchedEmpty.Contains("- id: llm-pi-ai") &&
+            patchedEmpty.Contains("basalt-qwen:") &&
+            !Regex.IsMatch(patchedEmpty, @"(?m)^[ \t]*\[\s*\]\s*$") &&
+            patchedEmpty.Contains("# Your patch layer"),
+            "Empty DSH profile patch template becomes a writable llm-pi-ai entry");
+        var dshPatchDefault = typeof(AgentPresets).GetMethod("PatchDshDefaultModel",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        string patchedDefault = (string)dshPatchDefault.Invoke(null,
+            new object[] { patchedEmpty, "Qwen4-35B-A3B" });
+        string dshTemplateFile = Path.Combine(root, "dsh-empty-template.yml");
+        File.WriteAllText(dshTemplateFile, patchedDefault);
+        object[] emptyArgs = { dshTemplateFile, false, false, false };
+        typeof(AgentPresets).GetMethod("InspectDshState",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+            .Invoke(null, emptyArgs);
+        Assert((bool)emptyArgs[1] && (bool)emptyArgs[2] && (bool)emptyArgs[3],
+            "Patched fresh DSH profile is detected as ready and default");
+
+        string otherEntries = "- id: ui-theme\n  config:\n    preference: dark\n" +
+            "- id: llm-deepseek\n  config:\n    models: []\n";
+        string patchedList = AgentPresets.PatchDshProvider(otherEntries,
+            dshUrl, "Qwen4-35B-A3B", 524288);
+        Assert(patchedList.Contains("- id: ui-theme") &&
+            patchedList.Contains("preference: dark") &&
+            patchedList.Contains("- id: llm-deepseek") &&
+            patchedList.Contains("- id: llm-pi-ai") &&
+            patchedList.Contains("basalt-qwen:"),
+            "DSH profile without llm-pi-ai appends provider entry and keeps existing rows");
+
+        string bareEntry = "- id: llm-pi-ai\n  disabled: false\n- id: ui-theme\n";
+        string patchedBare = AgentPresets.PatchDshProvider(bareEntry,
+            dshUrl, "Qwen4-35B-A3B", 524288);
+        Assert(patchedBare.Contains("config:\n    providers:\n      basalt-qwen:") &&
+            patchedBare.Contains("disabled: false") &&
+            patchedBare.Contains("- id: ui-theme"),
+            "DSH llm-pi-ai entry without config gets providers added");
+
+        string emptyConfigEntry = "- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n" +
+            "  config: {}\n";
+        string patchedEmptyConfig = AgentPresets.PatchDshProvider(emptyConfigEntry,
+            dshUrl, "Qwen4-35B-A3B", 524288);
+        Assert(patchedEmptyConfig.Contains("providers:\n      basalt-qwen:") &&
+            !patchedEmptyConfig.Contains("config: {}"),
+            "DSH inline empty config is expanded for providers");
+
+        string otherProviderEntry = "- id: llm-pi-ai\n  config:\n    providers:\n" +
+            "      local:\n        api: openai-completions\n        baseURL: http://127.0.0.1:11434/v1\n";
+        string patchedOther = AgentPresets.PatchDshProvider(otherProviderEntry,
+            dshUrl, "Qwen4-35B-A3B", 524288);
+        Assert(patchedOther.Contains("local:") &&
+            patchedOther.Contains("http://127.0.0.1:11434/v1") &&
+            patchedOther.Contains("basalt-qwen:"),
+            "DSH existing custom provider is preserved when adding Basalt");
+
+        string commentsOnly = "# empty profile patch\n";
+        string patchedComments = AgentPresets.PatchDshProvider(commentsOnly,
+            dshUrl, "Qwen4-35B-A3B", 524288);
+        Assert(patchedComments.Contains("- id: llm-pi-ai") &&
+            patchedComments.Contains("basalt-qwen:"),
+            "DSH comments-only patch becomes a valid patch entry");
+
+        string oldDshHome = Environment.GetEnvironmentVariable("DSH_HOME");
+        string dshHomeFixture = Path.Combine(root, "dsh-home-fixture");
+        try
+        {
+            string fixtureDesktop = Path.Combine(dshHomeFixture, "profiles", "desktop");
+            Directory.CreateDirectory(fixtureDesktop);
+            string fixturePatch = Path.Combine(fixtureDesktop, "cordis.patch.yml");
+            File.WriteAllText(fixturePatch, emptyDshTemplate);
+            Environment.SetEnvironmentVariable("DSH_HOME", "\"" + dshHomeFixture + "\"");
+            AgentPresetOutcome configuredDsh = AgentPresets.Configure(
+                AgentPresetKind.DeepSeekHarness, dshUrl, "fixture-key", "Qwen4-35B-A3B", 524288);
+            string configuredText = File.ReadAllText(fixturePatch);
+            Assert(configuredDsh.Applied &&
+                configuredText.Contains("- id: llm-pi-ai") &&
+                configuredText.Contains("basalt-qwen:") &&
+                configuredText.Contains("- id: agent-default-model") &&
+                !Regex.IsMatch(configuredText, @"(?m)^[ \t]*\[\s*\]\s*$"),
+                "DSH setup writes a fresh profile patch end to end: " + configuredDsh.Message);
+            AgentPresetInfo inspectedDsh = AgentPresets.Inspect(AgentPresetKind.DeepSeekHarness);
+            Assert(inspectedDsh.Ready && inspectedDsh.HasBasalt && inspectedDsh.Installed,
+                "DSH setup reports the fresh profile as configured");
+            Assert(File.Exists(Path.Combine(dshHomeFixture, ".credentials.yaml")),
+                "DSH credential is written under the configured DSH_HOME");
+            AgentPresetOutcome undoneDsh = AgentPresets.Undo(AgentPresetKind.DeepSeekHarness);
+            Assert(undoneDsh.Applied &&
+                !File.ReadAllText(fixturePatch).Contains("basalt-qwen:"),
+                "DSH undo removes the generated provider from the fresh profile");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DSH_HOME", oldDshHome);
+        }
+
+        string wbHomeFixture = Path.Combine(root, "wb-home-fixture");
+        Directory.CreateDirectory(Path.Combine(wbHomeFixture, ".workbuddy-ai"));
+        string wbIntlModels = Path.Combine(wbHomeFixture, ".workbuddy-ai", "models.json");
+        File.WriteAllText(wbIntlModels, "[]");
+        List<string> wbFound = AgentPresets.FindWorkBuddyConfigFiles(wbHomeFixture);
+        Assert(wbFound.Count == 1 && wbFound[0] == wbIntlModels,
+            "WorkBuddy international models.json path is discovered");
+        string codeBuddyHome = Path.Combine(root, "wb-codebuddy-fixture");
+        Directory.CreateDirectory(Path.Combine(codeBuddyHome, ".codebuddy"));
+        string codeBuddyModels = Path.Combine(codeBuddyHome, ".codebuddy", "models.json");
+        File.WriteAllText(codeBuddyModels, "{\"models\":[]}");
+        Assert(AgentPresets.FindWorkBuddyConfigFiles(codeBuddyHome).Count == 0,
+            "CodeBuddy object-schema config is not treated as a WorkBuddy model list");
+        File.WriteAllText(codeBuddyModels, "[]");
+        Assert(AgentPresets.FindWorkBuddyConfigFiles(codeBuddyHome).Count == 1,
+            "CodeBuddy top-level array config remains a compatibility fallback");
+
         string unknown = CreateModel(Path.Combine(root, "models", "unknown.basalt"),
             "unknownarch", 0, false, false, false);
         BasaltModelInfo unknownInfo = ContextPresets.Inspect(unknown);

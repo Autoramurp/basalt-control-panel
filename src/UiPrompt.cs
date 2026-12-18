@@ -40,14 +40,21 @@ namespace BasaltLauncher
             AutoScaleMode = AutoScaleMode.None;
             BackColor = Color.FromArgb(12, 16, 22);
             Font = new Font("Microsoft YaHei UI", 9f);
+            const int width = 420;
             body = new NoticeText(title, null, null, message, null) {
-                BackColor = Color.Transparent, Bounds = new Rectangle(76, 22, 390, 290), TabStop = false
+                BackColor = Color.Transparent,
+                Bounds = new Rectangle(62, 18, width - 62 - 14, 120),
+                TabStop = false
             };
             Controls.Add(body);
             body.Reflow(1f, true);
-            int height = Math.Min(290, Math.Max(68, 28 + 21 * body.LineCount));
+            int height = Math.Min(246, Math.Max(40, body.ContentHeight + 8));
             body.Height = height;
-            ClientSize = new Size(480, height + 100);
+            body.Reflow(1f, true);
+            int buttonTop = 18 + height + 18;
+            int buttonWidth = 84;
+            int buttonHeight = 32;
+            ClientSize = new Size(width, buttonTop + buttonHeight + 16);
             bool yesNo = buttons == MessageBoxButtons.YesNo || buttons == MessageBoxButtons.YesNoCancel;
             bool cancel = buttons == MessageBoxButtons.OKCancel || buttons == MessageBoxButtons.YesNoCancel;
             int count = 1 + (yesNo ? 1 : 0) + (cancel ? 1 : 0);
@@ -61,7 +68,8 @@ namespace BasaltLauncher
                     : result == DialogResult.Cancel ? UiLanguage.T("取消", "Cancel")
                     : UiLanguage.T("确定", "OK");
                 var button = NoticeDialog.MakeButton(this, label, i == index);
-                button.SetBounds(468 - (count - i) * 102, height + 48, 92, 34);
+                int left = width - 16 - (count - i) * buttonWidth - (count - 1 - i) * 8;
+                button.SetBounds(left, buttonTop, buttonWidth, buttonHeight);
                 button.TabIndex = i;
                 button.DialogResult = result;
                 button.Click += delegate { DialogResult = result; };
@@ -108,13 +116,13 @@ namespace BasaltLauncher
                 : UiTheme.FocusRing;
             using (var wash = new SolidBrush(Color.FromArgb(26, ink)))
             using (var ring = new Pen(ink, 1.6f * s))
-            using (var glyph = new Font("Segoe UI", 16 * s, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var glyph = new Font("Segoe UI", 15 * s, FontStyle.Bold, GraphicsUnit.Pixel))
             {
-                g.FillEllipse(wash, 22*s, 21*s, 38*s, 38*s);
-                g.DrawEllipse(ring, 31*s, 30*s, 20*s, 20*s);
+                g.FillEllipse(wash, 18*s, 16*s, 34*s, 34*s);
+                g.DrawEllipse(ring, 26*s, 24*s, 18*s, 18*s);
                 TextRenderer.DrawText(g, kind == MessageBoxIcon.Information ? "i" :
                     kind == MessageBoxIcon.Question ? "?" : "!", glyph,
-                    Rectangle.Round(new RectangleF(22*s, 21*s, 38*s, 38*s)), ink,
+                    Rectangle.Round(new RectangleF(18*s, 16*s, 34*s, 34*s)), ink,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             }
         }
