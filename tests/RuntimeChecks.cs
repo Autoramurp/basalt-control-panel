@@ -14640,11 +14640,11 @@ private static string[] BenchFixtureLines(string profile)
                             ada = radio;
                     }
                     var label = control as Label;
-                    if (label != null && label.BorderStyle == BorderStyle.FixedSingle)
+                    if (label != null && label.Name == "engineDetail")
                         detailLabel = label;
                     var button = control as IButtonControl;
                     if (button != null &&
-                        ((Control)button).Text.IndexOf(english ? "Provision online" : "开始在线配置",
+                        ((Control)button).Text.IndexOf(english ? "Download" : "下载并安装",
                             StringComparison.Ordinal) >= 0)
                         provision = (Control)button;
                 }
@@ -14663,9 +14663,9 @@ private static string[] BenchFixtureLines(string profile)
                     Assert(recommendedOptions == 0 && checkedOptions == 0 && !provision.Enabled,
                         "no recommendation must select nothing and disable provisioning");
                     Assert(form.RecommendationSummary.IndexOf(
-                            english ? "Pending detection" : "待检测", StringComparison.Ordinal) >= 0 ||
+                            english ? "Couldn’t identify" : "无法识别显卡", StringComparison.Ordinal) >= 0 ||
                         form.RecommendationSummary.IndexOf(
-                            english ? "No compatible main GPU" : "暂无兼容主卡", StringComparison.Ordinal) >= 0,
+                            english ? "No compatible version" : "没有适合这张显卡的版本", StringComparison.Ordinal) >= 0,
                         "unknown/incompatible hardware must show pending or no-compatible text");
                 }
                 else

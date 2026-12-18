@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.IO;
 using System.Windows.Forms;
 
 namespace BasaltLauncher
@@ -248,30 +247,14 @@ namespace BasaltLauncher
         {
             if (result == null) return "";
             if (result.State == EngineGpuRecommendationState.Pending)
-            {
-                return english
-                    ? "Pending detection: GPU information is incomplete or compute capability is unknown; no channel is marked as recommended."
-                    : "待检测：显卡信息不足或算力未知，暂不标注推荐；请按实际预检结果或手动选择。";
-            }
+                return english ? "Couldn’t identify your GPU. Choose a version manually."
+                    : "无法识别显卡，请手动选择版本。";
+            string name = result.Primary == null ? "" : (result.Primary.Name ?? "").Trim();
             if (result.State == EngineGpuRecommendationState.NoCompatible)
-            {
-                return english
-                    ? "No compatible main GPU: no card matches official Blackwell/sm_121 or community sm_89; manual selection is still possible but launch preflight will reject it."
-                    : "暂无兼容主卡：当前显卡不满足官方 Blackwell / ARM64 sm_121 或社区 sm_89 要求；仍可手动选择，但实际启动预检会拒绝。";
-            }
-            if (result.Recommended == EngineChannelKind.OfficialBlackwell)
-            {
-                return english
-                    ? "Recommended: Official Basalt (compatible main GPU)."
-                    : "推荐：官方 Basalt（当前主卡/可用显卡兼容官方要求）。";
-            }
-            if (result.Recommended == EngineChannelKind.BasaltAda)
-            {
-                return english
-                    ? "Recommended: Basalt-Ada (confirmed sm_89 main GPU); Basalt-RTX40 is the backup."
-                    : "推荐：Basalt-Ada（已确认 sm_89 主卡）；Basalt-RTX40 为备选。";
-            }
-            return "";
+                return (name.Length == 0 ? "" : name + " · ") +
+                    (english ? "No compatible version found." : "没有适合这张显卡的版本。");
+            if (name.Length > 0) return (english ? "GPU   " : "显卡   ") + name;
+            return english ? "A compatible version is selected." : "已选中适合你的版本。";
         }
     }
 
@@ -287,7 +270,6 @@ namespace BasaltLauncher
         private readonly RadioButton adaRadio;
         private readonly RadioButton rtxRadio;
         private readonly Label detail;
-        private readonly string targetRoot;
         private readonly IList<GpuReading> gpus;
         private readonly WindowsArchitectureKind architecture;
         private readonly string primaryUuid;
@@ -305,13 +287,12 @@ namespace BasaltLauncher
         internal EngineChannelChoiceForm(string targetRoot, IList<GpuReading> gpus,
             WindowsArchitectureKind architecture, string primaryUuid)
         {
-            this.targetRoot = targetRoot ?? "";
             this.gpus = gpus;
             this.architecture = architecture;
             this.primaryUuid = primaryUuid ?? "";
             Choice = EngineChannelKind.Unknown;
-            Text = UiLanguage.T("配置 Basalt · 选择引擎来源", "Basalt Setup · Choose engine source");
-            ClientSize = new Size(640, 470);
+            Text = UiLanguage.T("配置 Basalt · 选择引擎版本", "Basalt Setup · Choose an engine version");
+            ClientSize = new Size(540, 396);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -333,24 +314,24 @@ namespace BasaltLauncher
             var title = new Label();
             title.AutoSize = false;
             title.Location = new Point(24, 16);
-            title.Size = new Size(592, 30);
+            title.Size = new Size(492, 30);
             title.Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Point);
             title.ForeColor = UiTheme.Ink(Color.FromArgb(246, 248, 251));
             title.BackColor = Color.Transparent;
-            title.Text = UiLanguage.T("选择引擎来源", "Choose engine source");
+            title.Text = UiLanguage.T("选择引擎版本", "Choose an engine version");
             Controls.Add(title);
 
             var subtitle = new Label();
             subtitle.AutoSize = false;
-            subtitle.Location = new Point(26, 47);
-            subtitle.Size = new Size(588, 32);
+            subtitle.Location = new Point(26, 331);
+            subtitle.Size = new Size(270, 40);
             subtitle.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular, GraphicsUnit.Point);
             subtitle.ForeColor = UiTheme.Ink(Color.FromArgb(126, 139, 153));
             subtitle.BackColor = Color.Transparent;
-            subtitle.Text = UiLanguage.T(
-                "将在线配置到空目录：" + targetRoot + "\n三个渠道共用同一向导；下载后都会配置对应的 Python 与 CUDA 环境。",
-                "Provision into this empty folder: " + targetRoot +
-                "\nAll three channels share this wizard and configure Python and CUDA after download.");
+            subtitle.TextAlign = ContentAlignment.MiddleLeft;
+            subtitle.UseMnemonic = false;
+            subtitle.AutoEllipsis = true;
+            subtitle.Text = UiLanguage.T("安装位置   ", "Install to   ") + targetRoot;
             Controls.Add(subtitle);
 
             EngineGpuRecommendationResult evaluation =
@@ -365,45 +346,28 @@ namespace BasaltLauncher
 
             var recommendationLabel = new Label();
             recommendationLabel.AutoSize = false;
-            recommendationLabel.Location = new Point(26, 83);
-            recommendationLabel.Size = new Size(588, 22);
+            recommendationLabel.Location = new Point(26, 52);
+            recommendationLabel.Size = new Size(490, 26);
             recommendationLabel.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Bold, GraphicsUnit.Point);
             recommendationLabel.ForeColor = recommended == EngineChannelKind.Unknown
                 ? UiTheme.Ink(Color.FromArgb(148, 160, 174))
                 : Color.FromArgb(240, 180, 78);
             recommendationLabel.BackColor = Color.Transparent;
+            recommendationLabel.AutoEllipsis = true;
+            recommendationLabel.UseMnemonic = false;
             recommendationLabel.Text = RecommendationSummary;
             Controls.Add(recommendationLabel);
 
             bool adaRecommended = recommended == EngineChannelKind.BasaltAda;
             bool rtxBackup = EngineGpuRecommendation.IsCommunityBackup(
                 gpus, architecture, primaryUuid, EngineChannelKind.BasaltRtx40);
-            officialRadio = AddOption(112, UiLanguage.T(
-                "官方 Basalt（Blackwell）" + (recommended == EngineChannelKind.OfficialBlackwell ? " · 推荐" : ""),
-                "Official Basalt (Blackwell)" + (recommended == EngineChannelKind.OfficialBlackwell ? " · Recommended" : "")),
-                UiLanguage.T(
-                    "仓库 jesdga95/basalt · 使用 MiniSign 签名清单校验，支持 x64 / ARM64。",
-                    "Repo jesdga95/basalt · verified by signed release manifest, x64 / ARM64."));
-            adaRadio = AddOption(168, UiLanguage.T(
-                "Basalt-Ada · 第三方社区（RTX 40 系）" + (adaRecommended ? " · 推荐" : ""),
-                "Basalt-Ada · third-party community (RTX 40)" + (adaRecommended ? " · Recommended" : "")),
-                arm64 ? UiLanguage.T("ARM64 不提供社区 Windows x64 下载，请使用官方版或本地 ZIP。",
-                    "Community Windows x64 downloads are unavailable on ARM64; use official or a local ZIP.")
-                    : (ada == null ? UiLanguage.T("暂无已核验固定版本", "No verified pinned release")
-                        : "KurrynDev13 · " + ada.Tag + " · Windows x64 · " +
-                          Math.Round(ada.Size / 1048576.0, 1) + " MB · SHA-256"));
-            rtxRadio = AddOption(224, UiLanguage.T(
-                "Basalt-RTX40 · 第三方社区（RTX 40 系）" +
-                (recommended == EngineChannelKind.BasaltRtx40 ? " · 推荐" :
-                    (rtxBackup ? " · 备选" : "")),
-                "Basalt-RTX40 · third-party community (RTX 40)" +
-                (recommended == EngineChannelKind.BasaltRtx40 ? " · Recommended" :
-                    (rtxBackup ? " · Backup" : ""))),
-                arm64 ? UiLanguage.T("ARM64 不提供社区 Windows x64 下载，请使用官方版或本地 ZIP。",
-                    "Community Windows x64 downloads are unavailable on ARM64; use official or a local ZIP.")
-                    : (rtx == null ? UiLanguage.T("暂无已核验固定版本", "No verified pinned release")
-                        : "FahadAlAlawi · " + rtx.Tag + " · Windows x64 · " +
-                          Math.Round(rtx.Size / 1048576.0, 1) + " MB · SHA-256"));
+            officialRadio = AddOption(90, UiLanguage.T("Basalt 官方版", "Official Basalt"),
+                UiLanguage.T("适合 RTX 50 系等 Blackwell 显卡", "For RTX 50 series and other Blackwell GPUs"),
+                recommended == EngineChannelKind.OfficialBlackwell, false);
+            adaRadio = AddOption(158, "Basalt-Ada",
+                CommunityNote(ada, arm64), adaRecommended, false);
+            rtxRadio = AddOption(226, "Basalt-RTX40",
+                CommunityNote(rtx, arm64), false, rtxBackup);
             officialRadio.Checked = recommended == EngineChannelKind.OfficialBlackwell;
             adaRadio.Checked = recommended == EngineChannelKind.BasaltAda;
             rtxRadio.Checked = recommended == EngineChannelKind.BasaltRtx40;
@@ -417,18 +381,20 @@ namespace BasaltLauncher
 
             detail = new Label();
             detail.AutoSize = false;
-            detail.Location = new Point(26, 270);
-            detail.Size = new Size(588, 128);
-            detail.Font = new Font("Microsoft YaHei UI", 7.6F, FontStyle.Regular, GraphicsUnit.Point);
+            detail.Location = new Point(26, 293);
+            detail.Size = new Size(490, 25);
+            detail.Font = new Font("Microsoft YaHei UI", 8.3F, FontStyle.Regular, GraphicsUnit.Point);
             detail.ForeColor = UiTheme.Ink(Color.FromArgb(168, 180, 194));
-            detail.BackColor = UiTheme.Surface(Color.FromArgb(18, 23, 31));
-            detail.BorderStyle = BorderStyle.FixedSingle;
+            detail.BackColor = Color.Transparent;
+            detail.Name = "engineDetail";
+            detail.UseMnemonic = false;
+            detail.TextAlign = ContentAlignment.MiddleLeft;
             detail.Text = DetailFor(selectedChoice());
             Controls.Add(detail);
 
             var ok = new FlatButton();
-            ok.Text = UiLanguage.T("开始在线配置", "Provision online");
-            ok.Location = new Point(416, 414);
+            ok.Text = UiLanguage.T("下载并安装", "Download");
+            ok.Location = new Point(304, 334);
             ok.Size = new Size(120, 32);
             ok.NormalBack = Color.FromArgb(240, 166, 58);
             ok.HoverBack = Color.FromArgb(248, 182, 82);
@@ -457,7 +423,7 @@ namespace BasaltLauncher
 
             var cancel = new FlatButton();
             cancel.Text = UiLanguage.T("取消", "Cancel");
-            cancel.Location = new Point(548, 414);
+            cancel.Location = new Point(448, 334);
             cancel.Size = new Size(68, 32);
             cancel.NormalBack = UiTheme.Surface(Color.FromArgb(29, 37, 46));
             cancel.HoverBack = UiTheme.Surface(Color.FromArgb(42, 53, 65));
@@ -471,20 +437,84 @@ namespace BasaltLauncher
             CancelButton = cancel;
         }
 
-        private RadioButton AddOption(int y, string title, string note)
+        private RadioButton AddOption(int y, string title, string note, bool recommended, bool backup)
         {
-            var radio = new RadioButton();
-            radio.AutoSize = false;
-            radio.Location = new Point(26, y);
-            radio.Size = new Size(588, 46);
-            radio.Text = title + "\n" + note;
-            radio.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
-            radio.ForeColor = UiTheme.Ink(Color.FromArgb(222, 229, 238));
-            radio.BackColor = Color.Transparent;
-            radio.UseVisualStyleBackColor = false;
-            radio.Padding = new Padding(6, 2, 0, 0);
+            var radio = new EngineOption(title, note, recommended, backup);
+            radio.Location = new Point(24, y);
+            radio.Size = new Size(492, 60);
             Controls.Add(radio);
             return radio;
+        }
+
+        private sealed class EngineOption : RadioButton
+        {
+            private readonly string title, note, badge;
+            private readonly bool recommended;
+            private bool hover;
+
+            internal EngineOption(string title, string note, bool recommended, bool backup)
+            {
+                this.title = title;
+                this.note = note;
+                this.recommended = recommended;
+                badge = recommended ? UiLanguage.T("推荐", "Recommended") :
+                    backup ? UiLanguage.T("备选", "Backup") : "";
+                Text = (title + " " + badge).TrimEnd() + "\n" + note;
+                AccessibleName = Text;
+                AutoSize = false;
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+                BackColor = Color.Transparent;
+                Cursor = Cursors.Hand;
+                Font = new Font("Microsoft YaHei UI", 9.4F, FontStyle.Bold);
+            }
+
+            protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
+            protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = false; Invalidate(); }
+            protected override void OnCheckedChanged(EventArgs e) { base.OnCheckedChanged(e); Invalidate(); }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                float scale = Height / 60f;
+                Func<int,int> px = v => (int)Math.Round(v * scale);
+                bool light = UiTheme.IsLight;
+                Color accent = light ? Color.FromArgb(158,86,8) : Color.FromArgb(247,179,78);
+                Color muted = light ? Color.FromArgb(84,96,111) : Color.FromArgb(165,178,194);
+                Color ink = !Enabled ? muted : light ? Color.FromArgb(28,36,46) : Color.FromArgb(240,244,249);
+                Color fill = Checked ? (light ? Color.FromArgb(255,247,231) : Color.FromArgb(40,34,26))
+                    : UiTheme.Surface(hover ? Color.FromArgb(31,40,51) : Color.FromArgb(20,26,34));
+                Color edge = Checked || (Focused && ShowFocusCues) ? accent :
+                    hover ? muted : UiTheme.Border(Color.FromArgb(45,55,69));
+                using (var path = CardPanel.RoundRect(new Rectangle(px(1),px(1),Width-px(2),Height-px(2)),px(11)))
+                using (var brush = new SolidBrush(fill))
+                using (var pen = new Pen(edge, Math.Max(1f,scale * (Focused && ShowFocusCues ? 2 : 1))))
+                {
+                    g.FillPath(brush,path);
+                    g.DrawPath(pen,path);
+                }
+                using (var pen = new Pen(Checked ? accent : muted, 1.4f*scale))
+                    g.DrawEllipse(pen,px(16),px(23),px(14),px(14));
+                if (Checked)
+                    using (var dot = new SolidBrush(accent))
+                        g.FillEllipse(dot,px(19),px(26),px(8),px(8));
+                var flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+                TextRenderer.DrawText(g,title,Font,new Rectangle(px(44),px(8),Width-px(170),px(23)),ink,flags);
+                using (var small = new Font(Font.FontFamily,Font.Size * .86f,FontStyle.Regular,Font.Unit))
+                {
+                    TextRenderer.DrawText(g,note,small,new Rectangle(px(44),px(30),Width-px(172),px(21)),muted,flags);
+                    if (badge.Length == 0) return;
+                    int w = TextRenderer.MeasureText(g,badge,small,new Size(Width,Height),TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + px(18);
+                    var rect = new Rectangle(Width-px(16)-w,px(19),w,px(22));
+                    Color tone = recommended ? accent : muted;
+                    using (var pill = CardPanel.RoundRect(rect,px(11)))
+                    using (var tint = new SolidBrush(Color.FromArgb(30,tone)))
+                        g.FillPath(tint,pill);
+                    TextRenderer.DrawText(g,badge,small,rect,tone,flags | TextFormatFlags.HorizontalCenter);
+                }
+            }
         }
 
         private EngineChannelKind selectedChoice()
@@ -495,45 +525,24 @@ namespace BasaltLauncher
             return EngineChannelKind.Unknown;
         }
 
+        private static string CommunityNote(CommunityEngineRelease release, bool arm64)
+        {
+            if (arm64) return UiLanguage.T("此版本仅支持 Windows x64。", "Windows x64 only.");
+            if (release == null) return UiLanguage.T("暂无可下载的版本。", "No download available.");
+            return UiLanguage.T("社区版  ·  适合 RTX 40 系", "Community build  ·  RTX 40 series") +
+                "  ·  " + Math.Round(release.Size / 1048576.0, 1) + " MB";
+        }
+
         private string DetailFor(EngineChannelKind kind)
         {
-            string path = Path.Combine(targetRoot ?? "",
-                kind == EngineChannelKind.OfficialBlackwell ? "（官方直接写入该目录 / written directly）" : "（解压为新子目录 / extracted into a new subfolder）");
-            string text;
-            CommunityEngineRelease release = CommunityEngineCatalog.Find(kind);
-            if (kind == EngineChannelKind.OfficialBlackwell)
-            {
-                text = UiLanguage.T(
-                    "官方 Basalt\n作者：jesdga95 · 仓库：github.com/jesdga95/basalt\n校验：官方签名清单 release.json + MiniSign + SHA-256\n保存位置：" + path + "\n保持官方自动更新与在线修复规则；不会触碰模型和已有配置。",
-                    "Official Basalt\nAuthor: jesdga95 · Repo: github.com/jesdga95/basalt\nVerification: signed release.json + MiniSign + SHA-256\nLocation: " + path +
-                    "\nOfficial auto-update and online repair rules stay unchanged; models and settings are untouched.");
-            }
-            else if (release == null)
-            {
-                text = UiLanguage.T("该渠道暂无已核验的固定版本，请改用本地 ZIP 导入。",
-                    "No verified pinned release for this channel; import a local ZIP instead.");
-            }
-            else
-            {
-                text = (kind == EngineChannelKind.BasaltAda ? "Basalt-Ada" : "Basalt-RTX40") +
-                    "\n" + UiLanguage.T("作者：", "Author: ") + release.Author +
-                    " · " + UiLanguage.T("版本：", "Tag: ") + release.Tag +
-                    " · " + WindowsArchitecture.Label(release.Architecture) +
-                    "\n" + UiLanguage.T("仓库：", "Repo: ") + release.RepositoryUrl +
-                    " · " + release.AssetName + " · " + release.Size + " bytes" +
-                    "\nSHA-256: " + release.Sha256 +
-                    "\n" + UiLanguage.T(
-                        "第三方声明：社区构建并非官方 Basalt，不受官方 MiniSign 签名保护；仅做固定资产 SHA-256 完整性校验。下载后解压到：" + path + "，不会覆盖已有目录。",
-                        "Third-party notice: community builds are not official Basalt and are not covered by MiniSign; only the pinned asset SHA-256 is verified. Extracts to: " + path + " without overwriting any existing folder.");
-            }
-            if (kind != EngineChannelKind.Unknown &&
-                !EngineGpuRecommendation.IsChannelCompatible(gpus, architecture, primaryUuid, kind))
-            {
-                text += "\n" + UiLanguage.T(
-                    "提示：当前显卡信息不足/算力待检测，或所选主卡与该渠道不兼容；可保持手动选择，但实际启动预检会拒绝不兼容主卡。",
-                    "Note: GPU data is incomplete/pending, or the selected main card is incompatible with this channel; you may keep this manual choice, but launch preflight will reject an incompatible main card.");
-            }
-            return text;
+            if (kind == EngineChannelKind.Unknown)
+                return UiLanguage.T("选择版本后才能继续。", "Select a version to continue.");
+            if (!EngineGpuRecommendation.IsChannelCompatible(gpus, architecture, primaryUuid, kind))
+                return UiLanguage.T("如果显卡与此版本不兼容，安装后也无法启动。",
+                    "This version won’t run on an incompatible GPU.");
+            return kind == EngineChannelKind.OfficialBlackwell
+                ? UiLanguage.T("官方版支持自动更新和在线修复。", "The official version supports automatic updates and online repair.")
+                : UiLanguage.T("社区版由第三方提供，安装在新文件夹中。", "This third-party build installs in a new folder.");
         }
 
         internal static EngineChannelKind Ask(IWin32Window owner, string targetRoot,
