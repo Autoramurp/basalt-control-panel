@@ -8,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -23,8 +24,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.23.0")]
-[assembly: AssemblyFileVersion("3.1.23.0")]
+[assembly: AssemblyVersion("3.1.24.0")]
+[assembly: AssemblyFileVersion("3.1.24.0")]
 
 namespace BasaltLauncher
 {
@@ -236,6 +237,16 @@ namespace BasaltLauncher
             catch
             {
             }
+        }
+
+        /// <summary>
+        /// Opens the web UI without blocking the UI thread: launching the
+        /// default browser through the shell can take a visible moment and
+        /// used to freeze the frame right after the startup view closed.
+        /// </summary>
+        internal static void OpenBrowserDeferred()
+        {
+            Task.Run(delegate { OpenBrowser(); });
         }
 
         private static void BringExistingToFront()
@@ -1386,7 +1397,7 @@ namespace BasaltLauncher
                     StartupOutcome wizardOutcome = await StartServerInternalAsync();
                     if (wizardOutcome == StartupOutcome.Ready)
                     {
-                        if (openWebOnStart) Program.OpenBrowser();
+                        if (openWebOnStart) Program.OpenBrowserDeferred();
                         return;
                     }
                     if (wizardOutcome == StartupOutcome.Cancelled)
@@ -2998,6 +3009,31 @@ namespace BasaltLauncher
             TrayHost.Update(this, detailLabel.Text);
         }
 
+        /// <summary>
+        /// Holds the completed 100% startup view briefly so the bar can finish
+        /// animating to the end and the frame is actually painted before the
+        /// main view replaces it. Without this the 100% state was set and
+        /// hidden in the same UI turn, leaving the bar visually stuck near the
+        /// end while the percentage already read 100%.
+        /// </summary>
+        private async Task HoldStartupReadyAsync()
+        {
+            if (startupProgress == null) return;
+            var clock = Stopwatch.StartNew();
+            const int minimumVisibleMs = 200;
+            const int maximumWaitMs = 900;
+            while (clock.ElapsedMilliseconds < maximumWaitMs)
+            {
+                await Task.Delay(16);
+                if (IsDisposed || Disposing || startupProgress == null) return;
+                if (clock.ElapsedMilliseconds >= minimumVisibleMs &&
+                    startupProgress.IsDisplayComplete)
+                {
+                    return;
+                }
+            }
+        }
+
         private void SetStartupView(bool active)
         {
             if (showingStartup == active) return;
@@ -3076,7 +3112,11 @@ namespace BasaltLauncher
                 return JoinUuids(gpuCardUuidPreference);
             }
             var matched = new List<string>();
-            List<GpuReading> available = GpuInfo.Read();
+            List<GpuReading> available = GpuInfo.PeekCached(300000);
+            if (available == null)
+            {
+                available = GpuInfo.Read();
+            }
             foreach (int card in gpuCardPreference)
             {
                 foreach (GpuReading gpu in available)
@@ -3741,7 +3781,7 @@ namespace BasaltLauncher
                 }
                 else if (openWebOnStart)
                 {
-                    Program.OpenBrowser();
+                    Program.OpenBrowserDeferred();
                 }
             }
             catch (Exception ex)
@@ -4514,6 +4554,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                                 }
                                 DeleteAttemptLanKeyFile(attempt);
                                 ShowStartupProgress(100, UiLanguage.T("已就绪", "Ready"));
+                                await HoldStartupReadyAsync();
                                 Process readyProcess = attempt.PeekOwnedProcess();
                                 if (readyProcess != null && readyProcess.HasExited)
                                 {
@@ -8347,37 +8388,19 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             try
             {
-                var psi = new ProcessStartInfo("netstat.exe", "-ano")
+                // Read the OS TCP listener table in-process. Spawning
+                // netstat.exe here cost 60-140 ms on the UI thread on every
+                // status poll and stalled the startup-to-main switch.
+                foreach (IPEndPoint endpoint in IPGlobalProperties.GetIPGlobalProperties()
+                    .GetActiveTcpListeners())
                 {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true
-                };
-                using (Process process = Process.Start(psi))
-                {
-                    if (process == null) return false;
-                    string output = process.StandardOutput.ReadToEnd();
-                    process.WaitForExit(2500);
-                    string marker = ":" + port;
-                    foreach (string raw in output.Split(new[] { '\r', '\n' },
-                                 StringSplitOptions.RemoveEmptyEntries))
+                    if (endpoint == null || endpoint.Port != port) continue;
+                    IPAddress address = endpoint.Address;
+                    if (address != null &&
+                        (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any) ||
+                         address.Equals(IPAddress.IPv6None)))
                     {
-                        string line = raw.Trim();
-                        if (line.IndexOf("LISTEN", StringComparison.OrdinalIgnoreCase) < 0)
-                        {
-                            continue;
-                        }
-                        string[] columns = line.Split(new[] { ' ', '\t' },
-                            StringSplitOptions.RemoveEmptyEntries);
-                        if (columns.Length < 2) continue;
-                        string local = columns[1];
-                        if (!local.EndsWith(marker, StringComparison.Ordinal)) continue;
-                        string address = local.Substring(0, local.Length - marker.Length);
-                        if (address == "0.0.0.0" || address == "[::]" || address == "::" ||
-                            address == "*")
-                        {
-                            return true;
-                        }
+                        return true;
                     }
                 }
             }
@@ -11447,13 +11470,27 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 }
                 this.value = next;
                 SyncSweep();
-                UiMotion.Spring(this, "startup-progress", displayValue, next, 0.34f, 1.0f,
+                // Finishing at 100% gets a slightly quicker response so the
+                // completed state lands promptly instead of dragging behind
+                // the just-set percentage.
+                float response = next >= 100 ? 0.24f : 0.34f;
+                UiMotion.Spring(this, "startup-progress", displayValue, next, response, 1.0f,
                     delegate(float progress)
                     {
                         displayValue = Math.Max(0f, Math.Min(100f, progress));
                         Invalidate();
                     }, 0.04f);
             }
+        }
+
+        internal float DisplayValue
+        {
+            get { return displayValue; }
+        }
+
+        internal bool IsDisplayComplete
+        {
+            get { return value >= 100 && displayValue >= 99.95f; }
         }
 
         protected override void OnPaint(PaintEventArgs e)

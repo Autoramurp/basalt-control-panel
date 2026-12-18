@@ -9879,6 +9879,23 @@ internal static class RuntimeChecks
                         hasCancelButton = true;
                 }
                 Assert(!hasCancelButton, "D: no startup cancel action is exposed in the UI");
+                // Reaching 100% keeps the completed frame on screen long enough
+                // for the bar to settle before the main view replaces it.
+                typeof(ControlForm).GetMethod("ShowStartupProgress", cfFlags)
+                    .Invoke(startupForm, new object[] { 100.0, "已就绪" });
+                var holdTask = (Task)typeof(ControlForm)
+                    .GetMethod("HoldStartupReadyAsync", cfFlags).Invoke(startupForm, null);
+                var holdClock = System.Diagnostics.Stopwatch.StartNew();
+                while (!holdTask.IsCompleted && holdClock.ElapsedMilliseconds < 3000)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(2);
+                }
+                Assert(holdTask.IsCompleted && holdClock.ElapsedMilliseconds >= 150,
+                    "D: 100% startup frame is held before leaving the startup view");
+                Assert(ControlOwnVisible(bar) && ControlOwnVisible(percent) &&
+                    bar.Value == 100 && percent.Text == "100%" && bar.IsDisplayComplete,
+                    "D: progress bar settles at 100% while the completed frame is still visible");
                 typeof(ControlForm).GetMethod("HideStartupProgress", cfFlags)
                     .Invoke(startupForm, null);
                 Assert(ControlOwnVisible(trend) && !ControlOwnVisible(bar) && !ControlOwnVisible(percent) &&

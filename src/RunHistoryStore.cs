@@ -1673,21 +1673,39 @@ namespace BasaltLauncher
         private int rootPid;
         private DateTime lastProcTime = DateTime.MinValue;
         private ulong lastProcRead, lastProcWrite;
-        private readonly PerformanceCounter diskRead;
-        private readonly PerformanceCounter diskWrite;
+        private PerformanceCounter diskRead;
+        private PerformanceCounter diskWrite;
+        private bool diskCountersInitialized;
+        private bool disposedSampler;
 
         public void Dispose()
         {
+            disposedSampler = true;
             try { if (diskRead != null) diskRead.Dispose(); } catch { }
             try { if (diskWrite != null) diskWrite.Dispose(); } catch { }
+            diskRead = null;
+            diskWrite = null;
         }
 
         internal RunSystemSampler(int rootPidValue)
         {
             rootPid = rootPidValue;
+        }
+
+        /// <summary>
+        /// Creates the Windows performance counters lazily on the background
+        /// sampling thread. The first PerformanceCounterCategory probe can
+        /// take 0.5-1 s on a cold process; doing it in the constructor ran on
+        /// the UI thread right when the startup view switched back to the
+        /// main view and produced a visible freeze.
+        /// </summary>
+        private void EnsureDiskCounters()
+        {
+            if (diskCountersInitialized) return;
+            diskCountersInitialized = true;
             try
             {
-                if (PerformanceCounterCategory.Exists("PhysicalDisk"))
+                if (!disposedSampler && PerformanceCounterCategory.Exists("PhysicalDisk"))
                 {
                     diskRead = new PerformanceCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total", true);
                     diskWrite = new PerformanceCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total", true);
@@ -1830,10 +1848,13 @@ namespace BasaltLauncher
         {
             try
             {
-                if (diskRead != null && diskWrite != null)
+                EnsureDiskCounters();
+                PerformanceCounter read = diskRead;
+                PerformanceCounter write = diskWrite;
+                if (read != null && write != null)
                 {
-                    values["diskReadKiBps"] = Math.Max(0, diskRead.NextValue() / 1024.0);
-                    values["diskWriteKiBps"] = Math.Max(0, diskWrite.NextValue() / 1024.0);
+                    values["diskReadKiBps"] = Math.Max(0, read.NextValue() / 1024.0);
+                    values["diskWriteKiBps"] = Math.Max(0, write.NextValue() / 1024.0);
                 }
             }
             catch { }
