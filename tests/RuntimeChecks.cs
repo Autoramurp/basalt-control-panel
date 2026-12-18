@@ -7994,6 +7994,13 @@ internal static class RuntimeChecks
 
     private static void UpdateNoticeLinkChecks()
     {
+        Assert(BasaltUpdateChecker.OfficialReleaseTag("v0.8.0") == "v0.8.0", "stable release");
+        bool testTagBlocked = false;
+        try { BasaltUpdateChecker.OfficialReleaseTag("v0.8.0-test.vmm3"); }
+        catch (InvalidDataException) { testTagBlocked = true; }
+        Assert(testTagBlocked, "unsigned test releases must not be auto-selected");
+        Assert(InstallFailureClassifier.Classify(new BasaltReleaseManifestMissingException("404"),
+            SetupStage.Check).Kind == InstallFailureKind.MissingReleaseManifest, "manifest error must be specific");
         Assert(BasaltUpdateChecker.IsReleaseTagUrl(
             BasaltUpdateChecker.RepositoryUrl + "/releases/tag/" + Uri.EscapeDataString("v0.8.0-test.vmm1")),
             "Basalt notice links are routed to the in-app update flow");

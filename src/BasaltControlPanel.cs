@@ -12913,37 +12913,22 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         public static BasaltReleaseInfo FetchLatestRelease(CancellationToken cancel = default(CancellationToken))
         {
             ConfigureTls();
-            Exception firstError = null;
-            try
-            {
-                // 优先走公开的 Release Atom，避免 api.github.com 的匿名限流。
-                return FetchFromReleasesAtom(cancel);
-            }
-            catch (Exception ex)
+            // GitHub's Atom feed includes unsigned test builds. Both latest
+            // endpoints below refer to the repository's designated release.
+            try { return FetchFromApi(cancel); }
+            catch (Exception)
             {
                 cancel.ThrowIfCancellationRequested();
-                firstError = ex;
-            }
-
-            try
-            {
-                return FetchFromApi(cancel);
-            }
-            catch (Exception ex)
-            {
-                cancel.ThrowIfCancellationRequested();
-                firstError = firstError ?? ex;
-            }
-
-            try
-            {
                 return FetchFromRedirect(cancel);
             }
-            catch (Exception ex)
-            {
-                cancel.ThrowIfCancellationRequested();
-                throw new InvalidOperationException("无法读取 GitHub 版本信息", firstError ?? ex);
-            }
+        }
+
+        internal static string OfficialReleaseTag(string tag)
+        {
+            string normalized = NormalizeTag(tag);
+            if (!Regex.IsMatch(normalized ?? "", @"\Av\d+\.\d+\.\d+\z"))
+                throw new InvalidDataException("未找到 Basalt 正式版，已跳过测试版本。");
+            return normalized;
         }
 
         public static string NormalizeVersionText(string version)
@@ -13118,34 +13103,6 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
         }
 
-        private static BasaltReleaseInfo FetchFromReleasesAtom(CancellationToken cancel)
-        {
-            string xml = FetchText("https://github.com/jesdga95/basalt/releases.atom", cancel);
-            string entry = FirstAtomEntry(xml);
-            Match link = Regex.Match(entry, "<link[^>]*href=\"([^\"]+)\"", RegexOptions.IgnoreCase);
-            if (!link.Success)
-            {
-                throw new InvalidOperationException("GitHub Release Atom 未返回链接");
-            }
-
-            string url = link.Groups[1].Value.Replace("&amp;", "&");
-            Match tagMatch = Regex.Match(url, @"/releases/tag/([^/?#]+)");
-            if (!tagMatch.Success)
-            {
-                throw new InvalidOperationException("GitHub Release Atom 未返回标签");
-            }
-
-            string tag = NormalizeTag(Uri.UnescapeDataString(tagMatch.Groups[1].Value));
-            DateTime? publishedAt = ParseAtomUpdated(entry);
-            return new BasaltReleaseInfo
-            {
-                Tag = tag,
-                Url = url,
-                Name = tag,
-                PublishedAt = publishedAt
-            };
-        }
-
         private static DateTime? FetchRepositoryPushedAtFromAtom()
         {
             string xml = FetchText("https://github.com/jesdga95/basalt/commits/main.atom");
@@ -13241,7 +13198,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 {
                     throw new InvalidOperationException("GitHub 未返回版本号");
                 }
-                tag = NormalizeTag(tag);
+                tag = OfficialReleaseTag(tag);
                 if (string.IsNullOrWhiteSpace(url))
                 {
                     url = RepositoryUrl + "/releases/tag/" + Uri.EscapeDataString(tag);
@@ -13274,7 +13231,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 {
                     throw new InvalidOperationException("GitHub 未返回发布标签");
                 }
-                string tag = NormalizeTag(Uri.UnescapeDataString(match.Groups[1].Value));
+                string tag = OfficialReleaseTag(Uri.UnescapeDataString(match.Groups[1].Value));
                 return new BasaltReleaseInfo
                 {
                     Tag = tag,

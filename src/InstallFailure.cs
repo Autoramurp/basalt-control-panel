@@ -29,6 +29,7 @@ namespace BasaltLauncher
         Certificate,
         HttpUnauthorized,
         HttpNotFound,
+        MissingReleaseManifest,
         HttpForbidden,
         HttpRateLimited,
         HttpServerError,
@@ -143,6 +144,8 @@ namespace BasaltLauncher
                         return "请检查系统时间、代理或安全软件是否拦截了 HTTPS 连接。";
                     case InstallFailureKind.HttpUnauthorized:
                         return "请核对下载源的登录凭据和访问权限。代理认证失败对应 HTTP 407。";
+                    case InstallFailureKind.MissingReleaseManifest:
+                        return "请稍后重试，或选择已验证的官方版本。";
                     case InstallFailureKind.HttpNotFound:
                         return "请刷新版本列表，确认目标文件仍在该版本中。";
                     case InstallFailureKind.HttpForbidden:
@@ -216,6 +219,8 @@ namespace BasaltLauncher
                     return "HTTPS 证书验证失败";
                 case InstallFailureKind.HttpUnauthorized:
                     return "下载源要求身份验证（HTTP 401）";
+                case InstallFailureKind.MissingReleaseManifest:
+                    return "官方版本缺少签名清单，已停止安装";
                 case InstallFailureKind.HttpNotFound:
                     return "下载源找不到目标文件（HTTP 404）";
                 case InstallFailureKind.HttpForbidden:
@@ -420,6 +425,7 @@ namespace BasaltLauncher
         private static InstallFailureKind DetectKind(Exception error, SetupStage stage)
         {
             if (error == null) return InstallFailureKind.Unknown;
+            if (Find<BasaltReleaseManifestMissingException>(error) != null) return InstallFailureKind.MissingReleaseManifest;
 
             var download = Find<DownloadFailedException>(error);
             Exception source = download != null && download.InnerException != null
