@@ -542,7 +542,7 @@ namespace BasaltLauncher
                     "This version won’t run on an incompatible GPU.");
             return kind == EngineChannelKind.OfficialBlackwell
                 ? UiLanguage.T("官方版支持自动更新和在线修复。", "The official version supports automatic updates and online repair.")
-                : UiLanguage.T("社区版由第三方提供，安装在新文件夹中。", "This third-party build installs in a new folder.");
+                : UiLanguage.T("社区版由第三方提供，后续只检查该版本的更新。", "Updates come from this community project only.");
         }
 
         internal static EngineChannelKind Ask(IWin32Window owner, string targetRoot,

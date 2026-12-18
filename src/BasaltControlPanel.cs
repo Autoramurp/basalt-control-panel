@@ -366,6 +366,8 @@ namespace BasaltLauncher
         private string localBasaltVersion;
         private EngineChannelSnapshot engineChannel;
         private string latestReleaseTag;
+        private CommunityEngineRelease pendingCommunity;
+        private string lastEngineCheckKey = "";
         private DateTime? latestBasaltPublishedAt;
         private bool basaltUpdateAvailable;
         private DateTime lastBasaltUpdateCheckUtc;
@@ -5869,7 +5871,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 return;
             }
-            if (!string.IsNullOrWhiteSpace(latestReleaseTag) &&
+            if (pendingCommunity != null && basaltUpdateAvailable)
+            {
+                await RunOnlineUpdateAsync(pendingCommunity.Tag);
+                return;
+            }
+            if (pendingCommunity == null && !string.IsNullOrWhiteSpace(latestReleaseTag) &&
                 (string.IsNullOrWhiteSpace(localBasaltVersion) ||
                  BasaltUpdateChecker.CompareVersions(latestReleaseTag, localBasaltVersion) > 0))
             {
@@ -6052,7 +6059,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             // The Basalt version in the update notice is an in-app shortcut:
             // clicking it checks/installs the engine update instead of
             // leaving the card for a browser page.
-            if (BasaltUpdateChecker.IsReleaseTagUrl(url))
+            if (BasaltUpdateChecker.IsReleaseTagUrl(url) || url == "community-update")
             {
                 await OnUpdateButtonClickAsync();
                 return;
@@ -6089,9 +6096,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             string basaltUrl = null;
             if (basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag))
             {
-                basaltPart = "Basalt " + latestReleaseTag +
+                basaltPart = (pendingCommunity == null ? "Basalt " : EngineChannelSnapshot.KindLabel(pendingCommunity.Channel) + " ") + latestReleaseTag +
                     UpdateDateSuffix(latestBasaltPublishedAt);
-                basaltUrl = BasaltUpdateChecker.RepositoryUrl + "/releases/tag/" +
+                basaltUrl = pendingCommunity != null ? "community-update" : BasaltUpdateChecker.RepositoryUrl + "/releases/tag/" +
                     Uri.EscapeDataString(latestReleaseTag);
             }
 
@@ -6497,7 +6504,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             if (channel != null && channel.IsCommunity)
             {
                 string channelName = UiLanguage.T(channel.LabelZh, channel.LabelEn);
-                string full = channel.DisplayVersion;
+                string full = CommunityUpdates.InstalledTag(channel);
                 return string.IsNullOrWhiteSpace(full) ? channelName : channelName + " " + full;
             }
             if (channel != null && channel.State == EngineChannelState.Conflict)
@@ -6582,6 +6589,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private void InvalidateEngineRecoveryContext()
         {
             engineContextGeneration++;
+            latestReleaseTag = null;
+            pendingCommunity = null;
+            basaltUpdateAvailable = false;
             CancelAutoRecoveryOperation();
             if (updateCancelAllowed && updateCancelSource != null)
             {
@@ -7168,12 +7178,6 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             // Do not hit the Basalt release feed on every launch. The console
             // still checks once a day in the background; the visible update
             // button remains a manual, always-on-demand entry point.
-            if (!manual &&
-                DateTime.UtcNow - lastBasaltUpdateCheckUtc < BasaltUpdateCheckInterval)
-            {
-                return;
-            }
-
             updateCheckRunning = true;
             int revision = ++basaltStatusRevision;
             string checkRoot = root;
@@ -7201,7 +7205,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         engineChannel = channel;
                     }
                 }
-                channel = await TryAutoRecoverOfficialAsync(channel);
+                string checkKey = channel.Kind.ToString() + "|" + EngineOperationTokens.HashRootIdentity(checkRoot);
+                if (!manual && checkKey == lastEngineCheckKey &&
+                    DateTime.UtcNow - lastBasaltUpdateCheckUtc < BasaltUpdateCheckInterval) return;
+                if (!channel.IsCommunity) channel = await TryAutoRecoverOfficialAsync(channel);
                 if (!IsEngineContextCurrent(checkRoot, contextGeneration)) return;
                 local = localBasaltVersion;
                 if (channel.IsCommunity)
@@ -7220,6 +7227,40 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     ApplyBasaltVersionLabel();
                 }
 
+                if (channel.IsConfirmed && channel.IsCommunity)
+                {
+                    string installed = CommunityUpdates.InstalledTag(channel);
+                    Version current = CommunityUpdates.VersionOf(channel.Kind, installed);
+                    CommunityEngineRelease next = await AwaitUpdateCheck<CommunityEngineRelease>(
+                        ct => CommunityUpdates.Latest(channel.Kind, ct), BasaltUpdateCheckTimeoutMs,
+                        "社区引擎版本检查超时");
+                    if (!IsEngineContextCurrent(checkRoot, contextGeneration)) return;
+                    EngineChannelSnapshot now = EngineChannelDetector.Detect(checkRoot, false);
+                    if (!now.IsConfirmed || now.Kind != channel.Kind ||
+                        !now.Identity.SameFileIdentity(channel.Identity)) return;
+                    basaltUpdateAvailable = CommunityUpdates.VersionOf(next.Channel, next.Tag) > current;
+                    pendingCommunity = basaltUpdateAvailable ? next : null;
+                    latestReleaseTag = basaltUpdateAvailable ? next.Tag : null;
+                    latestBasaltPublishedAt = null;
+                    lastEngineCheckKey = checkKey;
+                    lastBasaltUpdateCheckUtc = DateTime.UtcNow;
+                    SavePreferences();
+                    RefreshUpdateNotice();
+                    if (basaltUpdateAvailable)
+                    {
+                        updateButton.Text = channel.LabelZh + " → " + next.Tag;
+                        updateButton.ForeColor = Color.FromArgb(246, 183, 89);
+                        updateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                    }
+                    else if (manual)
+                    {
+                        updateButton.Text = channel.LabelZh + " " + installed;
+                        footerLabel.Text = UiLanguage.T("没有可用更新", "No updates available");
+                        ResetBasaltStatusLater(revision);
+                    }
+                    return;
+                }
+                pendingCommunity = null;
                 EngineUpdatePolicy channelPolicy = EngineChannelDetector.PolicyFor(channel);
                 if (!channelPolicy.AllowOfficialCheck)
                 {
@@ -7284,6 +7325,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     BasaltUpdateCheckTimeoutMs,
                     "Basalt 版本检查超时");
                 if (!IsEngineContextCurrent(checkRoot, contextGeneration)) return;
+                lastEngineCheckKey = checkKey;
                 latestReleaseTag = release.Tag;
                 latestBasaltPublishedAt = release.PublishedAt;
                 lastBasaltUpdateCheckUtc = DateTime.UtcNow;
@@ -7391,7 +7433,18 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             EngineChannelSnapshot updateChannel = EngineChannelDetector.Detect(root, false);
             EngineUpdatePolicy updatePolicy = EngineChannelDetector.PolicyFor(updateChannel);
-            if (!updatePolicy.AllowOfficialOverwrite)
+            CommunityEngineRelease community = pendingCommunity;
+            if (community != null && (!updateChannel.IsConfirmed || updateChannel.Kind != community.Channel ||
+                community.Tag != tag || CommunityUpdates.VersionOf(community.Channel, tag) <=
+                    CommunityUpdates.VersionOf(community.Channel, CommunityUpdates.InstalledTag(updateChannel))))
+            {
+                pendingCommunity = null;
+                latestReleaseTag = null;
+                basaltUpdateAvailable = false;
+                await CheckForUpdatesAsync(true);
+                return;
+            }
+            if (community == null && !updatePolicy.AllowOfficialOverwrite)
             {
                 UiPrompt.Show(this,
                     UiLanguage.T(updatePolicy.ReasonZh, updatePolicy.ReasonEn) + "\n\n" +
@@ -7402,6 +7455,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
 
             DialogResult confirm = UiPrompt.Show(this,
+                community != null ? UiLanguage.T(
+                    "更新 " + updateChannel.LabelZh + " 到 " + tag + "？\n" + community.RepositoryUrl +
+                    "\n\n这是第三方版本，下载后会校验 GitHub 提供的 SHA-256，没有官方签名。",
+                    "Update " + updateChannel.LabelEn + " to " + tag + "?\n" + community.RepositoryUrl +
+                    "\n\nThis third-party update uses GitHub’s SHA-256 digest, without an official signature.") :
                 "将从官方 Release 下载并安装 " + tag + "。\n" +
                 ReleaseDateLine(latestBasaltPublishedAt) + "\n" +
                 "只替换 bin、serve 等运行时文件，不会改动 models、模型文件或已有配置；" +
@@ -7425,7 +7483,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 updateCancelSource = new CancellationTokenSource();
                 updateCancelAllowed = true;
                 CancellationToken cancelToken = updateCancelSource.Token;
-                SetUpdateBusy("正在在线更新", "正在获取官方 " + tag + " 更新包…");
+                SetUpdateBusy("正在在线更新", "正在获取 " + tag + " 更新包…");
                 updateButton.Text = "Basalt 准备更新…";
 
                 var engineSpeed = new DownloadSpeedMonitor();
@@ -7488,7 +7546,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 };
 
                 prepared = await Task.Run(
-                    () => BasaltUpdater.PrepareForChannel(tag, progress, root, dependencies, cancelToken,
+                    () => community != null ? BasaltUpdater.PrepareCommunity(community, progress, root, dependencies, cancelToken) :
+                    BasaltUpdater.PrepareForChannel(tag, progress, root, dependencies, cancelToken,
                         EngineWriteKind.OfficialUpdate));
 
                 updateCancelAllowed = false;
@@ -7558,7 +7617,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     }));
 
                 localBasaltVersion = BasaltUpdateChecker.ReadLocalVersion(root) ?? tag;
-                latestReleaseTag = tag;
+                pendingCommunity = null;
+                latestReleaseTag = community == null ? tag : null;
                 InvalidateEngineCaches();
                 SavePreferences();
                 updateButton.Text = "已更新到 " + tag;
@@ -9858,6 +9918,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     {
                         savedModelAlias = line.Substring("selected_model_alias=".Length).Trim();
                     }
+                    else if (line.StartsWith("last_engine_check_key=", StringComparison.OrdinalIgnoreCase))
+                        lastEngineCheckKey = line.Substring("last_engine_check_key=".Length).Trim();
                     else if (line.StartsWith("last_basalt_update_check=", StringComparison.OrdinalIgnoreCase))
                     {
                         string value = line.Substring("last_basalt_update_check=".Length).Trim();
@@ -10208,6 +10270,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     autoStopMinutes.ToString(CultureInfo.InvariantCulture)));
                 values.Add(new KeyValuePair<string, string>("local_basalt_version",
                     localBasaltVersion ?? ""));
+                values.Add(new KeyValuePair<string, string>("last_engine_check_key", lastEngineCheckKey));
                 values.Add(new KeyValuePair<string, string>("last_basalt_update_check",
                     lastBasaltUpdateCheckUtc == DateTime.MinValue
                         ? ""
@@ -13221,7 +13284,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
         }
 
-        private static void ConfigureTls()
+        internal static void ConfigureTls()
         {
             if (tlsReady)
             {
@@ -13418,11 +13481,27 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             return PrepareCore(tag, progress, target, dependencyProgress, cancel, token);
         }
 
+        internal static BasaltPreparedUpdate PrepareCommunity(CommunityEngineRelease release,
+            Action<int, long, long> progress, string target,
+            Action<SetupProgressUpdate> dependencies, CancellationToken cancel)
+        {
+            var current = EngineChannelDetector.Detect(target, false);
+            if (!current.IsConfirmed || !current.IsCommunity || release.Channel != current.Kind ||
+                release.RepositoryUrl != CommunityUpdates.Repository(current.Kind) ||
+                !string.IsNullOrEmpty(release.CustomDownloadUrl) ||
+                CommunityUpdates.VersionOf(current.Kind, release.Tag) <=
+                    CommunityUpdates.VersionOf(current.Kind, CommunityUpdates.InstalledTag(current)))
+                throw new EngineChannelRejectedException("当前引擎与社区更新不匹配。");
+            var token = EngineOperationTokens.Create(target, EngineWriteKind.CommunityUpdate,
+                current, WindowsArchitecture.CurrentOs);
+            return PrepareCore(release.Tag, progress, target, dependencies, cancel, token, release);
+        }
+
         private static BasaltPreparedUpdate PrepareCore(
             string tag,
             Action<int, long, long> progress, string target,
             Action<SetupProgressUpdate> dependencyProgress,
-            CancellationToken cancel, EngineOperationToken token)
+            CancellationToken cancel, EngineOperationToken token, CommunityEngineRelease community = null)
         {
             cancel.ThrowIfCancellationRequested();
             WindowsArchitectureKind architecture = WindowsArchitecture.CurrentOs;
@@ -13436,8 +13515,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 EngineOperationTokens.VerifyForWrite(token, target, token.Kind, architecture);
             }
-            BasaltReleaseAsset asset = BasaltUpdateChecker.FetchWindowsAsset(
-                tag, architecture, cancel);
+            BasaltReleaseAsset asset = community == null ? BasaltUpdateChecker.FetchWindowsAsset(
+                tag, architecture, cancel) : new BasaltReleaseAsset {
+                    FileName = community.AssetName, Size = community.Size, Url = community.DownloadUrl,
+                    Sha256 = community.Sha256, Architecture = WindowsArchitectureKind.X64
+                };
             string staging = StagingDirectory(target);
             var prepared = new BasaltPreparedUpdate();
             Directory.CreateDirectory(staging);
@@ -13488,11 +13570,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 }
 
                 string python = RuntimeEnvironment.PrepareForUpdate(target, packageRoot, dependencyProgress, cancel, prepared);
-                string packageVersion = BasaltUpdateChecker.ReadVersionFromExe(
-                    engineExe, packageRoot, python, true);
+                string packageVersion = community != null
+                    ? CommunityUpdates.ProbePackage(community, engineExe, packageRoot, python)
+                    : BasaltUpdateChecker.ReadVersionFromExe(engineExe, packageRoot, python, true);
                 if (string.IsNullOrWhiteSpace(packageVersion))
                     throw new InvalidOperationException("无法读取更新包引擎版本，请检查运行环境和更新包完整性。");
-                if (BasaltUpdateChecker.CompareVersions(packageVersion, tag) != 0)
+                string expectedVersion = community == null ? tag :
+                    CommunityUpdates.VersionOf(community.Channel, tag).ToString(3);
+                if (BasaltUpdateChecker.CompareVersions(packageVersion, expectedVersion) != 0)
                 {
                     throw new InvalidOperationException(
                         "更新包版本不匹配：期望 " + tag +
@@ -13500,17 +13585,20 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 }
 
                 cancel.ThrowIfCancellationRequested();
-                try
+                if (community == null)
                 {
-                    List<OfficialRecoveryCoreFile> verifiedCore =
-                        OfficialEngineRecovery.BuildCoreManifest(packageRoot);
-                    if (verifiedCore != null)
+                    try
                     {
-                        OfficialRecoveryEvidenceStore.Record(asset, tag, verifiedCore);
+                        List<OfficialRecoveryCoreFile> verifiedCore =
+                            OfficialEngineRecovery.BuildCoreManifest(packageRoot);
+                        if (verifiedCore != null)
+                        {
+                            OfficialRecoveryEvidenceStore.Record(asset, tag, verifiedCore);
+                        }
                     }
-                }
-                catch
-                {
+                    catch
+                    {
+                    }
                 }
                 prepared.Tag = tag;
                 prepared.RuntimeSelection = RuntimeEnvironment.Selection(python);
@@ -13525,11 +13613,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 EngineFileIdentity packageIdentity = EngineFileIdentity.Capture(engineExe);
                 prepared.VerifiedVersion = BasaltUpdateChecker.NormalizeVersionText(packageVersion);
                 prepared.VerifiedExeSha256 = packageIdentity.Sha256 ?? "";
-                prepared.VerifiedOfficialInstall = true;
+                prepared.VerifiedOfficialInstall = community == null;
                 prepared.SourceRecordContent = EngineChannelDetector.FormatSourceRecord(
-                    EngineChannelKind.OfficialBlackwell, packageIdentity,
-                    BasaltUpdateChecker.NormalizeVersionText(packageVersion),
-                    BasaltUpdateChecker.RepositoryUrl, tag, asset.FileName, asset.Sha256);
+                    community == null ? EngineChannelKind.OfficialBlackwell : community.Channel, packageIdentity,
+                    community == null ? BasaltUpdateChecker.NormalizeVersionText(packageVersion) : tag,
+                    community == null ? BasaltUpdateChecker.RepositoryUrl : community.RepositoryUrl, tag, asset.FileName, asset.Sha256);
                 return prepared;
             }
             catch
@@ -13673,6 +13761,17 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         names.Add(RuntimeEnvironment.Selector);
                     }
                     LauncherConfig.Write(Path.Combine(pending, "install.txt"), string.Join(Environment.NewLine, names));
+                    if (prepared.EngineToken != null && prepared.EngineToken.Kind == EngineWriteKind.CommunityUpdate)
+                    {
+                        EngineOperationTokens.VerifyForWrite(prepared.EngineToken, root,
+                            EngineWriteKind.CommunityUpdate, prepared.Architecture);
+                        var staged = EngineChannelDetector.Detect(incoming, false);
+                        if (!staged.IsConfirmed || staged.Kind != prepared.EngineToken.Channel ||
+                            staged.Authentication != "community-record" || prepared.VerifiedOfficialInstall ||
+                            staged.SourceTag != prepared.Tag || staged.SourceAssetSha256 != prepared.Sha256 ||
+                            staged.SourceRepository != CommunityUpdates.Repository(staged.Kind))
+                            throw new InvalidDataException("社区更新来源验证失败，已保留当前版本。");
+                    }
                     // Archive superseded manifests so they cannot override a later downgrade.
                     if (names.Contains("pyproject.toml") || names.Contains("requirements.txt"))
                         foreach (string file in DependencyFiles)

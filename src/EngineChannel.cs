@@ -44,6 +44,7 @@ namespace BasaltLauncher
     internal enum EngineWriteKind
     {
         OfficialUpdate,
+        CommunityUpdate,
         OfficialRepair,
         OnlineProvision,
         LocalImport,
@@ -1865,8 +1866,8 @@ namespace BasaltLauncher
             }
             if (snapshot.IsCommunity)
             {
-                policy.ReasonZh = snapshot.LabelZh + " 社区渠道不执行官方自动检查或覆盖；请在社区发布页或本地 ZIP 获取更新";
-                policy.ReasonEn = snapshot.LabelEn + " community builds are not updated or overwritten by official releases; update from the community project or a local ZIP";
+                policy.ReasonZh = snapshot.LabelZh + " 只从当前社区项目检查更新。";
+                policy.ReasonEn = snapshot.LabelEn + " checks only its own community releases.";
                 policy.MigrationZh = "可另选空目录在线配置该社区渠道，或导入本地 ZIP；模型可复用原模型目录。";
                 policy.MigrationEn = "Install the community channel into a new empty folder or import a local ZIP; reuse the existing models folder.";
                 return policy;
@@ -2051,6 +2052,13 @@ namespace BasaltLauncher
                 }
                 return fresh;
             }
+            if (kind == EngineWriteKind.CommunityUpdate)
+            {
+                if (!fresh.IsConfirmed || !fresh.IsCommunity || token.Channel != fresh.Kind ||
+                    architecture != WindowsArchitectureKind.X64 || !fresh.Identity.Exists)
+                    throw new EngineChannelRejectedException("社区引擎来源已改变，已停止更新。");
+                return fresh;
+            }
             EngineUpdatePolicy policy = EngineChannelDetector.PolicyFor(fresh);
             if (!policy.AllowOfficialOverwrite || !token.OfficialAuthenticated ||
                 fresh.Kind != token.Channel)
@@ -2122,7 +2130,7 @@ namespace BasaltLauncher
                 {
                     Channel = EngineChannelKind.BasaltRtx40,
                     Author = "FahadAlAlawi",
-                    RepositoryUrl = "https://github.com/FahadAlAlawi/basalt-RTX40",
+                    RepositoryUrl = "https://github.com/FahadAlAlawi/Basalt-RTX40",
                     Tag = "Basalt-RTX40-v0.3.12",
                     AssetName = "basalt-rtx40-v0.3.12-windows-x64.zip",
                     Size = 90285942,

@@ -2664,8 +2664,8 @@ namespace BasaltLauncher
                                 "\n资产：" + community.AssetName + "（" + community.Size + " bytes）" +
                                 "\n架构：" + WindowsArchitecture.Label(community.Architecture) +
                                 "\nSHA-256：" + community.Sha256 +
-                                "\n\n第三方声明：这不是官方 Basalt，不受官方 MiniSign 签名保护；只进行固定版本的 SHA-256 完整性校验，不跟随 latest 自动更新。" +
-                                "\n保存位置（解压为新子目录）：" + target +
+                                "\n\n第三方声明：这不是官方 Basalt，不受官方 MiniSign 签名保护；只进行固定版本的 SHA-256 完整性校验，后续只检查此社区版的更新。" +
+                                "\n安装位置：" + target +
                                 "\n\n确认下载并配置 Python/CUDA 环境吗？",
                                 "About to download a third-party community engine online:\n" +
                                 EngineChannelSnapshot.KindLabel(choice) +
@@ -2675,8 +2675,8 @@ namespace BasaltLauncher
                                 "\nAsset: " + community.AssetName + " (" + community.Size + " bytes)" +
                                 "\nArchitecture: " + WindowsArchitecture.Label(community.Architecture) +
                                 "\nSHA-256: " + community.Sha256 +
-                                "\n\nThird-party notice: not official Basalt, not covered by MiniSign; only the pinned SHA-256 is checked, and latest is never followed." +
-                                "\nSaved under (extracted into a new subfolder): " + target +
+                                "\n\nThird-party notice: not official Basalt, not covered by MiniSign; only the pinned SHA-256 is checked, and updates are checked only for this community build." +
+                                "\nInstall folder: " + target +
                                 "\n\nDownload and configure Python/CUDA now?"),
                             UiLanguage.T("配置 Basalt · 第三方社区引擎确认", "Basalt Setup · Third-party community engine"),
                             MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
@@ -2946,6 +2946,8 @@ namespace BasaltLauncher
             currentEnginePercent = 0;
             tracker = null;
             string createdRoot = null;
+            var installed = new List<string>();
+            bool committed = false;
             string zipPath = Path.Combine(Path.GetTempPath(), "BasaltCommunity",
                 release.Channel.ToString(),
                 release.Sha256.Substring(0, Math.Min(16, release.Sha256.Length)) + "-" + release.AssetName);
@@ -3085,6 +3087,31 @@ namespace BasaltLauncher
                 EngineChannelDetector.WriteSourceRecord(createdRoot, release.Channel, identity,
                     release.Tag, release.RepositoryUrl, release.Tag, release.AssetName, release.Sha256);
 
+                // Move only the verified package contents. Python environments must
+                // be built in their final location because they embed absolute paths.
+                cancelToken.ThrowIfCancellationRequested();
+                string[] entries = Directory.GetFileSystemEntries(target);
+                if (entries.Length != 1 || !string.Equals(Path.GetFullPath(entries[0]),
+                    Path.GetFullPath(createdRoot), StringComparison.OrdinalIgnoreCase))
+                    throw new IOException(UiLanguage.T("安装目录已不为空，请选择空目录。", "Choose an empty installation folder."));
+                foreach (string item in Directory.GetFileSystemEntries(createdRoot))
+                {
+                    string dest = Path.Combine(target, Path.GetFileName(item));
+                    if (Directory.Exists(item)) Directory.Move(item, dest);
+                    else File.Move(item, dest);
+                    installed.Add(dest);
+                }
+                Directory.Delete(createdRoot, false);
+                createdRoot = null;
+                string runtime = RuntimeEnvironment.RuntimeRoot(target);
+                if (!Directory.Exists(runtime))
+                {
+                    Directory.CreateDirectory(runtime);
+                    installed.Add(runtime);
+                }
+                string selector = Path.Combine(target, RuntimeEnvironment.Selector);
+                if (!File.Exists(selector)) installed.Add(selector);
+
                 ShowInlineProgress("正在配置 Python 与 CUDA 环境 · 55%",
                     "社区引擎 " + EngineChannelSnapshot.KindLabel(release.Channel) + " " + release.Tag,
                     null, 55, false, false);
@@ -3096,9 +3123,9 @@ namespace BasaltLauncher
                 {
                     if (CommunityRuntimePrepareOverride != null)
                     {
-                        return CommunityRuntimePrepareOverride(createdRoot, dependencyProgress, cancelToken);
+                        return CommunityRuntimePrepareOverride(target, dependencyProgress, cancelToken);
                     }
-                    return RuntimeEnvironment.Prepare(createdRoot, createdRoot, dependencyProgress, cancelToken);
+                    return RuntimeEnvironment.Prepare(target, target, dependencyProgress, cancelToken);
                 });
                 cancelToken.ThrowIfCancellationRequested();
 
@@ -3106,9 +3133,9 @@ namespace BasaltLauncher
                 // numeric "0.8.0" from Basalt-Ada is valid because the pinned
                 // source record is the channel evidence; only a launch failure
                 // or a conflicting channel aborts and cleans the new folder.
-                ShowInlineProgress("正在复验社区引擎渠道与版本 · 88%", createdRoot, null, 88, false, false);
+                ShowInlineProgress("正在复验社区引擎渠道与版本 · 88%", target, null, 88, false, false);
                 EngineChannelSnapshot verified = await Task.Run(
-                    () => EngineChannelDetector.Detect(createdRoot,
+                    () => EngineChannelDetector.Detect(target,
                         new EngineDetectionOptions { AllowProbe = true, HintName = release.AssetName }));
                 if (verified.State == EngineChannelState.Conflict ||
                     verified.State != EngineChannelState.Confirmed ||
@@ -3126,14 +3153,16 @@ namespace BasaltLauncher
                             ? "本次运行未返回可用版本" : verified.State + "/" + verified.Kind)));
                     throw new InvalidDataException(UiLanguage.T(
                         "环境就绪后复验社区引擎失败（检测：" + verified.LabelZh + " / " + detail +
-                        "）。已停止配置并清理本次新建目录，未提交新运行目录。",
+                        "）。已停止安装。",
                         "Community engine verification after runtime setup failed (" + verified.LabelZh +
-                        " / " + detail + "). Setup stopped, the newly created folder was removed and no new runtime folder was committed."));
+                        " / " + detail + "). Setup stopped."));
                 }
                 if (tracker != null) tracker.Complete();
-                rootBox.Text = createdRoot;
+                cancelToken.ThrowIfCancellationRequested();
+                committed = true;
+                rootBox.Text = target;
                 WizardReidentifiedEngine = true;
-                EngineCapabilities.Invalidate(createdRoot);
+                EngineCapabilities.Invalidate(target);
                 GpuInfo.Invalidate();
                 pinnedCommunityInstall = null;
                 pinnedCommunityTarget = "";
@@ -3150,31 +3179,19 @@ namespace BasaltLauncher
             }
             catch (OperationCanceledException)
             {
+                if (!committed) RollbackCommunityInstall(createdRoot, installed);
                 if (installPaused)
                 {
-                    if (createdRoot != null)
-                    {
-                        try { if (Directory.Exists(createdRoot)) Directory.Delete(createdRoot, true); } catch { }
-                        createdRoot = null;
-                    }
                     ShowPausedState();
                 }
                 else if (installCanceled)
                 {
-                    if (createdRoot != null)
-                    {
-                        try { if (Directory.Exists(createdRoot)) Directory.Delete(createdRoot, true); } catch { }
-                    }
                     DeleteCommunityDownloadArtifacts(zipPath);
                     pinnedCommunityInstall = null;
                     CompleteCancel();
                 }
                 else
                 {
-                    if (createdRoot != null)
-                    {
-                        try { if (Directory.Exists(createdRoot)) Directory.Delete(createdRoot, true); } catch { }
-                    }
                     DeleteCommunityDownloadArtifacts(zipPath);
                     pinnedCommunityInstall = null;
                     ShowFailure(new OperationCanceledException(UiLanguage.T("社区引擎安装已取消。",
@@ -3183,10 +3200,7 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                if (createdRoot != null)
-                {
-                    try { if (Directory.Exists(createdRoot)) Directory.Delete(createdRoot, true); } catch { }
-                }
+                if (!committed) RollbackCommunityInstall(createdRoot, installed);
                 DeleteCommunityDownloadArtifacts(zipPath);
                 pinnedCommunityInstall = null;
                 ShowFailure(ex, SetupStage.Check, "下载社区引擎", null);
@@ -3198,6 +3212,21 @@ namespace BasaltLauncher
                 if (!installPaused) SetInstalling(false);
                 InvalidateRuntimeStatusCache();
                 RefreshEnvironment();
+            }
+        }
+
+        // Never delete the selected folder or enumerate it for cleanup.
+        private static void RollbackCommunityInstall(string staging, List<string> installed)
+        {
+            if (staging != null) installed.Add(staging);
+            foreach (string path in installed)
+            {
+                try
+                {
+                    if (Directory.Exists(path)) Directory.Delete(path, true);
+                    else if (File.Exists(path)) File.Delete(path);
+                }
+                catch (Exception ex) { DiagnosticsLog.Info(DiagnosticsArea.Environment, "清理社区安装文件", path, ex.Message); }
             }
         }
 

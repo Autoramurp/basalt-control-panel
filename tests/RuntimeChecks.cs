@@ -14117,6 +14117,31 @@ private static string[] BenchFixtureLines(string profile)
             "Ada build probed as v0.7.3 must not inherit a hardcoded 0.8.0 v3 baseline");
         Assert(!EngineChannelDetector.PolicyFor(adaUser).AllowOfficialOverwrite,
             "community engine must refuse official overwrite");
+        Assert(CommunityUpdates.VersionOf(EngineChannelKind.BasaltAda, "v0.8.0-ada.2") >
+            CommunityUpdates.VersionOf(EngineChannelKind.BasaltAda, "v0.8.0-ada.1"),
+            "Ada revision must not be dropped");
+        Assert(CommunityUpdates.VersionOf(EngineChannelKind.BasaltRtx40, "Basalt-RTX40-v0.3.12") >
+            CommunityUpdates.VersionOf(EngineChannelKind.BasaltRtx40, "0.3.9"),
+            "RTX40 is a channel name, not the version number");
+        foreach (var kind in new[] { EngineChannelKind.BasaltAda, EngineChannelKind.BasaltRtx40 })
+        {
+            var pin = CommunityEngineCatalog.Find(kind);
+            string json = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(new {
+                tag_name = pin.Tag, draft = false, prerelease = false,
+                assets = new[] { new { name = pin.AssetName, size = pin.Size,
+                    digest = "sha256:" + pin.Sha256, browser_download_url = pin.DownloadUrl } }
+            });
+            Assert(CommunityUpdates.Parse(kind, json).DownloadUrl == pin.DownloadUrl, "match community release");
+            bool refused = false;
+            try { CommunityUpdates.Parse(kind, json.Replace("github.com", "example.invalid")); }
+            catch (InvalidDataException) { refused = true; }
+            Assert(refused, "reject an asset from a different repository");
+            refused = false;
+            try { CommunityUpdates.Parse(kind == EngineChannelKind.BasaltAda ?
+                EngineChannelKind.BasaltRtx40 : EngineChannelKind.BasaltAda, json); }
+            catch (InvalidDataException) { refused = true; }
+            Assert(refused, "reject another channel's release");
+        }
         // Ada baseline must come from actual evidence: v0.7.3-ada.5 rejects v3,
         // v0.8.0-ada.1 accepts v3, and an Ada snapshot without version evidence
         // rejects v3 conservatively.
@@ -14174,6 +14199,43 @@ private static string[] BenchFixtureLines(string profile)
         Assert(claimedRejected && SnapshotDirectory(claimedOfficial) == claimedBefore,
             "claimed official record must be rejected before network/writes");
 
+        if (WindowsArchitecture.CurrentOs == WindowsArchitectureKind.X64)
+        {
+            foreach (var pinKind in new[] { EngineChannelKind.BasaltAda, EngineChannelKind.BasaltRtx40 })
+            {
+                var pin = CommunityEngineCatalog.Find(pinKind);
+                string folder = CreateFixturePackage(root, "channel-test-" + pinKind, testExe, null);
+                string upgrade = CreateFixturePackage(root, "upgrade-" + pinKind, testExe, "upgrade");
+                string nextTag = pinKind == EngineChannelKind.BasaltAda ? "v0.8.0-ada.2" : "Basalt-RTX40-v0.3.13";
+                var nextId = EngineFileIdentity.Capture(RuntimeLayout.Engine(upgrade));
+                EngineChannelDetector.WriteSourceRecord(folder, pinKind,
+                    EngineFileIdentity.Capture(RuntimeLayout.Engine(folder)), pin.Tag, pin.RepositoryUrl,
+                    pin.Tag, pin.AssetName, pin.Sha256);
+                File.WriteAllText(Path.Combine(folder, "keep.txt"), "keep");
+                var nextUpdate = new BasaltPreparedUpdate {
+                    EngineToken = EngineOperationTokens.Create(folder, EngineWriteKind.CommunityUpdate,
+                        EngineChannelDetector.Detect(folder, false), WindowsArchitecture.CurrentOs),
+                    Tag = nextTag, PackageDirectory = upgrade, Architecture = WindowsArchitecture.CurrentOs,
+                    Sha256 = new string('e', 64), VerifiedExeSha256 = nextId.Sha256
+                };
+                var wrongKind = pinKind == EngineChannelKind.BasaltAda ?
+                    EngineChannelKind.BasaltRtx40 : EngineChannelKind.BasaltAda;
+                nextUpdate.SourceRecordContent = EngineChannelDetector.FormatSourceRecord(wrongKind,
+                    nextId, nextTag, CommunityUpdates.Repository(wrongKind), nextTag, "fixture.zip", nextUpdate.Sha256);
+                bool blocked = false;
+                try { BasaltUpdater.Install(nextUpdate, folder, null); }
+                catch (Exception) { blocked = true; }
+                Assert(blocked && EngineChannelDetector.Detect(folder, false).SourceTag == pin.Tag,
+                    "cross-channel write must not change the current installation");
+                nextUpdate.SourceRecordContent = EngineChannelDetector.FormatSourceRecord(pinKind,
+                    nextId, nextTag, pin.RepositoryUrl, nextTag, "fixture.zip", nextUpdate.Sha256);
+                BasaltUpdater.Install(nextUpdate, folder, null);
+                var after = EngineChannelDetector.Detect(folder, false);
+                Assert(after.Kind == pinKind && after.SourceTag == nextTag && !after.OfficialAuthenticated &&
+                    File.ReadAllText(Path.Combine(folder, "keep.txt")) == "keep",
+                    "same-channel upgrade must preserve source and user files");
+            }
+        }
         string fixtureRoot = Path.Combine(root, "official-credential");
         string pkg1 = CreateFixturePackage(fixtureRoot, "pkg-080", testExe, null);
         string official = Path.Combine(fixtureRoot, "installed");
@@ -14772,12 +14834,6 @@ private static string[] BenchFixtureLines(string profile)
             }
             return zipPath;
         };
-        Func<string, string> findSingleRoot = delegate(string parent)
-        {
-            string[] dirs = Directory.GetDirectories(parent);
-            Assert(dirs.Length == 1, "expected one extracted folder under " + parent + ", got " + dirs.Length);
-            return dirs[0];
-        };
         Func<string, string, string> readRecord = delegate(string engineRoot, string key)
         {
             Dictionary<string, string> record = EngineChannelDetector.ReadSourceRecord(engineRoot);
@@ -14962,6 +15018,7 @@ private static string[] BenchFixtureLines(string profile)
                     Action<SetupProgressUpdate> progress, CancellationToken token)
                 {
                     prepareCalls++;
+                    Assert(r == cleanTarget, "community runtime must use the selected folder");
                     // Simulate runtime setup providing the CUDA DLLs: after
                     // prepare, basalt.exe prints a plain numeric Ada version.
                     File.WriteAllText(RuntimeLayout.Engine(r) + ".version", "0.8.0\n");
@@ -14972,7 +15029,7 @@ private static string[] BenchFixtureLines(string profile)
                     (failures.Count > 0 ? failures[0].Message : ""));
                 Assert(prepareCalls == 1, "runtime prepare should run exactly once after static verification");
                 Assert(server.Requests("/ada-clean.zip") >= 1, "fixture server should serve the pinned zip");
-                string installedRoot = findSingleRoot(cleanTarget);
+                string installedRoot = cleanTarget;
                 Assert(File.Exists(RuntimeLayout.Engine(installedRoot)),
                     "clean-machine community install must keep the extracted engine");
                 Assert(string.Equals(readRecord(installedRoot, "channel"), "ada", StringComparison.OrdinalIgnoreCase) &&
