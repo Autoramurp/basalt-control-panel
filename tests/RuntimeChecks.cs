@@ -2291,6 +2291,131 @@ internal static class RuntimeChecks
         }
     }
 
+    private static void WizardAutoConfigChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var staticFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var type = typeof(SetupWizardForm);
+        string previousOverride = LauncherStorage.CustomModelsDirectoryOverride;
+        LauncherStorage.CustomModelsDirectoryOverride = "";
+        Action invalidateCache = () => type.GetMethod("InvalidateRuntimeStatusCache", staticFlags)
+            .Invoke(null, null);
+        Action<string> cacheReady = delegate(string target)
+        {
+            invalidateCache();
+            type.GetMethod("StoreRuntimeStatusCache", staticFlags).Invoke(null, new object[] {
+                target, new RuntimeEnvironmentStatus {
+                    PythonCompatible = true, CudaReady = true, EngineReady = true,
+                    PythonVersion = "3.14.7"
+                }
+            });
+        };
+        invalidateCache();
+        try
+        {
+            Func<string, string> makeRoot = delegate(string name)
+            {
+                string folder = Path.Combine(root, name);
+                Directory.CreateDirectory(Path.Combine(folder, "bin"));
+                Directory.CreateDirectory(Path.Combine(folder, "serve"));
+                Directory.CreateDirectory(Path.Combine(folder, ".venv", "Scripts"));
+                foreach (string file in new[] {
+                    "bin\\basalt.exe", "serve\\server.py", "requirements.txt",
+                    ".venv\\Scripts\\python.exe", ".venv\\pyvenv.cfg" })
+                    File.WriteAllText(Path.Combine(folder, file), "");
+                return folder;
+            };
+
+            // A deep check finishing after install/model scan must seed presets
+            // and turn the chip green without clicking Save.
+            string fresh = makeRoot("fresh");
+            CreateModel(Path.Combine(fresh, "models", "fresh.basalt"),
+                "qwen4exp", 262144, true, true, true);
+            using (var wizard = new SetupWizardForm(fresh, 0))
+            {
+                Assert(!File.Exists(Path.Combine(fresh, SetupWizardForm.ContextConfigs[0])),
+                    "Presets wait for a verified ready runtime");
+                var status = (Control)type.GetField("configStatus", flags).GetValue(wizard);
+                Assert(status.Text.Contains("△"), "Unverified runtime keeps the pending hint");
+                type.GetMethod("ApplyEnvironmentStatusCore", flags).Invoke(wizard, new object[] {
+                    new RuntimeEnvironmentStatus {
+                        PythonCompatible = true, CudaReady = true, EngineReady = true,
+                        PythonVersion = "3.14.7"
+                    }, true
+                });
+                foreach (string name in SetupWizardForm.ContextConfigs)
+                {
+                    Assert(File.Exists(Path.Combine(fresh, name)),
+                        "Wizard auto-generates " + name + " once the runtime is ready");
+                }
+                Assert(status.Text.Contains("7") && !status.Text.Contains("△") &&
+                    status.ForeColor == Color.FromArgb(78, 211, 154),
+                    "Auto-generated configs turn the status green without Save: " + status.Text);
+                var doc = LauncherConfig.Read(Path.Combine(fresh, SetupWizardForm.ContextConfigs[0]));
+                var entry = (Dictionary<string, object>)((IList)doc["models"])[0];
+                Assert(Equals(entry["alias"], "fresh"),
+                    "Auto-generated preset points at the selected model alias");
+            }
+
+            // Reopening a wizard with a fresh ready status cache must also seed
+            // presets after the model scan that runs later in the constructor.
+            string cached = makeRoot("cached");
+            CreateModel(Path.Combine(cached, "models", "cached.basalt"),
+                "qwen4exp", 262144, true, true, true);
+            cacheReady(cached);
+            using (var wizard = new SetupWizardForm(cached, 0))
+            {
+                foreach (string name in SetupWizardForm.ContextConfigs)
+                {
+                    Assert(File.Exists(Path.Combine(cached, name)),
+                        "Cached ready runtime auto-generates " + name);
+                }
+                var status = (Control)type.GetField("configStatus", flags).GetValue(wizard);
+                Assert(status.Text.Contains("7") && !status.Text.Contains("△") &&
+                    status.ForeColor == Color.FromArgb(78, 211, 154),
+                    "Cached ready runtime starts with a green config status");
+            }
+
+            string partial = makeRoot("partial");
+            CreateModel(Path.Combine(partial, "models", "partial.basalt"),
+                "qwen4exp", 262144, true, true, true);
+            string existingPath = Path.Combine(partial, SetupWizardForm.ContextConfigs[0]);
+            const string sentinel = "{\"version\":2,\"models\":[]}";
+            File.WriteAllText(existingPath, sentinel);
+            cacheReady(partial);
+            using (var wizard = new SetupWizardForm(partial, 0))
+            {
+                Assert(File.ReadAllText(existingPath) == sentinel,
+                    "Existing preset bytes stay untouched until explicit Save");
+                Assert(!File.Exists(Path.Combine(partial, SetupWizardForm.ContextConfigs[1])),
+                    "Partial deployments do not auto-fill missing presets");
+                var status = (Control)type.GetField("configStatus", flags).GetValue(wizard);
+                Assert(status.Text.Contains("△"), "Partial configs keep the pending warning");
+            }
+
+            string empty = makeRoot("empty");
+            cacheReady(empty);
+            using (var wizard = new SetupWizardForm(empty, 0))
+            {
+                foreach (string name in SetupWizardForm.ContextConfigs)
+                {
+                    Assert(!File.Exists(Path.Combine(empty, name)),
+                        "No presets are generated without a usable model");
+                }
+                var status = (Control)type.GetField("configStatus", flags).GetValue(wizard);
+                Assert(status.Text.Contains("△") &&
+                    status.ForeColor == Color.FromArgb(240, 188, 116),
+                    "Fresh folder without a model keeps the pending config hint");
+            }
+        }
+        finally
+        {
+            invalidateCache();
+            LauncherStorage.CustomModelsDirectoryOverride = previousOverride;
+        }
+    }
+
     private static void ModelCatalogChecks()
     {
         Assert(ModelCatalog.All.Length >= 12, "official catalog includes every published model");
@@ -15266,6 +15391,66 @@ private static string[] BenchFixtureLines(string profile)
                 Assert(verified.SupportsPackVersion(3, out packReasonZh, out packReasonEn),
                     "v0.8.0-ada.1 pinned record should allow v3 model packs");
 
+                // C1b. The other pinned community channel (Basalt-RTX40) uses
+                //      the same online path and must install on a clean folder
+                //      as well as on a folder left with only .basalt-runtime by
+                //      a failed earlier official setup attempt.
+                string rtxZip = makeZip(Path.Combine(root, "online-clean-rtx40",
+                    "basalt-rtx40-v0.3.12-windows-x64.zip"), "basalt-rtx40-v0.3.12-windows-x64",
+                    exeBytes, null);
+                byte[] rtxZipBytes = File.ReadAllBytes(rtxZip);
+                string rtxSha = EngineFileIdentity.HashFile(rtxZip);
+                server.Add("/rtx40-clean.zip", rtxZipBytes);
+                var rtxRelease = new CommunityEngineRelease
+                {
+                    Channel = EngineChannelKind.BasaltRtx40,
+                    Author = "FixtureRTX40",
+                    RepositoryUrl = "https://example.invalid/fixture-rtx40",
+                    Tag = "Basalt-RTX40-v0.3.12",
+                    AssetName = "basalt-rtx40-v0.3.12-windows-x64.zip",
+                    Size = rtxZipBytes.Length,
+                    Sha256 = rtxSha,
+                    Architecture = WindowsArchitectureKind.X64,
+                    CustomDownloadUrl = server.BaseUrl + "/rtx40-clean.zip"
+                };
+                CommunityEngineCatalog.OverrideForTests(EngineChannelKind.BasaltRtx40, rtxRelease);
+                string rtxTarget = Path.Combine(root, "online-clean-rtx40", "target");
+                Directory.CreateDirectory(rtxTarget);
+                failures.Clear();
+                SetupWizardForm.FailureReportOverride = delegate(Exception ex, string popup, string header)
+                {
+                    failures.Add(ex);
+                };
+                SetupWizardForm.CommunityRuntimePrepareOverride = delegate(string r,
+                    Action<SetupProgressUpdate> progress, CancellationToken token)
+                {
+                    File.WriteAllText(RuntimeLayout.Engine(r) + ".version", "Basalt-RTX40 0.3.12\n");
+                    return "fixture-python";
+                };
+                invokeCommunityInstall(rtxRelease, rtxTarget, false);
+                Assert(failures.Count == 0, "clean-machine RTX40 install should succeed, failed: " +
+                    (failures.Count > 0 ? failures[0].Message : ""));
+                Assert(File.Exists(RuntimeLayout.Engine(rtxTarget)) &&
+                    string.Equals(readRecord(rtxTarget, "channel"), "rtx40", StringComparison.OrdinalIgnoreCase) &&
+                    EngineChannelDetector.Detect(rtxTarget,
+                        new EngineDetectionOptions { AllowProbe = true, HintName = rtxRelease.AssetName })
+                        .Kind == EngineChannelKind.BasaltRtx40,
+                    "clean-machine RTX40 install must keep the engine and write its confirmed community record");
+
+                string rtxLeftoverTarget = Path.Combine(root, "online-clean-rtx40", "leftover-runtime");
+                Directory.CreateDirectory(Path.Combine(rtxLeftoverTarget, ".basalt-runtime", "cache"));
+                File.WriteAllText(Path.Combine(rtxLeftoverTarget, ".basalt-runtime", "install.lock"), "");
+                failures.Clear();
+                invokeCommunityInstall(rtxRelease, rtxLeftoverTarget, false);
+                Assert(failures.Count == 0, "RTX40 install on .basalt-runtime leftover should succeed, failed: " +
+                    (failures.Count > 0 ? failures[0].Message : ""));
+                Assert(File.Exists(RuntimeLayout.Engine(rtxLeftoverTarget)) &&
+                    Directory.Exists(Path.Combine(rtxLeftoverTarget, ".basalt-runtime", "cache")) &&
+                    EngineChannelDetector.Detect(rtxLeftoverTarget,
+                        new EngineDetectionOptions { AllowProbe = true, HintName = rtxRelease.AssetName })
+                        .Kind == EngineChannelKind.BasaltRtx40,
+                    "community install must preserve a pre-existing .basalt-runtime and commit into the same folder");
+
                 // C2. Channel confirmation and this-run verification are
                 // separate: a pinned record cannot make a post-prepare probe
                 // failure a success. Each failure must report clearly, clean
@@ -17763,6 +17948,7 @@ private static string[] BenchFixtureLines(string profile)
                 WindowsArchitectureChecks(Path.Combine(root, "dual-arch"));
                 SetupWizardLayout(Path.Combine(root, "wizard"));
                 WizardCacheChecks(Path.Combine(root, "wizard-cache"));
+                WizardAutoConfigChecks(Path.Combine(root, "wizard-auto-config"));
                 StorageLayoutChecks(Path.Combine(root, "storage-layout"));
                 StorageLayoutRepairChecks(Path.Combine(root, "storage-layout-repair"));
                 StorageLayoutSecondRepairChecks(Path.Combine(root, "storage-layout-second-repair"), null);
@@ -17796,6 +17982,7 @@ private static string[] BenchFixtureLines(string profile)
             CustomModelsDirChecks(Path.Combine(root, "custom-models"));
             ImportedZipTargetChecks(Path.Combine(root, "imported-zip"));
             WizardCacheChecks(Path.Combine(root, "wizard-cache"));
+            WizardAutoConfigChecks(Path.Combine(root, "wizard-auto-config"));
             PerformanceOverlayChecks();
             SettingsSafetyChecks(Path.Combine(root, "settings"));
             LanShareChecks(Path.Combine(root, "lan"));
