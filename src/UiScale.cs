@@ -9,6 +9,23 @@ namespace BasaltLauncher
 {
     internal static class UiScale
     {
+        private static bool appIconLoaded;
+        private static Icon appIcon;
+
+        internal static Icon AppIcon
+        {
+            get
+            {
+                if (!appIconLoaded)
+                {
+                    appIconLoaded = true;
+                    try { appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+                    catch { appIcon = null; }
+                }
+                return appIcon;
+            }
+        }
+
         internal static float Fit(int dpi, Size design, Size available)
         {
             return Fit(dpi / 96f, design, available);
@@ -68,7 +85,20 @@ namespace BasaltLauncher
         private bool fitPositionOnRefresh;
         private bool applyingScale;
         private bool windowShown;
+        private bool cloakedForFirstFrame;
+        private bool firstVisiblePainted;
+        private bool closingFadeActive;
+        private bool closingFadeDone;
+        private bool closeFadeLayered;
+        private DialogResult pendingCloseResult;
+        private bool? appliedWindowThemeLight;
         internal bool HasBeenShown { get { return windowShown; } }
+        internal bool IsClosingFadeActive { get { return closingFadeActive; } }
+        protected virtual bool UseNativeOpenTransition { get { return true; } }
+        private bool ShouldUseNativeTransition
+        {
+            get { return UseNativeOpenTransition && !TrayHost.Background && UiMotion.Enabled; }
+        }
         private int layoutEpoch;
         private UiScaleSnapshotOverlay zoomOverlay;
         private Rectangle zoomTargetBounds;
@@ -107,23 +137,73 @@ namespace BasaltLauncher
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            // Keep DWM transitions off for top-level forms while they are being
-            // shown or dismissed. Windows 11's fade/scale transition reveals a
-            // window's DWM surface before WinForms has finished its first paint
-            // (and fades it back in place on close), which shows up as partial
-            // content and semi-transparent ghosts over the owner window.
-            // The main window explicitly enables the native collapse transition
-            // just before minimizing instead (see ControlForm.WndProc/TrayHost).
-            UiMotion.DisableWindowTransitions(Handle);
-            ApplyWindowTheme();
+            appliedWindowThemeLight = null;
+            firstVisiblePainted = false;
+            // Secondary dialogs use native Windows 11 DWM scale+fade transitions
+            // paired with synchronous first-frame painting in SetVisibleCore(true).
+            // The main window (and background/tray launches) stay cloaked until
+            // fully painted so cold startup never flashes an empty frame.
+            if (ShouldUseNativeTransition)
+            {
+                UiMotion.EnableWindowTransitions(Handle);
+                cloakedForFirstFrame = false;
+            }
+            else
+            {
+                UiMotion.DisableWindowTransitions(Handle);
+                if (!windowShown)
+                {
+                    cloakedForFirstFrame = UiMotion.SetWindowCloaked(Handle, true);
+                }
+            }
+            ApplyWindowTheme(false);
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            if (value)
+            {
+                if (closingFadeActive)
+                {
+                    UiMotion.Stop(this, "form-close-fade");
+                }
+                closingFadeActive = false;
+                closingFadeDone = false;
+                if (closeFadeLayered && IsHandleCreated)
+                {
+                    closeFadeLayered = false;
+                    UiMotion.RestoreOpaque(Handle);
+                }
+            }
+            if (!value && windowShown && IsHandleCreated)
+            {
+                // Disable DWM fade-out right before hiding or dismissing a
+                // modal dialog so it never leaves a semi-transparent ghost
+                // over the owner window.
+                UiMotion.DisableWindowTransitions(Handle);
+            }
+            base.SetVisibleCore(value);
+            if (value && !firstVisiblePainted && IsHandleCreated && Visible &&
+                !cloakedForFirstFrame && !TrayHost.Background)
+            {
+                firstVisiblePainted = true;
+                UiMotion.PaintWindowSynchronously(this);
+            }
         }
 
         internal void ApplyWindowTheme()
         {
+            ApplyWindowTheme(windowShown && Visible);
+        }
+
+        internal void ApplyWindowTheme(bool flush)
+        {
             if (!IsHandleCreated) return;
+            bool isLight = UiTheme.IsLight;
+            if (appliedWindowThemeLight.HasValue && appliedWindowThemeLight.Value == isLight) return;
             try
             {
-                int enabled = UiTheme.IsLight ? 0 : 1;
+                int enabled = isLight ? 0 : 1;
                 // Windows 10 20H1+; 19 is the older fallback.
                 if (DwmSetWindowAttribute(Handle, 20, ref enabled, sizeof(int)) != 0)
                 {
@@ -138,9 +218,13 @@ namespace BasaltLauncher
                 DwmSetWindowAttribute(Handle, 36, ref captionText, sizeof(int));
                 int border = ColorTranslator.ToWin32(UiTheme.TitleBarBorder);
                 DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int));
-                // Make sure the non-client attributes are committed before
-                // the first visible frame reaches the compositor.
-                DwmFlush();
+                appliedWindowThemeLight = isLight;
+                // Make sure live theme changes commit before the next frame.
+                // Skip during initial load while the window is still cloaked.
+                if (flush && Visible && !cloakedForFirstFrame)
+                {
+                    DwmFlush();
+                }
             }
             catch
             {
@@ -155,15 +239,23 @@ namespace BasaltLauncher
 
         protected override void OnLoad(EventArgs e)
         {
-            if (designFont == null)
+            UiPaint.Suspend(this);
+            try
             {
-                designSize = ClientSize;
-                designFont = Font;
-                CaptureLayout(this);
-                ApplyUiScale(Owner ?? this, true, null, null);
+                if (designFont == null)
+                {
+                    designSize = ClientSize;
+                    designFont = Font;
+                    CaptureLayout(this);
+                    ApplyUiScale(Owner ?? this, true, null, null);
+                }
+                UiTheme.ApplyToForm(this);
+                base.OnLoad(e);
             }
-            UiTheme.ApplyToForm(this);
-            base.OnLoad(e);
+            finally
+            {
+                UiPaint.Resume(this);
+            }
         }
 
         protected override void OnShown(EventArgs e)
@@ -176,16 +268,49 @@ namespace BasaltLauncher
             refreshQueued = false;
             fitPositionOnRefresh = false;
             windowShown = true;
-            // Recreated handles lose the attribute; keep DWM open/close
-            // transitions disabled so the first frame and closing frame are
-            // clean and complete.
-            UiMotion.DisableWindowTransitions(Handle);
+            // Keep native Win11 transitions enabled for dialogs when allowed;
+            // keep main/background windows disabled so startup and tray hide stay clean.
+            if (ShouldUseNativeTransition)
+            {
+                UiMotion.EnableWindowTransitions(Handle);
+            }
+            else
+            {
+                UiMotion.DisableWindowTransitions(Handle);
+            }
             TrayHost.Shown(this);
+            if (cloakedForFirstFrame)
+            {
+                // Synchronously paint and uncloak before subclass Shown handlers
+                // run so the first visible frame is always 100% populated.
+                UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+            }
+            else if (!firstVisiblePainted && IsHandleCreated && Visible)
+            {
+                firstVisiblePainted = true;
+                UiMotion.PaintWindowSynchronously(this);
+            }
             base.OnShown(e);
-            // Force the queued first paint through now, before returning to the
-            // modal loop, so the first composited frame contains every child
-            // control instead of showing an empty card/header for one frame.
-            if (IsHandleCreated && Visible) Update();
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible && windowShown && cloakedForFirstFrame)
+            {
+                UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+            }
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            cloakedForFirstFrame = false;
+            firstVisiblePainted = false;
+            closeFadeLayered = false;
+            closingFadeActive = false;
+            closingFadeDone = false;
+            appliedWindowThemeLight = null;
+            base.OnHandleDestroyed(e);
         }
 
         internal Font ScaledFont(Font source)
@@ -632,15 +757,92 @@ namespace BasaltLauncher
             }
         }
 
+        private bool ShouldPlayCloseFade(FormClosingEventArgs e)
+        {
+            return UseNativeOpenTransition && UiMotion.Enabled &&
+                windowShown && Visible && Opacity > 0.05 &&
+                WindowState != FormWindowState.Minimized &&
+                !TrayHost.Background && !TrayHost.Exiting &&
+                e.CloseReason == CloseReason.UserClosing &&
+                Bounds.Right > -1000 && Bounds.Bottom > -1000;
+        }
+
+        private bool TryBeginCloseFade()
+        {
+            pendingCloseResult = DialogResult != DialogResult.None
+                ? DialogResult
+                : (Modal ? DialogResult.Cancel : DialogResult.None);
+            UiMotion.DisableWindowTransitions(Handle);
+            if (!UiMotion.EnableLayeredAlpha(Handle, 255, true))
+            {
+                return false;
+            }
+            closeFadeLayered = true;
+            closingFadeActive = true;
+            UiMotion.Animate(this, "form-close-fade", 1f, 0f, UiMotion.DialogCloseFadeMs,
+                delegate(float amount)
+                {
+                    if (IsDisposed || !IsHandleCreated) return;
+                    byte alpha = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(255f * amount)));
+                    UiMotion.SetWindowAlpha(Handle, alpha);
+                    if (amount <= 0.001f)
+                    {
+                        UiMotion.SetWindowAlpha(Handle, 0);
+                        closingFadeActive = false;
+                        closingFadeDone = true;
+                        if (!IsDisposed)
+                        {
+                            if (Modal)
+                            {
+                                DialogResult = pendingCloseResult != DialogResult.None
+                                    ? pendingCloseResult
+                                    : DialogResult.Cancel;
+                            }
+                            else
+                            {
+                                Close();
+                            }
+                        }
+                    }
+                }, UiMotionCurve.Windows11Exit, true);
+            return true;
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            if (closingFadeDone)
+            {
+                return;
+            }
+            if (closingFadeActive)
+            {
+                if (e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                UiMotion.Stop(this, "form-close-fade");
+                closingFadeActive = false;
+                closingFadeDone = true;
+                return;
+            }
             if (TrayHost.HandleClosing(this, e))
             {
                 e.Cancel = true;
                 return;
             }
             CancelUiZoomAnimation();
+            UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
             base.OnFormClosing(e);
+            if (e.Cancel || !IsHandleCreated)
+            {
+                return;
+            }
+            UiMotion.DisableWindowTransitions(Handle);
+            if (ShouldPlayCloseFade(e) && TryBeginCloseFade())
+            {
+                e.Cancel = true;
+            }
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
@@ -653,7 +855,9 @@ namespace BasaltLauncher
         {
             if (disposing)
             {
+                UiMotion.Stop(this, "form-close-fade");
                 CancelUiZoomAnimation();
+                UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
             }
             base.Dispose(disposing);
             if (disposing)

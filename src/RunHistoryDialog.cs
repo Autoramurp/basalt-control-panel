@@ -2653,13 +2653,7 @@ internal static string RunTitle(RunRecord run)
             Font = new Font("Microsoft YaHei UI", 8.7F, FontStyle.Regular, GraphicsUnit.Point);
             KeyPreview = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             list = new RunHistoryListTable();
             list.Location = new Point(12, 12);
@@ -2800,6 +2794,7 @@ internal static string RunTitle(RunRecord run)
         {
             base.OnLoad(e);
             ApplyThemeColors();
+            if (list != null) ActiveControl = list;
         }
 
         protected override void OnShown(EventArgs e)

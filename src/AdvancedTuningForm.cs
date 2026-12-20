@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.Windows.Forms;
 
 namespace BasaltLauncher
@@ -38,6 +39,8 @@ namespace BasaltLauncher
         private readonly bool supportsPleIo;
         private readonly bool supportsPleInflight;
         private readonly bool supportsConversationCache;
+        private readonly bool supportsRelaxedDrafting;
+        private readonly bool supportsLossyRouting;
         private readonly int defaultDraftExperts;
 
         private readonly string[] drafterValues;
@@ -53,6 +56,12 @@ namespace BasaltLauncher
         private readonly int[] pleInflightValues;
         private readonly int[] conversationRamValues;
         private readonly int[] conversationDiskValues;
+        private readonly double[] relaxedValues;
+        private readonly string[] relaxedLabels;
+        private readonly string[] routePriorValues;
+        private readonly string[] routePriorLabels;
+        private readonly string[] routeTailSkipValues;
+        private readonly string[] routeTailSkipLabels;
 
         private readonly List<Panel> pages = new List<Panel>();
         private readonly List<string> tabTitles = new List<string>();
@@ -71,6 +80,9 @@ namespace BasaltLauncher
         private int pleInflightIndex;
         private int conversationRamIndex;
         private int conversationDiskIndex;
+        private int relaxedIndex;
+        private int routePriorIndex;
+        private int routeTailSkipIndex;
         private OptionPopup activePopup;
         private SetupSelect pleInflightSelect;
         private SetupSelect drafterSelect;
@@ -80,6 +92,9 @@ namespace BasaltLauncher
         private SetupSelect residentModeSelect;
         private SetupSelect residentBudgetSelect;
         private SetupSelect adaptSwapsSelect;
+        private SetupSelect relaxedDraftingSelect;
+        private SetupSelect routePriorSelect;
+        private SetupSelect routeTailSkipSelect;
         private readonly int currentSpec;
         private readonly Dictionary<SetupSelect, Label> rowDetails =
             new Dictionary<SetupSelect, Label>();
@@ -99,6 +114,9 @@ namespace BasaltLauncher
         public int PoolWorkersValue, ConversationSlotsValue, ConversationMinFreeMibValue;
         public int ConversationCacheMibValue;
         public int ConversationCacheDiskMibValue;
+        public double RelaxedDraftingValue;
+        public string RoutePriorValue = "";
+        public string RouteTailSkipValue = "";
 
         public AdvancedTuningForm(BasaltModelInfo info, string drafter,
             int draftExperts, int mtpMaxT, int mtpWindow, bool residentExperts,
@@ -106,7 +124,8 @@ namespace BasaltLauncher
             int conversationCacheMib, int conversationCacheDiskMib,
             bool dmtpSupported = true, string root = null,
             int poolWorkers = -1, int slots = -1, int minFreeMib = -1,
-            int currentSpec = -1)
+            int currentSpec = -1, double relaxedDrafting = 0,
+            string routePrior = "", string routeTailSkip = "")
         {
             this.info = info;
             this.currentSpec = currentSpec;
@@ -121,6 +140,8 @@ namespace BasaltLauncher
             supportsPleIo = BasaltModelInspector.SupportsPleIo(info);
             supportsPleInflight = BasaltModelInspector.SupportsPleInflight(info);
             supportsConversationCache = info != null && info.Valid;
+            supportsRelaxedDrafting = EngineTuning.SupportsRelaxedDraftingFlag(info, root);
+            supportsLossyRouting = EngineTuning.SupportsLossyRoutingFlags(info, root);
             defaultDraftExperts = BasaltModelInspector.DefaultDraftExperts(info);
 
             var drafterValueList = new List<string> { "" };
@@ -161,6 +182,77 @@ namespace BasaltLauncher
             PleInflightValue = pleInflight;
             ConversationCacheMibValue = conversationCacheMib;
             ConversationCacheDiskMibValue = conversationCacheDiskMib;
+            RelaxedDraftingValue = EngineTuning.NormalizeRelaxedDrafting(relaxedDrafting);
+            RoutePriorValue = EngineTuning.NormalizeRoutePrior(routePrior);
+            RouteTailSkipValue = EngineTuning.NormalizeRouteTailSkip(info, routeTailSkip);
+
+            var relaxedList = new List<double> { 0.0, 0.5, 0.35, 0.25 };
+            if (RelaxedDraftingValue > 0 && !relaxedList.Exists(x => Math.Abs(x - RelaxedDraftingValue) < 0.001))
+                relaxedList.Add(RelaxedDraftingValue);
+            relaxedList.Sort(delegate(double a, double b)
+            {
+                if (a <= 0) return b <= 0 ? 0 : -1;
+                if (b <= 0) return 1;
+                return b.CompareTo(a);
+            });
+            relaxedValues = relaxedList.ToArray();
+            relaxedLabels = new string[relaxedValues.Length];
+            for (int i = 0; i < relaxedValues.Length; i++)
+            {
+                double val = relaxedValues[i];
+                relaxedLabels[i] = val <= 0
+                    ? UiLanguage.T("关闭（精确）", "Off (exact)")
+                    : Math.Abs(val - 0.5) < 0.001
+                        ? "0.5" + UiLanguage.T("（推荐）", " (rec)")
+                        : val.ToString("0.##", CultureInfo.InvariantCulture);
+            }
+            relaxedIndex = 0;
+            for (int i = 0; i < relaxedValues.Length; i++)
+            {
+                if (Math.Abs(relaxedValues[i] - RelaxedDraftingValue) < 0.001) { relaxedIndex = i; break; }
+            }
+
+            var priorList = new List<string> { "", "auto", "0.25", "0.5", "1" };
+            if (RoutePriorValue.Length > 0 &&
+                !priorList.Exists(x => string.Equals(x, RoutePriorValue, StringComparison.OrdinalIgnoreCase)))
+                priorList.Add(RoutePriorValue);
+            routePriorValues = priorList.ToArray();
+            routePriorLabels = new string[routePriorValues.Length];
+            string defaultPrior = BasaltModelInspector.DefaultRoutePriorLabel(info);
+            for (int i = 0; i < routePriorValues.Length; i++)
+            {
+                string val = routePriorValues[i];
+                routePriorLabels[i] = val.Length == 0
+                    ? UiLanguage.T("关闭（无损）", "Off (exact)")
+                    : val == "auto"
+                        ? (defaultPrior.Length > 0
+                            ? UiLanguage.T("自动（", "Auto (") + defaultPrior + ")"
+                            : UiLanguage.T("自动", "Auto"))
+                        : val;
+            }
+            routePriorIndex = Math.Max(0, IndexOf(routePriorValues, RoutePriorValue));
+
+            int maxTailSkip = BasaltModelInspector.MaxRouteTailSkip(info);
+            var skipList = new List<string> { "", "auto" };
+            for (int r = 1; r <= Math.Min(4, maxTailSkip); r++)
+                skipList.Add(r.ToString(CultureInfo.InvariantCulture));
+            if (RouteTailSkipValue.Length > 0 &&
+                !skipList.Exists(x => string.Equals(x, RouteTailSkipValue, StringComparison.OrdinalIgnoreCase)))
+                skipList.Add(RouteTailSkipValue);
+            routeTailSkipValues = skipList.ToArray();
+            routeTailSkipLabels = new string[routeTailSkipValues.Length];
+            for (int i = 0; i < routeTailSkipValues.Length; i++)
+            {
+                string val = routeTailSkipValues[i];
+                routeTailSkipLabels[i] = val.Length == 0
+                    ? UiLanguage.T("关闭（无损）", "Off (exact)")
+                    : val == "auto"
+                        ? (maxTailSkip > 0
+                            ? UiLanguage.T("自动（", "Auto (") + maxTailSkip + ")"
+                            : UiLanguage.T("自动", "Auto"))
+                        : val;
+            }
+            routeTailSkipIndex = Math.Max(0, IndexOf(routeTailSkipValues, RouteTailSkipValue));
 
             draftExpertValues = BuildIntValues(DraftExpertBase, draftExperts);
             draftExpertLabels = new string[draftExpertValues.Length];
@@ -219,7 +311,7 @@ namespace BasaltLauncher
                 Math.Max(0, Math.Min(1048576, conversationCacheDiskMib)));
 
             Text = UiLanguage.T("性能调优 · 高级", "Performance · advanced");
-            ClientSize = new Size(470, 318);
+            ClientSize = new Size(520, 318);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -237,10 +329,10 @@ namespace BasaltLauncher
             AddLabel(this,
                 UiLanguage.T("按分类调整高级参数；仅显示当前模型支持的项。",
                     "Advanced tuning by category; only flags this model supports."),
-                20, 38, 430, 18, 7.2F, Color.FromArgb(126, 139, 153), false);
+                20, 38, 480, 18, 7.2F, Color.FromArgb(126, 139, 153), false);
 
             pageHost.Location = new Point(18, 94);
-            pageHost.Size = new Size(434, 150);
+            pageHost.Size = new Size(484, 150);
             pageHost.BackColor = Color.FromArgb(12, 16, 22);
             pageHost.Visible = false;
             Controls.Add(pageHost);
@@ -268,6 +360,10 @@ namespace BasaltLauncher
             {
                 AddPage(UiLanguage.T("表读取", "PLE"), BuildPlePage);
             }
+            if (supportsRelaxedDrafting || supportsLossyRouting)
+            {
+                AddPage(UiLanguage.T("速度加速", "Speed"), BuildSpeedPage);
+            }
             if (supportsConversationCache)
             {
                 bool slotsSupported = EngineCapabilities.SupportsFlag(root, "conversation-cache-slots");
@@ -279,11 +375,11 @@ namespace BasaltLauncher
             BuildTabs();
 
             var cancel = MakeButton(UiLanguage.T("取消", "Cancel"),
-                286, 272, 76, 30, false);
+                336, 272, 76, 30, false);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(cancel);
             var save = MakeButton(UiLanguage.T("确定", "OK"),
-                382, 272, 70, 30, true);
+                432, 272, 70, 30, true);
             save.Click += delegate
             {
                 if (!ReadNumber(poolWorkersInput, 1, Math.Max(Environment.ProcessorCount, poolWorkers), true, ref PoolWorkersValue) ||
@@ -325,6 +421,15 @@ namespace BasaltLauncher
                     ConversationCacheDiskMibValue =
                         conversationDiskValues[conversationDiskIndex];
                 }
+                if (supportsRelaxedDrafting)
+                {
+                    RelaxedDraftingValue = relaxedValues[relaxedIndex];
+                }
+                if (supportsLossyRouting)
+                {
+                    RoutePriorValue = routePriorValues[routePriorIndex];
+                    RouteTailSkipValue = routeTailSkipValues[routeTailSkipIndex];
+                }
                 DialogResult = DialogResult.OK;
                 Close();
             };
@@ -353,16 +458,16 @@ namespace BasaltLauncher
             }
             if (pages.Count == 1)
             {
-                pageHost.Bounds = new Rectangle(18, 70, 434, 174);
+                pageHost.Bounds = new Rectangle(18, 70, 484, 174);
                 pageHost.Visible = true;
                 ShowPage(0);
                 return;
             }
 
-            pageHost.Bounds = new Rectangle(18, 94, 434, 150);
+            pageHost.Bounds = new Rectangle(18, 94, 484, 150);
             pageHost.Visible = true;
             int gap = 6;
-            int width = (434 - gap * (pages.Count - 1)) / pages.Count;
+            int width = (484 - gap * (pages.Count - 1)) / pages.Count;
             for (int i = 0; i < pages.Count; i++)
             {
                 int page = i;
@@ -601,6 +706,84 @@ namespace BasaltLauncher
                     "仅“常驻内存”专家缓存可用；文件映射不适用换入批量",
                     "Only for resident expert cache; file mapping has no swap batches"));
             }
+            UpdateSpeedRows();
+        }
+
+        private void BuildSpeedPage(Panel page)
+        {
+            int total = (supportsRelaxedDrafting ? 1 : 0) + (supportsLossyRouting ? 2 : 0);
+            int row = 0;
+            if (supportsRelaxedDrafting)
+            {
+                relaxedDraftingSelect = AddRow(page, row++, total,
+                    UiLanguage.T("宽松草稿", "Relaxed drafting"),
+                    UiLanguage.T("采样下放宽草稿校验；JSON/工具精确",
+                        "Sampling only; JSON/tools stay exact"),
+                    relaxedLabels, relaxedIndex, delegate(int index)
+                    {
+                        relaxedIndex = index;
+                    });
+            }
+            if (supportsLossyRouting)
+            {
+                routePriorSelect = AddRow(page, row++, total,
+                    UiLanguage.T("显存路由偏置", "Route prior"),
+                    UiLanguage.T("溢出专家时优先命中显存专家（轻微近似）",
+                        "Favor VRAM experts when spilled (approx.)"),
+                    routePriorLabels, routePriorIndex, delegate(int index)
+                    {
+                        routePriorIndex = index;
+                    });
+                routeTailSkipSelect = AddRow(page, row++, total,
+                    UiLanguage.T("尾专家跳过", "Route tail skip"),
+                    UiLanguage.T("跳过低权重的溢出尾专家（轻微近似）",
+                        "Skip low-weight spilled tail experts (approx.)"),
+                    routeTailSkipLabels, routeTailSkipIndex, delegate(int index)
+                    {
+                        routeTailSkipIndex = index;
+                    });
+            }
+            UpdateSpeedRows();
+        }
+
+        private void UpdateSpeedRows()
+        {
+            if (relaxedDraftingSelect != null)
+            {
+                bool specOff = currentSpec == 0;
+                relaxedDraftingSelect.Enabled = !specOff;
+                SetRowDetail(relaxedDraftingSelect, specOff
+                    ? UiLanguage.T("投机解码已关闭，暂不使用", "Speculative decoding is off")
+                    : null);
+            }
+            bool routingDisabled = supportsExpertCache && residentModeIndex != 0;
+            string mmapHint = UiLanguage.T(
+                "仅“常驻内存”专家缓存可用；文件映射不适用",
+                "Resident cache only; unused with file mapping");
+            if (routePriorSelect != null)
+            {
+                routePriorSelect.Enabled = !routingDisabled;
+                SetRowDetail(routePriorSelect, routingDisabled ? mmapHint : null);
+            }
+            if (routeTailSkipSelect != null)
+            {
+                routeTailSkipSelect.Enabled = !routingDisabled;
+                SetRowDetail(routeTailSkipSelect, routingDisabled ? mmapHint : null);
+            }
+        }
+
+        internal bool RelaxedDraftingRowEnabled
+        {
+            get { return relaxedDraftingSelect != null && relaxedDraftingSelect.Enabled; }
+        }
+
+        internal bool LossyRoutingRowsEnabled
+        {
+            get
+            {
+                return routePriorSelect != null && routePriorSelect.Enabled &&
+                    (routeTailSkipSelect == null || routeTailSkipSelect.Enabled);
+            }
         }
 
         internal bool AdaptSwapsRowEnabled
@@ -692,7 +875,7 @@ namespace BasaltLauncher
                 AccessibleName = title
             };
             page.Controls.Add(input);
-            AddLabel(page, detail, 312, top - 2, 122, 30, 6.8F, Color.FromArgb(126, 139, 153), false);
+            AddLabel(page, detail, 312, top - 2, 172, 30, 6.8F, Color.FromArgb(126, 139, 153), false);
             return input;
         }
 
@@ -750,7 +933,7 @@ namespace BasaltLauncher
                 });
             };
             page.Controls.Add(select);
-            var detailLabel = AddLabel(page, detail, 312, top - 2, 122, 28, 6.7F,
+            var detailLabel = AddLabel(page, detail, 312, top - 2, 172, 28, 6.7F,
                 Color.FromArgb(136, 149, 164), false);
             rowDetails[select] = detailLabel;
             rowDetailDefaults[select] = detail ?? "";

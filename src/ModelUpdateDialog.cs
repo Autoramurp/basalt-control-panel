@@ -35,13 +35,7 @@ namespace BasaltLauncher
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             int y = 14;
             AddLabel(this, entry.DisplayName, 20, y, 400, 24, 12F, true,

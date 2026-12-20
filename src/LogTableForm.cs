@@ -66,13 +66,7 @@ namespace BasaltLauncher
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             AddLabel(this, "运行日志", 24, 16, 360, 34, 18F, true,
                 Color.FromArgb(246, 248, 251));

@@ -61,7 +61,7 @@ namespace BasaltLauncher
             BackColor = Color.FromArgb(12, 16, 22);
             Font = new Font("Microsoft YaHei UI", 9F);
             AutoScaleMode = AutoScaleMode.None;
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
             Body = new NoticeText(title, subtitle, hardware, cause, advice) { BackColor = Color.Transparent };
             Controls.Add(Body);
             copy = MakeButton(this, UiLanguage.T("复制信息", "Copy"), false);

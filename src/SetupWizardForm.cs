@@ -19,9 +19,10 @@ namespace BasaltLauncher
     internal sealed class SetupWizardForm : ScaledForm
     {
         internal static readonly string[] ContextLabels =
-            { "128K", "192K", "256K", "384K", "512K", "768K", "1M" };
+            { "64K", "128K", "192K", "256K", "384K", "512K", "768K", "1M" };
         internal static readonly string[] ContextConfigs =
         {
+            "basalt_config_64k.json",
             "basalt_config_128k.json",
             "basalt_config_192k.json",
             "basalt_config_256k.json",
@@ -31,8 +32,13 @@ namespace BasaltLauncher
             "basalt_config_1m.json"
         };
         internal static readonly long[] ContextTokens =
-            { 131072, 196608, 262144, 393216, 524288, 786432, 1048576 };
-        internal const int DefaultContextIndex = 4;
+            { 65536, 131072, 196608, 262144, 393216, 524288, 786432, 1048576 };
+        internal const int DefaultContextIndex = 5;
+        // Preset arrays above insert 64K before the original seven entries.
+        // Bump this whenever preset indices move; older preferences carry no
+        // schema key and need their index and YaRN hash shifted once.
+        internal const int ContextPreferenceSchema = 2;
+        internal const int LegacyContextPresetCount = 7;
 
         internal static long ContextTokensForConfig(string config)
         {
@@ -158,13 +164,7 @@ namespace BasaltLauncher
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             AddLabel(this, "配置 Basalt", 28, 14, 420, 38, 20F,
                 Color.FromArgb(246, 248, 251), true);
@@ -341,6 +341,8 @@ namespace BasaltLauncher
             rescanButton = MakeButton("重新扫描", 566, 105, 112, 30, false);
             rescanButton.Click += delegate
             {
+                InvalidateModelScanCache();
+                BasaltModelInspector.InvalidateCache();
                 ApplyModelsDirInput();
                 RefreshModelChoices(true);
             };
@@ -421,18 +423,16 @@ namespace BasaltLauncher
                 // the handle existed. Re-running it here blocked the message
                 // loop after the window became visible, so the first frame could
                 // paint the header/model card without the environment card.
-                Activate();
-                BringToFront();
+                if (!ContainsFocus)
+                {
+                    Activate();
+                    BringToFront();
+                }
                 if (rootBox != null)
                 {
                     rootBox.SelectionStart = rootBox.Text.Length;
                     rootBox.SelectionLength = 0;
                 }
-                BeginInvoke(new Action(delegate
-                {
-                    Activate();
-                    BringToFront();
-                }));
             };
         }
 
@@ -459,15 +459,142 @@ namespace BasaltLauncher
             return ScanModels(root, null);
         }
 
+        private sealed class ModelScanCacheEntry
+        {
+            internal string Signature;
+            internal bool HadBasaltFile;
+            internal List<SetupModelEntry> Entries;
+        }
+
+        private const int MaxModelScanCacheEntries = 32;
+        private static readonly object ModelScanCacheLock = new object();
+        private static readonly Dictionary<string, ModelScanCacheEntry> ModelScanCache =
+            new Dictionary<string, ModelScanCacheEntry>(StringComparer.OrdinalIgnoreCase);
+
+        internal static void InvalidateModelScanCache()
+        {
+            lock (ModelScanCacheLock)
+            {
+                ModelScanCache.Clear();
+            }
+        }
+
+        private static string ModelScanCacheKey(string root, string folder)
+        {
+            return (root ?? "").Trim() + "\n" + (folder ?? "").Trim();
+        }
+
+        private static string ComputeModelScanSignature(string root, string folder, out bool hadBasaltFile)
+        {
+            hadBasaltFile = false;
+            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+            {
+                return null;
+            }
+            var sb = new StringBuilder(256);
+            try
+            {
+                sb.Append(folder.ToLowerInvariant()).Append('|');
+                sb.Append(Directory.GetLastWriteTimeUtc(folder).Ticks).Append('|');
+                string[] paths = Directory.GetFiles(folder, "*.basalt", SearchOption.TopDirectoryOnly);
+                Array.Sort(paths, StringComparer.OrdinalIgnoreCase);
+                foreach (string p in paths)
+                {
+                    hadBasaltFile = true;
+                    try
+                    {
+                        var fi = new FileInfo(p);
+                        sb.Append(Path.GetFileName(p).ToLowerInvariant())
+                          .Append(':')
+                          .Append(fi.Length)
+                          .Append(':')
+                          .Append(fi.LastWriteTimeUtc.Ticks)
+                          .Append(';');
+                    }
+                    catch
+                    {
+                        sb.Append(Path.GetFileName(p).ToLowerInvariant()).Append(":err;");
+                    }
+                }
+                if (!string.IsNullOrWhiteSpace(root))
+                {
+                    foreach (string cfgName in ContextConfigs)
+                    {
+                        string cfgPath = Path.Combine(root, cfgName);
+                        if (File.Exists(cfgPath))
+                        {
+                            try
+                            {
+                                var cfi = new FileInfo(cfgPath);
+                                sb.Append(cfgName).Append(':').Append(cfi.Length).Append(':')
+                                  .Append(cfi.LastWriteTimeUtc.Ticks).Append(';');
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                return null;
+            }
+            return sb.ToString();
+        }
+
+        internal static bool TryGetCachedModels(string root, out List<SetupModelEntry> entries, out bool hadBasaltFile)
+        {
+            entries = null;
+            hadBasaltFile = false;
+            try
+            {
+                string folder = FindModelsFolder(root, null, false);
+                string signature = ComputeModelScanSignature(root, folder, out hadBasaltFile);
+                if (signature == null) return false;
+                string key = ModelScanCacheKey(root, folder);
+                lock (ModelScanCacheLock)
+                {
+                    ModelScanCacheEntry cached;
+                    if (ModelScanCache.TryGetValue(key, out cached) &&
+                        string.Equals(cached.Signature, signature, StringComparison.Ordinal))
+                    {
+                        hadBasaltFile = cached.HadBasaltFile;
+                        entries = new List<SetupModelEntry>(cached.Entries);
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
         internal static List<SetupModelEntry> ScanModels(string root, string customModelsDir)
         {
             var result = new List<SetupModelEntry>();
+            string folder = null;
+            string signature = null;
+            bool hadBasaltFile = false;
             try
             {
-                string folder = FindModelsFolder(root, customModelsDir, false);
+                folder = FindModelsFolder(root, customModelsDir, false);
                 if (!Directory.Exists(folder))
                 {
                     return result;
+                }
+                signature = ComputeModelScanSignature(root, folder, out hadBasaltFile);
+                if (signature != null)
+                {
+                    string key = ModelScanCacheKey(root, folder);
+                    lock (ModelScanCacheLock)
+                    {
+                        ModelScanCacheEntry cached;
+                        if (ModelScanCache.TryGetValue(key, out cached) &&
+                            string.Equals(cached.Signature, signature, StringComparison.Ordinal))
+                        {
+                            return new List<SetupModelEntry>(cached.Entries);
+                        }
+                    }
                 }
                 var aliases = ReadModelAliases(root);
                 var files = new List<KeyValuePair<string, long>>();
@@ -517,6 +644,23 @@ namespace BasaltLauncher
                 if (byName != 0) return byName;
                 return string.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
             });
+            if (signature != null && !string.IsNullOrWhiteSpace(folder))
+            {
+                string key = ModelScanCacheKey(root, folder);
+                lock (ModelScanCacheLock)
+                {
+                    if (ModelScanCache.Count >= MaxModelScanCacheEntries && !ModelScanCache.ContainsKey(key))
+                    {
+                        ModelScanCache.Clear();
+                    }
+                    ModelScanCache[key] = new ModelScanCacheEntry
+                    {
+                        Signature = signature,
+                        HadBasaltFile = hadBasaltFile,
+                        Entries = new List<SetupModelEntry>(result)
+                    };
+                }
+            }
             return result;
         }
 
@@ -1043,7 +1187,7 @@ namespace BasaltLauncher
             else
             {
                 configStatus.Text = valid
-                    ? UiLanguage.T("△ 将生成 7 个配置",
+                    ? UiLanguage.T("△ 将生成 " + ContextConfigs.Length + " 个配置",
                         "△ " + ContextConfigs.Length + " configs will be created")
                     : UiLanguage.T("✗ 配置文件", "✗ Config files");
                 configStatus.ForeColor = valid
@@ -1462,6 +1606,7 @@ namespace BasaltLauncher
                 return;
             }
             customModelsDir = "";
+            InvalidateModelScanCache();
             RefreshModelChoices(true);
         }
 
@@ -1704,6 +1849,8 @@ namespace BasaltLauncher
             string folder = FindModelsFolder(root, customModelsDir, true);
             ModelLibraryForm.ShowLibrary(folder, delegate
             {
+                InvalidateModelScanCache();
+                BasaltModelInspector.InvalidateCache();
                 if (!IsDisposed) RefreshModelChoices();
             });
         }
@@ -1746,6 +1893,43 @@ namespace BasaltLauncher
             return file;
         }
 
+        private static bool HasExistingOrSavedPresetForModel(string root, string modelPath,
+            string expectedAlias)
+        {
+            if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(modelPath))
+                return false;
+            string fullModel;
+            try { fullModel = Path.GetFullPath(modelPath); }
+            catch { return false; }
+            for (int j = 0; j < ContextConfigs.Length; j++)
+            {
+                string existing = Path.Combine(root, ContextConfigs[j]);
+                if (!File.Exists(existing)) continue;
+                try
+                {
+                    string reason;
+                    if (!LauncherConfig.IsUsableConfig(existing, out reason)) continue;
+                    var doc = LauncherConfig.Read(existing);
+                    var models = doc["models"] as IList;
+                    if (models != null && ModelIdentity.Find(models, root, fullModel, expectedAlias) != null)
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            for (int j = 0; j < ContextConfigs.Length; j++)
+            {
+                if (SavedPreset(root, fullModel, expectedAlias, j) != null)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         internal static int EnsureConfigs(string root, string modelPath, string alias)
         {
             string modelRelative = ModelRelative(root, modelPath);
@@ -1754,6 +1938,8 @@ namespace BasaltLauncher
                 : alias.Trim();
             string cacheDir = CacheDir(root, expectedAlias);
             BasaltModelInfo info = BasaltModelInspector.Inspect(modelPath);
+            EngineTuning existingTuning = null;
+            bool existingTuningChecked = false;
             var planned = new List<PlannedConfig>();
             for (int i = 0; i < ContextConfigs.Length; i++)
             {
@@ -1800,14 +1986,43 @@ namespace BasaltLauncher
                     }
                 }
                 string saved = SavedPreset(root, modelPath, expectedAlias, i);
-                planned.Add(new PlannedConfig(path, previous, saved != null ? File.ReadAllText(saved) : BuildConfig(
-                    modelRelative, expectedAlias, cacheDir,
-                    BasaltModelInspector.ClampContext(info, ContextTokens[i]), info)));
+                string text;
+                if (saved != null)
+                {
+                    text = File.ReadAllText(saved);
+                }
+                else
+                {
+                    text = BuildConfig(
+                        modelRelative, expectedAlias, cacheDir,
+                        BasaltModelInspector.ClampContext(info, ContextTokens[i]), info);
+                    if (!existingTuningChecked)
+                    {
+                        existingTuningChecked = true;
+                        if (HasExistingOrSavedPresetForModel(root, modelPath, expectedAlias))
+                        {
+                            try
+                            {
+                                existingTuning = EngineTuning.Load(root, modelPath, expectedAlias);
+                            }
+                            catch
+                            {
+                                existingTuning = null;
+                            }
+                        }
+                    }
+                    if (existingTuning != null)
+                    {
+                        text = existingTuning.ApplyToPresetText(root, ContextConfigs[i], text,
+                            modelPath, expectedAlias);
+                    }
+                }
+                planned.Add(new PlannedConfig(path, previous, text));
             }
 
             // Write only after every preset has been built and read. A failure
             // halfway through restores the previous bytes, so a model switch
-            // can never leave the seven presets in a mixed state.
+            // can never leave the presets in a mixed state.
             var written = new List<PlannedConfig>();
             try
             {

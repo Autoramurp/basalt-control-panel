@@ -303,13 +303,7 @@ namespace BasaltLauncher
             BackColor = UiTheme.WindowBack;
             ForeColor = UiTheme.Ink(Color.FromArgb(235, 239, 244));
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             var title = new Label();
             title.AutoSize = false;

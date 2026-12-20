@@ -7,9 +7,10 @@ using System.Security.Cryptography;
 namespace BasaltLauncher
 {
     /// <summary>
-    /// One policy for the console's seven context presets and the context a
+    /// One policy for the console's context presets and the context a
     /// model pack actually declares. Preset indices, labels and file names stay
-    /// unchanged so old preferences and existing presets keep working. Only the
+    /// unchanged so old preferences and existing presets keep working; the
+    /// preference loader migrates the pre-64K index schema once. Only the
     /// choices offered to the user are limited; the underlying config files are
     /// still generated with the engine-side clamp.
     /// </summary>
@@ -117,9 +118,9 @@ namespace BasaltLauncher
         /// <summary>
         /// Keeps a legal choice, otherwise takes the largest preset that does
         /// not exceed the model limit. An out-of-range preference is treated as
-        /// the old default first. A pack below 128K has no legal preset; keep
-        /// the default slot so preset paths stay stable, and let the UI show the
-        /// real limit while launch clamps max-context.
+        /// the old default first. A pack below the lowest preset has no legal
+        /// choice; keep the default slot so preset paths stay stable, and let
+        /// the UI show the real limit while launch clamps max-context.
         /// </summary>
         internal static int Correct(BasaltModelInfo info, int requested)
         {
@@ -263,8 +264,9 @@ namespace BasaltLauncher
             }
             if (limit < SetupWizardForm.ContextTokens[0])
             {
-                return UiLanguage.T("模型上限 " + FormatTokens(limit) + "，低于最低预设 128K",
-                    "Model limit " + FormatTokens(limit) + " is below the 128K preset");
+                string lowest = SetupWizardForm.ContextLabels[0];
+                return UiLanguage.T("模型上限 " + FormatTokens(limit) + "，低于最低预设 " + lowest,
+                    "Model limit " + FormatTokens(limit) + " is below the " + lowest + " preset");
             }
             return UiLanguage.T("模型上限 " + FormatTokens(limit),
                 "Model limit " + FormatTokens(limit));

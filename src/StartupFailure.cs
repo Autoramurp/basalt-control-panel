@@ -563,10 +563,10 @@ namespace BasaltLauncher
                     "上下文太长，KV 缓存放不进显存。",
                     "The context is too long for the KV cache to fit in VRAM.");
             }
-            if (context.IndexOf("128", StringComparison.Ordinal) < 0)
+            if (context.IndexOf("64", StringComparison.Ordinal) < 0)
             {
-                Advice.Add(UiLanguage.T("把上下文档位降一档（例如 128K）再启动",
-                    "Lower the context preset (for example 128K) and start again"));
+                Advice.Add(UiLanguage.T("把上下文档位降一档（例如 64K）再启动",
+                    "Lower the context preset (for example 64K) and start again"));
             }
             else
             {

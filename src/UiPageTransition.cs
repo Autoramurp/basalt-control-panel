@@ -34,19 +34,24 @@ namespace BasaltLauncher
     /// </summary>
     internal sealed class UiPageTransitionOverlay : Control
     {
-        private const float InitialProgress = 0.02f;
-        internal const float EntranceOffset = 2f;
+        private const float InitialProgress = 0f;
+        internal const float EntranceOffset = 5f;
         private const int WmNcHitTest = 0x0084;
         private const int HtTransparent = -1;
 
         private readonly Bitmap frame;
         private readonly Color background;
+        private readonly float entranceOffset;
+        private readonly int cornerRadius;
         private float progress = InitialProgress;
 
-        internal UiPageTransitionOverlay(Bitmap frame, Color background)
+        internal UiPageTransitionOverlay(Bitmap frame, Color background,
+            float entranceOffset = EntranceOffset, int cornerRadius = 0)
         {
             this.frame = frame;
             this.background = background;
+            this.entranceOffset = entranceOffset;
+            this.cornerRadius = Math.Max(0, cornerRadius);
             SetStyle(ControlStyles.UserPaint |
                      ControlStyles.AllPaintingInWmPaint |
                      ControlStyles.OptimizedDoubleBuffer |
@@ -86,25 +91,42 @@ namespace BasaltLauncher
             int width = Math.Max(1, ClientSize.Width);
             int height = Math.Max(1, ClientSize.Height);
             if (frame == null) return;
-            // Keep the new content legible from the first frame. An unscaled
-            // blit and a solid veil avoid filtering the entire page each tick.
-            float remaining = 1f - progress;
-            float veil = remaining * remaining;
-            int offset = (int)Math.Round(EntranceOffset * veil);
-            if (offset > 0)
+            GraphicsState state = null;
+            if (cornerRadius > 0)
             {
-                using (var strip = new SolidBrush(background))
-                    graphics.FillRectangle(strip, 0, 0, width, offset);
+                state = graphics.Save();
+                using (var outline = CardPanel.RoundRect(
+                    new Rectangle(0, 0, Math.Max(1, width - 1), Math.Max(1, height - 1)), cornerRadius))
+                {
+                    graphics.SetClip(outline, CombineMode.Intersect);
+                }
             }
-            if (frame.Width == width && frame.Height == height)
-                graphics.DrawImageUnscaled(frame, 0, offset);
-            else
-                graphics.DrawImage(frame, new Rectangle(0, offset, width, height));
-            int opacity = (int)Math.Round(108f * veil);
-            if (opacity > 0)
+            try
             {
-                using (var shade = new SolidBrush(Color.FromArgb(opacity, background)))
-                    graphics.FillRectangle(shade, 0, 0, width, height);
+                // Keep the new content ~80% legible from frame 0 while rising
+                // smoothly into place; progress is already eased with the
+                // Windows 11 decelerate curve.
+                float remaining = 1f - progress;
+                int offset = (int)Math.Round(entranceOffset * remaining);
+                if (offset > 0)
+                {
+                    using (var strip = new SolidBrush(background))
+                        graphics.FillRectangle(strip, 0, 0, width, offset);
+                }
+                if (frame.Width == width && frame.Height == height)
+                    graphics.DrawImageUnscaled(frame, 0, offset);
+                else
+                    graphics.DrawImage(frame, new Rectangle(0, offset, width, height));
+                int opacity = (int)Math.Round(52f * remaining * remaining);
+                if (opacity > 0)
+                {
+                    using (var shade = new SolidBrush(Color.FromArgb(opacity, background)))
+                        graphics.FillRectangle(shade, 0, 0, width, height);
+                }
+            }
+            finally
+            {
+                if (state != null) graphics.Restore(state);
             }
         }
 
@@ -225,6 +247,7 @@ namespace BasaltLauncher
         private sealed class ActiveState
         {
             internal Control Host;
+            internal Control Surface;
             internal UiPageTransitionOverlay Overlay;
             internal EventHandler DisposedHandler;
         }
@@ -272,9 +295,11 @@ namespace BasaltLauncher
             }
             try
             {
-                if (!host.IsDisposed)
+                Control target = (state.Surface != null && !state.Surface.IsDisposed) ? state.Surface : host;
+                if (target != null && !target.IsDisposed)
                 {
-                    host.Invalidate(true);
+                    target.Invalidate(true);
+                    if (target.IsHandleCreated && target.Visible) target.Update();
                 }
             }
             catch
@@ -322,6 +347,7 @@ namespace BasaltLauncher
 
             bool started = false;
             Bitmap newFrame = null;
+            ActiveState state = null;
             UiPaint.Suspend(host);
             try
             {
@@ -341,7 +367,7 @@ namespace BasaltLauncher
                 }
                 if (newFrame != null)
                 {
-                    BeginOverlay(host, surface, newFrame, duration);
+                    state = AttachOverlay(host, surface, newFrame);
                     newFrame = null;
                     started = true;
                 }
@@ -353,6 +379,10 @@ namespace BasaltLauncher
                     newFrame.Dispose();
                 }
                 UiPaint.Resume(host);
+            }
+            if (state != null)
+            {
+                StartOverlayAnimation(state, duration);
             }
             return started;
         }
@@ -376,6 +406,7 @@ namespace BasaltLauncher
                 return false;
             }
             Bitmap frame = null;
+            ActiveState state = null;
             try
             {
                 UiPaint.Suspend(host);
@@ -386,15 +417,19 @@ namespace BasaltLauncher
                     frame = CaptureSurface(surface);
                     if (frame != null)
                     {
-                        BeginOverlay(host, surface, frame, duration);
+                        state = AttachOverlay(host, surface, frame);
                         frame = null;
-                        return true;
                     }
                 }
                 finally
                 {
                     if (frame != null) frame.Dispose();
                     UiPaint.Resume(host);
+                }
+                if (state != null)
+                {
+                    StartOverlayAnimation(state, duration);
+                    return true;
                 }
             }
             catch
@@ -418,12 +453,15 @@ namespace BasaltLauncher
             return host != null ? host.BackColor : back;
         }
 
-        private static void BeginOverlay(Control host, Control surface, Bitmap frame, int duration)
+        private static ActiveState AttachOverlay(Control host, Control surface, Bitmap frame)
         {
             int width = Math.Max(1, surface.ClientSize.Width);
             int height = Math.Max(1, surface.ClientSize.Height);
             Color background = ResolveOverlayBackground(host, surface);
-            var overlay = new UiPageTransitionOverlay(frame, background);
+            float offset = Math.Max(3f, Math.Min(10f,
+                UiPageTransitionOverlay.EntranceOffset * UiScale.For(surface)));
+            int radius = surface is CardPanel ? ((CardPanel)surface).Radius : 0;
+            var overlay = new UiPageTransitionOverlay(frame, background, offset, radius);
             // Cover the complete content surface instead of letting WinForms
             // dock layout shrink the overlay below any docked children.
             overlay.Dock = DockStyle.None;
@@ -433,7 +471,7 @@ namespace BasaltLauncher
             overlay.Visible = true;
             overlay.BringToFront();
 
-            var state = new ActiveState { Host = host, Overlay = overlay };
+            var state = new ActiveState { Host = host, Surface = surface, Overlay = overlay };
             state.DisposedHandler = delegate
             {
                 ActiveState current;
@@ -445,8 +483,25 @@ namespace BasaltLauncher
             Active[host] = state;
             try { host.Disposed += state.DisposedHandler; }
             catch { }
+            return state;
+        }
 
-            UiMotion.Animate(overlay, "page-entrance", 0.02f, 1f, duration,
+        private static void StartOverlayAnimation(ActiveState state, int duration)
+        {
+            if (state == null || state.Host == null || state.Overlay == null ||
+                state.Host.IsDisposed || state.Overlay.IsDisposed)
+            {
+                return;
+            }
+            // Flush frame 0 synchronously after UiPaint.Resume so the clock
+            // starts only once the initial snapshot frame is on screen.
+            if (state.Host.IsHandleCreated && state.Host.Visible)
+            {
+                state.Host.Update();
+            }
+            Control host = state.Host;
+            UiPageTransitionOverlay overlay = state.Overlay;
+            UiMotion.Animate(overlay, "page-entrance", 0f, 1f, duration,
                 delegate(float amount)
                 {
                     if (overlay.IsDisposed)
@@ -462,7 +517,7 @@ namespace BasaltLauncher
                             Finish(host);
                         }
                     }
-                }, UiMotionCurve.Linear, true);
+                }, UiMotionCurve.Windows11Decelerate, true);
         }
 
         internal static Bitmap CaptureSurface(Control control)

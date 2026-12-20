@@ -31,7 +31,7 @@ namespace BasaltLauncher
             ShowInTaskbar = MinimizeBox = MaximizeBox = false;
             BackColor = Color.FromArgb(12, 16, 22);
             Font = new Font("Microsoft YaHei UI", 9F);
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             var clock = new HistoryIconButton {
                 Bounds = new Rectangle(12, 12, 32, 32),

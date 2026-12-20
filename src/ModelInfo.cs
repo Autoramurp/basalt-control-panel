@@ -83,13 +83,207 @@ namespace BasaltLauncher
         private const long MaximumMetaBytes = 16L * 1024L * 1024L;
         private const long MinimumBytes = 2L * 1024L * 1024L;
 
+        private sealed class CachedModelEntry
+        {
+            internal BasaltModelInfo Info;
+            internal string[] TrackedPaths;
+            internal long[] TrackedLengths;
+            internal long[] TrackedWriteTicks;
+        }
+
+        private const int MaxInspectCacheEntries = 64;
+        private static readonly object InspectCacheLock = new object();
+        private static readonly Dictionary<string, CachedModelEntry> InspectCache =
+            new Dictionary<string, CachedModelEntry>(StringComparer.OrdinalIgnoreCase);
+
+        internal static void InvalidateCache(string path = null)
+        {
+            lock (InspectCacheLock)
+            {
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    InspectCache.Clear();
+                    return;
+                }
+                try { InspectCache.Remove(Path.GetFullPath(path)); }
+                catch { InspectCache.Remove(path); }
+            }
+        }
+
+        internal static bool TryGetCached(string path, out BasaltModelInfo info)
+        {
+            info = null;
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            string full;
+            try { full = Path.GetFullPath(path); }
+            catch { return false; }
+
+            CachedModelEntry entry;
+            lock (InspectCacheLock)
+            {
+                if (!InspectCache.TryGetValue(full, out entry) || entry == null)
+                {
+                    return false;
+                }
+            }
+            if (!MatchesTrackedFiles(entry))
+            {
+                lock (InspectCacheLock)
+                {
+                    InspectCache.Remove(full);
+                }
+                return false;
+            }
+            info = CloneInfo(entry.Info);
+            return true;
+        }
+
+        private static bool MatchesTrackedFiles(CachedModelEntry entry)
+        {
+            if (entry.TrackedPaths == null || entry.TrackedPaths.Length == 0) return false;
+            for (int i = 0; i < entry.TrackedPaths.Length; i++)
+            {
+                try
+                {
+                    var fi = new FileInfo(entry.TrackedPaths[i]);
+                    if (!fi.Exists ||
+                        fi.Length != entry.TrackedLengths[i] ||
+                        fi.LastWriteTimeUtc.Ticks != entry.TrackedWriteTicks[i])
+                    {
+                        return false;
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static void StoreCache(string fullPath, BasaltModelInfo info)
+        {
+            if (string.IsNullOrWhiteSpace(fullPath) || info == null || !info.Valid) return;
+            var paths = new List<string>();
+            paths.Add(fullPath);
+            if (info.PartPaths != null)
+            {
+                foreach (string part in info.PartPaths)
+                {
+                    if (string.IsNullOrWhiteSpace(part)) continue;
+                    string fp;
+                    try { fp = Path.GetFullPath(part); }
+                    catch { continue; }
+                    if (!paths.Exists(p => string.Equals(p, fp, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        paths.Add(fp);
+                    }
+                }
+            }
+            var lengths = new long[paths.Count];
+            var ticks = new long[paths.Count];
+            for (int i = 0; i < paths.Count; i++)
+            {
+                try
+                {
+                    var fi = new FileInfo(paths[i]);
+                    if (!fi.Exists) return;
+                    lengths[i] = fi.Length;
+                    ticks[i] = fi.LastWriteTimeUtc.Ticks;
+                }
+                catch
+                {
+                    return;
+                }
+            }
+            var entry = new CachedModelEntry
+            {
+                Info = CloneInfo(info),
+                TrackedPaths = paths.ToArray(),
+                TrackedLengths = lengths,
+                TrackedWriteTicks = ticks
+            };
+            lock (InspectCacheLock)
+            {
+                if (InspectCache.Count >= MaxInspectCacheEntries && !InspectCache.ContainsKey(fullPath))
+                {
+                    InspectCache.Clear();
+                }
+                InspectCache[fullPath] = entry;
+            }
+        }
+
+        private static BasaltModelInfo CloneInfo(BasaltModelInfo source)
+        {
+            if (source == null) return null;
+            return new BasaltModelInfo
+            {
+                Path = source.Path,
+                Name = source.Name,
+                Valid = source.Valid,
+                Error = source.Error,
+                Problem = source.Problem,
+                ProblemFile = source.ProblemFile,
+                ExpectedMainFile = source.ExpectedMainFile,
+                Version = source.Version,
+                PartCount = source.PartCount,
+                PartIndex = source.PartIndex,
+                PartPaths = source.PartPaths == null ? new string[0] : (string[])source.PartPaths.Clone(),
+                PackId = source.PackId,
+                Architecture = source.Architecture,
+                ContextLength = source.ContextLength,
+                MetadataTruncated = source.MetadataTruncated,
+                MetaPartIndex = source.MetaPartIndex,
+                MetaOffset = source.MetaOffset,
+                MetaBytesRead = source.MetaBytesRead,
+                HasVision = source.HasVision,
+                HasExperts = source.HasExperts,
+                HasDrafter = source.HasDrafter,
+                HasMtp = source.HasMtp,
+                HasDflash2 = source.HasDflash2,
+                HasDmtp = source.HasDmtp,
+                HasDspark = source.HasDspark,
+                DrafterBlockCount = source.DrafterBlockCount,
+                BlockCount = source.BlockCount,
+                KvAttentionLayers = source.KvAttentionLayers,
+                ExpertFormat = source.ExpertFormat,
+                DenseFormat = source.DenseFormat,
+                ExpertBytes = source.ExpertBytes,
+                GgufBytes = source.GgufBytes,
+                HasHc8 = source.HasHc8,
+                Length = source.Length
+            };
+        }
+
         internal static BasaltModelInfo Inspect(string path)
         {
-            return InspectFile(path, false);
+            BasaltModelInfo info = InspectFile(path, false);
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                try
+                {
+                    string full = Path.GetFullPath(path);
+                    if (info != null && info.Valid)
+                    {
+                        StoreCache(full, info);
+                    }
+                    else
+                    {
+                        InvalidateCache(full);
+                    }
+                }
+                catch { }
+            }
+            return info;
         }
 
         internal static bool HasValidHeader(string path)
         {
+            BasaltModelInfo cached;
+            if (TryGetCached(path, out cached) && cached.Valid)
+            {
+                return true;
+            }
             return InspectFile(path, true).Valid;
         }
 
@@ -1324,6 +1518,48 @@ namespace BasaltLauncher
             // capability and must not be used to expose these controls.
             return string.Equals((info.Architecture ?? "").Trim(),
                 "qwen4exp", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool SupportsRelaxedDrafting(BasaltModelInfo info)
+        {
+            if (info == null || !info.Valid || !info.HasDrafter) return false;
+            return string.Equals((info.Architecture ?? "").Trim(),
+                "qwen4exp", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool SupportsLossyRouting(BasaltModelInfo info)
+        {
+            if (info == null || !info.Valid || !info.HasExperts) return false;
+            string architecture = (info.Architecture ?? "").Trim().ToLowerInvariant();
+            if (architecture == "qwen4exp") return !IsStqOrExl3(info);
+            return architecture == "deepseek41" || architecture == "hy4flash" ||
+                architecture == "ernie55";
+        }
+
+        internal static string DefaultRoutePriorLabel(BasaltModelInfo info)
+        {
+            if (info == null || !info.Valid) return "";
+            switch ((info.Architecture ?? "").Trim().ToLowerInvariant())
+            {
+                case "qwen4exp": return "0.5";
+                case "deepseek41": return "0.1";
+                case "hy4flash": return "0.01";
+                case "ernie55": return "0.05";
+                default: return "";
+            }
+        }
+
+        internal static int MaxRouteTailSkip(BasaltModelInfo info)
+        {
+            if (info == null || !info.Valid) return 0;
+            switch ((info.Architecture ?? "").Trim().ToLowerInvariant())
+            {
+                case "qwen4exp": return IsFlashNext(info) ? 9 : 7;
+                case "deepseek41": return 5;
+                case "hy4flash": return 15;
+                case "ernie55": return 9;
+                default: return 0;
+            }
         }
 
         /// <summary>

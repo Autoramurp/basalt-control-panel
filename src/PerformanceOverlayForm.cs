@@ -153,6 +153,8 @@ namespace BasaltLauncher
         private int opacityPercent;
         private float scale = 1F;
         private bool userMoved;
+        private bool cloakedForFirstFrame;
+        private bool windowShown;
 
         private PerformanceOverlayForm()
         {
@@ -222,7 +224,34 @@ namespace BasaltLauncher
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            UiMotion.DisableWindowTransitions(Handle);
+            if (!windowShown)
+            {
+                cloakedForFirstFrame = UiMotion.SetWindowCloaked(Handle, true);
+            }
             ApplyDeviceScale();
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            windowShown = true;
+            UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+            base.OnShown(e);
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            cloakedForFirstFrame = false;
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
+            }
+            base.Dispose(disposing);
         }
 
         protected override void OnLoad(EventArgs e)

@@ -38,13 +38,7 @@ namespace BasaltLauncher
             DoubleBuffered = true;
             KeyPreview = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             var title = new Label();
             title.AutoSize = false;

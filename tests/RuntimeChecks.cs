@@ -638,7 +638,7 @@ internal static class RuntimeChecks
         // DocumentForLaunch must carry the specific validation reason instead of a generic message.
         string presetRoot = Path.Combine(root, "config-check");
         Directory.CreateDirectory(presetRoot);
-        Assert(SetupWizardForm.EnsureConfigs(presetRoot, good, "good") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(presetRoot, good, "good") == 8,
             "Config fixture generated");
         bool detailed = false;
         try
@@ -887,10 +887,10 @@ internal static class RuntimeChecks
         Directory.CreateDirectory(root);
         string model = Path.Combine(root, "models", "sample.basalt");
         CreateModel(model, "qwen4exp", 1048576, true, true, true);
-        Assert(SetupWizardForm.EnsureConfigs(root, model, "sample") == 7, "Generate all seven presets");
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "sample") == 8, "Generate all eight presets");
         Assert(SetupWizardForm.EnsureConfigs(root, model, "sample") == 0, "Existing presets preserved");
         var tuning = new EngineTuning { Prefill = "8192", VramReserveMib = 1280, RamReserveMib = 2560, Spec = 12, SuffixDraft = 4 };
-        Assert(tuning.Save(root) == 7 && EngineTuning.Load(root).Prefill == "8192", "Numeric prefill round trip");
+        Assert(tuning.Save(root) == 8 && EngineTuning.Load(root).Prefill == "8192", "Numeric prefill round trip");
         var profileTuning = EngineTuning.Load(root);
         EngineTuning.SaveAutoProfileSelection(root, profileTuning.ModelInfo,
             profileTuning.ModelAlias, "balanced", profileTuning);
@@ -948,7 +948,7 @@ internal static class RuntimeChecks
         string model = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
             "qwen4exp", 1048576, true, true, true);
         BasaltModelInfo info = BasaltModelInspector.Inspect(model);
-        Assert(SetupWizardForm.EnsureConfigs(root, model, "qwen") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "qwen") == 8,
             "Tuning semantics presets");
 
         var fixedResident = new EngineTuning
@@ -998,7 +998,7 @@ internal static class RuntimeChecks
         string packedModel = CreateModel(Path.Combine(packedRoot, "models", "q35.basalt"),
             "qwen35", 1048576, false, false, true);
         BasaltModelInfo packedInfo = BasaltModelInspector.Inspect(packedModel);
-        Assert(SetupWizardForm.EnsureConfigs(packedRoot, packedModel, "q35") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(packedRoot, packedModel, "q35") == 8,
             "Packed-switch presets");
         var packedSwitch = new EngineTuning
         {
@@ -1267,7 +1267,7 @@ internal static class RuntimeChecks
             BasaltModelInspector.SupportsDrafterChoice(info) &&
             BasaltModelInspector.SupportsMtpMaxT(info),
             "DMTP pack exposes all three drafters and stays MTP-capable");
-        Assert(SetupWizardForm.EnsureConfigs(root, model, "qwen") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "qwen") == 8,
             "Scoped tuning presets");
 
         var doc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
@@ -1453,7 +1453,7 @@ internal static class RuntimeChecks
         Directory.CreateDirectory(root);
         string model = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
             "qwen4exp", 262144, true, true, true);
-        Assert(SetupWizardForm.EnsureConfigs(root, model, "alpha") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "alpha") == 8,
             "Alias presets use the first alias");
         var doc = LauncherConfig.Read(Path.Combine(root, "basalt_config.json"));
         var models = (IList)doc["models"];
@@ -1544,7 +1544,7 @@ internal static class RuntimeChecks
         Directory.CreateDirectory(root);
         string model = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
             "qwen4exp", 262144, true, true, true);
-        Assert(SetupWizardForm.EnsureConfigs(root, model, "qwen") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "qwen") == 8,
             "Rollback presets");
         string first = Path.Combine(root, "basalt_config.json");
         string old = File.ReadAllText(first);
@@ -1583,7 +1583,7 @@ internal static class RuntimeChecks
         }
         string restoreError;
         Assert(ControlForm.RestorePresetSnapshots(snapshots, out restoreError),
-            "Preset snapshots restore all seven files: " + restoreError);
+            "Preset snapshots restore all eight files: " + restoreError);
         foreach (string name in SetupWizardForm.ContextConfigs)
         {
             string preset = Path.Combine(root, name);
@@ -1626,7 +1626,7 @@ internal static class RuntimeChecks
             "deepseek41", 131072, false, true, true);
         BasaltModelInfo qwenInfo = BasaltModelInspector.Inspect(qwen);
         BasaltModelInfo deepInfo = BasaltModelInspector.Inspect(deep);
-        Assert(SetupWizardForm.EnsureConfigs(root, qwen, "qwen") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(root, qwen, "qwen") == 8,
             "Advanced round-trip presets");
 
         var qwenTuning = new EngineTuning
@@ -1668,7 +1668,7 @@ internal static class RuntimeChecks
             ConversationCacheMib = 512,
             ConversationCacheDiskMib = 0
         };
-        Assert(SetupWizardForm.EnsureConfigs(root, deep, "deep") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(root, deep, "deep") == 8,
             "DeepSeek presets for the advanced round trip");
         deepTuning.Save(root, deep, "deep");
         var reloadedDeep = EngineTuning.Load(root, deep, "deep");
@@ -1743,6 +1743,45 @@ internal static class RuntimeChecks
             Assert(mtpOn.DrafterRowEnabled && mtpOn.MtpRowsEnabled,
                 "MTP drafter keeps the MTP rows active");
         }
+        // Speed acceleration tab: 6-tab layout (ZH + EN) and disable hints.
+        string speedCapRoot = Path.Combine(root, "speed-ui-cap");
+        Directory.CreateDirectory(speedCapRoot);
+        using (var speedOffSpec = new AdvancedTuningForm(qwenInfo, "", 0, 0, 32768,
+                   true, 96, 0, "direct", 256, 0, 0, true, speedCapRoot, -1, -1, -1, 0,
+                   0.5, "auto", "auto"))
+        {
+            Assert(!speedOffSpec.RelaxedDraftingRowEnabled && speedOffSpec.LossyRoutingRowsEnabled,
+                "Spec=0 disables relaxed drafting while keeping lossy routing enabled in resident mode");
+            Assert(LayoutProblems(speedOffSpec).Count == 0,
+                "Advanced Speed tab ZH layout has zero clipping: " +
+                string.Join("; ", LayoutProblems(speedOffSpec).ToArray()));
+        }
+        using (var speedMmap = new AdvancedTuningForm(qwenInfo, "", 0, 0, 32768,
+                   false, 0, 0, "direct", 256, 0, 0, true, speedCapRoot, -1, -1, -1, 8,
+                   0.5, "0.25", "2"))
+        {
+            Assert(speedMmap.RelaxedDraftingRowEnabled && !speedMmap.LossyRoutingRowsEnabled,
+                "File mapping mode disables lossy routing rows");
+        }
+        bool prevEn = UiLanguage.English;
+        UiLanguage.English = true;
+        try
+        {
+            using (var speedEn = new AdvancedTuningForm(qwenInfo, "mtp", 0, 0, 32768,
+                       true, 96, 0, "direct", 256, 0, 0, true, speedCapRoot, -1, -1, -1, 8,
+                       0.5, "auto", "auto"))
+            {
+                Assert(speedEn.RelaxedDraftingRowEnabled && speedEn.LossyRoutingRowsEnabled,
+                    "Speed tab rows are enabled when spec > 0 and experts are resident (EN)");
+                Assert(LayoutProblems(speedEn).Count == 0,
+                    "Advanced Speed tab EN layout has zero clipping: " +
+                    string.Join("; ", LayoutProblems(speedEn).ToArray()));
+            }
+        }
+        finally
+        {
+            UiLanguage.English = prevEn;
+        }
     }
 
     private static void PerformanceOverlayChecks()
@@ -1813,7 +1852,7 @@ internal static class RuntimeChecks
         var tuning = EngineTuning.Load(root, a, "first");
         tuning.VramReserveMib = 1777;
         tuning.RamReserveMib = 5555;
-        Assert(tuning.Save(root, a, "first") == 7, "Save all context presets for A");
+        Assert(tuning.Save(root, a, "first") == 8, "Save all context presets for A");
         var before = ControlForm.CapturePresetSnapshots(root);
         for (int pass = 0; pass < 2; pass++)
         {
@@ -1828,7 +1867,7 @@ internal static class RuntimeChecks
                     "Each model preset is restored after a round trip");
         }
         Assert(Directory.GetFiles(root, "*.previous-*").Length == 0 &&
-            Directory.GetFiles(Path.Combine(root, "console-profiles"), "*.json", SearchOption.AllDirectories).Length == 21,
+            Directory.GetFiles(Path.Combine(root, "console-profiles"), "*.json", SearchOption.AllDirectories).Length == 3 * SetupWizardForm.ContextConfigs.Length,
             "One archive per model, alias and context");
         Assert(ControlForm.SameGpuSelection(new[] { 1, 0 }, new[] { 1, 0 }) &&
             !ControlForm.SameGpuSelection(new[] { 0, 1 }, new[] { 1, 0 }), "GPU roles are ordered");
@@ -1985,8 +2024,125 @@ internal static class RuntimeChecks
                 };
                 autoStop.Show();
                 settings.Show();
+                System.Windows.Forms.Application.DoEvents();
                 Assert((float)visual.GetValue(slider) == 80f,
                     "Settings first visible frame does not show the default opacity");
+
+                var cloakField = typeof(ScaledForm).GetField("cloakedForFirstFrame", initialFlags);
+                var paintedField = typeof(ScaledForm).GetField("firstVisiblePainted", initialFlags);
+                var nativeProp = typeof(ScaledForm).GetProperty("UseNativeOpenTransition", initialFlags);
+                using (var probeMain = new ControlForm())
+                {
+                    Assert(!(bool)nativeProp.GetValue(probeMain, null) &&
+                        (bool)nativeProp.GetValue(autoStop, null) &&
+                        (bool)nativeProp.GetValue(settings, null),
+                        "Main window keeps cloaked launch while dialogs use native Win11 transitions");
+                }
+                Assert(autoStop.HasBeenShown && settings.HasBeenShown &&
+                    !(bool)cloakField.GetValue(autoStop) && !(bool)cloakField.GetValue(settings) &&
+                    (bool)paintedField.GetValue(autoStop) && (bool)paintedField.GetValue(settings),
+                    "Shown ScaledForms always paint synchronously and leave no active cloak");
+                Assert(UiScale.AppIcon != null,
+                    "Cached UiScale.AppIcon loads without throwing");
+                using (var unshown = new AutoStopForm(0))
+                {
+                    IntPtr unusedHandle = unshown.Handle;
+                    Assert(unusedHandle != IntPtr.Zero, "Handle created for unshown cloak test");
+                }
+                Assert(!UiPageTransition.TransitionSurface(settings, () => { }, 0, false) &&
+                    !UiPageTransition.IsRunning(settings),
+                    "Non-animated page transition completes cleanly");
+                UiPageTransition.Finish(settings);
+                Assert(!UiPageTransition.IsRunning(settings),
+                    "UiPageTransition.Finish leaves no active overlay");
+
+                // Metadata cache hit, clone isolation, and mtime/size invalidation checks
+                string cacheDir = Path.Combine(root, "cache-checks");
+                string cacheModel = CreateModel(Path.Combine(cacheDir, "models", "m1.basalt"), "qwen4exp", 524288, true, true, true);
+                BasaltModelInspector.InvalidateCache();
+                BasaltModelInfo missInfo;
+                Assert(!BasaltModelInspector.TryGetCached(cacheModel, out missInfo),
+                    "Model inspector cache starts cold after invalidation");
+                BasaltModelInfo firstInfo = BasaltModelInspector.Inspect(cacheModel);
+                Assert(firstInfo != null && firstInfo.Valid, "Model inspector reads valid model");
+                firstInfo.Name = "mutated";
+                BasaltModelInfo hitInfo;
+                Assert(BasaltModelInspector.TryGetCached(cacheModel, out hitInfo) && hitInfo.Name != "mutated",
+                    "Model inspector cache hits and isolates clones from caller mutation");
+                File.SetLastWriteTimeUtc(cacheModel, File.GetLastWriteTimeUtc(cacheModel).AddSeconds(2));
+                Assert(!BasaltModelInspector.TryGetCached(cacheModel, out missInfo),
+                    "Model inspector cache invalidates automatically when mtime changes");
+
+                SetupWizardForm.InvalidateModelScanCache();
+                List<SetupModelEntry> scanned1 = SetupWizardForm.ScanModels(cacheDir);
+                List<SetupModelEntry> cachedScan;
+                bool cachedHadFile;
+                Assert(scanned1.Count == 1 &&
+                    SetupWizardForm.TryGetCachedModels(cacheDir, out cachedScan, out cachedHadFile) &&
+                    cachedHadFile && cachedScan.Count == 1,
+                    "SetupWizardForm.ScanModels caches directory scan results");
+                string cacheModel2 = CreateModel(Path.Combine(cacheDir, "models", "m2.basalt"), "qwen4exp", 524288, true, true, true);
+                Assert(File.Exists(cacheModel2) &&
+                    !SetupWizardForm.TryGetCachedModels(cacheDir, out cachedScan, out cachedHadFile),
+                    "SetupWizardForm.ScanModels cache invalidates when a new model file appears");
+
+                string cfgPath = Path.Combine(cacheDir, "basalt_config.json");
+                Directory.CreateDirectory(cacheDir);
+                File.WriteAllText(cfgPath, "{\"version\":2,\"models\":[{\"model\":\"models/m1.basalt\",\"max-context\":65536}]}");
+                string cfgErr;
+                Assert(LauncherConfig.IsUsableConfig(cfgPath, out cfgErr), "Config usability check caches valid config");
+                File.WriteAllText(cfgPath, "{broken");
+                File.SetLastWriteTimeUtc(cfgPath, File.GetLastWriteTimeUtc(cfgPath).AddSeconds(2));
+                Assert(!LauncherConfig.IsUsableConfig(cfgPath, out cfgErr), "Config usability cache invalidates when file is modified");
+
+                var portOpenMethod = typeof(ControlForm).GetMethod("PortOpen",
+                    BindingFlags.NonPublic | BindingFlags.Static, null,
+                    new[] { typeof(int), typeof(int) }, null);
+                var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                listener.Start();
+                int boundPort = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+                try
+                {
+                    Assert((bool)portOpenMethod.Invoke(null, new object[] { boundPort, 300 }),
+                        "PortOpen fast-path returns true for a live loopback listener");
+                }
+                finally
+                {
+                    listener.Stop();
+                }
+                var swPort = System.Diagnostics.Stopwatch.StartNew();
+                bool closedOpen = (bool)portOpenMethod.Invoke(null, new object[] { boundPort, 700 });
+                swPort.Stop();
+                Assert(!closedOpen && swPort.ElapsedMilliseconds < 250,
+                    "PortOpen fast-path returns false quickly for a closed port (" + swPort.ElapsedMilliseconds + " ms)");
+
+                // Close-fade non-user exit bypass and opaque style restoration
+                var fadeActiveField = typeof(ScaledForm).GetField("closingFadeActive", initialFlags);
+                var fadeDoneField = typeof(ScaledForm).GetField("closingFadeDone", initialFlags);
+                var onClosingMethod = typeof(ScaledForm).GetMethod("OnFormClosing", initialFlags);
+                var getWindowLongMethod = typeof(UiMotion).GetMethod("GetWindowLong",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                Assert(UiMotion.EnableLayeredAlpha(autoStop.Handle, 0, true),
+                    "Layered pass-through enabled for close-fade test");
+                fadeActiveField.SetValue(autoStop, true);
+                fadeDoneField.SetValue(autoStop, false);
+                Assert(autoStop.IsClosingFadeActive,
+                    "IsClosingFadeActive reports active fade");
+                var userCloseArgs = new System.Windows.Forms.FormClosingEventArgs(
+                    System.Windows.Forms.CloseReason.UserClosing, false);
+                onClosingMethod.Invoke(autoStop, new object[] { userCloseArgs });
+                Assert(userCloseArgs.Cancel && autoStop.IsClosingFadeActive,
+                    "Active close fade still blocks duplicate UserClosing events");
+                var exitCloseArgs = new System.Windows.Forms.FormClosingEventArgs(
+                    System.Windows.Forms.CloseReason.ApplicationExitCall, false);
+                onClosingMethod.Invoke(autoStop, new object[] { exitCloseArgs });
+                Assert(!exitCloseArgs.Cancel && !autoStop.IsClosingFadeActive,
+                    "Active close fade yields immediately to non-user close reasons");
+                fadeDoneField.SetValue(autoStop, false);
+                UiMotion.RestoreOpaque(autoStop.Handle);
+                int restoredExStyle = (int)getWindowLongMethod.Invoke(null, new object[] { autoStop.Handle, -20 });
+                Assert((restoredExStyle & 0x00000020) == 0,
+                    "RestoreOpaque clears WS_EX_TRANSPARENT so a re-shown form accepts input");
 
                 List<string> settingsLayout = LayoutProblems(settings);
                 Assert(settingsLayout.Count == 0,
@@ -2349,7 +2505,7 @@ internal static class RuntimeChecks
                     Assert(File.Exists(Path.Combine(fresh, name)),
                         "Wizard auto-generates " + name + " once the runtime is ready");
                 }
-                Assert(status.Text.Contains("7") && !status.Text.Contains("△") &&
+                Assert(status.Text.Contains(SetupWizardForm.ContextConfigs.Length.ToString()) && !status.Text.Contains("△") &&
                     status.ForeColor == Color.FromArgb(78, 211, 154),
                     "Auto-generated configs turn the status green without Save: " + status.Text);
                 var doc = LauncherConfig.Read(Path.Combine(fresh, SetupWizardForm.ContextConfigs[0]));
@@ -2372,7 +2528,7 @@ internal static class RuntimeChecks
                         "Cached ready runtime auto-generates " + name);
                 }
                 var status = (Control)type.GetField("configStatus", flags).GetValue(wizard);
-                Assert(status.Text.Contains("7") && !status.Text.Contains("△") &&
+                Assert(status.Text.Contains(SetupWizardForm.ContextConfigs.Length.ToString()) && !status.Text.Contains("△") &&
                     status.ForeColor == Color.FromArgb(78, 211, 154),
                     "Cached ready runtime starts with a green config status");
             }
@@ -2616,37 +2772,48 @@ internal static class RuntimeChecks
         Assert(info256.Valid && info256.ContextLength == 262144 &&
             info1m.Valid && info1m.ContextLength == 1048576,
             "Inspector reads the declared context limits");
-        Assert(string.Join(",", ContextPresets.Indexes(info256)) == "0,1,2",
-            "256K model exposes only 128K, 192K and 256K");
-        Assert(ContextPresets.Correct(info256, 4) == 2 &&
-            ContextPresets.Correct(info256, 6) == 2 &&
-            ContextPresets.Correct(info256, -1) == 2,
+        Assert(string.Join(",", ContextPresets.Indexes(info256)) == "0,1,2,3",
+            "256K model exposes 64K, 128K, 192K and 256K");
+        Assert(ContextPresets.Correct(info256, 5) == 3 &&
+            ContextPresets.Correct(info256, 7) == 3 &&
+            ContextPresets.Correct(info256, -1) == 3,
             "512K/1M/out-of-range preferences clamp to 256K");
-        Assert(ContextPresets.EffectiveTokens(info256, 4) == 262144 &&
-            ContextPresets.EffectiveTokens(info256, 2) == 262144,
+        Assert(ContextPresets.EffectiveTokens(info256, 5) == 262144 &&
+            ContextPresets.EffectiveTokens(info256, 3) == 262144,
             "512K and 256K are the same engine value on a 256K model");
-        Assert(ContextPresets.Indexes(info1m).Length == 7 &&
-            ContextPresets.Correct(info1m, 4) == 4,
-            "1M model keeps all seven presets and the 512K choice");
-        Assert(string.Join(",", ContextPresets.Indexes(info200)) == "0,1" &&
-            ContextPresets.Correct(info200, 4) == 1 &&
+        Assert(ContextPresets.Indexes(info1m).Length == 8 &&
+            ContextPresets.Correct(info1m, 5) == 5,
+            "1M model keeps all eight presets and the 512K choice");
+        Assert(string.Join(",", ContextPresets.Indexes(info200)) == "0,1,2" &&
+            ContextPresets.Correct(info200, 5) == 2 &&
             ContextPresets.FooterText(info200).Contains("200K"),
-            "200K model exposes only 128K and 192K without rounding up");
-        Assert(ContextPresets.Indexes(info100).Length == 0 &&
-            ContextPresets.Correct(info100, 4) == SetupWizardForm.DefaultContextIndex &&
-            ContextPresets.ChipText(info100, 4, 0) == "100K" &&
-            ContextPresets.FooterText(info100).Contains("低于最低预设"),
-            "100K model shows the real limit, disables tiers and never fakes 128K");
-        Assert(ContextPresets.ChipText(info256, 4, 524288) == "256K" &&
-            ContextPresets.ChipText(info200, 4, 200000) == "192K",
+            "200K model exposes 64K/128K/192K without rounding up");
+        Assert(string.Join(",", ContextPresets.Indexes(info100)) == "0" &&
+            ContextPresets.Correct(info100, 5) == 0 &&
+            ContextPresets.ChipText(info100, 5, 0) == "64K" &&
+            ContextPresets.FooterText(info100).Contains("100K"),
+            "100K model selects the 64K preset without rounding up");
+        string m60 = CreateModel(Path.Combine(root, "models", "m60.basalt"),
+            "qwen4exp", 60000, true, true, true);
+        BasaltModelInfo info60 = ContextPresets.Inspect(m60);
+        Assert(ContextPresets.Indexes(info60).Length == 0 &&
+            ContextPresets.Correct(info60, 5) == SetupWizardForm.DefaultContextIndex &&
+            ContextPresets.ChipText(info60, 5, 0) == "60K" &&
+            ContextPresets.FooterText(info60).Contains("低于最低预设") &&
+            ContextPresets.FooterText(info60).Contains("64K"),
+            "60K model shows the real limit, disables tiers and never fakes 64K");
+        Assert(ContextPresets.ChipText(info256, 5, 524288) == "256K" &&
+            ContextPresets.ChipText(info200, 5, 200000) == "192K",
             "A running service never makes a stale chip claim a larger tier");
 
         string m64 = CreateModel(Path.Combine(root, "models", "m64.basalt"),
             "qwen4exp", 65536, true, true, true);
         BasaltModelInfo info64 = ContextPresets.Inspect(m64);
-        Assert(ContextPresets.ChipText(info64, 4, 32768) == "32K" &&
-            ContextPresets.ChipText(info64, 4, 0) == "64K",
-            "A small model shows the actual running value before its declared ceiling");
+        Assert(string.Join(",", ContextPresets.Indexes(info64)) == "0" &&
+            ContextPresets.Correct(info64, 5) == 0 &&
+            ContextPresets.ChipText(info64, 5, 32768) == "32K" &&
+            ContextPresets.ChipText(info64, 5, 0) == "64K",
+            "A 64K model exposes the new 64K preset and reports a lower running value");
 
         // A legal JSON field larger than the old 64 KiB prefix must not hide
         // the architecture or context declaration.
@@ -2654,7 +2821,7 @@ internal static class RuntimeChecks
             "qwen4exp", 262144, true, true, true, null, false, 70000);
         BasaltModelInfo lateInfo = ContextPresets.Inspect(late);
         Assert(lateInfo.Valid && lateInfo.ContextLength == 262144 &&
-            !lateInfo.MetadataTruncated && ContextPresets.Correct(lateInfo, 6) == 2,
+            !lateInfo.MetadataTruncated && ContextPresets.Correct(lateInfo, 7) == 3,
             "Late metadata is read past the old 64 KiB prefix and clamps to 256K");
 
         // The context key starts at 65,528 bytes, so its numeric value crosses
@@ -2676,7 +2843,7 @@ internal static class RuntimeChecks
             CreateContextAt(split, mib - digits, 262144);
             var splitInfo = ContextPresets.Inspect(split);
             Assert(splitInfo.Valid && splitInfo.ContextLength == 262144 &&
-                !splitInfo.MetadataTruncated && ContextPresets.Indexes(splitInfo).Length == 3,
+                !splitInfo.MetadataTruncated && ContextPresets.Indexes(splitInfo).Length == 4,
                 "Complete a split integer after digit " + digits);
         }
 
@@ -2684,8 +2851,8 @@ internal static class RuntimeChecks
         CreateContextAt(capPath, 16 * mib - 3, 262144);
         var capInfo = ContextPresets.Inspect(capPath);
         Assert(capInfo.Valid && capInfo.MetadataTruncated && capInfo.ContextLength == 0 &&
-            ContextPresets.ChipText(capInfo, 6, 0) == "1M?" &&
-            ContextPresets.ChipText(capInfo, 6, 262144) == "256K",
+            ContextPresets.ChipText(capInfo, 7, 0) == "1M?" &&
+            ContextPresets.ChipText(capInfo, 7, 262144) == "256K",
             "A partial number at the scan cap cannot become a 262-token limit");
 
         // Beyond the scan cap, zero is explicitly unverified rather than a
@@ -2736,7 +2903,7 @@ internal static class RuntimeChecks
         }
         File.SetLastWriteTimeUtc(sameStamp, originalWrite);
         var refreshed = ContextPresets.Inspect(sameStamp);
-        Assert(refreshed.ContextLength == 262144 && ContextPresets.Correct(refreshed, 5) == 2,
+        Assert(refreshed.ContextLength == 262144 && ContextPresets.Correct(refreshed, 5) == 3,
             "A late edit with preserved file length and timestamps invalidates the cache");
 
         // DeepSeek Harness must receive the actual/corrected window, not 512K.
@@ -2880,38 +3047,38 @@ internal static class RuntimeChecks
             "unknownarch", 0, false, false, false);
         BasaltModelInfo unknownInfo = ContextPresets.Inspect(unknown);
         Assert(unknownInfo.Valid && unknownInfo.ContextLength == 0 &&
-            ContextPresets.Indexes(unknownInfo).Length == 7 &&
+            ContextPresets.Indexes(unknownInfo).Length == 8 &&
             ContextPresets.FooterText(unknownInfo).Contains("上限未知"),
-            "Unknown limit keeps seven tiers and says the limit is unknown");
+            "Unknown limit keeps eight tiers and says the limit is unknown");
         string corrupt = Path.Combine(root, "models", "corrupt.basalt");
         File.WriteAllText(corrupt, "not a model");
         BasaltModelInfo corruptInfo = ContextPresets.Inspect(corrupt);
         Assert((corruptInfo == null || !corruptInfo.Valid) &&
-            ContextPresets.Indexes(corruptInfo).Length == 7,
+            ContextPresets.Indexes(corruptInfo).Length == 8,
             "Corrupt file never hides the compatibility path");
 
         // The launch document, the runtime clamp and the GPU preflight all use
         // the same effective token count.
         string launchRoot = Path.Combine(root, "launch");
         Directory.CreateDirectory(launchRoot);
-        Assert(SetupWizardForm.EnsureConfigs(launchRoot, m256, "m256") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(launchRoot, m256, "m256") == 8,
             "Generate all presets for the 256K model");
         var launch256 = LauncherConfig.DocumentForLaunch(launchRoot,
-            SetupWizardForm.ContextConfigs[2], m256, "m256", 8081);
+            SetupWizardForm.ContextConfigs[3], m256, "m256", 8081);
         var entry256 = (Dictionary<string, object>)((IList)launch256["models"])[0];
         Assert(Convert.ToInt64(entry256["max-context"]) == 262144,
             "Launch uses 262144 for the 256K model");
-        Assert(SetupWizardForm.EnsureConfigs(launchRoot, m1m, "m1m") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(launchRoot, m1m, "m1m") == 8,
             "Regenerate presets for the 1M model");
         var launch1m = LauncherConfig.DocumentForLaunch(launchRoot,
-            SetupWizardForm.ContextConfigs[6], m1m, "m1m", 8081);
+            SetupWizardForm.ContextConfigs[7], m1m, "m1m", 8081);
         var entry1m = (Dictionary<string, object>)((IList)launch1m["models"])[0];
         Assert(Convert.ToInt64(entry1m["max-context"]) == 1048576,
             "Launch uses 1048576 for the 1M model");
-        Assert(SetupWizardForm.EnsureConfigs(launchRoot, late, "late") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(launchRoot, late, "late") == 8,
             "Generate presets for the late-metadata model");
         var launchLate = LauncherConfig.DocumentForLaunch(launchRoot,
-            SetupWizardForm.ContextConfigs[6], late, "late", 8081);
+            SetupWizardForm.ContextConfigs[7], late, "late", 8081);
         var entryLate = (Dictionary<string, object>)((IList)launchLate["models"])[0];
         Assert(Convert.ToInt64(entryLate["max-context"]) == 262144,
             "A late 256K declaration still clamps a 1M launch to 262144");
@@ -2919,7 +3086,7 @@ internal static class RuntimeChecks
         CreateContextAt(split, mib - 3, 262144);
         SetupWizardForm.EnsureConfigs(launchRoot, split, "split");
         var splitLaunch = LauncherConfig.DocumentForLaunch(launchRoot,
-            SetupWizardForm.ContextConfigs[6], split, "split", 8081);
+            SetupWizardForm.ContextConfigs[7], split, "split", 8081);
         var splitEntry = (Dictionary<string, object>)((IList)splitLaunch["models"])[0];
         Assert(Convert.ToInt64(splitEntry["max-context"]) == 262144,
             "A split 256K declaration clamps the 1M launch to 262144");
@@ -2935,32 +3102,32 @@ internal static class RuntimeChecks
             controlType.GetField("root", flags).SetValue(form, launchRoot);
             controlType.GetField("selectedModelPath", flags).SetValue(form, m256);
             controlType.GetField("selectedModelAlias", flags).SetValue(form, "m256");
-            controlType.GetField("selectedContext", flags).SetValue(form, 4);
+            controlType.GetField("selectedContext", flags).SetValue(form, 5);
             controlType.GetField("running", flags).SetValue(form, false);
             controlType.GetField("busy", flags).SetValue(form, false);
             controlType.GetMethod("UpdateContextSelection", flags).Invoke(form, null);
             var chip = (Control)controlType.GetField("contextChip", flags).GetValue(form);
-            Assert(chip.Text == "256K" && (int)controlType.GetField("selectedContext", flags).GetValue(form) == 2,
+            Assert(chip.Text == "256K" && (int)controlType.GetField("selectedContext", flags).GetValue(form) == 3,
                 "Home chip shows 256K and stores the corrected slot");
             var items = form.BuildContextItems(info256);
-            Assert(items.Count == 3 && items[0].Index == 0 && items[2].Index == 2,
-                "Home popup receives the real three menu options");
+            Assert(items.Count == 4 && items[0].Index == 0 && items[3].Index == 3,
+                "Home popup receives the real four menu options");
 
             // Selecting the same effective value only repairs the slot; it must
             // not stop or restart the running service.
-            controlType.GetField("selectedContext", flags).SetValue(form, 4);
+            controlType.GetField("selectedContext", flags).SetValue(form, 5);
             controlType.GetField("running", flags).SetValue(form, true);
             var task = (System.Threading.Tasks.Task)controlType.GetMethod(
-                "OnContextClickedAsync", flags).Invoke(form, new object[] { 2 });
+                "OnContextClickedAsync", flags).Invoke(form, new object[] { 3 });
             task.GetAwaiter().GetResult();
             Assert((bool)controlType.GetField("running", flags).GetValue(form) &&
-                (int)controlType.GetField("selectedContext", flags).GetValue(form) == 2,
+                (int)controlType.GetField("selectedContext", flags).GetValue(form) == 3,
                 "Same effective context does not restart the service");
         }
 
         string switchRoot = Path.Combine(root, "switch");
         Directory.CreateDirectory(switchRoot);
-        Assert(SetupWizardForm.EnsureConfigs(switchRoot, m1m, "m1m") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(switchRoot, m1m, "m1m") == 8,
             "Prepare the 1M starting model");
         using (var form = new ControlForm())
         {
@@ -2970,7 +3137,7 @@ internal static class RuntimeChecks
             controlType.GetField("root", flags).SetValue(form, switchRoot);
             controlType.GetField("selectedModelPath", flags).SetValue(form, m1m);
             controlType.GetField("selectedModelAlias", flags).SetValue(form, "m1m");
-            controlType.GetField("selectedContext", flags).SetValue(form, 4);
+            controlType.GetField("selectedContext", flags).SetValue(form, 5);
             controlType.GetField("running", flags).SetValue(form, false);
             controlType.GetField("busy", flags).SetValue(form, false);
             var snapshots = ControlForm.CapturePresetSnapshots(switchRoot);
@@ -2978,16 +3145,16 @@ internal static class RuntimeChecks
                 "SwitchModelAsync", flags).Invoke(form, new object[] { m256, "m256" });
             switchTask.GetAwaiter().GetResult();
             Assert(Equals(controlType.GetField("selectedModelPath", flags).GetValue(form), m256) &&
-                (int)controlType.GetField("selectedContext", flags).GetValue(form) == 2 &&
-                LauncherStorage.ReadValue(prefs, "selected_context") == "2",
+                (int)controlType.GetField("selectedContext", flags).GetValue(form) == 3 &&
+                LauncherStorage.ReadValue(prefs, "selected_context") == "3",
                 "Stopped switch to 256K keeps 256K without starting the service");
             var restoreTask = (System.Threading.Tasks.Task)controlType.GetMethod(
                 "RestorePreviousModelAsync", flags).Invoke(form,
-                    new object[] { m1m, "m1m", false, 4, snapshots });
+                    new object[] { m1m, "m1m", false, 5, snapshots });
             restoreTask.GetAwaiter().GetResult();
             Assert(Equals(controlType.GetField("selectedModelPath", flags).GetValue(form), m1m) &&
-                (int)controlType.GetField("selectedContext", flags).GetValue(form) == 4 &&
-                LauncherStorage.ReadValue(prefs, "selected_context") == "4",
+                (int)controlType.GetField("selectedContext", flags).GetValue(form) == 5 &&
+                LauncherStorage.ReadValue(prefs, "selected_context") == "5",
                 "Failed switch restore brings back model, context and preference");
         }
 
@@ -3001,7 +3168,7 @@ internal static class RuntimeChecks
         File.WriteAllText(Path.Combine(wizardRoot, ".venv", "Scripts", "python.exe"), "");
         string wizardModel = CreateModel(Path.Combine(wizardRoot, "models", "wizard.basalt"),
             "qwen4exp", 262144, true, true, true);
-        using (var wizard = new SetupWizardForm(wizardRoot, 4, wizardModel, "wiz", null))
+        using (var wizard = new SetupWizardForm(wizardRoot, 5, wizardModel, "wiz", null))
         {
             var wizardType = typeof(SetupWizardForm);
             wizardType.GetField("selectedModel", flags).SetValue(wizard,
@@ -3009,31 +3176,31 @@ internal static class RuntimeChecks
             var finishButton = (Control)wizardType.GetField("finishButton", flags).GetValue(wizard);
             finishButton.Enabled = true;
             wizardType.GetMethod("FinishSetup", flags).Invoke(wizard, null);
-            Assert(wizard.SelectedContextIndex == 2,
+            Assert(wizard.SelectedContextIndex == 3,
                 "Wizard finish corrects 512K to 256K for a 256K model");
         }
 
         // Menu rows are scaled as one block. Last row and footer always stay
         // inside the popup at 100%, 150% and 200%.
         var menuItems = new List<ContextSelectorItem>();
-        for (int i = 0; i < 7; i++)
+        for (int i = 0; i < 8; i++)
         {
             menuItems.Add(new ContextSelectorItem(i,
                 SetupWizardForm.ContextLabels[i], SetupWizardForm.ContextTokens[i]));
         }
         foreach (float scale in new[] { 1f, 1.5f, 2f })
         {
-            using (var popup = new ContextSelectorPopup(menuItems, 4, 524288,
+            using (var popup = new ContextSelectorPopup(menuItems, 5, 524288,
                 "模型上限 1M", scale, null))
             {
-                int expectedHeight = (int)Math.Round((6 + 46 * 7 + 30) * scale);
+                int expectedHeight = (int)Math.Round((6 + 42 * 8 + 30) * scale);
                 Assert(popup.ClientSize.Height == expectedHeight &&
-                    popup.ActiveIndex == 4 &&
+                    popup.ActiveIndex == 5 &&
                     popup.FooterText.Contains("1M"),
                     "Popup keeps height, current row and footer at " + scale + "x");
-                Assert(popup.RowBounds(6).Bottom <= popup.ClientSize.Height &&
+                Assert(popup.RowBounds(7).Bottom <= popup.ClientSize.Height &&
                     popup.RowBounds(0).Top >= 0 &&
-                    popup.RowBounds(6).Right <= popup.ClientSize.Width,
+                    popup.RowBounds(7).Right <= popup.ClientSize.Width,
                     "Popup rows stay inside the client area at " + scale + "x");
                 var hit = (int)typeof(ContextSelectorPopup).GetMethod(
                     "HitTest", flags).Invoke(popup, new object[] {
@@ -3042,13 +3209,157 @@ internal static class RuntimeChecks
                 Assert(hit == 1, "Mouse hit test returns the row under the pointer");
             }
         }
-        using (var fitted = new ContextSelectorPopup(menuItems, 4, 524288,
+        using (var fitted = new ContextSelectorPopup(menuItems, 5, 524288,
             "模型上限 1M", 2f, null, 400))
         {
             Assert(fitted.ClientSize.Height <= 400 &&
-                fitted.RowBounds(6).Bottom <= fitted.ClientSize.Height &&
+                fitted.RowBounds(7).Bottom <= fitted.ClientSize.Height &&
                 fitted.RowBounds(0).Top >= 0,
                 "A short work area shrinks the popup instead of clipping rows");
+        }
+        foreach (float scale in new[] { 1f, 1.5f, 2f })
+        {
+            Rectangle host = new Rectangle(100, 50,
+                (int)Math.Round(800 * scale), (int)Math.Round(500 * scale));
+            int gap = (int)Math.Round(8 * scale);
+            Rectangle anchor = new Rectangle(
+                host.Left + (int)Math.Round(596 * scale),
+                host.Top + (int)Math.Round(9 * scale),
+                (int)Math.Round(136 * scale), (int)Math.Round(42 * scale));
+            int maxHeight = ControlForm.ContextPopupMaxHeight(anchor, host, gap);
+            Size popupSize = new Size((int)Math.Round(216 * scale),
+                ContextSelectorPopup.NaturalHeight(8, scale));
+            Assert(maxHeight >= popupSize.Height,
+                "Minimum window leaves room for all eight rows at " + scale + "x");
+            Point point = ControlForm.PlaceContextPopup(anchor, popupSize, host, gap);
+            Rectangle placed = new Rectangle(point, popupSize);
+            Assert(host.Contains(placed) && point.Y >= anchor.Bottom + gap,
+                "Context selector stays inside the main window below the chip at " + scale + "x");
+            Rectangle lowAnchor = new Rectangle(anchor.X, host.Bottom - (int)Math.Round(42 * scale),
+                anchor.Width, anchor.Height);
+            Point lowPoint = ControlForm.PlaceContextPopup(lowAnchor, popupSize, host, gap);
+            Rectangle lowPlaced = new Rectangle(lowPoint, popupSize);
+            Assert(host.Contains(lowPlaced) && lowPlaced.Bottom <= lowAnchor.Top - gap,
+                "Context selector flips above a low anchor without leaving the window at " + scale + "x");
+        }
+
+        // Pre-64K preference files numbered 128K as slot 0. Loading one must
+        // shift selected_context by one and re-key its YaRN hash; a saved
+        // preference then carries the schema marker so the shift happens once.
+        string migrateRoot = Path.Combine(root, "context-migrate");
+        string migrateFallback = migrateRoot + "-fallback";
+        Directory.CreateDirectory(Path.Combine(migrateRoot, "models"));
+        string migrateModel = CreateModel(Path.Combine(migrateRoot, "models", "legacy.basalt"),
+            "qwen35moe", 262144, true, true, true,
+            packName: "Qwen3.6-35B-A3B NVFP4", blocks: 40);
+        SetupWizardForm.EnsureConfigs(migrateRoot, migrateModel, "legacy");
+        Directory.CreateDirectory(Path.Combine(migrateRoot, "bin"));
+        Directory.CreateDirectory(Path.Combine(migrateRoot, "serve"));
+        File.Copy(typeof(RuntimeChecks).Assembly.Location,
+            Path.Combine(migrateRoot, "bin", "basalt.exe"));
+        File.WriteAllText(Path.Combine(migrateRoot, "serve", "server.py"), "# test");
+        try
+        {
+            LauncherStorage.ConfigureForTests(migrateRoot, migrateFallback,
+                LauncherInstallationState.Portable, null, null);
+            LauncherStorage.PrepareAtStartup();
+            Assert(LauncherStorage.UpdateValues(LauncherStorage.PathsWritePath, new[]
+            {
+                new KeyValuePair<string, string>("basalt_root", migrateRoot)
+            }), "Migration fixture pins the Basalt root");
+            string migratePrefs = LauncherStorage.PrefsWritePath;
+            Directory.CreateDirectory(Path.GetDirectoryName(migratePrefs));
+            BasaltModelInfo migrateInfo = ContextPresets.Inspect(migrateModel);
+            string legacyHash = RuntimeEnvironment.HashText(string.Join("\n",
+                Path.GetFullPath(migrateRoot).TrimEnd('\\').ToUpperInvariant(),
+                migrateInfo.Path.ToUpperInvariant(), "legacy", migrateInfo.Name, "4"));
+            File.WriteAllText(migratePrefs,
+                "language=zh\nselected_context=4\nselected_model=" + migrateModel +
+                "\nselected_model_alias=legacy\nyarn_selection=" + legacyHash + "\n",
+                new UTF8Encoding(false));
+            using (var migrated = new ControlForm())
+            {
+                ((System.Windows.Forms.Timer)controlType.GetField("pollTimer", flags)
+                    .GetValue(migrated)).Stop();
+                var migratedType = migrated.GetType();
+                var migratedFlags = flags;
+                Assert((int)migratedType.GetField("selectedContext", migratedFlags)
+                        .GetValue(migrated) == 5,
+                    "Legacy selected_context=4 migrates to the 512K slot (5)");
+                string expectedKey = (string)migratedType.GetMethod("YarnKey", migratedFlags)
+                    .Invoke(migrated, new object[] { migrateInfo, 5 });
+                Assert(!string.IsNullOrEmpty(expectedKey) &&
+                    (string)migratedType.GetField("yarnSelection", migratedFlags)
+                        .GetValue(migrated) == expectedKey,
+                    "Legacy YaRN consent is re-keyed to the shifted slot");
+                Assert((bool)migratedType.GetMethod("SavePreferences", migratedFlags)
+                        .Invoke(migrated, null) &&
+                    LauncherStorage.ReadValue(migratePrefs, "selected_context") == "5" &&
+                    LauncherStorage.ReadValue(migratePrefs, "context_preference_schema") == "2" &&
+                    LauncherStorage.ReadValue(migratePrefs, "yarn_selection") == expectedKey,
+                    "Saving migrated preferences writes the new slot, schema and YaRN hash");
+            }
+            File.WriteAllText(migratePrefs,
+                "language=zh\nselected_context=0\ncontext_preference_schema=2\nselected_model=" +
+                migrateModel + "\nselected_model_alias=legacy\n",
+                new UTF8Encoding(false));
+            using (var current = new ControlForm())
+            {
+                ((System.Windows.Forms.Timer)controlType.GetField("pollTimer", flags)
+                    .GetValue(current)).Stop();
+                Assert((int)controlType.GetField("selectedContext", flags).GetValue(current) == 0,
+                    "Current-schema selected_context=0 stays on the 64K preset");
+            }
+
+            // Upgrading a legacy 7-preset folder by generating the missing 64K
+            // preset must inherit existing tuning instead of writing bare defaults.
+            string upgradeRoot = Path.Combine(root, "upgrade-64k");
+            Directory.CreateDirectory(Path.Combine(upgradeRoot, "models"));
+            string upgradeModel = CreateModel(Path.Combine(upgradeRoot, "models", "legacy64.basalt"),
+                "qwen4exp", 262144, true, true, true);
+            BasaltModelInfo upgradeInfo = BasaltModelInspector.Inspect(upgradeModel);
+            Assert(SetupWizardForm.EnsureConfigs(upgradeRoot, upgradeModel, "legacy64") == 8,
+                "64K upgrade fixture generates all 8 presets");
+            EngineTuning upgradeTuning = EngineTuning.Load(upgradeRoot, upgradeModel, "legacy64");
+            upgradeTuning.Kv = "int8";
+            upgradeTuning.VramReserveMib = 1536;
+            upgradeTuning.RamReserveMib = 4096;
+            upgradeTuning.Spec = 6;
+            upgradeTuning.KvResidentAuto = false;
+            upgradeTuning.KvResidentTokens = 131072;
+            Assert(upgradeTuning.Save(upgradeRoot, upgradeModel, "legacy64") == 8,
+                "64K upgrade fixture saves custom tuning across all 8 presets");
+            EngineTuning.SaveAutoProfileSelection(upgradeRoot, upgradeInfo, "legacy64", "balanced",
+                EngineTuning.Load(upgradeRoot, upgradeModel, "legacy64"));
+            string p64Path = Path.Combine(upgradeRoot, "basalt_config_64k.json");
+            File.Delete(p64Path);
+            var keptBytes = new byte[SetupWizardForm.ContextConfigs.Length][];
+            for (int i = 1; i < SetupWizardForm.ContextConfigs.Length; i++)
+            {
+                keptBytes[i] = File.ReadAllBytes(Path.Combine(upgradeRoot, SetupWizardForm.ContextConfigs[i]));
+            }
+            Assert(SetupWizardForm.EnsureConfigs(upgradeRoot, upgradeModel, "legacy64") == 1,
+                "EnsureConfigs recreates only the missing basalt_config_64k.json");
+            for (int i = 1; i < SetupWizardForm.ContextConfigs.Length; i++)
+            {
+                Assert(SameBytes(keptBytes[i],
+                        File.ReadAllBytes(Path.Combine(upgradeRoot, SetupWizardForm.ContextConfigs[i]))),
+                    "EnsureConfigs leaves existing 7 presets untouched: " + SetupWizardForm.ContextConfigs[i]);
+            }
+            var doc64 = LauncherConfig.Read(p64Path);
+            Assert(LaunchValueText(doc64, "vram-reserve-mib") == "1536" &&
+                LaunchValueText(doc64, "ram-reserve-mib") == "4096" &&
+                LaunchValueText(doc64, "spec") == "6" &&
+                LaunchValueText(doc64, "kv-resident") == "65536",
+                "Missing 64K preset inherits existing tuning and clips kv-resident to 65536");
+            Assert(EngineTuning.PresetMatchesAutoProfile(upgradeRoot, "basalt_config_64k.json",
+                    upgradeModel, "legacy64", upgradeInfo,
+                    EngineTuning.Load(upgradeRoot, upgradeModel, "legacy64"), 65536),
+                "Inherited 64K preset matches the active auto profile signature");
+        }
+        finally
+        {
+            LauncherStorage.ResetForTests();
         }
     }
 
@@ -3058,7 +3369,7 @@ internal static class RuntimeChecks
         string qwen = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
             "qwen4exp", 262144, true, true, true);
         Assert(BasaltModelInspector.Inspect(qwen).Valid, "Inspect qwen header");
-        Assert(SetupWizardForm.EnsureConfigs(root, qwen, "qwen") == 7, "Generate qwen presets");
+        Assert(SetupWizardForm.EnsureConfigs(root, qwen, "qwen") == 8, "Generate qwen presets");
         var doc = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
         var entry = (Dictionary<string, object>)((IList)doc["models"])[0];
         var engine = LauncherConfig.Section(doc, "engine");
@@ -3155,7 +3466,7 @@ internal static class RuntimeChecks
             Spec = 8,
             SuffixDraft = 3
         };
-        Assert(resident.Save(root) == 7, "Write resident KV to all presets");
+        Assert(resident.Save(root) == 8, "Write resident KV to all presets");
         var smallResidentDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_128k.json"));
         var smallResidentEngine = LauncherConfig.Section(smallResidentDoc, "engine");
         Assert(Convert.ToInt64(smallResidentEngine["kv-resident"]) == 131072,
@@ -3178,7 +3489,7 @@ internal static class RuntimeChecks
             MaxRunning = 4,
             PrefillCpuSharePercent = 60
         };
-        Assert(concurrency.Save(root) == 7, "Write concurrency and prefill share");
+        Assert(concurrency.Save(root) == 8, "Write concurrency and prefill share");
         var concurrencyDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
         var concurrencyEntry = (Dictionary<string, object>)((IList)concurrencyDoc["models"])[0];
         var concurrencyEngine = LauncherConfig.Section(concurrencyDoc, "engine");
@@ -3210,7 +3521,7 @@ internal static class RuntimeChecks
             Spec = 8,
             SuffixDraft = 3
         };
-        Assert(packed.Save(root) == 7, "Write packed KV to all presets");
+        Assert(packed.Save(root) == 8, "Write packed KV to all presets");
         var packedDoc = LauncherConfig.Read(Path.Combine(root, "basalt_config_128k.json"));
         var packedEngine = LauncherConfig.Section(packedDoc, "engine");
         Assert(Convert.ToInt64(packedEngine["kv-resident"]) == 65536,
@@ -3233,7 +3544,7 @@ internal static class RuntimeChecks
         Directory.CreateDirectory(q35root);
         string q35 = CreateModel(Path.Combine(q35root, "models", "q35.basalt"),
             "qwen35", 131072, false, false, true);
-        Assert(SetupWizardForm.EnsureConfigs(q35root, q35, "q35") == 7, "Generate qwen35 presets");
+        Assert(SetupWizardForm.EnsureConfigs(q35root, q35, "q35") == 8, "Generate qwen35 presets");
         var q35doc = LauncherConfig.Read(Path.Combine(q35root, "basalt_config.json"));
         var q35entry = (Dictionary<string, object>)((IList)q35doc["models"])[0];
         var q35engine = LauncherConfig.Section(q35doc, "engine");
@@ -3320,9 +3631,9 @@ internal static class RuntimeChecks
             "qwen4exp", 262144, true, true, true);
         string switchDeep = CreateModel(Path.Combine(switchRoot, "models", "deep.basalt"),
             "deepseek41", 131072, false, true, false);
-        Assert(SetupWizardForm.EnsureConfigs(switchRoot, switchQwen, "qwen") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(switchRoot, switchQwen, "qwen") == 8,
             "Generate first model presets");
-        Assert(SetupWizardForm.EnsureConfigs(switchRoot, switchDeep, "deep") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(switchRoot, switchDeep, "deep") == 8,
             "Changed model rebuilds presets");
         var switchDoc = LauncherConfig.Read(Path.Combine(switchRoot, "basalt_config.json"));
         var switchEntry = (Dictionary<string, object>)((IList)switchDoc["models"])[0];
@@ -3352,10 +3663,10 @@ internal static class RuntimeChecks
                 architectures[family], 262144, true, family != 0, true,
                 packName: names[family], blocks: blocks[family]);
             var info = ContextPresets.Inspect(model);
-            Assert(ContextPresets.SupportsYarn(info) && ContextPresets.Correct(info, 4) == 2,
+            Assert(ContextPresets.SupportsYarn(info) && ContextPresets.Correct(info, 5) == 3,
                 "Eligible model keeps native limit without consent");
             SetupWizardForm.EnsureConfigs(root, model, "test");
-            for (int i = 3; i < 7; i++)
+            for (int i = 4; i < 8; i++)
             {
                 string preset = SetupWizardForm.ContextConfigs[i];
                 string original = File.ReadAllText(Path.Combine(root, preset));
@@ -3365,14 +3676,14 @@ internal static class RuntimeChecks
                 long tokens = SetupWizardForm.ContextTokens[i];
                 Assert(Convert.ToInt64(row["max-context"]) == tokens &&
                     (string)row["rope-scaling"] == "yarn" &&
-                    Convert.ToDecimal(row["rope-scale"]) == factors[i-3] &&
+                    Convert.ToDecimal(row["rope-scale"]) == factors[i-4] &&
                     ((string)row["conversation-cache-dir"]).EndsWith("yarn-" + tokens),
                     "Scaled launch context and separate conversation cache");
                 var args = new StringBuilder();
                 appendFlags.Invoke(null, new object[] { args, doc });
                 string plan = args.ToString().Replace("\"", "");
                 Assert(plan.Contains("--rope-scaling yarn") && plan.Contains("--max-context " + tokens) &&
-                    plan.Contains("--rope-scale " + factors[i-3].ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                    plan.Contains("--rope-scale " + factors[i-4].ToString(System.Globalization.CultureInfo.InvariantCulture)),
                     "GPU plan agrees with the scaled launch");
                 string path = LauncherConfig.ForLaunch(root, preset, model, "test", 8081, false, null, true);
                 Assert(Convert.ToInt64(((IDictionary)((IList)LauncherConfig.Read(path)["models"])[0])["max-context"]) == tokens,
@@ -3391,7 +3702,7 @@ internal static class RuntimeChecks
             new BasaltModelInfo { Valid=true, Name="Unknown", Architecture="qwen35", BlockCount=64, ContextLength=262144 }
         }) Assert(!ContextPresets.SupportsYarn(other), "Do not infer YaRN from name or architecture alone");
 
-        string nativePreset = SetupWizardForm.ContextConfigs[2];
+        string nativePreset = SetupWizardForm.ContextConfigs[3];
         string nativePath = Path.Combine(root, nativePreset);
         var stale = LauncherConfig.Read(nativePath);
         LauncherConfig.Section(stale, "engine")["rope_scaling"] = "yarn";
@@ -3418,24 +3729,24 @@ internal static class RuntimeChecks
             set("selectedModelPath", model);
             set("selectedModelAlias", "test");
             set("running", false);
-            set("selectedContext", 2);
+            set("selectedContext", 3);
             var info = ContextPresets.Inspect(model);
             var items = form.BuildContextItems(info);
-            Assert(items.Count == 7 && items[2].Label == "256K" && items[3].Label.Contains("YaRN 1.5") &&
-                items[6].Label.Contains("YaRN 4"), "Native and extended rows are distinct");
-            var key = type.GetMethod("YarnKey", flags).Invoke(form, new object[] { info, 4 });
+            Assert(items.Count == 8 && items[3].Label == "256K" && items[4].Label.Contains("YaRN 1.5") &&
+                items[7].Label.Contains("YaRN 4"), "Native and extended rows are distinct");
+            var key = type.GetMethod("YarnKey", flags).Invoke(form, new object[] { info, 5 });
             var apply = type.GetMethod("ApplyContextChoiceAsync", flags);
-            ((System.Threading.Tasks.Task)apply.Invoke(form, new object[] { 4, key })).GetAwaiter().GetResult();
+            ((System.Threading.Tasks.Task)apply.Invoke(form, new object[] { 5, key })).GetAwaiter().GetResult();
             Assert(((ContextChip)get("contextChip")).Text == "512K" && ((ContextChip)get("contextChip")).Yarn &&
                 LauncherStorage.ReadValue(prefs, "yarn_selection") == (string)key &&
-                (int)type.GetMethod("ContextIndexFor", flags).Invoke(form, new object[] { 524288L }) == 4,
+                (int)type.GetMethod("ContextIndexFor", flags).Invoke(form, new object[] { 524288L }) == 5,
                 "Saved tier, home chip and running context agree");
             int attempts = 0;
             set("running", true);
             set("lastStartupFailure", new StartupFailure { Cause = "Simulated startup failure" });
             form.ChangeSettingsAsync("context",
-                () => { set("selectedContext", 2); set("yarnSelection", ""); },
-                () => { set("selectedContext", 4); set("yarnSelection", key); },
+                () => { set("selectedContext", 3); set("yarnSelection", ""); },
+                () => { set("selectedContext", 5); set("yarnSelection", key); },
                 () => System.Threading.Tasks.Task.FromResult(true),
                 restoring => {
                     attempts++;
@@ -3449,17 +3760,17 @@ internal static class RuntimeChecks
                 "Failed restart preserves the previous YaRN selection");
             set("running", false);
             set("selectedModelAlias", "another");
-            Assert((int)type.GetMethod("CorrectSelectedContext", flags).Invoke(form, new object[] { info }) == 2,
+            Assert((int)type.GetMethod("CorrectSelectedContext", flags).Invoke(form, new object[] { info }) == 3,
                 "Another alias cannot inherit expansion");
             set("selectedModelAlias", "test");
-            ((System.Threading.Tasks.Task)apply.Invoke(form, new object[] { 2, "" })).GetAwaiter().GetResult();
+            ((System.Threading.Tasks.Task)apply.Invoke(form, new object[] { 3, "" })).GetAwaiter().GetResult();
             Assert(!((ContextChip)get("contextChip")).Yarn && ((ContextChip)get("contextChip")).Text == "256K" &&
                 LauncherStorage.ReadValue(prefs, "yarn_selection") == "", "Returning to native clears consent");
             File.WriteAllText(engine + ".legacy", "");
             File.SetLastWriteTimeUtc(engine, File.GetLastWriteTimeUtc(engine).AddSeconds(3));
-            Assert(form.BuildContextItems(info).Count == 3, "Legacy engine hides expansion");
+            Assert(form.BuildContextItems(info).Count == 4, "Legacy engine hides expansion");
             bool refused = false;
-            try { LauncherConfig.DocumentForLaunch(root, SetupWizardForm.ContextConfigs[4], model,
+            try { LauncherConfig.DocumentForLaunch(root, SetupWizardForm.ContextConfigs[5], model,
                 "test", 8081, false, null, true); }
             catch (InvalidDataException) { refused = true; }
             Assert(refused, "Legacy engine cannot receive an expanded launch");
@@ -3711,7 +4022,7 @@ internal static class RuntimeChecks
             "qwen4exp", 131072, true, true, true);
         b = CreateModel(Path.Combine(appRoot, "models", "b.basalt"),
             "qwen4exp", 131072, true, true, true);
-        Assert(SetupWizardForm.EnsureConfigs(appRoot, a, "first") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(appRoot, a, "first") == 8,
             "CANCEL: fixture presets generated for A");
     }
 
@@ -4653,12 +4964,12 @@ internal static class RuntimeChecks
         Assert(p4090.Severity == AutoTuningSeverity.Error,
             "Unsupported pre-Blackwell main card reports Error");
 
-        // 4. RTX PRO 6000 96G gets full flagship score (>= 100) and large Speed residency
+        // 4. RTX PRO 6000 96G gets full flagship score (>= 100) and keeps full on-GPU KV in Speed
         Assert(AutoTuning.GpuPerformanceScore(gpuConfigs[10]) >= 100,
             "RTX PRO 6000 Blackwell scores >= 100");
         AutoTuningPlan pPro6000 = AutoTuning.Recommend(q4Base, gpuConfigs[10], 131072, AutoTuningProfile.Speed);
-        Assert(pPro6000.KvResidentTokens >= 131072,
-            "RTX PRO 6000 Speed mode keeps >= 128K resident KV");
+        Assert(pPro6000.KvResidentTokens == 0,
+            "RTX PRO 6000 Speed mode disables KV streaming when full context fits on GPU");
         AutoTuningPlan pPro6000Q = AutoTuning.Recommend(q4Base, gpuConfigs[10], 131072, AutoTuningProfile.Quality);
         AutoTuningPlan pPro6000B = AutoTuning.Recommend(q4Base, gpuConfigs[10], 131072, AutoTuningProfile.Balanced);
 
@@ -4777,6 +5088,9 @@ internal static class RuntimeChecks
         fullQ4.ConversationCacheDiskMib = 4096;
         fullQ4.ConversationSlots = 4;
         fullQ4.ConversationMinFreeMib = 3072;
+        fullQ4.RelaxedDrafting = 0.5;
+        fullQ4.RoutePrior = "0.25";
+        fullQ4.RouteTailSkip = "3";
 
         string json = fullQ4.ExportJson();
         EngineTuning importedSame;
@@ -4800,7 +5114,10 @@ internal static class RuntimeChecks
         Assert(EngineTuning.ImportJson(json, gemmaBase, out importedGemma, out adaptedGemma, out importErr),
             "Cross-model JSON import succeeds with adaptation");
         Assert(adaptedGemma > 0 && importedGemma.Prefill == "auto" &&
-            !importedGemma.ResidentExperts && importedGemma.PleIo == "direct",
+            !importedGemma.ResidentExperts && importedGemma.PleIo == "direct" &&
+            importedGemma.RelaxedDrafting == 0 &&
+            string.IsNullOrEmpty(importedGemma.RoutePrior) &&
+            string.IsNullOrEmpty(importedGemma.RouteTailSkip),
             "Cross-model JSON import clamps unsupported Qwen4 fields for Gemma 4 12B");
 
         EngineTuning badOut;
@@ -4868,6 +5185,9 @@ internal static class RuntimeChecks
             desired.PleInflight = 1024;
             desired.ConversationCacheMib = 1024;
             desired.ConversationCacheDiskMib = 4096;
+            desired.RelaxedDrafting = 0.5;
+            desired.RoutePrior = "auto";
+            desired.RouteTailSkip = "auto";
 
             string jsonFile = Path.Combine(jsonRoot, "exported.json");
             File.WriteAllText(jsonFile, desired.ExportJson(), new UTF8Encoding(true));
@@ -4920,8 +5240,8 @@ internal static class RuntimeChecks
         AutoTuningPlan p5090B = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Balanced);
         AutoTuningPlan p5090S = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Speed);
         Assert(p5090Q.KvResidentTokens == 524288 && p5090B.KvResidentTokens == 262144 &&
-            p5090S.KvResidentTokens == 131072,
-            "32GB 5090 + 48GB RAM separates Quality/Balanced/Speed residency as 512K / 256K / 128K");
+            p5090S.KvResidentTokens == 0,
+            "32GB 5090 + 48GB RAM keeps Quality 512K / Balanced 256K and Speed full on-GPU KV (0 streaming)");
         AutoTuningPlan p5090DQ = AutoTuning.Recommend(q4Base, gpuConfigs[6], 49152, AutoTuningProfile.Quality);
         AutoTuningPlan p5090DB = AutoTuning.Recommend(q4Base, gpuConfigs[6], 49152, AutoTuningProfile.Balanced);
         AutoTuningPlan p5090DS = AutoTuning.Recommend(q4Base, gpuConfigs[6], 49152, AutoTuningProfile.Speed);
@@ -4929,8 +5249,8 @@ internal static class RuntimeChecks
             p5090DS.KvResidentTokens == 131072,
             "24GB 5090 D + 48GB RAM separates Quality/Balanced/Speed residency as 512K / 256K / 128K");
         Assert(pPro6000Q.KvResidentTokens > pPro6000B.KvResidentTokens &&
-            pPro6000B.KvResidentTokens > pPro6000.KvResidentTokens,
-            "96GB card keeps three distinct KV residency tiers");
+            pPro6000B.KvResidentTokens > 0 && pPro6000.KvResidentTokens == 0,
+            "96GB card keeps Quality > Balanced streaming and Speed full on-GPU KV");
         Assert(p5070TiQ.VramReserveMib == 1024 && p5070TiB.VramReserveMib == 896 &&
             p5070TiS.VramReserveMib == 768 &&
             p5070TiQ.RamReserveMib == 3072 && p5070TiB.RamReserveMib == 3584 &&
@@ -4940,8 +5260,8 @@ internal static class RuntimeChecks
             p5070TiB.PrefillCpuSharePercent == 20 && p5070TiB.PleIo == "direct",
             "5070 Ti 16G Balanced keeps Spec=6 and Prefill=auto:16384 with a clear gap to Speed Spec=8");
         Assert(p5070TiS.Spec == 8 && p5070TiS.Prefill == "auto:16384" &&
-            p5070TiS.PrefillCpuSharePercent == 20 && p5070TiS.PleIo == "direct",
-            "5070 Ti 16G Speed caps Prefill at auto:16384 and cpu-share at 20%");
+            p5070TiS.PrefillCpuSharePercent == 25 && p5070TiS.PleIo == "direct",
+            "5070 Ti 16G Speed caps Prefill at auto:16384 and raises cpu-share to 25% on strong AVX2 CPU");
         Assert(AutoTuning.CapPrefillShareForCpu(20,
                 new AutoTuning.CpuProfile { PhysicalCores = 4, LogicalCores = 8, HasAvx2 = true }) == 10 &&
             AutoTuning.CapPrefillShareForCpu(20,
@@ -5144,6 +5464,191 @@ internal static class RuntimeChecks
         Assert(laptop5080Bw < desktop5080Bw,
             "RTX 5080 Laptop scales bandwidth below desktop RTX 5080");
 
+        // 11b. Speed acceleration matrix across GPUs, RAM tiers, models, and legacy engines
+        Assert(Math.Abs(p5070TiS.RelaxedDrafting - 0.5) < 0.001 &&
+            p5070TiS.RouteTailSkip == "auto" && !string.IsNullOrEmpty(p5070TiS.RoutePrior) &&
+            !p5070TiS.Summary.Contains("宽松草稿") && !p5070TiS.Summary.Contains("路由"),
+            "5070 Ti 16G Speed enables relaxed drafting and light lossy routing without appending detail suffix to Summary");
+        Assert(p5070TiQ.RelaxedDrafting == 0 && string.IsNullOrEmpty(p5070TiQ.RoutePrior) &&
+            p5070TiB.RelaxedDrafting == 0 && string.IsNullOrEmpty(p5070TiB.RouteTailSkip),
+            "Quality and Balanced keep exact drafting and exact routing");
+        Assert(Math.Abs(p5090S.RelaxedDrafting - 0.5) < 0.001 &&
+            string.IsNullOrEmpty(p5090S.RoutePrior) && string.IsNullOrEmpty(p5090S.RouteTailSkip),
+            "32GB 5090 Speed enables relaxed drafting but skips lossy routing when all experts fit in VRAM");
+        Assert(Math.Abs(pPro6000.RelaxedDrafting - 0.5) < 0.001 &&
+            string.IsNullOrEmpty(pPro6000.RoutePrior) && string.IsNullOrEmpty(pPro6000.RouteTailSkip),
+            "96GB PRO 6000 Speed enables relaxed drafting with zero lossy routing");
+        Assert(Math.Abs(p5060S.RelaxedDrafting - 0.5) < 0.001 &&
+            p5060S.RouteTailSkip == "auto" && !string.IsNullOrEmpty(p5060S.RoutePrior),
+            "8GB 5060 + 48GB RAM Speed enables relaxed drafting and lossy routing");
+        AutoTuningPlan p5060S16 = AutoTuning.Recommend(q4Base, gpuConfigs[0], 16384, AutoTuningProfile.Speed);
+        Assert(!p5060S16.ResidentExperts && p5060S16.RelaxedDrafting == 0 &&
+            string.IsNullOrEmpty(p5060S16.RoutePrior) && string.IsNullOrEmpty(p5060S16.RouteTailSkip),
+            "8GB 5060 + 16GB RAM (mmap) disables relaxed drafting and lossy routing");
+        AutoTuningPlan pStq8S = AutoTuning.Recommend(stqBase, gpuConfigs[0], 16384, AutoTuningProfile.Speed);
+        Assert(!BasaltModelInspector.SupportsLossyRouting(stq8Info) &&
+            string.IsNullOrEmpty(pStq8S.RoutePrior) && string.IsNullOrEmpty(pStq8S.RouteTailSkip),
+            "STQ pack never receives lossy routing flags");
+        var dsInfo = new BasaltModelInfo
+        {
+            Valid = true, Name = "DeepSeek-V4.1-Flash", Architecture = "deepseek41",
+            HasExperts = true, HasDrafter = true, HasMtp = true, DrafterBlockCount = 8,
+            ExpertBytes = 18L * 1024 * 1024 * 1024, Length = 26L * 1024 * 1024 * 1024,
+            ContextLength = 131072
+        };
+        var dsBase = new EngineTuning { ModelInfo = dsInfo, ModelAlias = "ds", Kv = "fp8", MaxRunningLimit = 64 };
+        AutoTuningPlan pDsS = AutoTuning.Recommend(dsBase, gpuConfigs[6], 65536, AutoTuningProfile.Speed);
+        Assert(pDsS.Spec == 8 && pDsS.RelaxedDrafting == 0 &&
+            pDsS.RouteTailSkip == "auto" && pDsS.RoutePrior == "auto",
+            "DeepSeek V4.1 24GB Speed boosts spec=8 and enables lossy routing without relaxed drafting");
+        var q38Short = q38Base.Copy();
+        q38Short.TuningContext = 131072;
+        AutoTuningPlan pQ38Short = AutoTuning.Recommend(q38Short, gpuConfigs[6], 32768, AutoTuningProfile.Speed);
+        Assert(pQ38Short.Spec > 0 && pQ38Short.KvResidentTokens == 0,
+            "24GB 27B Speed enables speculative drafting at 128K when NVFP4 KV fits");
+        AutoTuningPlan pQ38Long = AutoTuning.Recommend(q38Base, gpuConfigs[6], 32768, AutoTuningProfile.Speed);
+        Assert(pQ38Long.Spec == 0 && pQ38Long.Kv == "nvfp4",
+            "24GB 27B Speed keeps spec=0 at 512K so KV stays on GPU");
+        var scoreMethod = typeof(AutoTuning).GetMethod("GpuCardScore", staticFlags);
+        Assert((int)scoreMethod.Invoke(null, new object[] { gpu("RTX 4070 Ti SUPER", 16376, 285, 0) }) == 62 &&
+            (int)scoreMethod.Invoke(null, new object[] { gpu("RTX 4080 SUPER", 16376, 320, 0) }) == 68 &&
+            (int)scoreMethod.Invoke(null, new object[] { gpu("NVIDIA GB10 Spark", 131072, 140, 0) }) == 52,
+            "Expanded GPU table scores 4070 Ti SUPER, 4080 SUPER, and GB10/Spark accurately");
+
+        // Legacy engine capability stripping + 1-GPU vs 2-GPU peer recompute
+        string speedLegacyRoot = Path.Combine(root, "speed-legacy-engine");
+        Directory.CreateDirectory(speedLegacyRoot);
+        Directory.CreateDirectory(Path.Combine(speedLegacyRoot, "bin"));
+        string legacyModel = CreateModel(Path.Combine(speedLegacyRoot, "models", "qwen4leg.basalt"),
+            "qwen4exp", 524288, true, true, true);
+        string legacyExe = Path.Combine(speedLegacyRoot, "bin", "basalt.exe");
+        File.WriteAllText(legacyExe, "dummy");
+        var speedLegacyFileInfo = new FileInfo(legacyExe);
+        string legacyKey = Path.GetFullPath(legacyExe) + "|" + speedLegacyFileInfo.Length + "|" + speedLegacyFileInfo.LastWriteTimeUtc.Ticks;
+        var helpCacheField = typeof(EngineCapabilities).GetField("HelpCache", staticFlags);
+        var helpCache = (Dictionary<string, string>)helpCacheField.GetValue(null);
+        helpCache[legacyKey] = "  --kv TEXT\n  --spec INT\n";
+        try
+        {
+            var legTuning = EngineTuning.CreateDefaults(speedLegacyRoot, legacyModel, "q4leg");
+            legTuning.Spec = 8;
+            legTuning.RelaxedDrafting = 0.5;
+            legTuning.RoutePrior = "auto";
+            legTuning.RouteTailSkip = "auto";
+            string appliedText = legTuning.ApplyToPresetText(speedLegacyRoot, "basalt_config.json",
+                "{\"models\":[{\"model\":\"" + legacyModel.Replace("\\", "\\\\") + "\",\"alias\":\"q4leg\"}],\"engine\":{\"relaxed-drafting\":0.5,\"route-prior\":true,\"route-tail-skip\":true,\"spec\":8}}",
+                legacyModel, "q4leg");
+            Assert(!appliedText.Contains("relaxed-drafting") &&
+                !appliedText.Contains("route-prior") &&
+                !appliedText.Contains("route-tail-skip"),
+                "Legacy engine without speed flags strips relaxed-drafting, route-prior, and route-tail-skip");
+        }
+        finally
+        {
+            helpCache.Remove(legacyKey);
+        }
+
+        // RecomputeAutoProfileForLaunch: 1-GPU (spill) enables lossy routing; 2-GPU peer (fits) drops it
+        string peerRoot = Path.Combine(root, "speed-peer-recompute");
+        Directory.CreateDirectory(peerRoot);
+        string peerModel = CreateModel(Path.Combine(peerRoot, "models", "qwen4peer.basalt"),
+            "qwen4exp", 524288, true, true, true, "nvfp4");
+        SetupWizardForm.EnsureConfigs(peerRoot, peerModel, "q4peer");
+        string realPrefsForPeer = LauncherStorage.PrefsWritePath;
+        bool hadPrefsPeer = File.Exists(realPrefsForPeer);
+        byte[] prefsBackupPeer = hadPrefsPeer ? File.ReadAllBytes(realPrefsForPeer) : null;
+        try
+        {
+            var peerBase = EngineTuning.Load(peerRoot, peerModel, "q4peer");
+            var peerModelInfo = new BasaltModelInfo
+            {
+                Path = peerModel,
+                Name = peerBase.ModelInfo != null && !string.IsNullOrEmpty(peerBase.ModelInfo.Name)
+                    ? peerBase.ModelInfo.Name : "Qwen4-35B-A3B-NVFP4",
+                Valid = true,
+                Architecture = "qwen4exp",
+                HasVision = true,
+                HasExperts = true,
+                HasDrafter = true,
+                HasMtp = true,
+                HasDflash2 = true,
+                KvAttentionLayers = 10,
+                BlockCount = 40,
+                ExpertFormat = "nvfp4",
+                ContextLength = 524288,
+                Length = 30L * 1024 * 1024 * 1024,
+                ExpertBytes = 18L * 1024 * 1024 * 1024
+            };
+            peerBase.ModelInfo = peerModelInfo;
+            var dual16Env = new AutoTuningEnvironment
+            {
+                Gpus = new List<GpuReading>(gpuConfigs[11]),
+                TotalRamMib = 49152,
+                Cpu = strongCpu,
+                PreferredCards = new List<int> { 0 }
+            };
+            var peerPlan1 = AutoTuning.Recommend(peerBase, gpuConfigs[11], 49152,
+                AutoTuningProfile.Speed, new[] { 0 }, -1, -1, -1, strongCpu);
+            Assert(peerPlan1.RelaxedDrafting > 0 &&
+                !string.IsNullOrEmpty(peerPlan1.RoutePrior) &&
+                !string.IsNullOrEmpty(peerPlan1.RouteTailSkip),
+                "1-GPU peer plan enables relaxed drafting and lossy routing when experts spill");
+            var peerSaved = peerBase.Copy();
+            peerSaved.Kv = peerPlan1.Kv;
+            peerSaved.KvResidentAuto = peerPlan1.KvResidentAuto;
+            peerSaved.KvResidentTokens = peerPlan1.KvResidentTokens;
+            peerSaved.VramReserveMib = peerPlan1.VramReserveMib;
+            peerSaved.RamReserveMib = peerPlan1.RamReserveMib;
+            peerSaved.Spec = peerPlan1.Spec;
+            peerSaved.SuffixDraft = peerPlan1.SuffixDraft;
+            peerSaved.Prefill = peerPlan1.Prefill;
+            peerSaved.PrefillCpuSharePercent = peerPlan1.PrefillCpuSharePercent;
+            peerSaved.MaxRunning = peerPlan1.MaxRunning;
+            peerSaved.ResidentExperts = peerPlan1.ResidentExperts;
+            peerSaved.AdaptSwaps = peerPlan1.AdaptSwaps;
+            peerSaved.ResidentBudgetGib = peerPlan1.ResidentBudgetGib;
+            peerSaved.PleIo = peerPlan1.PleIo;
+            peerSaved.PleInflight = peerPlan1.PleInflight;
+            peerSaved.Drafter = peerPlan1.Drafter;
+            peerSaved.DraftExperts = peerPlan1.DraftExperts;
+            peerSaved.MtpMaxT = peerPlan1.MtpMaxT;
+            peerSaved.MtpWindow = peerPlan1.MtpWindow;
+            peerSaved.PoolWorkers = peerPlan1.PoolWorkers;
+            peerSaved.ConversationCacheMib = peerPlan1.ConversationCacheMib;
+            peerSaved.ConversationCacheDiskMib = peerPlan1.ConversationCacheDiskMib;
+            peerSaved.RelaxedDrafting = peerPlan1.RelaxedDrafting;
+            peerSaved.RoutePrior = peerPlan1.RoutePrior;
+            peerSaved.RouteTailSkip = peerPlan1.RouteTailSkip;
+            peerSaved.Save(peerRoot, peerModel, "q4peer");
+            EngineTuning.SaveAutoProfileSelection(peerRoot, peerModelInfo, "q4peer", "speed", peerSaved);
+
+            var launch1Doc = LauncherConfig.Read(Path.Combine(peerRoot, "basalt_config.json"));
+            var launch1Sel = (Dictionary<string, object>)((IList)launch1Doc["models"])[0];
+            var launch1Eng = LauncherConfig.Section(launch1Doc, "engine");
+            LauncherConfig.RecomputeAutoProfileForLaunch(peerRoot, "basalt_config.json",
+                launch1Sel, launch1Eng, peerModelInfo, new[] { 0 }, false, dual16Env);
+            Assert(launch1Eng.ContainsKey("relaxed-drafting") &&
+                launch1Eng.ContainsKey("route-prior") &&
+                launch1Eng.ContainsKey("route-tail-skip"),
+                "RecomputeAutoProfileForLaunch writes Speed acceleration flags on 1-GPU spill");
+
+            var launch2Doc = LauncherConfig.Read(Path.Combine(peerRoot, "basalt_config.json"));
+            var launch2Sel = (Dictionary<string, object>)((IList)launch2Doc["models"])[0];
+            var launch2Eng = LauncherConfig.Section(launch2Doc, "engine");
+            LauncherConfig.RecomputeAutoProfileForLaunch(peerRoot, "basalt_config.json",
+                launch2Sel, launch2Eng, peerModelInfo, new[] { 0, 1 }, false, dual16Env);
+            Assert(launch2Eng.ContainsKey("relaxed-drafting") &&
+                !launch2Eng.ContainsKey("route-prior") &&
+                !launch2Eng.ContainsKey("route-tail-skip") &&
+                !launch2Eng.ContainsKey("kv-resident"),
+                "RecomputeAutoProfileForLaunch removes lossy routing and KV streaming when 2-GPU peer fits all experts");
+        }
+        finally
+        {
+            if (hadPrefsPeer) File.WriteAllBytes(realPrefsForPeer, prefsBackupPeer);
+            else if (File.Exists(realPrefsForPeer)) File.Delete(realPrefsForPeer);
+        }
+
         // 12. Expert pool workers: only matched runtime-observed auto=13 evidence
         // on the same hardness/model/engine/profile/config lowers to 12.
         var measuredHybrid = new AutoTuning.CpuProfile
@@ -5209,7 +5714,7 @@ internal static class RuntimeChecks
         ExtendSparseFile(poolModel, 32L * 1024 * 1024 * 1024);
         Assert(new FileInfo(poolModel).Length == 32L * 1024 * 1024 * 1024,
             "Pool-worker fixture model reports 32 GiB weight size without allocating disk data");
-        Assert(SetupWizardForm.EnsureConfigs(poolRoot, poolModel, "q4pool") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(poolRoot, poolModel, "q4pool") == 8,
             "Pool-worker fixture generates all presets");
         BasaltModelInfo poolInfo = BasaltModelInspector.Inspect(poolModel);
         Assert(EngineTuning.SupportsPoolWorkers(poolInfo, poolRoot),
@@ -5392,7 +5897,7 @@ internal static class RuntimeChecks
                 new object[] { 512, 1024, 1, 60 });
         }
         Assert(appliedAuto.PoolWorkers == 12 &&
-            appliedAuto.Save(poolRoot, poolModel, "q4pool") == 7,
+            appliedAuto.Save(poolRoot, poolModel, "q4pool") == 8,
             "New auto preset saves observed pool-workers 12");
         EngineTuning reopened = EngineTuning.Load(poolRoot, poolModel, "q4pool");
         reopened.TuningContext = 262144;
@@ -5432,7 +5937,7 @@ internal static class RuntimeChecks
         // Old auto preset (omitted pool-workers) is still automatic and can use evidence.
         EngineTuning oldAuto = reopened.Copy();
         oldAuto.PoolWorkers = -1;
-        Assert(oldAuto.Save(poolRoot, poolModel, "q4pool") == 7,
+        Assert(oldAuto.Save(poolRoot, poolModel, "q4pool") == 8,
             "Old-style auto preset omitting pool-workers saves");
         oldAuto = EngineTuning.Load(poolRoot, poolModel, "q4pool");
         oldAuto.TuningContext = 262144;
@@ -5453,7 +5958,7 @@ internal static class RuntimeChecks
         // Explicit manual 13 and old manual values survive with and without evidence.
         EngineTuning manualSaved = reopened.Copy();
         manualSaved.PoolWorkers = 13;
-        Assert(manualSaved.Save(poolRoot, poolModel, "q4pool") == 7,
+        Assert(manualSaved.Save(poolRoot, poolModel, "q4pool") == 8,
             "Explicit manual pool-workers 13 saves");
         EngineTuning.SaveAutoProfileSelection(poolRoot, poolInfo, "q4pool", "custom",
             EngineTuning.Load(poolRoot, poolModel, "q4pool"));
@@ -5470,7 +5975,7 @@ internal static class RuntimeChecks
 
         EngineTuning oldManual = reopened.Copy();
         oldManual.PoolWorkers = 7;
-        Assert(oldManual.Save(poolRoot, poolModel, "q4pool") == 7,
+        Assert(oldManual.Save(poolRoot, poolModel, "q4pool") == 8,
             "Explicit old manual pool-workers value saves");
         EngineTuning.SaveAutoProfileSelection(poolRoot, poolInfo, "q4pool", "custom",
             EngineTuning.Load(poolRoot, poolModel, "q4pool"));
@@ -5482,7 +5987,7 @@ internal static class RuntimeChecks
             "Original manual value is preserved regardless of evidence");
 
         // Hand-editing pool-workers after an automatic save must win over recompute.
-        Assert(reopened.Save(poolRoot, poolModel, "q4pool") == 7,
+        Assert(reopened.Save(poolRoot, poolModel, "q4pool") == 8,
             "Restore automatic values before editing the preset");
         EngineTuning.SaveAutoProfileSelection(poolRoot, poolInfo, "q4pool", "balanced", reopened);
         var editPoolDoc = LauncherConfig.Read(Path.Combine(poolRoot, "basalt_config.json"));
@@ -5505,7 +6010,7 @@ internal static class RuntimeChecks
         {
             typeof(ControlForm).GetField("root", captureFlags).SetValue(captureForm, poolRoot);
             // Reopen an actual auto launch document and feed the production metrics parser.
-            Assert(oldAuto.Save(poolRoot, poolModel, "q4pool") == 7, "Reset auto preset");
+            Assert(oldAuto.Save(poolRoot, poolModel, "q4pool") == 8, "Reset auto preset");
             EngineTuning.SaveAutoProfileSelection(poolRoot, poolInfo, "q4pool", "balanced", oldAuto);
             Func<Dictionary<string, object>> launch = () => LauncherConfig.DocumentForLaunch(
                 poolRoot, "basalt_config.json", poolModel, "q4pool", 18081, false,
@@ -5607,14 +6112,14 @@ internal static class RuntimeChecks
         string legacyEngine = Path.Combine(legacyRoot, "bin", "basalt.exe");
         File.Copy(typeof(RuntimeChecks).Assembly.Location, legacyEngine);
         File.WriteAllText(legacyEngine + ".legacy", "");
-        Assert(SetupWizardForm.EnsureConfigs(legacyRoot, poolModel, "q4pool") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(legacyRoot, poolModel, "q4pool") == 8,
             "Legacy fixture generates presets");
         BasaltModelInfo legacyInfo = BasaltModelInspector.Inspect(poolModel);
         Assert(!EngineTuning.SupportsPoolWorkers(legacyInfo, legacyRoot),
             "Legacy fixture engine lacks pool-workers support");
         EngineTuning legacyTuning = EngineTuning.Load(legacyRoot, poolModel, "q4pool");
         legacyTuning.PoolWorkers = 12;
-        Assert(legacyTuning.Save(legacyRoot, poolModel, "q4pool") == 7,
+        Assert(legacyTuning.Save(legacyRoot, poolModel, "q4pool") == 8,
             "Unsupported engine save completes without pool-workers");
         var legacyDoc = LauncherConfig.Read(Path.Combine(legacyRoot, "basalt_config.json"));
         Assert(!LaunchHasKey(legacyDoc, "pool-workers"),
@@ -5930,7 +6435,7 @@ internal static class RuntimeChecks
         Directory.CreateDirectory(root);
         string model = CreateModel(Path.Combine(root, "models", "solo.basalt"),
             "qwen4exp", 262144, true, true, true);
-        Assert(SetupWizardForm.EnsureConfigs(root, model, "solo") == 7,
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "solo") == 8,
             "Legacy KV migration presets");
         BasaltModelInfo info = BasaltModelInspector.Inspect(model);
         string prefs = LauncherStorage.PrefsWritePath;
@@ -8942,7 +9447,7 @@ internal static class RuntimeChecks
                     StringComparison.OrdinalIgnoreCase),
                 "Custom models_dir scan reads external .basalt model");
 
-            Assert(SetupWizardForm.EnsureConfigs(engineRoot, externalModel, "external") == 7,
+            Assert(SetupWizardForm.EnsureConfigs(engineRoot, externalModel, "external") == 8,
                 "Generate presets for model in custom models_dir");
             var launch = LauncherConfig.DocumentForLaunch(
                 engineRoot, SetupWizardForm.ContextConfigs[4], externalModel, "external", 8081);
@@ -9668,7 +10173,7 @@ internal static class RuntimeChecks
             Assert((prefsBefore == null && prefsAfter == null) ||
                 (prefsBefore != null && prefsAfter != null && Convert.ToBase64String(prefsBefore) == Convert.ToBase64String(prefsAfter)),
                 "C3: closing the child dialog alone does not modify control_prefs.ini");
-            Assert(editedTuning.Save(featRoot, featModel, "feat") == 7 &&
+            Assert(editedTuning.Save(featRoot, featModel, "feat") == 8 &&
                 EngineTuning.ReadSavedAutoProfile(featRoot, BasaltModelInspector.Inspect(featModel),
                     "feat", EngineTuning.Load(featRoot, featModel, "feat")) == "",
                 "C3: saving preset values before commit leaves the profile label uncommitted");
@@ -9687,14 +10192,14 @@ internal static class RuntimeChecks
                 presetPaths[i] = Path.Combine(featRoot, presetFiles[i]);
                 presetOriginal[i] = File.ReadAllBytes(presetPaths[i]);
             }
-            string p128 = presetPaths[0];
-            string p512 = presetPaths[4];
-            string p1m = presetPaths[6];
+            string p128 = presetPaths[1];
+            string p512 = presetPaths[5];
+            string p1m = presetPaths[7];
             var cards = new List<int> { 0 };
-            var doc128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[0], featModel, "feat", 18081, false, cards, false, 0);
-            var doc512 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[4], featModel, "feat", 18081, false, cards, false, 0);
-            var doc1m = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[6], featModel, "feat", 18081, false, cards, false, 0);
-            var doc128Again = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[0], featModel, "feat", 18081, false, cards, false, 0);
+            var doc128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[1], featModel, "feat", 18081, false, cards, false, 0);
+            var doc512 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[5], featModel, "feat", 18081, false, cards, false, 0);
+            var doc1m = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[7], featModel, "feat", 18081, false, cards, false, 0);
+            var doc128Again = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[1], featModel, "feat", 18081, false, cards, false, 0);
             string s128 = LauncherConfig.Serialize(doc128);
             string s512 = LauncherConfig.Serialize(doc512);
             string s1m = LauncherConfig.Serialize(doc1m);
@@ -9733,8 +10238,8 @@ internal static class RuntimeChecks
             editEntry["spec"] = manualSpec;
             editEntry["ram-reserve-mib"] = manualRam;
             File.WriteAllText(p128, LauncherConfig.Serialize(editDoc), new UTF8Encoding(false));
-            var manualLaunch128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[0], featModel, "feat", 18081, false, cards, false, 0);
-            var manualLaunch512 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[4], featModel, "feat", 18081, false, cards, false, 0);
+            var manualLaunch128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[1], featModel, "feat", 18081, false, cards, false, 0);
+            var manualLaunch512 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[5], featModel, "feat", 18081, false, cards, false, 0);
             Assert(LaunchValueText(manualLaunch128, "spec") == manualSpec.ToString(CultureInfo.InvariantCulture) &&
                 LaunchValueText(manualLaunch128, "ram-reserve-mib") == manualRam.ToString(CultureInfo.InvariantCulture),
                 "C2: launch preserves a manually edited target preset [" +
@@ -9743,19 +10248,20 @@ internal static class RuntimeChecks
             Assert(LauncherConfig.Serialize(manualLaunch512) == s512,
                 "C2: 512K target preset still receives its normal auto-derived tuning");
             EngineTuning c2Baseline = EngineTuning.Load(featRoot, featModel, "feat");
-            Assert(!EngineTuning.PresetMatchesAutoProfile(featRoot, presetFiles[0], featModel,
+            Assert(!EngineTuning.PresetMatchesAutoProfile(featRoot, presetFiles[1], featModel,
                     "feat", c2Info, c2Baseline, 131072),
                 "C2: manual 128K preset edit is detected against the target context");
-            Assert(EngineTuning.PresetMatchesAutoProfile(featRoot, presetFiles[4], featModel,
+            Assert(EngineTuning.PresetMatchesAutoProfile(featRoot, presetFiles[5], featModel,
                     "feat", c2Info, c2Baseline, 524288),
                 "C2: unmodified 512K target preset matches the auto profile");
-            for (int i = 1; i < presetPaths.Length; i++)
+            for (int i = 0; i < presetPaths.Length; i++)
             {
+                if (i == 1) continue;
                 Assert(SameBytes(presetOriginal[i], File.ReadAllBytes(presetPaths[i])),
                     "C2: preserving 128K manual values does not touch another preset: " + presetFiles[i]);
             }
-            File.WriteAllBytes(p128, presetOriginal[0]);
-            var rollbackLaunch128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[0], featModel, "feat", 18081, false, cards, false, 0);
+            File.WriteAllBytes(p128, presetOriginal[1]);
+            var rollbackLaunch128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[1], featModel, "feat", 18081, false, cards, false, 0);
             Assert(LauncherConfig.Serialize(rollbackLaunch128) == s128,
                 "C2: restoring 128K preset bytes returns the original auto-derived launch tuning");
             for (int i = 0; i < presetPaths.Length; i++)
@@ -9775,21 +10281,21 @@ internal static class RuntimeChecks
             byte[] prefsBeforeCap = File.Exists(realPrefsWrite) ? File.ReadAllBytes(realPrefsWrite) : null;
             Assert(capTuning.Save(capRoot, featModel, "feat") == presetFiles.Length,
                 "C2: fixed KV-resident test tuning saves all context presets");
-            string cap128 = Path.Combine(capRoot, presetFiles[0]);
+            string cap128 = Path.Combine(capRoot, presetFiles[1]);
             var capDoc = LauncherConfig.Read(cap128);
             IList capModels = capDoc.ContainsKey("models") ? capDoc["models"] as IList : null;
             var capEntry = capModels[0] as Dictionary<string, object>;
             Assert(LaunchValueText(capDoc, "kv-resident") == "131072",
                 "C2: preset save clips kv-resident to the preset context cap [" +
                 LaunchValueText(capDoc, "kv-resident") + "]");
-            Assert(EngineTuning.PresetMatchesAutoProfile(capRoot, presetFiles[0], featModel,
+            Assert(EngineTuning.PresetMatchesAutoProfile(capRoot, presetFiles[1], featModel,
                     "feat", c2Info, capExpected, 131072),
                 "C2: context-cap truncation of kv-resident is accepted as normal auto tuning");
             var capEngine = LauncherConfig.Section(capDoc, "engine");
             if (capEntry != null) capEntry.Remove("kv-resident");
             capEngine["kv-resident"] = 131073;
             File.WriteAllText(cap128, LauncherConfig.Serialize(capDoc), new UTF8Encoding(false));
-            Assert(!EngineTuning.PresetMatchesAutoProfile(capRoot, presetFiles[0], featModel,
+            Assert(!EngineTuning.PresetMatchesAutoProfile(capRoot, presetFiles[1], featModel,
                     "feat", c2Info, capExpected, 131072),
                 "C2: a manual change to kv-resident inside the context cap is rejected");
             if (prefsBeforeCap != null) File.WriteAllBytes(realPrefsWrite, prefsBeforeCap);
@@ -9803,8 +10309,8 @@ internal static class RuntimeChecks
             customEntry["ram-reserve-mib"] = manualRam;
             File.WriteAllText(p128, LauncherConfig.Serialize(customDoc), new UTF8Encoding(false));
             EngineTuning.SaveAutoProfileSelection(featRoot, c2Info, "feat", "custom", stagedTuning);
-            var customLaunch128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[0], featModel, "feat", 18081, false, cards, false, 0);
-            var customLaunch512 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[4], featModel, "feat", 18081, false, cards, false, 0);
+            var customLaunch128 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[1], featModel, "feat", 18081, false, cards, false, 0);
+            var customLaunch512 = LauncherConfig.DocumentForLaunch(featRoot, presetFiles[5], featModel, "feat", 18081, false, cards, false, 0);
             Assert(LaunchValueText(customLaunch128, "spec") == manualSpec.ToString(CultureInfo.InvariantCulture) &&
                 LaunchValueText(customLaunch128, "ram-reserve-mib") == manualRam.ToString(CultureInfo.InvariantCulture),
                 "C2: custom profile keeps manual 128K values without auto overwrite");
@@ -9817,12 +10323,13 @@ internal static class RuntimeChecks
             Assert(LaunchValueText(customLaunch512, "spec") == raw512Spec.ToString(CultureInfo.InvariantCulture) &&
                 LaunchValueText(customLaunch512, "ram-reserve-mib") == raw512Ram.ToString(CultureInfo.InvariantCulture),
                 "C2: custom profile skips auto recompute for 512K and keeps stored values");
-            for (int i = 1; i < presetPaths.Length; i++)
+            for (int i = 0; i < presetPaths.Length; i++)
             {
+                if (i == 1) continue;
                 Assert(SameBytes(presetOriginal[i], File.ReadAllBytes(presetPaths[i])),
                     "C2: custom profile launch does not rewrite preset: " + presetFiles[i]);
             }
-            File.WriteAllBytes(p128, presetOriginal[0]);
+            File.WriteAllBytes(p128, presetOriginal[1]);
             for (int i = 0; i < presetPaths.Length; i++)
             {
                 Assert(SameBytes(presetOriginal[i], File.ReadAllBytes(presetPaths[i])),
@@ -14605,17 +15112,13 @@ private static string[] BenchFixtureLines(string profile)
             claimedId, "v0.8.0", "https://github.com/...", "v0.8.0", "basalt.zip", new string('b', 64));
         EngineChannelSnapshot claimedSnap = EngineChannelDetector.Detect(claimedOfficial, false);
         Assert(!claimedSnap.OfficialAuthenticated && !EngineChannelDetector.PolicyFor(claimedSnap).AllowOfficialOverwrite,
-            "record inside target folder without independent credential must not authenticate official");
-        string claimedBefore = SnapshotDirectory(claimedOfficial);
-        bool claimedRejected = false;
-        try
-        {
-            BasaltUpdater.PrepareForChannel("v9.9.9", null, claimedOfficial, null,
-                CancellationToken.None, EngineWriteKind.OfficialUpdate);
-        }
-        catch (EngineChannelRejectedException) { claimedRejected = true; }
-        Assert(claimedRejected && SnapshotDirectory(claimedOfficial) == claimedBefore,
-            "claimed official record must be rejected before network/writes");
+            "unprobed record inside target folder without independent credential must not authenticate official");
+        EngineChannelSnapshot claimedProbed = EngineChannelDetector.Detect(claimedOfficial,
+            new EngineDetectionOptions { AllowProbe = true });
+        EngineUpdatePolicy claimedProbedPolicy = EngineChannelDetector.PolicyFor(claimedProbed);
+        Assert(claimedProbedPolicy.AllowOfficialCheck && claimedProbedPolicy.AllowOfficialOverwrite,
+            "probed official engine without matching credential should stay on official channel automatically");
+        EngineChannelDetector.AssertWriteAllowed(claimedOfficial, EngineWriteKind.OfficialUpdate);
 
         if (WindowsArchitecture.CurrentOs == WindowsArchitectureKind.X64)
         {
@@ -14749,15 +15252,21 @@ private static string[] BenchFixtureLines(string profile)
         EngineChannelSnapshot copiedSnap = EngineChannelDetector.Detect(copiedOfficial, false);
         Assert(!copiedSnap.OfficialAuthenticated &&
             !EngineChannelDetector.PolicyFor(copiedSnap).AllowOfficialOverwrite,
-            "copied official folder must not inherit overwrite qualification");
-        bool copiedRejected = false;
-        try
+            "unprobed copied official folder must not inherit overwrite qualification");
+        EngineChannelSnapshot copiedProbed = EngineChannelDetector.Detect(copiedOfficial,
+            new EngineDetectionOptions { AllowProbe = true });
+        if (copiedProbed.ProbeSucceeded)
         {
-            BasaltUpdater.PrepareForChannel("v9.9.9", null, copiedOfficial, null,
-                CancellationToken.None, EngineWriteKind.OfficialUpdate);
+            EngineUpdatePolicy copiedProbedPolicy = EngineChannelDetector.PolicyFor(copiedProbed);
+            Assert(copiedProbedPolicy.AllowOfficialCheck && copiedProbedPolicy.AllowOfficialOverwrite,
+                "probed copied official folder should confirm official channel from its engine version");
         }
-        catch (EngineChannelRejectedException) { copiedRejected = true; }
-        Assert(copiedRejected, "copied official folder must reject PrepareForChannel");
+        else
+        {
+            Assert(copiedProbed.State == EngineChannelState.ProbeFailed &&
+                !EngineChannelDetector.PolicyFor(copiedProbed).AllowOfficialOverwrite,
+                "copied official fixture that fails to probe must stay blocked");
+        }
 
         // Manual channel choice persists and continues using the official
         // channel without asking for confirmation again.
@@ -15415,16 +15924,35 @@ private static string[] BenchFixtureLines(string profile)
             Assert(!embeddedSnap.OfficialAuthenticated &&
                 !EngineChannelDetector.PolicyFor(embeddedSnap).AllowOfficialOverwrite &&
                 !OfficialInstallCredentialStore.TryGet(embeddedRoot, out embeddedCredential),
-                "ZIP-embedded official source record must not authorize official overwrite");
-            bool embeddedRejected = false;
-            try
+                "unprobed ZIP-embedded official source record must not authorize official overwrite");
+            EngineChannelSnapshot embeddedProbed = EngineChannelDetector.Detect(embeddedRoot,
+                new EngineDetectionOptions { AllowProbe = true });
+            EngineUpdatePolicy embeddedProbedPolicy = EngineChannelDetector.PolicyFor(embeddedProbed);
+            if (embeddedProbed.ProbeSucceeded)
             {
-                BasaltUpdater.PrepareForChannel("v9.9.9", null, embeddedRoot, null,
-                    CancellationToken.None, EngineWriteKind.OfficialUpdate);
+                Assert(embeddedProbedPolicy.AllowOfficialCheck && embeddedProbedPolicy.AllowOfficialOverwrite,
+                    "probed official engine with official source record should allow official check and update");
             }
-            catch (EngineChannelRejectedException) { embeddedRejected = true; }
-            Assert(embeddedRejected,
-                "ZIP-embedded official record must reject PrepareForChannel");
+            else
+            {
+                Assert(embeddedProbed.State == EngineChannelState.ProbeFailed &&
+                    !embeddedProbedPolicy.AllowOfficialOverwrite,
+                    "missing-DLL embedded-record fixture must stay blocked when probe fails");
+            }
+
+            string communityRecordRoot = Path.Combine(root, "community-mismatched-record");
+            Directory.CreateDirectory(Path.Combine(communityRecordRoot, "bin"));
+            File.Copy(testExe, RuntimeLayout.Engine(communityRecordRoot), true);
+            File.WriteAllText(RuntimeLayout.Engine(communityRecordRoot) + ".repair", "");
+            File.WriteAllText(Path.Combine(communityRecordRoot, EngineChannelDetector.SourceRecordName),
+                "schema=1\nchannel=ada\nexe_sha256=" + new string('c', 64) + "\nversion=v0.8.0-ada.1\n");
+            EngineChannelSnapshot communityRecordProbed = EngineChannelDetector.Detect(communityRecordRoot,
+                new EngineDetectionOptions { AllowProbe = true });
+            EngineUpdatePolicy communityRecordPolicy = EngineChannelDetector.PolicyFor(communityRecordProbed);
+            Assert(communityRecordProbed.ProbeSucceeded &&
+                !OfficialEngineRecovery.IsLegacyOfficialUpdatable(communityRecordProbed) &&
+                !communityRecordPolicy.AllowOfficialCheck && !communityRecordPolicy.AllowOfficialOverwrite,
+                "community source record (even with mismatched exe hash) must never fall back to official channel");
 
             // B. Multiple valid ZIPs in one folder must not auto-pick by time.
             string multiDir = Path.Combine(root, "multi-zip");
@@ -15818,7 +16346,7 @@ private static string[] BenchFixtureLines(string profile)
                     "post-environment static v3 gate should be " + expectV3 +
                     ", got " + v3Allowed + " (" + packZh + ")");
                 if (!checkLaunch) return;
-                Assert(SetupWizardForm.EnsureConfigs(engineRoot, v3PackRoot, "deepseek1214") == 7,
+                Assert(SetupWizardForm.EnsureConfigs(engineRoot, v3PackRoot, "deepseek1214") == 8,
                     "post-environment launch config fixture should generate presets");
                 bool threw = false;
                 string launchError = "";

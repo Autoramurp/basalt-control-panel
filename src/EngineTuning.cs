@@ -50,6 +50,11 @@ namespace BasaltLauncher
         public int ConversationCacheMib;
         public int ConversationCacheDiskMib;
         public bool SupportsConversationCache;
+        public double RelaxedDrafting;
+        public string RoutePrior = "";
+        public string RouteTailSkip = "";
+        public bool SupportsRelaxedDrafting;
+        public bool SupportsLossyRouting;
         public BasaltModelInfo ModelInfo;
         // Input for automatic recommendations only. Never persist this as a context override.
         internal long TuningContext = 524288;
@@ -80,7 +85,10 @@ namespace BasaltLauncher
                 ConversationSlots == other.ConversationSlots &&
                 ConversationMinFreeMib == other.ConversationMinFreeMib &&
                 ConversationCacheMib == other.ConversationCacheMib &&
-                ConversationCacheDiskMib == other.ConversationCacheDiskMib;
+                ConversationCacheDiskMib == other.ConversationCacheDiskMib &&
+                Math.Abs(RelaxedDrafting - other.RelaxedDrafting) < 0.001 &&
+                string.Equals(RoutePrior ?? "", other.RoutePrior ?? "", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(RouteTailSkip ?? "", other.RouteTailSkip ?? "", StringComparison.OrdinalIgnoreCase);
         }
 
         internal bool SameAutoTunedSettings(EngineTuning other)
@@ -108,7 +116,10 @@ namespace BasaltLauncher
                 ConversationSlots == other.ConversationSlots &&
                 ConversationMinFreeMib == other.ConversationMinFreeMib &&
                 ConversationCacheMib == other.ConversationCacheMib &&
-                ConversationCacheDiskMib == other.ConversationCacheDiskMib;
+                ConversationCacheDiskMib == other.ConversationCacheDiskMib &&
+                Math.Abs(RelaxedDrafting - other.RelaxedDrafting) < 0.001 &&
+                string.Equals(RoutePrior ?? "", other.RoutePrior ?? "", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(RouteTailSkip ?? "", other.RouteTailSkip ?? "", StringComparison.OrdinalIgnoreCase);
         }
 
         internal string ExportJson()
@@ -143,6 +154,9 @@ namespace BasaltLauncher
             tuningSection["conversation_cache_disk_mib"] = ConversationCacheDiskMib;
             tuningSection["conversation_cache_slots"] = ConversationSlots;
             tuningSection["conversation_cache_min_free_mib"] = ConversationMinFreeMib;
+            tuningSection["relaxed_drafting"] = NormalizeRelaxedDrafting(RelaxedDrafting);
+            tuningSection["route_prior"] = NormalizeRoutePrior(RoutePrior);
+            tuningSection["route_tail_skip"] = NormalizeRouteTailSkip(ModelInfo, RouteTailSkip);
 
             var doc = new Dictionary<string, object>();
             doc["schema"] = "basalt-tuning-v1";
@@ -219,7 +233,8 @@ namespace BasaltLauncher
                 "resident_experts", "mmap_experts", "adapt_swaps", "resident_budget_gib",
                 "ple_io", "ple_inflight", "pool_workers", "conversation_cache_mib",
                 "conversation_cache_disk_mib", "conversation_cache_slots",
-                "conversation_cache_min_free_mib"
+                "conversation_cache_min_free_mib",
+                "relaxed_drafting", "route_prior", "route_tail_skip"
             };
             int recognized = 0;
             foreach (string key in recognizedKeys)
@@ -634,8 +649,161 @@ namespace BasaltLauncher
                 }
             }
 
+            if (normalized.TryGetValue("relaxed_drafting", out raw))
+            {
+                double parsedRelaxed;
+                if (TryParseRelaxedDrafting(raw, out parsedRelaxed))
+                {
+                    double clampedRelaxed = NormalizeRelaxedDrafting(parsedRelaxed);
+                    if (!BasaltModelInspector.SupportsRelaxedDrafting(info) || next.Spec == 0)
+                    {
+                        if (clampedRelaxed > 0) adaptedCount++;
+                        next.RelaxedDrafting = 0;
+                    }
+                    else
+                    {
+                        if (Math.Abs(clampedRelaxed - parsedRelaxed) > 0.001 && parsedRelaxed > 0)
+                            adaptedCount++;
+                        next.RelaxedDrafting = clampedRelaxed;
+                    }
+                }
+            }
+
+            if (normalized.TryGetValue("route_prior", out raw))
+            {
+                string rawText = FormatRoutingRaw(raw);
+                string normalizedPrior = NormalizeRoutePrior(rawText);
+                if (!BasaltModelInspector.SupportsLossyRouting(info))
+                {
+                    if (normalizedPrior.Length > 0) adaptedCount++;
+                    next.RoutePrior = "";
+                }
+                else
+                {
+                    if (rawText.Length > 0 && normalizedPrior.Length == 0 &&
+                        !IsExplicitOffToken(rawText))
+                    {
+                        adaptedCount++;
+                    }
+                    next.RoutePrior = normalizedPrior;
+                }
+            }
+
+            if (normalized.TryGetValue("route_tail_skip", out raw))
+            {
+                string rawText = FormatRoutingRaw(raw);
+                string normalizedSkip = NormalizeRouteTailSkip(info, rawText);
+                if (!BasaltModelInspector.SupportsLossyRouting(info))
+                {
+                    if (normalizedSkip.Length > 0) adaptedCount++;
+                    next.RouteTailSkip = "";
+                }
+                else
+                {
+                    int parsedSkip;
+                    int maxSkip = BasaltModelInspector.MaxRouteTailSkip(info);
+                    if (rawText.Length > 0 && normalizedSkip.Length == 0 &&
+                        !IsExplicitOffToken(rawText))
+                    {
+                        adaptedCount++;
+                    }
+                    else if (int.TryParse(rawText, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedSkip) &&
+                             parsedSkip >= 1 && maxSkip > 0 && parsedSkip > maxSkip)
+                    {
+                        adaptedCount++;
+                    }
+                    next.RouteTailSkip = normalizedSkip;
+                }
+            }
+
             imported = next;
             return true;
+        }
+
+        private static bool IsExplicitOffToken(string text)
+        {
+            string lower = (text ?? "").Trim().ToLowerInvariant();
+            return lower == "0" || lower == "off" || lower == "false" || lower == "no" || lower == "none";
+        }
+
+        private static string FormatRoutingRaw(object raw)
+        {
+            if (raw == null) return "";
+            if (raw is bool) return ((bool)raw) ? "auto" : "";
+            return (Convert.ToString(raw, CultureInfo.InvariantCulture) ?? "").Trim();
+        }
+
+        internal static bool TryParseRelaxedDrafting(object raw, out double value)
+        {
+            value = 0;
+            if (raw == null) { value = 0; return true; }
+            if (raw is bool) { value = ((bool)raw) ? 0.5 : 0; return true; }
+            string text = (Convert.ToString(raw, CultureInfo.InvariantCulture) ?? "").Trim().ToLowerInvariant();
+            if (text.Length == 0 || text == "off" || text == "false" || text == "no" || text == "none")
+            {
+                value = 0;
+                return true;
+            }
+            if (text == "true" || text == "auto" || text == "on" || text == "yes")
+            {
+                value = 0.5;
+                return true;
+            }
+            return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+        }
+
+        internal static double NormalizeRelaxedDrafting(double value)
+        {
+            if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0) return 0;
+            double clamped = Math.Max(0.05, Math.Min(1.0, value));
+            return Math.Round(clamped, 2, MidpointRounding.AwayFromZero);
+        }
+
+        internal static string NormalizeRoutePrior(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            string text = value.Trim().ToLowerInvariant();
+            if (text == "off" || text == "false" || text == "0" || text == "no" || text == "none") return "";
+            if (text == "auto" || text == "true" || text == "on" || text == "yes") return "auto";
+            double parsed;
+            if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) &&
+                !double.IsNaN(parsed) && !double.IsInfinity(parsed) && parsed > 0 && parsed <= 16.0)
+            {
+                return Math.Round(parsed, 3, MidpointRounding.AwayFromZero)
+                    .ToString("0.###", CultureInfo.InvariantCulture);
+            }
+            return "";
+        }
+
+        internal static string NormalizeRouteTailSkip(BasaltModelInfo info, string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            string text = value.Trim().ToLowerInvariant();
+            if (text == "off" || text == "false" || text == "0" || text == "no" || text == "none") return "";
+            if (text == "auto" || text == "true" || text == "on" || text == "yes") return "auto";
+            int parsed;
+            if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) && parsed >= 1)
+            {
+                int maxSkip = BasaltModelInspector.MaxRouteTailSkip(info);
+                if (maxSkip <= 0) return "";
+                return Math.Min(maxSkip, parsed).ToString(CultureInfo.InvariantCulture);
+            }
+            return "";
+        }
+
+        internal static bool SupportsRelaxedDraftingFlag(BasaltModelInfo info, string root)
+        {
+            if (!BasaltModelInspector.SupportsRelaxedDrafting(info)) return false;
+            return EngineCapabilities.ReadHelpText(root) == null ||
+                EngineCapabilities.SupportsFlag(root, "relaxed-drafting");
+        }
+
+        internal static bool SupportsLossyRoutingFlags(BasaltModelInfo info, string root)
+        {
+            if (!BasaltModelInspector.SupportsLossyRouting(info)) return false;
+            return EngineCapabilities.ReadHelpText(root) == null ||
+                (EngineCapabilities.SupportsFlag(root, "route-prior") &&
+                 EngineCapabilities.SupportsFlag(root, "route-tail-skip"));
         }
 
         private static bool TryParseInt(object raw, out int value)
@@ -730,7 +898,7 @@ namespace BasaltLauncher
             get
             {
                 return SupportsAdvancedSpec || SupportsExpertCache || SupportsPleIo ||
-                    SupportsConversationCache;
+                    SupportsConversationCache || SupportsRelaxedDrafting || SupportsLossyRouting;
             }
         }
 
@@ -1023,6 +1191,13 @@ namespace BasaltLauncher
             if (tuning.ConversationSlots >= 0 || tuning.ConversationMinFreeMib >= 0)
                 raw += "|" + tuning.ConversationSlots.ToString(CultureInfo.InvariantCulture) +
                     "|" + tuning.ConversationMinFreeMib.ToString(CultureInfo.InvariantCulture);
+            // Preserve existing Quality/Balanced signatures when speed acceleration is off.
+            double relaxed = NormalizeRelaxedDrafting(tuning.RelaxedDrafting);
+            string prior = NormalizeRoutePrior(tuning.RoutePrior);
+            string skip = NormalizeRouteTailSkip(tuning.ModelInfo, tuning.RouteTailSkip);
+            if (relaxed > 0 || prior.Length > 0 || skip.Length > 0)
+                raw += "|sa:" + relaxed.ToString("0.##", CultureInfo.InvariantCulture) +
+                    "|" + prior + "|" + skip;
             return HashScope(raw);
         }
 
@@ -1264,7 +1439,7 @@ namespace BasaltLauncher
             BasaltModelInfo modelInfo = BasaltModelInspector.Inspect(
                 string.IsNullOrWhiteSpace(modelPath)
                     ? ResolveModel(root, Convert.ToString(model["model"]))
-                    : modelPath);
+                    : ResolveModel(root, modelPath));
             if (string.IsNullOrWhiteSpace(tuning.ModelAlias))
             {
                 tuning.ModelAlias = ModelIdentity.AliasOf(model, root);
@@ -1288,6 +1463,8 @@ namespace BasaltLauncher
             tuning.SupportsPleIo = BasaltModelInspector.SupportsPleIo(modelInfo);
             tuning.SupportsPleInflight = BasaltModelInspector.SupportsPleInflight(modelInfo);
             tuning.SupportsConversationCache = modelInfo != null && modelInfo.Valid;
+            tuning.SupportsRelaxedDrafting = SupportsRelaxedDraftingFlag(modelInfo, root);
+            tuning.SupportsLossyRouting = SupportsLossyRoutingFlags(modelInfo, root);
             var effective = new Dictionary<string, object>(engine);
             foreach (var pair in model) effective[pair.Key] = pair.Value;
             bool savedAuto = false;
@@ -1539,6 +1716,35 @@ namespace BasaltLauncher
             tuning.ConversationCacheDiskMib = tuning.SupportsConversationCache
                 ? ReadInt(effective, "conversation-cache-disk-mib", 0, 0, 1048576)
                 : 0;
+            if (BasaltModelInspector.SupportsRelaxedDrafting(modelInfo) &&
+                effective.TryGetValue("relaxed-drafting", out value))
+            {
+                double relaxed;
+                tuning.RelaxedDrafting = TryParseRelaxedDrafting(value, out relaxed)
+                    ? NormalizeRelaxedDrafting(relaxed) : 0;
+            }
+            else
+            {
+                tuning.RelaxedDrafting = 0;
+            }
+            if (BasaltModelInspector.SupportsLossyRouting(modelInfo) &&
+                effective.TryGetValue("route-prior", out value))
+            {
+                tuning.RoutePrior = NormalizeRoutePrior(FormatRoutingRaw(value));
+            }
+            else
+            {
+                tuning.RoutePrior = "";
+            }
+            if (BasaltModelInspector.SupportsLossyRouting(modelInfo) &&
+                effective.TryGetValue("route-tail-skip", out value))
+            {
+                tuning.RouteTailSkip = NormalizeRouteTailSkip(modelInfo, FormatRoutingRaw(value));
+            }
+            else
+            {
+                tuning.RouteTailSkip = "";
+            }
             if (model.TryGetValue("max-running", out value))
             {
                 int maxRunning;
@@ -1712,6 +1918,11 @@ namespace BasaltLauncher
             tuning.SupportsConversationCache = info != null && info.Valid;
             tuning.ConversationCacheMib = 0;
             tuning.ConversationCacheDiskMib = 0;
+            tuning.SupportsRelaxedDrafting = SupportsRelaxedDraftingFlag(info, root);
+            tuning.SupportsLossyRouting = SupportsLossyRoutingFlags(info, root);
+            tuning.RelaxedDrafting = 0;
+            tuning.RoutePrior = "";
+            tuning.RouteTailSkip = "";
             if (info != null && info.Valid)
             {
                 string kv = BasaltModelInspector.DefaultKv(info);
@@ -1831,16 +2042,37 @@ namespace BasaltLauncher
             return SaveCore(root, modelPath, alias);
         }
 
-        private int SaveCore(string root, string modelPath, string alias)
+        private object ResolvePrefillObject()
         {
             string prefillText = NormalizePrefillValue(Prefill);
             int prefillValue;
-            object prefill = prefillText.StartsWith("auto", StringComparison.OrdinalIgnoreCase)
+            return prefillText.StartsWith("auto", StringComparison.OrdinalIgnoreCase)
                 ? (object)prefillText
                 : int.TryParse(prefillText, NumberStyles.Integer,
                     CultureInfo.InvariantCulture, out prefillValue)
                     ? (object)prefillValue
                     : "auto";
+        }
+
+        internal string ApplyToPresetText(string root, string configName, string jsonText,
+            string modelPath, string alias)
+        {
+            if (string.IsNullOrWhiteSpace(jsonText)) return jsonText;
+            var doc = LauncherConfig.Parse(jsonText, configName);
+            string targetPath = string.IsNullOrWhiteSpace(modelPath)
+                ? null
+                : Path.GetFullPath(modelPath);
+            if (!ApplyToDocument(root, configName, doc, targetPath, alias,
+                    ResolvePrefillObject(), Kv))
+            {
+                return jsonText;
+            }
+            return LauncherConfig.Serialize(doc);
+        }
+
+        private int SaveCore(string root, string modelPath, string alias)
+        {
+            object prefill = ResolvePrefillObject();
             string precision = Kv;
             var previous = new Dictionary<string, string>();
             var pending = new Dictionary<string, string>();
@@ -1853,249 +2085,10 @@ namespace BasaltLauncher
                 string path = Path.Combine(root, name);
                 if (!File.Exists(path)) continue;
                 var doc = LauncherConfig.Read(path);
-                var models = doc["models"] as IList;
-                if (models == null || models.Count == 0) continue;
-                var selected = targetPath == null
-                    ? (models.Count == 1 ? models[0] as Dictionary<string, object> : null)
-                    : ModelIdentity.Find(models, root, targetPath, alias);
-                if (selected == null)
+                if (!ApplyToDocument(root, name, doc, targetPath, alias, prefill, precision))
                 {
-                    // This preset has no entry for the selected model. Skip it
-                    // instead of falling back to the first, unrelated model.
                     continue;
                 }
-
-                string entryModelPath = ResolveModel(root, Convert.ToString(selected["model"]));
-                BasaltModelInfo info = BasaltModelInspector.Inspect(entryModelPath);
-                bool known = BasaltModelInspector.IsKnownArchitecture(info);
-                var engine = LauncherConfig.Section(doc, "engine");
-                var target = new TuningTarget(engine, selected, models);
-
-                target.Set("vram-reserve-mib", VramReserveMib);
-                target.Set("ram-reserve-mib", RamReserveMib);
-                target.SetOptional("conversation-cache-mib", ConversationCacheMib);
-                target.SetOptional("conversation-cache-disk-mib", ConversationCacheDiskMib);
-                if (SupportsPoolWorkers(info, root))
-                    target.Set("pool-workers", PoolWorkers > 0 ? (object)PoolWorkers : null);
-                if (info != null && info.Valid && EngineCapabilities.SupportsFlag(root, "conversation-cache-slots"))
-                    target.Set("conversation-cache-slots", ConversationSlots  >= 0 ? (object)ConversationSlots : null);
-                if (info != null && info.Valid && EngineCapabilities.SupportsFlag(root, "conversation-cache-min-free-mib"))
-                    target.Set("conversation-cache-min-free-mib", ConversationMinFreeMib  >= 0 ? (object)ConversationMinFreeMib : null);
-
-                string modelKv = precision;
-                if (known && !BasaltModelInspector.SupportsKv(info, modelKv))
-                {
-                    modelKv = BasaltModelInspector.DefaultKv(info);
-                }
-                bool prefillSupported = known && BasaltModelInspector.SupportsPrefill(info);
-                if (known)
-                {
-                    if (!info.HasExperts)
-                    {
-                        target.Set("mmap-experts", null);
-                        RemoveExpertCacheKeys(target);
-                    }
-                    if (!prefillSupported)
-                    {
-                        target.Set("prefill", null);
-                        target.Set("prefill-cpu-share", null);
-                    }
-                    if (!BasaltModelInspector.SupportsPleIo(info))
-                    {
-                        target.Set("ple-io", null);
-                        target.Set("ple-inflight", null);
-                    }
-                }
-                if (known && string.IsNullOrWhiteSpace(BasaltModelInspector.DefaultKv(info)))
-                {
-                    // This dialect has no KV selector (GLM-5.3): remove it
-                    // rather than writing a value the engine will not use.
-                    target.SetEntryOnly("kv", null);
-                    modelKv = null;
-                }
-                else if (!string.IsNullOrWhiteSpace(modelKv))
-                {
-                    // Keep the entry-level value authoritative; an old
-                    // top-level kv must not survive and mask it.
-                    target.SetEntryOnly("kv", modelKv);
-                }
-
-                if (info != null && info.Valid && info.HasDrafter)
-                {
-                    int maxSpec = BasaltModelInspector.MaxSpec(info);
-                    int spec = Spec < 0 ? -1 :
-                        (maxSpec > 0 ? Math.Max(0, Math.Min(maxSpec, Spec)) : 0);
-                    if (spec < 0)
-                    {
-                        // Follow the engine: omit both keys instead of
-                        // writing an explicit zero, which means "off".
-                        target.Set("spec", null);
-                        target.Set("suffix-draft", null);
-                    }
-                    else
-                    {
-                        target.Set("spec", spec);
-                        if (BasaltModelInspector.SupportsSuffixDraft(info))
-                        {
-                            target.Set("suffix-draft", Math.Max(0, SuffixDraft));
-                        }
-                        else
-                        {
-                            target.Set("suffix-draft", null);
-                        }
-                    }
-                }
-                else
-                {
-                    target.Set("spec", null);
-                    target.Set("suffix-draft", null);
-                }
-
-                if (known)
-                {
-                    if (BasaltModelInspector.SupportsDrafterChoice(info) &&
-                        !string.IsNullOrWhiteSpace(Drafter) &&
-                        IsDrafterChoice(Drafter) &&
-                        BasaltModelInspector.HasDrafter(info, Drafter))
-                    {
-                        target.Set("drafter", Drafter.Trim().ToLowerInvariant());
-                    }
-                    else
-                    {
-                        target.Set("drafter", null);
-                    }
-                    if (BasaltModelInspector.SupportsDraftExperts(info))
-                    {
-                        int draftExperts = IsDraftExpertsChoice(DraftExperts)
-                            ? DraftExperts
-                            : BasaltModelInspector.DefaultDraftExperts(info);
-                        target.Set("draft-experts", draftExperts);
-                    }
-                    else
-                    {
-                        target.Set("draft-experts", null);
-                    }
-                    if (BasaltModelInspector.SupportsMtpMaxT(info))
-                    {
-                        // 0 is a legal value ("follow --spec"), not "unset":
-                        // keep the key so a later save does not erase it.
-                        target.Set("mtp-max-t", Math.Max(0, Math.Min(BasaltModelInspector.MaxMtpWindowTokens(info), MtpMaxT)));
-                    }
-                    else
-                    {
-                        target.Set("mtp-max-t", null);
-                    }
-                    if (BasaltModelInspector.SupportsMtpWindow(info))
-                    {
-                        target.Set("mtp-window", Math.Max(0, Math.Min(1048576, MtpWindow)));
-                    }
-                    else
-                    {
-                        target.Set("mtp-window", null);
-                    }
-                    if (BasaltModelInspector.SupportsExpertResidency(info))
-                    {
-                        if (ResidentExperts)
-                        {
-                            target.Set("resident-experts", true);
-                            target.Set("mmap-experts", null);
-                            target.Set("adapt-swaps", Math.Max(0, Math.Min(4096, AdaptSwaps)));
-                            if (ResidentBudgetGib > 0)
-                            {
-                                target.Set("resident-budget-gib",
-                                    Math.Max(0, Math.Min(1024, ResidentBudgetGib)));
-                            }
-                            else
-                            {
-                                target.Set("resident-budget-gib", null);
-                            }
-                        }
-                        else
-                        {
-                            // resident-experts=false alone is parsed as "no
-                            // flag"; mmap-experts is the explicit opt-out.
-                            target.Set("resident-experts", false);
-                            target.Set("mmap-experts", true);
-                            target.Set("resident-cpu-experts", null);
-                            target.Set("adapt-swaps", null);
-                            target.Set("resident-budget-gib", null);
-                        }
-                    }
-                    else
-                    {
-                        RemoveExpertCacheKeys(target);
-                    }
-                    if (BasaltModelInspector.SupportsPleIo(info))
-                    {
-                        target.Set("ple-io", string.Equals(PleIo, "ram",
-                            StringComparison.OrdinalIgnoreCase) ? "ram" : "direct");
-                        if (!string.Equals(PleIo, "ram", StringComparison.OrdinalIgnoreCase) &&
-                            BasaltModelInspector.SupportsPleInflight(info))
-                        {
-                            target.Set("ple-inflight", Math.Max(1, Math.Min(4096, PleInflight)));
-                        }
-                        else
-                        {
-                            target.Set("ple-inflight", null);
-                        }
-                    }
-                    else
-                    {
-                        target.Set("ple-io", null);
-                        target.Set("ple-inflight", null);
-                    }
-                }
-
-                bool canResident = BasaltModelInspector.CanUseKvResident(info, modelKv);
-                int resident = canResident ? ResolveKvResidentTokens(modelKv) : 0;
-                int minimum = BasaltModelInspector.MinKvResident(info);
-                if (resident > 0 && minimum > 0) resident = Math.Max(resident, minimum);
-                long cap = ContextCap(name, selected);
-                if (resident > 0 && cap > 0)
-                {
-                    resident = (int)Math.Min((long)resident, cap);
-                }
-                if (canResident && resident > 0 && (minimum <= 0 || resident >= minimum))
-                {
-                    target.Set("kv-resident", resident);
-                }
-                else
-                {
-                    target.Set("kv-resident", null);
-                }
-
-                if (prefillSupported)
-                {
-                    target.Set("prefill", prefill);
-                    if (BasaltModelInspector.SupportsPrefillCpuShare(info))
-                    {
-                        object share = PrefillCpuSharePercent <= 0
-                            ? (object)0
-                            : Math.Round(PrefillCpuSharePercent / 100.0, 2);
-                        target.Set("prefill-cpu-share", share);
-                    }
-                    else
-                    {
-                        target.Set("prefill-cpu-share", null);
-                    }
-                }
-                else if (known)
-                {
-                    target.Set("prefill", null);
-                    target.Set("prefill-cpu-share", null);
-                }
-
-                int limit = BasaltModelInspector.MaxRunning(info);
-                if (limit <= 1)
-                {
-                    target.Set("max-running", null);
-                }
-                else
-                {
-                    target.Set("max-running", Math.Max(1, Math.Min(limit, MaxRunning)));
-                }
-
-                target.Verify();
                 pending[path] = LauncherConfig.Serialize(doc);
                 previous[path] = File.ReadAllText(path);
             }
@@ -2142,6 +2135,294 @@ namespace BasaltLauncher
                 }
             }
             return written.Count;
+        }
+
+        private bool ApplyToDocument(string root, string configName, Dictionary<string, object> doc,
+            string targetPath, string alias, object prefill, string precision)
+        {
+            var models = doc["models"] as IList;
+            if (models == null || models.Count == 0) return false;
+            var selected = targetPath == null
+                ? (models.Count == 1 ? models[0] as Dictionary<string, object> : null)
+                : ModelIdentity.Find(models, root, targetPath, alias);
+            if (selected == null)
+            {
+                // This preset has no entry for the selected model. Skip it
+                // instead of falling back to the first, unrelated model.
+                return false;
+            }
+
+            string entryModelPath = ResolveModel(root, Convert.ToString(selected["model"]));
+            BasaltModelInfo info = BasaltModelInspector.Inspect(entryModelPath);
+            bool known = BasaltModelInspector.IsKnownArchitecture(info);
+            var engine = LauncherConfig.Section(doc, "engine");
+            var target = new TuningTarget(engine, selected, models);
+
+            target.Set("vram-reserve-mib", VramReserveMib);
+            target.Set("ram-reserve-mib", RamReserveMib);
+            target.SetOptional("conversation-cache-mib", ConversationCacheMib);
+            target.SetOptional("conversation-cache-disk-mib", ConversationCacheDiskMib);
+            if (SupportsPoolWorkers(info, root))
+                target.Set("pool-workers", PoolWorkers > 0 ? (object)PoolWorkers : null);
+            if (info != null && info.Valid && EngineCapabilities.SupportsFlag(root, "conversation-cache-slots"))
+                target.Set("conversation-cache-slots", ConversationSlots >= 0 ? (object)ConversationSlots : null);
+            if (info != null && info.Valid && EngineCapabilities.SupportsFlag(root, "conversation-cache-min-free-mib"))
+                target.Set("conversation-cache-min-free-mib", ConversationMinFreeMib >= 0 ? (object)ConversationMinFreeMib : null);
+
+            string modelKv = precision;
+            if (known && !BasaltModelInspector.SupportsKv(info, modelKv))
+            {
+                modelKv = BasaltModelInspector.DefaultKv(info);
+            }
+            bool prefillSupported = known && BasaltModelInspector.SupportsPrefill(info);
+            if (known)
+            {
+                if (!info.HasExperts)
+                {
+                    target.Set("mmap-experts", null);
+                    RemoveExpertCacheKeys(target);
+                }
+                if (!prefillSupported)
+                {
+                    target.Set("prefill", null);
+                    target.Set("prefill-cpu-share", null);
+                }
+                if (!BasaltModelInspector.SupportsPleIo(info))
+                {
+                    target.Set("ple-io", null);
+                    target.Set("ple-inflight", null);
+                }
+            }
+            if (known && string.IsNullOrWhiteSpace(BasaltModelInspector.DefaultKv(info)))
+            {
+                // This dialect has no KV selector (GLM-5.3): remove it
+                // rather than writing a value the engine will not use.
+                target.SetEntryOnly("kv", null);
+                modelKv = null;
+            }
+            else if (!string.IsNullOrWhiteSpace(modelKv))
+            {
+                // Keep the entry-level value authoritative; an old
+                // top-level kv must not survive and mask it.
+                target.SetEntryOnly("kv", modelKv);
+            }
+
+            if (info != null && info.Valid && info.HasDrafter)
+            {
+                int maxSpec = BasaltModelInspector.MaxSpec(info);
+                int spec = Spec < 0 ? -1 :
+                    (maxSpec > 0 ? Math.Max(0, Math.Min(maxSpec, Spec)) : 0);
+                if (spec < 0)
+                {
+                    // Follow the engine: omit both keys instead of
+                    // writing an explicit zero, which means "off".
+                    target.Set("spec", null);
+                    target.Set("suffix-draft", null);
+                }
+                else
+                {
+                    target.Set("spec", spec);
+                    if (BasaltModelInspector.SupportsSuffixDraft(info))
+                    {
+                        target.Set("suffix-draft", Math.Max(0, SuffixDraft));
+                    }
+                    else
+                    {
+                        target.Set("suffix-draft", null);
+                    }
+                }
+            }
+            else
+            {
+                target.Set("spec", null);
+                target.Set("suffix-draft", null);
+            }
+
+            if (known)
+            {
+                if (BasaltModelInspector.SupportsDrafterChoice(info) &&
+                    !string.IsNullOrWhiteSpace(Drafter) &&
+                    IsDrafterChoice(Drafter) &&
+                    BasaltModelInspector.HasDrafter(info, Drafter))
+                {
+                    target.Set("drafter", Drafter.Trim().ToLowerInvariant());
+                }
+                else
+                {
+                    target.Set("drafter", null);
+                }
+                if (BasaltModelInspector.SupportsDraftExperts(info))
+                {
+                    int draftExperts = IsDraftExpertsChoice(DraftExperts)
+                        ? DraftExperts
+                        : BasaltModelInspector.DefaultDraftExperts(info);
+                    target.Set("draft-experts", draftExperts);
+                }
+                else
+                {
+                    target.Set("draft-experts", null);
+                }
+                if (BasaltModelInspector.SupportsMtpMaxT(info))
+                {
+                    // 0 is a legal value ("follow --spec"), not "unset":
+                    // keep the key so a later save does not erase it.
+                    target.Set("mtp-max-t", Math.Max(0, Math.Min(BasaltModelInspector.MaxMtpWindowTokens(info), MtpMaxT)));
+                }
+                else
+                {
+                    target.Set("mtp-max-t", null);
+                }
+                if (BasaltModelInspector.SupportsMtpWindow(info))
+                {
+                    target.Set("mtp-window", Math.Max(0, Math.Min(1048576, MtpWindow)));
+                }
+                else
+                {
+                    target.Set("mtp-window", null);
+                }
+                if (BasaltModelInspector.SupportsExpertResidency(info))
+                {
+                    if (ResidentExperts)
+                    {
+                        target.Set("resident-experts", true);
+                        target.Set("mmap-experts", null);
+                        target.Set("adapt-swaps", Math.Max(0, Math.Min(4096, AdaptSwaps)));
+                        if (ResidentBudgetGib > 0)
+                        {
+                            target.Set("resident-budget-gib",
+                                Math.Max(0, Math.Min(1024, ResidentBudgetGib)));
+                        }
+                        else
+                        {
+                            target.Set("resident-budget-gib", null);
+                        }
+                    }
+                    else
+                    {
+                        // resident-experts=false alone is parsed as "no
+                        // flag"; mmap-experts is the explicit opt-out.
+                        target.Set("resident-experts", false);
+                        target.Set("mmap-experts", true);
+                        target.Set("resident-cpu-experts", null);
+                        target.Set("adapt-swaps", null);
+                        target.Set("resident-budget-gib", null);
+                    }
+                }
+                else
+                {
+                    RemoveExpertCacheKeys(target);
+                }
+                if (BasaltModelInspector.SupportsPleIo(info))
+                {
+                    target.Set("ple-io", string.Equals(PleIo, "ram",
+                        StringComparison.OrdinalIgnoreCase) ? "ram" : "direct");
+                    if (!string.Equals(PleIo, "ram", StringComparison.OrdinalIgnoreCase) &&
+                        BasaltModelInspector.SupportsPleInflight(info))
+                    {
+                        target.Set("ple-inflight", Math.Max(1, Math.Min(4096, PleInflight)));
+                    }
+                    else
+                    {
+                        target.Set("ple-inflight", null);
+                    }
+                }
+                else
+                {
+                    target.Set("ple-io", null);
+                    target.Set("ple-inflight", null);
+                }
+                double relaxedDraft = NormalizeRelaxedDrafting(RelaxedDrafting);
+                if (relaxedDraft > 0 && Spec != 0 && SupportsRelaxedDraftingFlag(info, root))
+                {
+                    target.Set("relaxed-drafting", relaxedDraft);
+                }
+                else
+                {
+                    target.Set("relaxed-drafting", null);
+                }
+                bool allowRouting = SupportsLossyRoutingFlags(info, root) &&
+                    (!BasaltModelInspector.SupportsExpertResidency(info) || ResidentExperts);
+                string routePrior = NormalizeRoutePrior(RoutePrior);
+                if (allowRouting && routePrior.Length > 0)
+                {
+                    double priorVal;
+                    target.Set("route-prior", routePrior == "auto"
+                        ? (object)true
+                        : double.TryParse(routePrior, NumberStyles.Float, CultureInfo.InvariantCulture, out priorVal)
+                            ? (object)priorVal
+                            : (object)null);
+                }
+                else
+                {
+                    target.Set("route-prior", null);
+                }
+                string routeSkip = NormalizeRouteTailSkip(info, RouteTailSkip);
+                if (allowRouting && routeSkip.Length > 0)
+                {
+                    int skipVal;
+                    target.Set("route-tail-skip", routeSkip == "auto"
+                        ? (object)true
+                        : int.TryParse(routeSkip, NumberStyles.Integer, CultureInfo.InvariantCulture, out skipVal)
+                            ? (object)skipVal
+                            : (object)null);
+                }
+                else
+                {
+                    target.Set("route-tail-skip", null);
+                }
+            }
+
+            bool canResident = BasaltModelInspector.CanUseKvResident(info, modelKv);
+            int resident = canResident ? ResolveKvResidentTokens(modelKv) : 0;
+            int minimum = BasaltModelInspector.MinKvResident(info);
+            if (resident > 0 && minimum > 0) resident = Math.Max(resident, minimum);
+            long cap = ContextCap(configName, selected);
+            if (resident > 0 && cap > 0)
+            {
+                resident = (int)Math.Min((long)resident, cap);
+            }
+            if (canResident && resident > 0 && (minimum <= 0 || resident >= minimum))
+            {
+                target.Set("kv-resident", resident);
+            }
+            else
+            {
+                target.Set("kv-resident", null);
+            }
+
+            if (prefillSupported)
+            {
+                target.Set("prefill", prefill);
+                if (BasaltModelInspector.SupportsPrefillCpuShare(info))
+                {
+                    object share = PrefillCpuSharePercent <= 0
+                        ? (object)0
+                        : Math.Round(PrefillCpuSharePercent / 100.0, 2);
+                    target.Set("prefill-cpu-share", share);
+                }
+                else
+                {
+                    target.Set("prefill-cpu-share", null);
+                }
+            }
+            else if (known)
+            {
+                target.Set("prefill", null);
+                target.Set("prefill-cpu-share", null);
+            }
+
+            int limit = BasaltModelInspector.MaxRunning(info);
+            if (limit <= 1)
+            {
+                target.Set("max-running", null);
+            }
+            else
+            {
+                target.Set("max-running", Math.Max(1, Math.Min(limit, MaxRunning)));
+            }
+
+            target.Verify();
+            return true;
         }
 
         private static void RemoveExpertCacheKeys(TuningTarget target)
@@ -2498,6 +2779,8 @@ namespace BasaltLauncher
         private readonly bool supportsPleIo;
         private readonly bool supportsPleInflight;
         private readonly bool supportsConversationCache;
+        private readonly bool supportsRelaxedDrafting;
+        private readonly bool supportsLossyRouting;
         private readonly int maxRunningLimit;
         private readonly string[] kvLabels;
         private readonly string[] kvValues;
@@ -2548,6 +2831,9 @@ namespace BasaltLauncher
         private int pleInflight = 256;
         private int conversationCacheMib;
         private int conversationCacheDiskMib;
+        private double relaxedDrafting;
+        private string routePrior = "";
+        private string routeTailSkip = "";
         private OptionPopup activePopup;
 
         public EngineTuningForm(string root, string modelPath = null,
@@ -2570,13 +2856,7 @@ namespace BasaltLauncher
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             AddLabel(this, UiLanguage.T("性能调优", "Performance tuning"),
                 18, 8, 400, 30, 15.5F, Color.FromArgb(246, 248, 251), true);
@@ -2612,6 +2892,8 @@ namespace BasaltLauncher
             supportsPleIo = tuning.SupportsPleIo;
             supportsPleInflight = tuning.SupportsPleInflight;
             supportsConversationCache = tuning.SupportsConversationCache;
+            supportsRelaxedDrafting = tuning.SupportsRelaxedDrafting;
+            supportsLossyRouting = tuning.SupportsLossyRouting;
             maxRunningLimit = BasaltModelInspector.MaxRunning(modelInfo);
             kvValues = BuildKvValues(modelInfo);
             kvLabels = BuildKvLabels(kvValues);
@@ -2641,6 +2923,9 @@ namespace BasaltLauncher
             pleInflight = tuning.PleInflight;
             conversationCacheMib = tuning.ConversationCacheMib;
             conversationCacheDiskMib = tuning.ConversationCacheDiskMib;
+            relaxedDrafting = tuning.RelaxedDrafting;
+            routePrior = tuning.RoutePrior ?? "";
+            routeTailSkip = tuning.RouteTailSkip ?? "";
             poolWorkers = tuning.PoolWorkers;
             conversationSlots = tuning.ConversationSlots;
             conversationMinFreeMib = tuning.ConversationMinFreeMib;
@@ -3087,6 +3372,9 @@ namespace BasaltLauncher
                 ? plan.ConversationCacheMib : 0;
             copy.ConversationCacheDiskMib = baseline.SupportsConversationCache
                 ? plan.ConversationCacheDiskMib : 0;
+            copy.RelaxedDrafting = baseline.SupportsRelaxedDrafting ? plan.RelaxedDrafting : 0;
+            copy.RoutePrior = baseline.SupportsLossyRouting ? (plan.RoutePrior ?? "") : "";
+            copy.RouteTailSkip = baseline.SupportsLossyRouting ? (plan.RouteTailSkip ?? "") : "";
             return copy;
         }
 
@@ -3255,6 +3543,9 @@ namespace BasaltLauncher
                 pleInflight = supportsPleInflight ? target.PleInflight : 0;
                 conversationCacheMib = target.ConversationCacheMib;
                 conversationCacheDiskMib = target.ConversationCacheDiskMib;
+                relaxedDrafting = supportsRelaxedDrafting ? target.RelaxedDrafting : 0;
+                routePrior = supportsLossyRouting ? (target.RoutePrior ?? "") : "";
+                routeTailSkip = supportsLossyRouting ? (target.RouteTailSkip ?? "") : "";
                 poolWorkers = target.PoolWorkers;
                 conversationSlots = target.ConversationSlots;
                 conversationMinFreeMib = target.ConversationMinFreeMib;
@@ -3611,6 +3902,9 @@ namespace BasaltLauncher
             tuning.PleInflight = pleInflight;
             tuning.ConversationCacheMib = conversationCacheMib;
             tuning.ConversationCacheDiskMib = conversationCacheDiskMib;
+            tuning.RelaxedDrafting = supportsRelaxedDrafting ? relaxedDrafting : 0;
+            tuning.RoutePrior = supportsLossyRouting ? (routePrior ?? "") : "";
+            tuning.RouteTailSkip = supportsLossyRouting ? (routeTailSkip ?? "") : "";
             tuning.PoolWorkers = poolWorkers;
             tuning.ConversationSlots = conversationSlots;
             tuning.ConversationMinFreeMib = conversationMinFreeMib;
@@ -3618,6 +3912,8 @@ namespace BasaltLauncher
             tuning.SupportsPleIo = supportsPleIo;
             tuning.SupportsPleInflight = supportsPleInflight;
             tuning.SupportsConversationCache = supportsConversationCache;
+            tuning.SupportsRelaxedDrafting = supportsRelaxedDrafting;
+            tuning.SupportsLossyRouting = supportsLossyRouting;
 
             return tuning;
         }
@@ -3832,7 +4128,8 @@ namespace BasaltLauncher
                 conversationCacheDiskMib, modelInfo != null && modelInfo.HasDmtp &&
                     EngineCapabilities.SupportsDmtp(root), root,
                 poolWorkers, conversationSlots, conversationMinFreeMib,
-                specValues[Math.Max(0, Math.Min(specValues.Length - 1, specIndex))]))
+                specValues[Math.Max(0, Math.Min(specValues.Length - 1, specIndex))],
+                relaxedDrafting, routePrior, routeTailSkip))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
@@ -3851,7 +4148,10 @@ namespace BasaltLauncher
                         conversationCacheDiskMib != dialog.ConversationCacheDiskMibValue ||
                         poolWorkers != dialog.PoolWorkersValue ||
                         conversationSlots != dialog.ConversationSlotsValue ||
-                        conversationMinFreeMib != dialog.ConversationMinFreeMibValue;
+                        conversationMinFreeMib != dialog.ConversationMinFreeMibValue ||
+                        Math.Abs(relaxedDrafting - dialog.RelaxedDraftingValue) >= 0.001 ||
+                        !string.Equals(routePrior ?? "", dialog.RoutePriorValue ?? "", StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(routeTailSkip ?? "", dialog.RouteTailSkipValue ?? "", StringComparison.OrdinalIgnoreCase);
 
                     drafter = dialog.DrafterValue;
                     draftExperts = dialog.DraftExpertsValue;
@@ -3867,6 +4167,9 @@ namespace BasaltLauncher
                     poolWorkers = dialog.PoolWorkersValue;
                     conversationSlots = dialog.ConversationSlotsValue;
                     conversationMinFreeMib = dialog.ConversationMinFreeMibValue;
+                    relaxedDrafting = dialog.RelaxedDraftingValue;
+                    routePrior = dialog.RoutePriorValue ?? "";
+                    routeTailSkip = dialog.RouteTailSkipValue ?? "";
 
                     suppressProfileTracking = true;
                     try
@@ -4999,6 +5302,10 @@ internal static class GpuMemory
         private int hover = -1;
         private int keyboardIndex;
         private bool readyToClose;
+        private bool cloakedForFirstFrame;
+        private bool windowShown;
+        private bool layeredEntrance;
+        private Point targetLocation;
 
         public OptionPopup(Control anchor, string[] labels, string[] details,
             int selected, Action<int> chosen)
@@ -5017,7 +5324,7 @@ internal static class GpuMemory
             ShowInTaskbar = false;
             TopMost = true;
             AutoScaleMode = AutoScaleMode.None;
-            BackColor = Color.FromArgb(13, 18, 24);
+            BackColor = UiTheme.WindowBack;
             DoubleBuffered = true;
             SetStyle(ControlStyles.UserPaint |
                      ControlStyles.AllPaintingInWmPaint |
@@ -5084,6 +5391,11 @@ internal static class GpuMemory
             {
                 CreateParams cp = base.CreateParams;
                 cp.ClassStyle |= 0x00020000;
+                if (UiMotion.Enabled)
+                {
+                    cp.ExStyle |= 0x00080000; // WS_EX_LAYERED for smooth flyout fade
+                    layeredEntrance = true;
+                }
                 return cp;
             }
         }
@@ -5118,6 +5430,66 @@ internal static class GpuMemory
         {
             base.OnHandleCreated(e);
             UiMotion.DisableWindowTransitions(Handle);
+            if (layeredEntrance)
+            {
+                UiMotion.SetWindowAlpha(Handle, 0);
+                cloakedForFirstFrame = false;
+            }
+            else if (!windowShown)
+            {
+                cloakedForFirstFrame = UiMotion.SetWindowCloaked(Handle, true);
+            }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            windowShown = true;
+            if (layeredEntrance)
+            {
+                targetLocation = Location;
+                int dropOffset = Math.Max(2, (int)Math.Round(4f * scale));
+                Rectangle work = Screen.FromControl(this).WorkingArea;
+                int startY = Math.Max(work.Top, targetLocation.Y - dropOffset);
+                Location = new Point(targetLocation.X, startY);
+                UiMotion.PaintWindowSynchronously(this);
+                UiMotion.Animate(this, "popup-entrance", 0f, 1f, UiMotion.PopupEntranceMs,
+                    delegate(float t)
+                    {
+                        if (IsDisposed || !IsHandleCreated) return;
+                        byte alpha = (byte)Math.Round(255f * t);
+                        int y = (int)Math.Round(startY + (targetLocation.Y - startY) * t);
+                        if (Location.Y != y) Location = new Point(targetLocation.X, y);
+                        UiMotion.SetWindowAlpha(Handle, alpha);
+                    }, UiMotionCurve.Windows11Decelerate, true);
+            }
+            else
+            {
+                UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+            }
+            base.OnShown(e);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            UiMotion.Stop(this, "popup-entrance");
+            UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            cloakedForFirstFrame = false;
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                UiMotion.Stop(this, "popup-entrance");
+                UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
+            }
+            base.Dispose(disposing);
         }
 
         protected override void OnResize(EventArgs e)

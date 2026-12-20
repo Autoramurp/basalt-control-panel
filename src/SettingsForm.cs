@@ -104,13 +104,7 @@ namespace BasaltLauncher
             DoubleBuffered = true;
             KeyPreview = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             var overlayCard = AddCard(12, UiLanguage.T("性能悬浮窗", "Performance overlay"), 140, 5, 230, out overlayCardHeading);
 

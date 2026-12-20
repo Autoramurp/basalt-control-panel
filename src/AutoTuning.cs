@@ -55,6 +55,9 @@ namespace BasaltLauncher
         internal int PoolWorkers = -1;
         internal int ConversationCacheMib;
         internal int ConversationCacheDiskMib;
+        internal double RelaxedDrafting;
+        internal string RoutePrior = "";
+        internal string RouteTailSkip = "";
 
         internal string Summary = "";
         internal string Warning = "";
@@ -558,7 +561,8 @@ namespace BasaltLauncher
                 plan.ResidentExperts, ramGib, budget, hw, profile);
             plan.ResidentBudgetGib = 0;
             plan.Spec = ChooseSpec(info, hw, budget, plan.ResidentExperts,
-                baseline.SupportsExpertCache, profile, baseline.Spec, fastQuality);
+                baseline.SupportsExpertCache, profile, baseline.Spec, fastQuality,
+                baseline.TuningContext);
             plan.SuffixDraft = ChooseSuffixDraft(info, knownModel, plan.Spec,
                 baseline.SuffixDraft, hw.ComputeScore, profile);
             // Leave the drafter on the engine's automatic choice: on a Qwen4
@@ -629,6 +633,8 @@ namespace BasaltLauncher
                 }
             }
             string denseWarning = IsQwen27(info) ? FitQwen27(plan, baseline, hw, budget, ramGib) : null;
+
+            ChooseSpeedAcceleration(plan, baseline, info, hw, budget);
 
             // Stage 5: Hard invariants & zero-misjudgment guard
             VerifyAndGuard(plan, baseline, info, hw, budget);
@@ -953,6 +959,49 @@ namespace BasaltLauncher
                     plan.DraftExperts = 0;
                     plan.MtpMaxT = 0;
                 }
+            }
+            if (budget.Known && hw.TotalVramGib + 0.25 < budget.MinVram)
+            {
+                plan.RelaxedDrafting = 0;
+                plan.RoutePrior = "";
+                plan.RouteTailSkip = "";
+            }
+            if (!BasaltModelInspector.SupportsRelaxedDrafting(info) || plan.Spec <= 0)
+            {
+                plan.RelaxedDrafting = 0;
+            }
+            if (!BasaltModelInspector.SupportsLossyRouting(info) ||
+                budget.Dense || budget.AllWeightsOnCard || budget.R4Mmap ||
+                (baseline.SupportsExpertCache && !plan.ResidentExperts))
+            {
+                plan.RoutePrior = "";
+                plan.RouteTailSkip = "";
+            }
+        }
+
+        private static void ChooseSpeedAcceleration(AutoTuningPlan plan, EngineTuning baseline,
+            BasaltModelInfo info, HardwareProfile hw, ModelBudget budget)
+        {
+            plan.RelaxedDrafting = 0;
+            plan.RoutePrior = "";
+            plan.RouteTailSkip = "";
+            if (plan.Profile != AutoTuningProfile.Speed || !budget.Known || info == null)
+            {
+                return;
+            }
+            if (BasaltModelInspector.SupportsRelaxedDrafting(info) && plan.Spec > 0)
+            {
+                plan.RelaxedDrafting = 0.5;
+            }
+            if (BasaltModelInspector.SupportsLossyRouting(info) &&
+                !budget.Dense && !budget.AllWeightsOnCard && !budget.R4Mmap &&
+                (!baseline.SupportsExpertCache || plan.ResidentExperts) &&
+                budget.SpillGib > 0.1)
+            {
+                plan.RouteTailSkip = "auto";
+                bool lightSpill = string.Equals(budget.Architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase) &&
+                    budget.ExpertGib > 0 && (budget.SpillGib / budget.ExpertGib) < 0.25;
+                plan.RoutePrior = lightSpill ? "0.25" : "auto";
             }
         }
 
@@ -1529,8 +1578,6 @@ namespace BasaltLauncher
                     "A main GPU with at least 24 GB is recommended for Qwen3.8-27B. A peer cannot share its weights.");
             }
             double hostRoom = ramGib > 0 ? Math.Max(0, budget.EffRamGib - 3.5) : 0;
-            double gpuRoom = hw.PrimaryVramGib - plan.VramReserveMib / 1024.0 -
-                (plan.Spec > 0 ? 16 : 14) - (info.HasVision ? 1.5 : 1) - 1.0;
             // NVFP4 requires an extra 2 KiB per position for prompt reads.
             // It cannot stream or use a peer. Prefer on-device INT8 over spilling FP16
             // on the balanced path. A streamed layer needs one device staging buffer.
@@ -1538,25 +1585,32 @@ namespace BasaltLauncher
                 ? new[] { "fp16", "int8", "nvfp4" }
                 : plan.Profile == AutoTuningProfile.Speed
                     ? new[] { "nvfp4", "int8" } : new[] { "int8", "nvfp4" };
-            foreach (string layout in layouts)
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                if (layout == "nvfp4" && (hw.IsPeerPair || budget.ExtremeLowBit)) continue;
-                double perToken = GpuMemory.KvBytesPerPosition(info, layout) / 1073741824.0;
-                double full = perToken * context;
-                if (layout == "nvfp4") full += context * 2048.0 / 1073741824.0;
-                if (full <= gpuRoom)
+                double gpuRoom = hw.PrimaryVramGib - plan.VramReserveMib / 1024.0 -
+                    (plan.Spec > 0 ? 16 : 14) - (info.HasVision ? 1.5 : 1) - 1.0;
+                foreach (string layout in layouts)
                 {
-                    plan.Kv = layout;
-                    return null;
+                    if (layout == "nvfp4" && (hw.IsPeerPair || budget.ExtremeLowBit)) continue;
+                    double perToken = GpuMemory.KvBytesPerPosition(info, layout) / 1073741824.0;
+                    double full = perToken * context;
+                    if (layout == "nvfp4") full += context * 2048.0 / 1073741824.0;
+                    if (full <= gpuRoom)
+                    {
+                        plan.Kv = layout;
+                        return null;
+                    }
+                    if (hw.IsPeerPair || layout == "nvfp4") continue;
+                    int tokens = PickResident((int)Math.Max(0, (gpuRoom - full / 16) / perToken), 0);
+                    if (tokens > 0 && (context - tokens) * perToken <= hostRoom)
+                    {
+                        plan.Kv = layout;
+                        plan.KvResidentTokens = tokens;
+                        return null;
+                    }
                 }
-                if (hw.IsPeerPair || layout == "nvfp4") continue;
-                int tokens = PickResident((int)Math.Max(0, (gpuRoom - full / 16) / perToken), 0);
-                if (tokens > 0 && (context - tokens) * perToken <= hostRoom)
-                {
-                    plan.Kv = layout;
-                    plan.KvResidentTokens = tokens;
-                    return null;
-                }
+                if (plan.Spec <= 0) break;
+                plan.Spec = 0;
             }
             plan.Spec = 0;
             return hw.IsPeerPair
@@ -1607,6 +1661,16 @@ namespace BasaltLauncher
                 BasaltModelInspector.MinKvResident(info));
             if (ramGib <= 0) return;
             double pinned = QwenPinnedGib(info, plan.Kv, baseline.TuningContext);
+            if (plan.Profile == AutoTuningProfile.Speed && plan.KvResidentTokens > 0 &&
+                !hw.UnifiedMemory && budget.SpillGib <= 0.1)
+            {
+                double totalRoom = hw.TotalVramGib - combinedReserve / 1024.0 -
+                    budget.BaseVramGib - budget.ExpertGib;
+                if (mainRoom >= pinned + 1.5 && totalRoom >= pinned + 1.5)
+                {
+                    plan.KvResidentTokens = 0;
+                }
+            }
             if (budget.EffRamGib < pinned + 3.5 && mainRoom >= pinned + 1)
                 plan.KvResidentTokens = 0;
             double hostKv = plan.KvResidentTokens > 0 ? pinned : 0;
@@ -2103,7 +2167,7 @@ namespace BasaltLauncher
 
         private static int ChooseSpec(BasaltModelInfo info, HardwareProfile hw,
             ModelBudget budget, bool residentExperts, bool supportsExpertCache,
-            AutoTuningProfile profile, int currentSpec, bool fastQuality)
+            AutoTuningProfile profile, int currentSpec, bool fastQuality, long tuningContext)
         {
             if (!budget.Known || info == null || !info.HasDrafter) return 0;
             if (hw.TotalVramGib + 0.25 < budget.MinVram) return 0;
@@ -2117,7 +2181,15 @@ namespace BasaltLauncher
             if (string.Equals(budget.Architecture, "qwen35", StringComparison.OrdinalIgnoreCase) &&
                 hw.TotalVramGib < 28)
             {
-                return 0;
+                long effectiveCtx = info.ContextLength > 0 && tuningContext > 0
+                    ? Math.Min(tuningContext, info.ContextLength)
+                    : (tuningContext > 0 ? tuningContext : info.ContextLength);
+                bool allow24Speed = profile == AutoTuningProfile.Speed &&
+                    hw.PrimaryVramGib >= 23.75 && effectiveCtx > 0 && effectiveCtx <= 131072;
+                if (!allow24Speed)
+                {
+                    return 0;
+                }
             }
             if (string.Equals(budget.Architecture, "gemma4", StringComparison.OrdinalIgnoreCase) &&
                 budget.Dense && budget.WeightGib > 20 && hw.TotalVramGib < 31.5)
@@ -2162,6 +2234,26 @@ namespace BasaltLauncher
                 int bCap = hw.TotalVramGib >= 24 ? 8
                     : (hw.ComputeScore >= 62 && hw.TotalVramGib >= 14 ? 8 : 4);
                 if (value > bCap) value = bCap;
+            }
+            if (profile == AutoTuningProfile.Speed && !qwen4Family && hw.ComputeScore >= 45)
+            {
+                int maxSpec = BasaltModelInspector.MaxSpec(info);
+                if (string.Equals(budget.Architecture, "deepseek41", StringComparison.OrdinalIgnoreCase) &&
+                    hw.TotalVramGib >= 20 && maxSpec > 0)
+                {
+                    value = Math.Max(value, Math.Min(8, maxSpec));
+                }
+                else if (string.Equals(budget.Architecture, "gemma4", StringComparison.OrdinalIgnoreCase) &&
+                         hw.ComputeScore >= 55 && maxSpec > 0)
+                {
+                    value = Math.Max(value, Math.Min(8, maxSpec));
+                }
+                else if (string.Equals(budget.Architecture, "qwen35moe", StringComparison.OrdinalIgnoreCase) &&
+                         hw.ComputeScore >= 62 && hw.TotalVramGib >= 24 && maxSpec > 0)
+                {
+                    int target = hw.TotalVramGib >= 31.5 && hw.ComputeScore >= 80 ? 16 : 12;
+                    value = Math.Max(value, Math.Min(target, maxSpec));
+                }
             }
             if (hw.TotalVramGib < 9.7)
             {
@@ -2231,11 +2323,15 @@ namespace BasaltLauncher
             int value;
             if (hw.ComputeScore >= 80)
             {
-                value = profile == AutoTuningProfile.Quality ? 10 : 15;
+                bool strongCpu = hw.Cpu.PhysicalCores >= 8 && (hw.Cpu.HasAvx2 || hw.Cpu.IsArm64);
+                value = profile == AutoTuningProfile.Quality ? 10
+                    : (profile == AutoTuningProfile.Speed && strongCpu ? 20 : 15);
             }
             else if (hw.ComputeScore >= 65)
             {
-                value = profile == AutoTuningProfile.Quality ? 15 : 20;
+                bool strongCpu = hw.Cpu.PhysicalCores >= 8 && (hw.Cpu.HasAvx2 || hw.Cpu.IsArm64);
+                value = profile == AutoTuningProfile.Quality ? 15
+                    : (profile == AutoTuningProfile.Speed && strongCpu ? 25 : 20);
             }
             else if (budget.EffRamGib > 0 && budget.EffRamGib < 22)
             {
@@ -2513,6 +2609,9 @@ namespace BasaltLauncher
             t.MaxRunning = plan.MaxRunning;
             t.PleIo = plan.PleIo;
             t.PleInflight = plan.PleInflight;
+            t.RelaxedDrafting = plan.RelaxedDrafting;
+            t.RoutePrior = plan.RoutePrior;
+            t.RouteTailSkip = plan.RouteTailSkip;
             return t;
         }
 
@@ -2767,11 +2866,15 @@ namespace BasaltLauncher
             else if (name.Contains("5060 ti")) { score = 40; refTdp = 180; }
             else if (name.Contains("5060")) { score = 32; refTdp = 145; }
             else if (name.Contains("4090")) { score = 76; refTdp = 450; }
+            else if (name.Contains("4080 super")) { score = 68; refTdp = 320; }
             else if (name.Contains("4080")) { score = 66; refTdp = 320; }
+            else if (name.Contains("4070 ti super")) { score = 62; refTdp = 285; }
             else if (name.Contains("4070 ti")) { score = 58; refTdp = 285; }
+            else if (name.Contains("4070 super")) { score = 54; refTdp = 220; }
             else if (name.Contains("4070")) { score = 50; refTdp = 200; }
             else if (name.Contains("4060 ti")) { score = 36; refTdp = 160; }
             else if (name.Contains("4060")) { score = 30; refTdp = 115; }
+            else if (name.Contains("gb10") || name.Contains("spark")) { score = 52; }
             else if (card.PowerLimit > 0)
             {
                 score = (int)Math.Max(20, Math.Min(70, 20 + card.PowerLimit / 8.0));
@@ -2812,11 +2915,15 @@ namespace BasaltLauncher
             else if (name.Contains("5060 ti")) bw = 25;
             else if (name.Contains("5060")) bw = 25;
             else if (name.Contains("4090")) bw = 56;
+            else if (name.Contains("4080 super")) bw = 44;
             else if (name.Contains("4080")) bw = 42;
+            else if (name.Contains("4070 ti super")) bw = 38;
             else if (name.Contains("4070 ti")) bw = 32;
+            else if (name.Contains("4070 super")) bw = 30;
             else if (name.Contains("4070")) bw = 28;
             else if (name.Contains("4060 ti")) bw = 18;
             else if (name.Contains("4060")) bw = 16;
+            else if (name.Contains("gb10") || name.Contains("spark")) bw = 28;
             else if (card.PowerLimit > 0)
                 bw = (int)Math.Max(15, Math.Min(50, 15 + card.PowerLimit / 10.0));
             else

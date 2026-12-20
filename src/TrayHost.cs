@@ -307,7 +307,11 @@ namespace BasaltLauncher
                     if (item is ModelLibraryForm) continue;
                     minimizedStack.Add(item);
                     minimizedStates.Add(item.WindowState);
-                    if (IsWindowVisible(item.Handle)) ShowWindow(item.Handle, 0); // SW_HIDE
+                    if (IsWindowVisible(item.Handle))
+                    {
+                        UiMotion.DisableWindowTransitions(item.Handle);
+                        ShowWindow(item.Handle, 0); // SW_HIDE
+                    }
                 }
                 // Keep the native DWM collapse into the taskbar button.
                 UiMotion.EnableWindowTransitions(main.Handle);
@@ -433,7 +437,11 @@ namespace BasaltLauncher
                 // Capture first: hiding an owner can also hide its owned windows.
                 host.hidden.AddRange(windows);
                 host.hiding = true;
-                for (int i = windows.Count - 1; i >= 0; i--) ShowWindow(windows[i].Handle, 0);
+                for (int i = windows.Count - 1; i >= 0; i--)
+                {
+                    UiMotion.DisableWindowTransitions(windows[i].Handle);
+                    ShowWindow(windows[i].Handle, 0);
+                }
                 host.hiding = false;
                 var scaled = host.active as ScaledForm;
                 Update(host.active, scaled != null && !string.IsNullOrEmpty(scaled.TrayStatus)

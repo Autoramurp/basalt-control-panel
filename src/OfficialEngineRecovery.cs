@@ -352,10 +352,13 @@ namespace BasaltLauncher
             return snapshot.State == EngineChannelState.InstalledUnconfirmed;
         }
 
-        // Existing engine folders from older versions have no source record.
-        // When the engine probes successfully and shows no community markers,
-        // keep treating it as the official channel instead of asking the user
-        // to verify the channel again.
+        // Existing engine folders with a working version probe and no community
+        // markers/records stay on the official channel automatically without
+        // asking the user for secondary source confirmation, even when an
+        // official .basalt-engine-source record exists without a matching
+        // console-side credential (for example a portable/copied/reinstalled
+        // console). Folders with a tampered active credential or a community
+        // source record remain excluded.
         internal static bool IsLegacyOfficialUpdatable(EngineChannelSnapshot snapshot)
         {
             if (snapshot == null || !snapshot.HasEngine || snapshot.OfficialAuthenticated) return false;
@@ -375,8 +378,29 @@ namespace BasaltLauncher
             try
             {
                 string root = EngineChannelDetector.NormalizeRoot(snapshot.Root);
-                if (root.Length == 0 || File.Exists(Path.Combine(root, EngineChannelDetector.SourceRecordName)))
+                if (root.Length == 0) return false;
+                OfficialInstallCredential existingCredential;
+                if (OfficialInstallCredentialStore.TryGet(root, out existingCredential) &&
+                    (snapshot.Identity == null ||
+                     !string.Equals(existingCredential.ExeSha256, snapshot.Identity.Sha256,
+                         StringComparison.OrdinalIgnoreCase)))
+                {
                     return false;
+                }
+                if (File.Exists(Path.Combine(root, EngineChannelDetector.SourceRecordName)))
+                {
+                    Dictionary<string, string> map = EngineChannelDetector.ReadSourceRecord(root);
+                    string recChannel;
+                    if (map.TryGetValue("channel", out recChannel))
+                    {
+                        EngineChannelKind recKind = EngineChannelSnapshot.ParseKey(recChannel);
+                        if (recKind == EngineChannelKind.BasaltAda ||
+                            recKind == EngineChannelKind.BasaltRtx40)
+                        {
+                            return false;
+                        }
+                    }
+                }
             }
             catch
             {

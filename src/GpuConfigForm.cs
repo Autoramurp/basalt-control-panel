@@ -36,8 +36,8 @@ namespace BasaltLauncher
         private readonly FlatButton save;
         private readonly FlatButton cancel;
         private readonly FlatButton auto;
-        private readonly Panel rowHost;
-        private readonly Panel rowCanvas;
+        private readonly UiBufferedPanel rowHost;
+        private readonly UiBufferedPanel rowCanvas;
         private readonly DarkScrollBar scroll;
         private readonly GpuDeviceView view;
         private readonly int selectionLimit;
@@ -108,13 +108,7 @@ namespace BasaltLauncher
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             var title = new Label();
             title.AutoSize = false;
@@ -150,13 +144,13 @@ namespace BasaltLauncher
             auto.Enabled = showMulti && VisibleMainCount() > 0;
             auto.Click += delegate { SelectAutomatic(); };
 
-            rowHost = new Panel();
+            rowHost = new UiBufferedPanel();
             rowHost.Location = new Point(0, 38);
             rowHost.Size = new Size(472, rowsHeight);
             rowHost.BackColor = card.BackColor;
             card.Controls.Add(rowHost);
 
-            rowCanvas = new Panel();
+            rowCanvas = new UiBufferedPanel();
             rowCanvas.Location = new Point(0, 0);
             rowCanvas.Size = new Size(472, Math.Max(rowsHeight, gpus.Count * RowHeight));
             rowCanvas.BackColor = card.BackColor;
@@ -868,6 +862,7 @@ namespace BasaltLauncher
         {
             base.OnLoad(e);
             UpdateScrollRange();
+            if (save != null && save.Enabled) ActiveControl = save;
             // Position relative to the owner before the window is shown so it
             // never appears at one location and then jumps a frame later.
             if (Owner != null)

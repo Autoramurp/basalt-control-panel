@@ -24,8 +24,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.24.0")]
-[assembly: AssemblyFileVersion("3.1.24.0")]
+[assembly: AssemblyVersion("3.1.25.0")]
+[assembly: AssemblyFileVersion("3.1.25.0")]
 
 namespace BasaltLauncher
 {
@@ -72,6 +72,10 @@ namespace BasaltLauncher
                 Application.SetCompatibleTextRenderingDefault(false);
                 UiTheme.Load();
                 UiTheme.StartSystemWatcher();
+                // Start CPU baseline, GPU snapshot and TCP listener discovery in
+                // parallel with window creation so the first frame can already
+                // render live hardware values instead of empty placeholders.
+                ControlForm.BeginStartupPrefetch();
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
                 {
@@ -472,7 +476,149 @@ namespace BasaltLauncher
         private bool serviceDiscoveryDone;
         private Task initialRefreshTask;
         private bool initialRefreshComplete;
+        private bool startupPrefetchApplied;
+        protected override bool UseNativeOpenTransition { get { return false; } }
         internal static Func<Task> StartupRefreshOverride;
+        private static Task<StartupPrefetchResult> startupPrefetchTask;
+
+        private sealed class StartupPrefetchResult
+        {
+            internal bool PortOpen;
+            internal ServerState LocalSample;
+        }
+
+        internal static void BeginStartupPrefetch()
+        {
+            if (StartupRefreshOverride != null || startupPrefetchTask != null)
+            {
+                return;
+            }
+            startupPrefetchTask = Task.Run(delegate
+            {
+                var result = new StartupPrefetchResult();
+                try
+                {
+                    ReadLocalCpuPercent();
+                    List<GpuReading> gpus = GpuInfo.Read();
+                    bool anyListening = false;
+                    bool? listenerTable = HasAnyPoolTcpListener(ServerEndpoint.Port);
+                    if (listenerTable == null)
+                    {
+                        // Listener enumeration failed; let RefreshAsync run
+                        // DiscoverServicePort() instead of assuming stopped.
+                        result.PortOpen = true;
+                        return result;
+                    }
+                    if (listenerTable == true)
+                    {
+                        anyListening = PortOpen(ServerEndpoint.Port, 150);
+                        if (!anyListening)
+                        {
+                            for (int candidate = ServerEndpoint.DefaultPort;
+                                 candidate <= ServerEndpoint.LastPort; candidate++)
+                            {
+                                if (candidate == ServerEndpoint.Port) continue;
+                                if (HasLocalTcpListener(candidate) == true && PortOpen(candidate, 120))
+                                {
+                                    anyListening = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    result.PortOpen = anyListening;
+                    if (!anyListening)
+                    {
+                        var sample = new ServerState();
+                        sample.Gpus = gpus;
+                        if (gpus != null && gpus.Count > 0)
+                        {
+                            GpuReading gpu = gpus[0];
+                            sample.GpuPercent = gpu.Utilization;
+                            sample.GpuPower = gpu.Power;
+                            sample.GpuTemp = gpu.Temperature;
+                            if (gpu.PowerLimit > 0) sample.GpuPowerLimit = gpu.PowerLimit;
+                        }
+                        sample.CpuPercent = ReadLocalCpuPercent();
+                        result.LocalSample = sample;
+                    }
+                }
+                catch
+                {
+                }
+                return result;
+            });
+        }
+
+        private void TryApplyStartupPrefetch()
+        {
+            Task<StartupPrefetchResult> task = startupPrefetchTask;
+            startupPrefetchTask = null;
+            if (StartupRefreshOverride != null || NeedsSetup())
+            {
+                return;
+            }
+            try
+            {
+                if (task != null && task.Wait(180) && !task.IsFaulted && !task.IsCanceled &&
+                    task.Result != null && !task.Result.PortOpen && task.Result.LocalSample != null)
+                {
+                    serviceDiscoveryDone = true;
+                    running = false;
+                    loaded = false;
+                    requestBusy = false;
+                    idleMetricsInitialized = true;
+                    startupPrefetchApplied = true;
+                    SetStopped();
+                    ApplyLocalMetrics(task.Result.LocalSample);
+                    return;
+                }
+            }
+            catch
+            {
+            }
+            // Non-blocking fallback: populate RAM immediately so frame 0 isn't blank.
+            double ramTotal, ramFree;
+            if (SystemMemory.TryRead(out ramTotal, out ramFree))
+            {
+                double ramUsed = Math.Max(0, ramTotal - ramFree);
+                ramMetric.Value = SystemMemory.FormatGiB(ramUsed) + " / " +
+                    SystemMemory.FormatGiB(ramTotal);
+                ramMetric.Ratio = ramTotal > 0 ? Math.Max(0, Math.Min(1, ramUsed / ramTotal)) : 0;
+            }
+        }
+
+        private void StartBackgroundCacheWarmup()
+        {
+            string warmRoot = root;
+            string warmModel = selectedModelPath;
+            Task.Run(delegate
+            {
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(warmModel))
+                    {
+                        BasaltModelInspector.Inspect(warmModel);
+                    }
+                    if (!string.IsNullOrWhiteSpace(warmRoot))
+                    {
+                        SetupWizardForm.ScanModels(warmRoot);
+                        foreach (string name in SetupWizardForm.ContextConfigs)
+                        {
+                            string cfg = Path.Combine(warmRoot, name);
+                            if (File.Exists(cfg))
+                            {
+                                string ignored;
+                                LauncherConfig.IsUsableConfig(cfg, out ignored);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
 
         public ControlForm()
         {
@@ -497,13 +643,7 @@ namespace BasaltLauncher
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             var logoBox = new PictureBox();
             logoBox.Location = new Point(25, 9);
@@ -963,9 +1103,11 @@ namespace BasaltLauncher
             UpdateContextSelection();
             ApplyLanguage();
             SetInitializingState();
+            // Prime GetSystemTimes baseline so the very first telemetry poll
+            // populates CPU % together with RAM and GPU instead of lagging one poll.
+            if (startupPrefetchTask == null) ReadLocalCpuPercent();
             Shown += async delegate
             {
-                if (startButton != null) ActiveControl = startButton;
                 string storageNotice = LauncherStorage.ConsumeStartupNotice();
                 if (!string.IsNullOrWhiteSpace(storageNotice))
                 {
@@ -1042,6 +1184,7 @@ namespace BasaltLauncher
                 {
                     initialRefreshComplete = true;
                 }
+                StartBackgroundCacheWarmup();
                 await CheckForUpdatesAsync(false);
                 await CheckLauncherUpdateAsync(false);
             };
@@ -1068,9 +1211,11 @@ namespace BasaltLauncher
             base.OnLoad(e);
             mainLayoutReady = true;
             ApplyResponsiveLayout();
+            TryApplyStartupPrefetch();
+            if (startButton != null) ActiveControl = startButton;
             // The size the window opens at is the user's minimum size. It can
             // grow freely, but cannot be dragged smaller than this snapshot.
-            MinimumSize = Size;
+            if (MinimumSize != Size) MinimumSize = Size;
         }
 
         protected override void OnUiScaleApplied()
@@ -1110,6 +1255,11 @@ namespace BasaltLauncher
             int extraHeight = Math.Max(0, ClientSize.Height - Px(500));
             int left = Px(28);
             int contentWidth = clientWidth - left - Px(28);
+
+            SuspendLayout();
+            mainCard.SuspendLayout();
+            try
+            {
 
             // Header: the context chip stays pinned to the right while the
             // title column absorbs the extra width.
@@ -1250,6 +1400,12 @@ namespace BasaltLauncher
             setupButton.SetBounds(setupX, footerY, Px(110), Px(26));
             footerLabel.SetBounds(Px(484), footerY - Px(4),
                 Math.Max(Px(20), setupX - Px(8) - Px(484)), Px(34));
+            }
+            finally
+            {
+                mainCard.ResumeLayout(false);
+                ResumeLayout(false);
+            }
         }
 
         private void PaintMetricDividers(object sender, PaintEventArgs e)
@@ -1582,21 +1738,19 @@ namespace BasaltLauncher
             }
 
             setupOpen = true;
-            setupButton.Enabled = false;
             try
             {
-                // Let the click/pressed frame finish before building the dialog,
-                // matching AgentConfigForm's responsive opening path.
-                await Task.Yield();
+                bool langBefore = UiLanguage.English;
+                int zoomBefore = UiZoom.Percent;
                 using (var wizard = new SetupWizardForm(root, selectedContext,
                     selectedModelPath, selectedModelAlias))
                 {
                     DialogResult wizardResult = wizard.ShowDialog(this);
                     // The wizard's settings can change the language, the zoom
-                    // level and the close button behavior; apply them even
-                    // when setup is cancelled or saved without a restart.
-                    ApplyLanguage();
-                    RefreshUiScale();
+                    // level and the close button behavior; apply them only when
+                    // they actually changed so closing the wizard stays instant.
+                    if (UiLanguage.English != langBefore) ApplyLanguage();
+                    if (UiZoom.Percent != zoomBefore) RefreshUiScale();
                     if (wizardResult != DialogResult.OK)
                     {
                         return;
@@ -1752,13 +1906,27 @@ namespace BasaltLauncher
 
         // A legacy 512K preference or a switch from a native 1M model must
         // never enable scaling. Consent belongs to one model, alias and tier.
-        private string YarnKey(BasaltModelInfo info, int index)
+        private string YarnKeyWithIndex(BasaltModelInfo info, int index, int hashIndex)
         {
             if (string.IsNullOrWhiteSpace(root) || index < 0 || index >= Contexts.Count ||
                 ContextPresets.YarnScale(info, Contexts[index].Tokens) == 0) return "";
             return RuntimeEnvironment.HashText(string.Join("\n",
                 Path.GetFullPath(root).TrimEnd('\\').ToUpperInvariant(), info.Path.ToUpperInvariant(),
-                selectedModelAlias ?? "", info.Name, index.ToString(CultureInfo.InvariantCulture)));
+                selectedModelAlias ?? "", info.Name, hashIndex.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        private string YarnKey(BasaltModelInfo info, int index)
+        {
+            return YarnKeyWithIndex(info, index, index);
+        }
+
+        // The pre-64K schema hashed the old seven-tier index (128K was 0).
+        // Accept that hash once during migration so an existing YaRN consent
+        // survives the index shift instead of silently reverting to native.
+        private string LegacyYarnKey(BasaltModelInfo info, int index)
+        {
+            int shift = Contexts.Count - SetupWizardForm.LegacyContextPresetCount;
+            return shift > 0 ? YarnKeyWithIndex(info, index, index - shift) : "";
         }
 
         private bool YarnSelected(BasaltModelInfo info, int index)
@@ -1849,16 +2017,25 @@ namespace BasaltLauncher
             }
 
             float scale = UiScale.For(contextChip);
-            Rectangle working = Screen.FromControl(contextChip).WorkingArea;
+            Rectangle working = Screen.FromControl(this).WorkingArea;
+            Rectangle host = RectangleToScreen(ClientRectangle);
+            Rectangle bounds = Rectangle.Intersect(host, working);
+            if (bounds.Width <= 0 || bounds.Height <= 0) bounds = host;
             int gap = (int)Math.Round(8 * scale);
             long currentTokens = SelectedTokens(info);
             string footer = ContextPresets.SupportsYarn(info) && items.Count == Contexts.Count
                 ? UiLanguage.T("原生 256K · YaRN 扩展需重启", "Native 256K · YaRN needs restart")
                 : ContextPresets.FooterText(info);
 
+            // The selector is anchored under the context chip and must stay
+            // inside the main window (and the screen work area). Cap its
+            // height up front, then clamp both axes instead of only checking
+            // the monitor bounds like a normal screen dropdown.
+            Rectangle anchor = contextChip.RectangleToScreen(contextChip.ClientRectangle);
+            int maxHeight = ContextPopupMaxHeight(anchor, bounds, gap);
             var popup = new ContextSelectorPopup(
                 items, selectedContext, currentTokens, footer,
-                scale, contextChip, working.Height - gap * 2);
+                scale, contextChip, maxHeight);
             popup.ContextChosen += async delegate(int index)
             {
                 await OnContextClickedAsync(index);
@@ -1869,29 +2046,7 @@ namespace BasaltLauncher
             };
             contextPopup = popup;
 
-            Point point = contextChip.PointToScreen(new Point(contextChip.Width, contextChip.Height));
-            point.X -= popup.Width;
-            point.Y += gap;
-
-            if (point.X < working.Left + gap)
-            {
-                point.X = working.Left + gap;
-            }
-            if (point.X + popup.Width > working.Right - gap)
-            {
-                point.X = working.Right - popup.Width - gap;
-            }
-            if (point.Y + popup.Height > working.Bottom - gap)
-            {
-                Point above = contextChip.PointToScreen(new Point(contextChip.Width, 0));
-                point.Y = above.Y - popup.Height - gap;
-            }
-            if (point.Y < working.Top + gap)
-            {
-                point.Y = working.Top + gap;
-            }
-
-            popup.Location = point;
+            popup.Location = PlaceContextPopup(anchor, popup.Size, bounds, gap);
             popup.Show(this);
         }
 
@@ -2012,22 +2167,32 @@ namespace BasaltLauncher
                     lanServiceShareEnabled = false;
                     lanServiceApiKey = null;
                     lanServiceStateKnown = false;
+                    // Reuse the fresh prefetch sample captured during OnLoad so
+                    // the CPU tile doesn't jump ~67 ms after opening.
+                    if (initial && !force && startupPrefetchApplied && !wasRunning)
+                    {
+                        startupPrefetchApplied = false;
+                        return;
+                    }
                     // Read local metrics before touching the UI so the stopped
                     // state and its metric tiles enter one frame together.
                     ServerState localSample = await ReadLocalMetricsSampleAsync();
-                    if (wasRunning || !idleMetricsInitialized || restoreUi || !startButton.Enabled)
+                    UiPaint.Batch(mainCard, delegate
                     {
-                        SetStopped();
-                        if (runtimeStopped)
+                        if (wasRunning || !idleMetricsInitialized || restoreUi || !startButton.Enabled)
                         {
-                            detailLabel.Text = UiLanguage.T(
-                                "已停止 · 服务已退出，详情见运行日志。",
-                                "Stopped · service exited; details are in the run log.");
-                            detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
+                            SetStopped();
+                            if (runtimeStopped)
+                            {
+                                detailLabel.Text = UiLanguage.T(
+                                    "已停止 · 服务已退出，详情见运行日志。",
+                                    "Stopped · service exited; details are in the run log.");
+                                detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
+                            }
                         }
-                    }
-                    idleMetricsInitialized = true;
-                    ApplyLocalMetrics(localSample);
+                        idleMetricsInitialized = true;
+                        ApplyLocalMetrics(localSample);
+                    });
                     return;
                 }
 
@@ -2281,6 +2446,7 @@ namespace BasaltLauncher
             out NativeFileTime kernelTime,
             out NativeFileTime userTime);
 
+        private static readonly object LocalCpuLock = new object();
         private static ulong lastCpuIdle;
         private static ulong lastCpuKernel;
         private static ulong lastCpuUser;
@@ -2299,29 +2465,32 @@ namespace BasaltLauncher
             ulong idleTicks = ToUInt64(idle);
             ulong kernelTicks = ToUInt64(kernel);
             ulong userTicks = ToUInt64(user);
-            if (!cpuSampleReady)
+            lock (LocalCpuLock)
             {
+                if (!cpuSampleReady)
+                {
+                    lastCpuIdle = idleTicks;
+                    lastCpuKernel = kernelTicks;
+                    lastCpuUser = userTicks;
+                    cpuSampleReady = true;
+                    return -1;
+                }
+
+                ulong idleDelta = idleTicks >= lastCpuIdle ? idleTicks - lastCpuIdle : 0;
+                ulong kernelDelta = kernelTicks >= lastCpuKernel ? kernelTicks - lastCpuKernel : 0;
+                ulong userDelta = userTicks >= lastCpuUser ? userTicks - lastCpuUser : 0;
                 lastCpuIdle = idleTicks;
                 lastCpuKernel = kernelTicks;
                 lastCpuUser = userTicks;
-                cpuSampleReady = true;
-                return -1;
-            }
 
-            ulong idleDelta = idleTicks >= lastCpuIdle ? idleTicks - lastCpuIdle : 0;
-            ulong kernelDelta = kernelTicks >= lastCpuKernel ? kernelTicks - lastCpuKernel : 0;
-            ulong userDelta = userTicks >= lastCpuUser ? userTicks - lastCpuUser : 0;
-            lastCpuIdle = idleTicks;
-            lastCpuKernel = kernelTicks;
-            lastCpuUser = userTicks;
-
-            ulong total = kernelDelta + userDelta;
-            if (total == 0)
-            {
-                return -1;
+                ulong total = kernelDelta + userDelta;
+                if (total == 0)
+                {
+                    return -1;
+                }
+                ulong busy = total > idleDelta ? total - idleDelta : 0;
+                return Math.Max(0, Math.Min(100, busy * 100.0 / total));
             }
-            ulong busy = total > idleDelta ? total - idleDelta : 0;
-            return Math.Max(0, Math.Min(100, busy * 100.0 / total));
         }
 
         private static ulong ToUInt64(NativeFileTime value)
@@ -3040,14 +3209,17 @@ namespace BasaltLauncher
             showingStartup = active;
             if (active) PerformanceOverlayForm.ShowStarting();
             else if (!running) UpdatePerformanceOverlay(null);
-            mainCard.SuspendLayout();
-            try
+            UiPaint.Batch(mainCard, delegate
             {
-                statusDot.Visible = phaseReadout.Visible = speedTrend.Visible = !active;
-                detailLabel.Visible = prefillNoteLabel.Visible = !active;
-                startupStage.Visible = startupPercent.Visible = startupProgress.Visible = active;
-            }
-            finally { mainCard.ResumeLayout(false); }
+                mainCard.SuspendLayout();
+                try
+                {
+                    statusDot.Visible = phaseReadout.Visible = speedTrend.Visible = !active;
+                    detailLabel.Visible = prefillNoteLabel.Visible = !active;
+                    startupStage.Visible = startupPercent.Visible = startupProgress.Visible = active;
+                }
+                finally { mainCard.ResumeLayout(false); }
+            });
         }
 
         private void HideStartupProgress()
@@ -3401,28 +3573,37 @@ namespace BasaltLauncher
 
         private async Task EditGpuConfigAsync()
         {
-            await Task.Yield();
-            // Reuse the monitor's recent GPU snapshot when possible so opening
-            // the dialog does not spawn nvidia-smi on the UI thread. Only a
-            // cold/stale cache falls back to a background probe.
+            // Reuse the monitor's recent GPU snapshot and cached model header
+            // so opening the dialog happens synchronously without spawning
+            // nvidia-smi or disk I/O on the UI thread.
             List<GpuReading> gpus = GpuInfo.PeekCached(5000);
-            if (gpus == null)
-            {
-                gpus = await Task.Run(delegate
-                {
-                    GpuInfo.Invalidate();
-                    return GpuInfo.Read();
-                });
-            }
-            if (IsDisposed || Disposing) return;
             BasaltModelInfo info = null;
+            bool modelCached = string.IsNullOrWhiteSpace(selectedModelPath) ||
+                BasaltModelInspector.TryGetCached(selectedModelPath, out info);
             GpuDeviceView view = null;
-            await Task.Run(delegate
+            if (gpus != null && modelCached)
             {
-                info = BasaltModelInspector.Inspect(selectedModelPath);
                 view = GpuDeviceView.FromEnvironment(gpus);
-            });
-            if (IsDisposed || Disposing) return;
+            }
+            else
+            {
+                await Task.Yield();
+                if (gpus == null)
+                {
+                    gpus = await Task.Run(delegate
+                    {
+                        GpuInfo.Invalidate();
+                        return GpuInfo.Read();
+                    });
+                }
+                if (IsDisposed || Disposing) return;
+                await Task.Run(delegate
+                {
+                    if (!modelCached) info = BasaltModelInspector.Inspect(selectedModelPath);
+                    view = GpuDeviceView.FromEnvironment(gpus);
+                });
+                if (IsDisposed || Disposing) return;
+            }
 #if BASALT_GPU_SIMULATION
             // The simulated card has no CUDA identity. Treat the test build as
             // an unrestricted environment so both cards stay selectable.
@@ -5494,8 +5675,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 // The "from" value belongs to the current model, not the target.
                 // Using the target info for both sides makes a 1M -> 100K switch
-                // look like "100K -> 100K" because labels below 128K show the
-                // target model's real limit.
+                // look like "100K -> 100K" because labels below the lowest preset
+                // show the target model's real limit.
                 string fromContext = contextChip.Text;
                 string toContext = ContextPresets.Label(info, targetContext);
                 contextNote = UiLanguage.T(
@@ -5504,11 +5685,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             else if (limitKnown && modelLimit < SetupWizardForm.ContextTokens[0])
             {
+                string lowest = SetupWizardForm.ContextLabels[0];
                 contextNote = UiLanguage.T(
                     "模型上限 " + ContextPresets.FormatTokens(modelLimit) +
-                        "，低于最低预设 128K。",
+                        "，低于最低预设 " + lowest + "。",
                     "The model limit " + ContextPresets.FormatTokens(modelLimit) +
-                        " is below the 128K preset.");
+                        " is below the " + lowest + " preset.");
             }
 
             bool sameSelection = !string.IsNullOrWhiteSpace(selectedModelPath) &&
@@ -5602,7 +5784,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     Exception configError = null;
                     try
                     {
-                        // Transactional: all seven presets are rebuilt in memory
+                        // Transactional: all presets are rebuilt in memory
                         // first; a failure restores the previous bytes.
                         SetupWizardForm.EnsureConfigs(root, path, alias);
                     }
@@ -5862,15 +6044,34 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             modelPickerOpening = true;
             try
             {
-                await Task.Yield();
-                if (modelPicker != null && !modelPicker.IsDisposed)
+                string currentPath = GetCurrentModelPath();
+                string currentAlias = selectedModelAlias ?? modelId;
+                List<SetupModelEntry> preloaded;
+                bool hadBasaltFile;
+                if (!SetupWizardForm.TryGetCachedModels(root, out preloaded, out hadBasaltFile))
                 {
-                    modelPicker.Activate();
-                    return;
+                    await Task.Run(delegate
+                    {
+                        string folder = SetupWizardForm.FindModelsFolder(root, false);
+                        hadBasaltFile = false;
+                        if (!string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder))
+                        {
+                            try
+                            {
+                                foreach (string p in Directory.GetFiles(folder, "*.basalt", SearchOption.TopDirectoryOnly))
+                                {
+                                    hadBasaltFile = true;
+                                    break;
+                                }
+                            }
+                            catch { }
+                        }
+                        preloaded = SetupWizardForm.ScanModels(root);
+                    });
+                    if (IsDisposed || Disposing) return;
                 }
-
-                using (var picker = new ModelPickerForm(GetCurrentModelPath(),
-                    selectedModelAlias ?? modelId, root))
+                using (var picker = new ModelPickerForm(currentPath,
+                    currentAlias, root, preloaded, hadBasaltFile))
                 {
                     modelPicker = picker;
                     try
@@ -7848,10 +8049,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             agentDialogOpening = true;
             try
             {
-                await Task.Yield();
                 ServerState live = null;
                 if (running)
                 {
+                    await Task.Yield();
                     live = await Task.Run(() => FetchState());
                     if (live != null)
                     {
@@ -7882,9 +8083,22 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         : EnsureLanApiKey())
                     : "local";
 
-                long contextTokens = liveContextTokens > 0
-                    ? liveContextTokens
-                    : SelectedTokens(ContextPresets.Inspect(selectedModelPath));
+                long contextTokens;
+                BasaltModelInfo cachedInfo = null;
+                if (liveContextTokens > 0)
+                {
+                    contextTokens = liveContextTokens;
+                }
+                else if (string.IsNullOrWhiteSpace(selectedModelPath) ||
+                         BasaltModelInspector.TryGetCached(selectedModelPath, out cachedInfo))
+                {
+                    contextTokens = SelectedTokens(cachedInfo);
+                }
+                else
+                {
+                    contextTokens = await Task.Run(() => SelectedTokens(ContextPresets.Inspect(selectedModelPath)));
+                }
+                if (IsDisposed || Disposing) return;
                 using (var dialog = new AgentConfigForm(
                     ServerEndpoint.ApiBaseUrl,
                     apiKey,
@@ -8363,8 +8577,51 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             return PortOpen(port, 700);
         }
 
+        private static bool? HasLocalTcpListener(int port)
+        {
+            try
+            {
+                foreach (IPEndPoint ep in IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                {
+                    if (ep != null && ep.Port == port) return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool? HasAnyPoolTcpListener(int preferred)
+        {
+            try
+            {
+                foreach (IPEndPoint ep in IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                {
+                    if (ep == null) continue;
+                    if (ep.Port == preferred ||
+                        (ep.Port >= ServerEndpoint.DefaultPort && ep.Port <= ServerEndpoint.LastPort))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static bool PortOpen(int port, int timeoutMs)
         {
+            // Check the OS listener table first (~3 ms) so a closed loopback
+            // port never waits out the full TCP connect timeout (~700 ms).
+            if (HasLocalTcpListener(port) == false)
+            {
+                return false;
+            }
             try
             {
                 using (var client = new TcpClient())
@@ -8522,7 +8779,22 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private int DiscoverServicePort()
         {
             int preferred = ServerEndpoint.Port;
-            if (!PortOpen(preferred, 200))
+            HashSet<int> listeners = null;
+            try
+            {
+                listeners = new HashSet<int>();
+                foreach (IPEndPoint ep in IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                {
+                    if (ep != null) listeners.Add(ep.Port);
+                }
+            }
+            catch
+            {
+                listeners = null;
+            }
+            bool preferredListening = (listeners == null || listeners.Contains(preferred)) &&
+                PortOpen(preferred, 200);
+            if (!preferredListening)
             {
                 // The remembered port can be free while an older Basalt instance
                 // is still alive on another pool port (for example if a prefs write
@@ -8530,6 +8802,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 for (int candidate = ServerEndpoint.DefaultPort; candidate <= ServerEndpoint.LastPort; candidate++)
                 {
                     if (candidate == preferred)
+                    {
+                        continue;
+                    }
+                    if (listeners != null && !listeners.Contains(candidate))
                     {
                         continue;
                     }
@@ -8551,6 +8827,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             for (int candidate = ServerEndpoint.DefaultPort; candidate <= ServerEndpoint.LastPort; candidate++)
             {
                 if (candidate == preferred)
+                {
+                    continue;
+                }
+                if (listeners != null && !listeners.Contains(candidate))
                 {
                     continue;
                 }
@@ -8825,6 +9105,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 meta.Effective["adapt-swaps"] = tuning.AdaptSwaps.ToString(CultureInfo.InvariantCulture);
                 meta.Effective["ple-io"] = tuning.PleIo ?? "direct";
                 meta.Effective["ple-inflight"] = tuning.PleInflight.ToString(CultureInfo.InvariantCulture);
+                if (tuning.RelaxedDrafting > 0 && tuning.Spec != 0)
+                    meta.Effective["relaxed-drafting"] = tuning.RelaxedDrafting.ToString("0.##", CultureInfo.InvariantCulture);
+                if (!string.IsNullOrEmpty(tuning.RoutePrior))
+                    meta.Effective["route-prior"] = tuning.RoutePrior;
+                if (!string.IsNullOrEmpty(tuning.RouteTailSkip))
+                    meta.Effective["route-tail-skip"] = tuning.RouteTailSkip;
             }
             catch { }
             try
@@ -9780,6 +10066,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             ServerEndpoint.Use(ServerEndpoint.DefaultPort);
             string savedModel = null;
             string savedModelAlias = null;
+            int? rawSelectedContext = null;
+            int preferenceSchema = 0;
+            bool legacyContextPreference = false;
             try
             {
                 string path = LauncherStorage.PrefsReadPath;
@@ -9866,10 +10155,18 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     {
                         string value = line.Substring("selected_context=".Length).Trim();
                         int context;
-                        if (int.TryParse(value, out context) &&
-                            context >= 0 && context < Contexts.Count)
+                        if (int.TryParse(value, out context))
                         {
-                            selectedContext = context;
+                            rawSelectedContext = context;
+                        }
+                    }
+                    else if (line.StartsWith("context_preference_schema=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string value = line.Substring("context_preference_schema=".Length).Trim();
+                        int schema;
+                        if (int.TryParse(value, out schema))
+                        {
+                            preferenceSchema = schema;
                         }
                     }
                     else if (line.StartsWith("selected_model=", StringComparison.OrdinalIgnoreCase))
@@ -9895,6 +10192,26 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     else if (line.StartsWith("local_basalt_version=", StringComparison.OrdinalIgnoreCase))
                     {
                         localBasaltVersion = line.Substring("local_basalt_version=".Length).Trim();
+                    }
+                }
+
+                if (rawSelectedContext.HasValue)
+                {
+                    int rawContext = rawSelectedContext.Value;
+                    if (preferenceSchema < SetupWizardForm.ContextPreferenceSchema)
+                    {
+                        // Older preference files numbered 128K as index 0.
+                        // Shift them to the current layout (64K is index 0).
+                        if (rawContext >= 0 && rawContext < SetupWizardForm.LegacyContextPresetCount)
+                        {
+                            int shift = Contexts.Count - SetupWizardForm.LegacyContextPresetCount;
+                            selectedContext = rawContext + shift;
+                            legacyContextPreference = true;
+                        }
+                    }
+                    else if (rawContext >= 0 && rawContext < Contexts.Count)
+                    {
+                        selectedContext = rawContext;
                     }
                 }
 
@@ -9954,6 +10271,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             // selected, and persist the correction once so the next start,
             // GPU preflight and the visible chip agree.
             var savedInfo = ContextPresets.Inspect(selectedModelPath);
+            if (legacyContextPreference)
+            {
+                if (!string.IsNullOrEmpty(yarnSelection) &&
+                    yarnSelection == LegacyYarnKey(savedInfo, selectedContext))
+                {
+                    yarnSelection = YarnKey(savedInfo, selectedContext);
+                }
+            }
             if (!YarnSelected(savedInfo, selectedContext) || !ContextPresets.EngineSupportsYarn(root))
                 yarnSelection = "";
             int correctedContext = CorrectSelectedContext(savedInfo);
@@ -10220,6 +10545,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     GpuCardsUuidPreferenceText()));
                 values.Add(new KeyValuePair<string, string>("selected_context",
                     selectedContext.ToString(CultureInfo.InvariantCulture)));
+                values.Add(new KeyValuePair<string, string>("context_preference_schema",
+                    SetupWizardForm.ContextPreferenceSchema.ToString(CultureInfo.InvariantCulture)));
                 values.Add(new KeyValuePair<string, string>("yarn_selection",
                     !string.IsNullOrEmpty(yarnSelection) &&
                     YarnSelected(ContextPresets.Inspect(selectedModelPath), selectedContext)
@@ -10353,6 +10680,37 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 PerformanceOverlayForm.Shutdown();
             }
             base.Dispose(disposing);
+        }
+
+        internal static int ContextPopupMaxHeight(Rectangle anchor, Rectangle bounds, int gap)
+        {
+            int belowSpace = bounds.Bottom - gap - (anchor.Bottom + gap);
+            int aboveSpace = anchor.Top - gap - (bounds.Top + gap);
+            int sideSpace = Math.Max(belowSpace, aboveSpace);
+            int maxHeight = bounds.Height - gap * 2;
+            if (sideSpace > 0) maxHeight = Math.Min(maxHeight, sideSpace);
+            return Math.Max(1, maxHeight);
+        }
+
+        internal static Point PlaceContextPopup(Rectangle anchor, Size popupSize, Rectangle bounds, int gap)
+        {
+            int minX = bounds.Left + gap;
+            int maxX = bounds.Right - gap - popupSize.Width;
+            if (maxX < minX) maxX = minX;
+            int minY = bounds.Top + gap;
+            int maxY = bounds.Bottom - gap - popupSize.Height;
+            if (maxY < minY) maxY = minY;
+            Point point = new Point(anchor.Right - popupSize.Width, anchor.Bottom + gap);
+            if (point.Y + popupSize.Height > bounds.Bottom - gap)
+            {
+                int aboveY = anchor.Top - gap - popupSize.Height;
+                point.Y = aboveY >= minY ? aboveY : maxY;
+            }
+            if (point.X > maxX) point.X = maxX;
+            if (point.X < minX) point.X = minX;
+            if (point.Y > maxY) point.Y = maxY;
+            if (point.Y < minY) point.Y = minY;
+            return point;
         }
 
         private sealed class ContextOption
@@ -10501,12 +10859,22 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private int hoverIndex = -1;
         private int activeIndex = -1;
         private bool readyToClose;
+        private bool cloakedForFirstFrame;
+        private bool windowShown;
+        private bool layeredEntrance;
+        private Point targetLocation;
 
         private const int BaseWidth = 136;
         private const int MaxBaseWidth = 216;
         private const int BaseHeader = 6;
-        private const int BaseRow = 46;
+        private const int BaseRow = 42;
         private const int BaseFooter = 30;
+
+        internal static int NaturalHeight(int itemCount, float dpiScale)
+        {
+            int baseHeight = BaseHeader + BaseRow * Math.Max(1, itemCount) + BaseFooter;
+            return (int)Math.Round(baseHeight * dpiScale);
+        }
 
         public ContextSelectorPopup(IList<ContextSelectorItem> options, int current,
             long tokens, string footer, float dpiScale, Control anchor, int maxHeight = 0)
@@ -10522,7 +10890,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             float fittedScale = dpiScale;
             if (maxHeight > 0 && naturalHeight * fittedScale > maxHeight)
             {
-                fittedScale = Math.Max(0.75f, maxHeight / (float)naturalHeight);
+                fittedScale = Math.Min(fittedScale,
+                    Math.Max(0.75f, maxHeight / (float)naturalHeight));
             }
             scale = fittedScale;
 
@@ -10532,7 +10901,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             ShowInTaskbar = false;
             TopMost = true;
             AutoScaleMode = AutoScaleMode.None;
-            BackColor = Color.FromArgb(13, 18, 24);
+            BackColor = UiTheme.WindowBack;
             DoubleBuffered = true;
             KeyPreview = true;
             SetStyle(ControlStyles.UserPaint |
@@ -10612,6 +10981,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 CreateParams cp = base.CreateParams;
                 cp.ClassStyle |= 0x00020000;
+                if (UiMotion.Enabled)
+                {
+                    cp.ExStyle |= 0x00080000; // WS_EX_LAYERED for smooth flyout fade
+                    layeredEntrance = true;
+                }
                 return cp;
             }
         }
@@ -10646,6 +11020,56 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             base.OnHandleCreated(e);
             UiMotion.DisableWindowTransitions(Handle);
+            if (layeredEntrance)
+            {
+                UiMotion.SetWindowAlpha(Handle, 0);
+                cloakedForFirstFrame = false;
+            }
+            else if (!windowShown)
+            {
+                cloakedForFirstFrame = UiMotion.SetWindowCloaked(Handle, true);
+            }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            windowShown = true;
+            if (layeredEntrance)
+            {
+                targetLocation = Location;
+                int dropOffset = Math.Max(2, (int)Math.Round(4f * scale));
+                Rectangle work = Screen.FromControl(this).WorkingArea;
+                int startY = Math.Max(work.Top, targetLocation.Y - dropOffset);
+                Location = new Point(targetLocation.X, startY);
+                UiMotion.PaintWindowSynchronously(this);
+                UiMotion.Animate(this, "popup-entrance", 0f, 1f, UiMotion.PopupEntranceMs,
+                    delegate(float t)
+                    {
+                        if (IsDisposed || !IsHandleCreated) return;
+                        byte alpha = (byte)Math.Round(255f * t);
+                        int y = (int)Math.Round(startY + (targetLocation.Y - startY) * t);
+                        if (Location.Y != y) Location = new Point(targetLocation.X, y);
+                        UiMotion.SetWindowAlpha(Handle, alpha);
+                    }, UiMotionCurve.Windows11Decelerate, true);
+            }
+            else
+            {
+                UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+            }
+            base.OnShown(e);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            UiMotion.Stop(this, "popup-entrance");
+            UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            cloakedForFirstFrame = false;
+            base.OnHandleDestroyed(e);
         }
 
         protected override void OnResize(EventArgs e)
@@ -10925,6 +11349,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             if (disposing)
             {
+                UiMotion.Stop(this, "popup-entrance");
+                UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
                 titleFont.Dispose();
                 subFont.Dispose();
                 itemFont.Dispose();
@@ -10963,13 +11389,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             var title = new Label();
             title.AutoSize = false;
@@ -11071,13 +11491,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             RefreshPresetStates();
             Shown += delegate
             {
-                Activate();
-                BringToFront();
-                BeginInvoke(new Action(delegate
+                if (!ContainsFocus)
                 {
                     Activate();
                     BringToFront();
-                }));
+                }
             };
 
             SyncButtonBackgrounds(this);
@@ -14587,14 +15005,15 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private readonly Label changeFolderLink;
         private readonly Label statusLabel;
         private readonly Label emptyLabel;
-        private readonly Panel listPanel;
+        private readonly UiBufferedPanel listPanel;
         private readonly DarkScrollBar listScroll;
         private int listScrollOffset;
         private readonly FlatButton loadButton;
         private ModelRow selectedRow;
         public bool FolderChanged { get; private set; }
 
-        public ModelPickerForm(string currentPath, string currentAlias, string root)
+        public ModelPickerForm(string currentPath, string currentAlias, string root,
+            List<SetupModelEntry> preloadedModels = null, bool? preloadedHadBasaltFile = null)
         {
             currentModelPath = currentPath;
             currentModelAlias = currentAlias;
@@ -14614,13 +15033,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             DoubleBuffered = true;
             KeyPreview = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             var title = new Label();
             title.AutoSize = false;
@@ -14694,7 +15107,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             statusLabel.BackColor = Color.Transparent;
             listCard.Controls.Add(statusLabel);
 
-            listPanel = new Panel();
+            listPanel = new UiBufferedPanel();
             listPanel.Location = new Point(10, 46);
             listPanel.Size = new Size(446, 190);
             listPanel.AutoScroll = false;
@@ -14781,7 +15194,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             };
 
             string startFolder = modelsFolder;
-            LoadModels(startFolder);
+            LoadModels(startFolder, preloadedModels, preloadedHadBasaltFile);
             SyncButtonBackgrounds(this);
         }
 
@@ -14813,7 +15226,25 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             LoadModels(modelsFolder);
         }
 
-        private void LoadModels(string folder)
+        private void LoadModels(string folder, List<SetupModelEntry> preloadedModels = null,
+            bool? preloadedHadBasaltFile = null)
+        {
+            UiPaint.Batch(listPanel.Parent ?? (Control)this, delegate
+            {
+                listPanel.SuspendLayout();
+                try
+                {
+                    LoadModelsCore(folder, preloadedModels, preloadedHadBasaltFile);
+                }
+                finally
+                {
+                    listPanel.ResumeLayout(true);
+                }
+            });
+        }
+
+        private void LoadModelsCore(string folder, List<SetupModelEntry> preloadedModels,
+            bool? preloadedHadBasaltFile)
         {
             folderLabel.Text = folder ?? "";
             selectedRow = null;
@@ -14838,20 +15269,24 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
 
             var rows = new List<ModelRow>();
-            bool hadBasaltFile = false;
+            bool hadBasaltFile = preloadedHadBasaltFile ?? false;
             try
             {
-                foreach (string path in Directory.GetFiles(folder, "*.basalt",
-                    SearchOption.TopDirectoryOnly))
+                if (!preloadedHadBasaltFile.HasValue)
                 {
-                    hadBasaltFile = true;
-                    break;
+                    foreach (string path in Directory.GetFiles(folder, "*.basalt",
+                        SearchOption.TopDirectoryOnly))
+                    {
+                        hadBasaltFile = true;
+                        break;
+                    }
                 }
                 // ScanModels reads first-level files, validates the header,
                 // and expands each file into every alias the presets already
                 // use for it. Selecting a different alias of the same file is
                 // a real switch because it carries another cache and tuning.
-                foreach (SetupModelEntry entry in SetupWizardForm.ScanModels(root))
+                List<SetupModelEntry> entries = preloadedModels ?? SetupWizardForm.ScanModels(root);
+                foreach (SetupModelEntry entry in entries)
                 {
                     bool isCurrent = IsCurrentSelection(entry.Path, entry.Alias);
                     var row = new ModelRow(

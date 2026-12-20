@@ -47,7 +47,7 @@ namespace BasaltLauncher
 
         internal static ModelLibraryForm Current
         {
-            get { return current != null && !current.IsDisposed ? current : null; }
+            get { return current != null && !current.IsDisposed && !current.IsClosingFadeActive ? current : null; }
         }
 
         internal static void ShowLibrary(string modelsFolder, Action onClosed)
@@ -147,13 +147,7 @@ namespace BasaltLauncher
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
-            try
-            {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
+            if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             officialTab = MakeFooterButton(UiLanguage.T("官方 Basalt 模型", "Official Basalt models"),
                 24, 12, 170);
@@ -299,8 +293,6 @@ namespace BasaltLauncher
             catalogTimer.Interval = 15 * 60 * 1000;
             catalogTimer.Tick += async delegate { await CheckUpdatesAsync(false, true); };
             Disposed += delegate { catalogTimer.Dispose(); };
-            RefreshRows();
-            ResizeRows();
         }
 
         protected override void OnLoad(EventArgs e)

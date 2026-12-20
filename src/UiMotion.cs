@@ -118,6 +118,13 @@ namespace BasaltLauncher
         Windows11Standard,
 
         /// <summary>
+        /// Windows 11 DWM-style close curve: cubic-bezier(0.40, 0.0, 0.20, 1.0).
+        /// Starts noticeably right away, glides smoothly through the middle,
+        /// and settles cleanly without a lingering ghost tail.
+        /// </summary>
+        Windows11Exit,
+
+        /// <summary>
         /// Raw linear timeline, for phase-based animations that apply their
         /// own Fluent curves to each phase.
         /// </summary>
@@ -139,7 +146,9 @@ namespace BasaltLauncher
         internal const int StateMs = 160;
         internal const int PaletteMs = 140;
         internal const int StatusMs = 180;
-        internal const int PageEntranceMs = 160;
+        internal const int PageEntranceMs = 150;
+        internal const int PopupEntranceMs = 110;
+        internal const int DialogCloseFadeMs = 135;
         internal const int ZoomMs = 180;
 
         private sealed class Entry
@@ -457,9 +466,148 @@ namespace BasaltLauncher
             catch (EntryPointNotFoundException) { }
         }
 
+        private const int DwmCloak = 13;
+        private const uint RdwInvalidate = 0x0001;
+        private const uint RdwErase = 0x0004;
+        private const uint RdwAllChildren = 0x0080;
+        private const uint RdwUpdateNow = 0x0100;
+        private const uint RdwFrame = 0x0400;
+
+        internal static bool SetWindowCloaked(IntPtr handle, bool cloaked)
+        {
+            if (handle == IntPtr.Zero) return false;
+            int value = cloaked ? 1 : 0;
+            try
+            {
+                return DwmSetWindowAttribute(handle, DwmCloak, ref value, sizeof(int)) == 0;
+            }
+            catch (DllNotFoundException) { return false; }
+            catch (EntryPointNotFoundException) { return false; }
+        }
+
+        internal static void PaintAndRevealCloakedWindow(Form form, ref bool cloaked)
+        {
+            if (form == null || form.IsDisposed || !form.IsHandleCreated)
+            {
+                cloaked = false;
+                return;
+            }
+            bool visible = form.Visible && IsWindowVisible(form.Handle);
+            if (visible)
+            {
+                RedrawWindow(form.Handle, IntPtr.Zero, IntPtr.Zero,
+                    RdwErase | RdwInvalidate | RdwUpdateNow | RdwAllChildren | RdwFrame);
+                form.Update();
+                GdiFlush();
+                if (cloaked)
+                {
+                    try { DwmFlush(); } catch { }
+                    cloaked = false;
+                    SetWindowCloaked(form.Handle, false);
+                }
+            }
+            else if (cloaked)
+            {
+                cloaked = false;
+                SetWindowCloaked(form.Handle, false);
+            }
+        }
+
+        internal static void ClearCloakIfNeeded(Form form, ref bool cloaked)
+        {
+            if (!cloaked) return;
+            cloaked = false;
+            if (form != null && !form.IsDisposed && form.IsHandleCreated)
+            {
+                SetWindowCloaked(form.Handle, false);
+            }
+        }
+
+        private const int GwlExStyle = -20;
+        private const int WsExLayered = 0x00080000;
+        private const int WsExTransparent = 0x00000020;
+        private const uint LwaAlpha = 0x00000002;
+
+        internal static void PaintWindowSynchronously(Form form)
+        {
+            if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+            RedrawWindow(form.Handle, IntPtr.Zero, IntPtr.Zero,
+                RdwErase | RdwInvalidate | RdwUpdateNow | RdwAllChildren | RdwFrame);
+            GdiFlush();
+        }
+
+        internal static bool EnableLayeredAlpha(IntPtr handle, byte initialAlpha, bool passThroughInput = false)
+        {
+            if (handle == IntPtr.Zero) return false;
+            try
+            {
+                int ex = GetWindowLong(handle, GwlExStyle);
+                int next = ex | WsExLayered | (passThroughInput ? WsExTransparent : 0);
+                if (next != ex)
+                {
+                    SetWindowLong(handle, GwlExStyle, next);
+                }
+                return SetLayeredWindowAttributes(handle, 0, initialAlpha, LwaAlpha);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static void SetWindowAlpha(IntPtr handle, byte alpha)
+        {
+            if (handle == IntPtr.Zero) return;
+            try { SetLayeredWindowAttributes(handle, 0, alpha, LwaAlpha); }
+            catch { }
+        }
+
+        internal static void RestoreOpaque(IntPtr handle)
+        {
+            if (handle == IntPtr.Zero) return;
+            try
+            {
+                int ex = GetWindowLong(handle, GwlExStyle);
+                if ((ex & WsExTransparent) != 0)
+                {
+                    SetWindowLong(handle, GwlExStyle, ex & ~WsExTransparent);
+                }
+                if ((ex & WsExLayered) != 0)
+                {
+                    SetLayeredWindowAttributes(handle, 0, 255, LwaAlpha);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey,
+            byte bAlpha, uint dwFlags);
+
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute,
             ref int value, int size);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
+
+        [DllImport("gdi32.dll")]
+        private static extern bool GdiFlush();
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate,
+            IntPtr hrgnUpdate, uint flags);
 
         private const uint SpiGetClientAreaAnimation = 0x1042;
 
@@ -508,6 +656,8 @@ namespace BasaltLauncher
                     return CubicBezier(t, 0.70, 0.00, 1.00, 0.50);
                 case UiMotionCurve.Windows11Standard:
                     return CubicBezier(t, 0.80, 0.00, 0.20, 1.00);
+                case UiMotionCurve.Windows11Exit:
+                    return CubicBezier(t, 0.40, 0.00, 0.20, 1.00);
                 case UiMotionCurve.Linear:
                     return t;
                 default:
@@ -595,7 +745,7 @@ namespace BasaltLauncher
                     break;
                 }
             }
-            int interval = highPrecision ? 8 : 16;
+            int interval = highPrecision ? 15 : 16;
             if (Ticker.Interval != interval)
             {
                 Ticker.Interval = interval;

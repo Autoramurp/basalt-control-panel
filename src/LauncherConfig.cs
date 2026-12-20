@@ -12,15 +12,92 @@ namespace BasaltLauncher
     {
         internal static Dictionary<string, object> Read(string file)
         {
-            var doc = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(file));
+            return Parse(File.ReadAllText(file), file);
+        }
+
+        internal static Dictionary<string, object> Parse(string json, string sourceName = "<memory>")
+        {
+            var doc = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
             if (doc == null || !doc.ContainsKey("models") || !(doc["models"] is IList) || ((IList)doc["models"]).Count == 0)
-                throw new InvalidDataException("配置缺少 models：" + file);
+                throw new InvalidDataException("配置缺少 models：" + sourceName);
             foreach (object entry in (IList)doc["models"])
-                if (!(entry is Dictionary<string, object>)) throw new InvalidDataException("模型配置格式错误：" + file);
+                if (!(entry is Dictionary<string, object>)) throw new InvalidDataException("模型配置格式错误：" + sourceName);
             return doc;
         }
 
+        private sealed class UsableConfigCacheEntry
+        {
+            internal long Length;
+            internal long WriteTicks;
+            internal bool Usable;
+            internal string Error;
+        }
+
+        private const int MaxUsableConfigCacheEntries = 64;
+        private static readonly object UsableConfigCacheLock = new object();
+        private static readonly Dictionary<string, UsableConfigCacheEntry> UsableConfigCache =
+            new Dictionary<string, UsableConfigCacheEntry>(StringComparer.OrdinalIgnoreCase);
+
         internal static bool IsUsableConfig(string file, out string error)
+        {
+            error = null;
+            string full = null;
+            long length = 0;
+            long writeTicks = 0;
+            bool hasStat = false;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(file))
+                {
+                    full = Path.GetFullPath(file);
+                    var fi = new FileInfo(full);
+                    if (fi.Exists)
+                    {
+                        length = fi.Length;
+                        writeTicks = fi.LastWriteTimeUtc.Ticks;
+                        hasStat = true;
+                        lock (UsableConfigCacheLock)
+                        {
+                            UsableConfigCacheEntry cached;
+                            if (UsableConfigCache.TryGetValue(full, out cached) &&
+                                cached.Length == length &&
+                                cached.WriteTicks == writeTicks)
+                            {
+                                error = cached.Error;
+                                return cached.Usable;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                hasStat = false;
+            }
+
+            bool usable = IsUsableConfigCore(file, out error);
+            if (hasStat && !string.IsNullOrWhiteSpace(full))
+            {
+                lock (UsableConfigCacheLock)
+                {
+                    if (UsableConfigCache.Count >= MaxUsableConfigCacheEntries &&
+                        !UsableConfigCache.ContainsKey(full))
+                    {
+                        UsableConfigCache.Clear();
+                    }
+                    UsableConfigCache[full] = new UsableConfigCacheEntry
+                    {
+                        Length = length,
+                        WriteTicks = writeTicks,
+                        Usable = usable,
+                        Error = error
+                    };
+                }
+            }
+            return usable;
+        }
+
+        private static bool IsUsableConfigCore(string file, out string error)
         {
             error = null;
             try
@@ -252,12 +329,17 @@ namespace BasaltLauncher
             selected.Remove("idle-unload");
             engine.Remove("idle-unload");
             foreach (string flag in new[] { "pool-workers", "conversation-cache-slots", "conversation-cache-min-free-mib",
-                "conversation-cache-mib", "conversation-cache-disk-mib" })
+                "conversation-cache-mib", "conversation-cache-disk-mib",
+                "relaxed-drafting", "route-prior", "route-tail-skip" })
             {
                 if (!selected.ContainsKey(flag) && !engine.ContainsKey(flag)) continue;
                 bool supported = flag == "pool-workers"
                     ? EngineTuning.SupportsPoolWorkers(tunedInfo, root)
-                    : tunedInfo != null && tunedInfo.Valid && EngineCapabilities.SupportsFlag(root, flag);
+                    : flag == "relaxed-drafting"
+                        ? EngineTuning.SupportsRelaxedDraftingFlag(tunedInfo, root)
+                        : (flag == "route-prior" || flag == "route-tail-skip")
+                            ? EngineTuning.SupportsLossyRoutingFlags(tunedInfo, root)
+                            : tunedInfo != null && tunedInfo.Valid && EngineCapabilities.SupportsFlag(root, flag);
                 if (supported) continue;
                 selected.Remove(flag);
                 engine.Remove(flag);
@@ -484,7 +566,7 @@ namespace BasaltLauncher
             try
             {
                 string alias = Convert.ToString(selected["alias"]);
-                string modelPath = Convert.ToString(selected["model"]);
+                string modelPath = ModelIdentity.FullPath(root, Convert.ToString(selected["model"]));
                 long launchContext = 0;
                 object contextValue;
                 if (selected.TryGetValue("max-context", out contextValue))
@@ -497,6 +579,7 @@ namespace BasaltLauncher
                     launchContext = SetupWizardForm.ContextTokensForConfig(preset);
                 }
                 EngineTuning baseline = EngineTuning.Load(root, modelPath, alias);
+                baseline.ModelInfo = info;
                 if (launchContext > 0) baseline.TuningContext = launchContext;
                 string label = EngineTuning.ReadSavedAutoProfile(root, info, alias, baseline);
                 AutoTuningProfile profile;
@@ -638,6 +721,42 @@ namespace BasaltLauncher
                 if (EngineCapabilities.SupportsFlag(root, "conversation-cache-disk-mib"))
                     SetEngineValue(selected, engine, "conversation-cache-disk-mib",
                         Math.Max(0, plan.ConversationCacheDiskMib));
+                double relaxedDraft = EngineTuning.NormalizeRelaxedDrafting(plan.RelaxedDrafting);
+                if (relaxedDraft > 0 && plan.Spec != 0 &&
+                    EngineTuning.SupportsRelaxedDraftingFlag(info, root))
+                    SetEngineValue(selected, engine, "relaxed-drafting", relaxedDraft);
+                else
+                    SetEngineValue(selected, engine, "relaxed-drafting", null);
+                bool allowRouting = EngineTuning.SupportsLossyRoutingFlags(info, root) &&
+                    (!BasaltModelInspector.SupportsExpertResidency(info) || plan.ResidentExperts);
+                string routePrior = EngineTuning.NormalizeRoutePrior(plan.RoutePrior);
+                if (allowRouting && routePrior.Length > 0)
+                {
+                    double priorVal;
+                    SetEngineValue(selected, engine, "route-prior", routePrior == "auto"
+                        ? (object)true
+                        : double.TryParse(routePrior, NumberStyles.Float, CultureInfo.InvariantCulture, out priorVal)
+                            ? (object)priorVal
+                            : (object)null);
+                }
+                else
+                {
+                    SetEngineValue(selected, engine, "route-prior", null);
+                }
+                string routeSkip = EngineTuning.NormalizeRouteTailSkip(info, plan.RouteTailSkip);
+                if (allowRouting && routeSkip.Length > 0)
+                {
+                    int skipVal;
+                    SetEngineValue(selected, engine, "route-tail-skip", routeSkip == "auto"
+                        ? (object)true
+                        : int.TryParse(routeSkip, NumberStyles.Integer, CultureInfo.InvariantCulture, out skipVal)
+                            ? (object)skipVal
+                            : (object)null);
+                }
+                else
+                {
+                    SetEngineValue(selected, engine, "route-tail-skip", null);
+                }
             }
             catch
             {
@@ -666,7 +785,7 @@ namespace BasaltLauncher
                     throw new InvalidDataException("当前模型或引擎无法使用所选 YaRN 档位，请重新选择上下文。");
 
                 // Only the transient launch document receives scaling. The
-                // seven stored presets remain usable by native-only engines.
+                // stored presets remain usable by native-only engines.
                 selected["max-context"] = requested;
                 selected["rope-scaling"] = "yarn";
                 selected["rope-scale"] = scale;
@@ -1061,6 +1180,8 @@ namespace BasaltLauncher
                 }
             }
 
+            SanitizeSpeedAccelerationKeys(selected, engine, info);
+
             int maxRunningLimit = BasaltModelInspector.MaxRunning(info);
             engine.Remove("max-running");
             if (maxRunningLimit <= 1)
@@ -1158,6 +1279,119 @@ namespace BasaltLauncher
                         engine.Remove("kv-resident");
                     }
                 }
+            }
+        }
+
+        private static void SanitizeSpeedAccelerationKeys(Dictionary<string, object> selected,
+            Dictionary<string, object> engine, BasaltModelInfo info)
+        {
+            object specObj;
+            int effSpec = -1;
+            if ((selected.TryGetValue("spec", out specObj) || engine.TryGetValue("spec", out specObj)) &&
+                int.TryParse(Convert.ToString(specObj, CultureInfo.InvariantCulture), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out effSpec))
+            {
+                // keep effSpec
+            }
+            else
+            {
+                effSpec = -1;
+            }
+            if (!BasaltModelInspector.SupportsRelaxedDrafting(info) || effSpec == 0)
+            {
+                selected.Remove("relaxed-drafting");
+                engine.Remove("relaxed-drafting");
+            }
+            else
+            {
+                SanitizeRelaxedDraftingKey(engine);
+                SanitizeRelaxedDraftingKey(selected);
+            }
+
+            bool routingResident = true;
+            if (BasaltModelInspector.SupportsExpertResidency(info))
+            {
+                object resVal;
+                object mmapVal;
+                if (selected.TryGetValue("resident-experts", out resVal) ||
+                    engine.TryGetValue("resident-experts", out resVal))
+                {
+                    routingResident = ReadBool(resVal, true);
+                }
+                else if (selected.TryGetValue("mmap-experts", out mmapVal) ||
+                         engine.TryGetValue("mmap-experts", out mmapVal))
+                {
+                    routingResident = !ReadBool(mmapVal, false);
+                }
+            }
+            if (!BasaltModelInspector.SupportsLossyRouting(info) || !routingResident)
+            {
+                selected.Remove("route-prior");
+                engine.Remove("route-prior");
+                selected.Remove("route-tail-skip");
+                engine.Remove("route-tail-skip");
+            }
+            else
+            {
+                SanitizeRoutePriorKey(engine);
+                SanitizeRoutePriorKey(selected);
+                SanitizeRouteTailSkipKey(engine, info);
+                SanitizeRouteTailSkipKey(selected, info);
+            }
+        }
+
+        private static void SanitizeRelaxedDraftingKey(Dictionary<string, object> section)
+        {
+            object raw;
+            if (!section.TryGetValue("relaxed-drafting", out raw)) return;
+            double parsed;
+            if (!EngineTuning.TryParseRelaxedDrafting(raw, out parsed))
+            {
+                section.Remove("relaxed-drafting");
+                return;
+            }
+            double normalized = EngineTuning.NormalizeRelaxedDrafting(parsed);
+            if (normalized <= 0) section.Remove("relaxed-drafting");
+            else section["relaxed-drafting"] = normalized;
+        }
+
+        private static void SanitizeRoutePriorKey(Dictionary<string, object> section)
+        {
+            object raw;
+            if (!section.TryGetValue("route-prior", out raw)) return;
+            string text = raw is bool
+                ? (((bool)raw) ? "auto" : "")
+                : Convert.ToString(raw, CultureInfo.InvariantCulture);
+            string normalized = EngineTuning.NormalizeRoutePrior(text);
+            if (normalized.Length == 0) section.Remove("route-prior");
+            else if (normalized == "auto") section["route-prior"] = true;
+            else
+            {
+                double val;
+                if (double.TryParse(normalized, NumberStyles.Float, CultureInfo.InvariantCulture, out val))
+                    section["route-prior"] = val;
+                else
+                    section.Remove("route-prior");
+            }
+        }
+
+        private static void SanitizeRouteTailSkipKey(Dictionary<string, object> section, BasaltModelInfo info)
+        {
+            object raw;
+            if (!section.TryGetValue("route-tail-skip", out raw)) return;
+            string text = raw is bool
+                ? (((bool)raw) ? "auto" : "")
+                : Convert.ToString(raw, CultureInfo.InvariantCulture);
+            string normalized = EngineTuning.NormalizeRouteTailSkip(info, text);
+            if (normalized.Length == 0) section.Remove("route-tail-skip");
+            else if (normalized == "auto") section["route-tail-skip"] = true;
+            else
+            {
+                int val;
+                if (int.TryParse(normalized, NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+                    section["route-tail-skip"] = val;
+                else
+                    section.Remove("route-tail-skip");
             }
         }
     }
