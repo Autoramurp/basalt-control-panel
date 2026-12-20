@@ -9197,7 +9197,11 @@ internal static class RuntimeChecks
             for (int i = 0; i < pages.Count; i++)
             {
                 showPage.Invoke(dialog, new object[] { i });
-                foreach (Control child in ((Panel)pages[i]).Controls)
+                var activePage = (Panel)pages[i];
+                Assert(!UiPageTransition.IsRunning(dialog) && activePage.Visible &&
+                    activePage.Bounds == activePage.Parent.ClientRectangle,
+                    "Advanced tuning tabs switch in place without a moving overlay");
+                foreach (Control child in activePage.Controls)
                     if (child.Visible && child is SetupInput) inputs++;
                 var layout = LayoutProblems(dialog);
                 Assert(layout.Count == 0, "Advanced category layout: " + string.Join("; ", layout.ToArray()));

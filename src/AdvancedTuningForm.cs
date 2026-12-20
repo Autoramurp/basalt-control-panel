@@ -492,9 +492,7 @@ namespace BasaltLauncher
             {
                 return;
             }
-            bool shouldAnimate = !UiMotion.KeyboardTriggered &&
-                currentPageIndex >= 0 && currentPageIndex != index &&
-                IsHandleCreated && Visible && UiMotion.Enabled;
+            if (currentPageIndex == index) return;
             Action apply = delegate
             {
                 currentPageIndex = index;
@@ -521,8 +519,7 @@ namespace BasaltLauncher
                 {
                     bool selected = i == index;
                     FlatButton tab = tabs[i];
-                    // Tabs live outside the content snapshot; update them
-                    // immediately so only the page body breathes in.
+                    // Update the selected tab together with its page.
                     tab.AnimatePalette(
                         selected ? Color.FromArgb(240, 166, 58) : Color.FromArgb(24, 31, 39),
                         selected ? Color.FromArgb(247, 183, 89) : Color.FromArgb(42, 53, 65),
@@ -532,8 +529,8 @@ namespace BasaltLauncher
                         0);
                 }
             };
-            UiPageTransition.TransitionSurface(this, pageHost, apply,
-                UiMotion.PageEntranceMs, shouldAnimate);
+            // Batch repaint without moving a snapshot over the fixed input rows.
+            UiPageTransition.TransitionSurface(this, pageHost, apply, 0, false);
         }
 
         private void BuildSpecPage(Panel page)
