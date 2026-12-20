@@ -4,9 +4,9 @@
 
 启动器只负责启动、停止、监控和配置 Basalt，不包含 Basalt 引擎源码、Python 运行环境或模型文件。
 
-> 当前版本 `3.1.25`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
+> 当前版本 `3.1.26`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
 
-## 3.1.25 更新内容
+## 3.1.26 更新内容
 
 - **上下文与预设体系**：扩展上下文窗口拓扑至八档（新增 64K 档位），同步升级偏好持久化 Schema 与跨版本配置继承策略。
 - **推理加速引擎调优**：重构「速度优先」求解策略，引入基于架构与引擎能力探测的投机采样宽松校验、稀疏专家路由加速与显存驻留去流式调度，并开放高级调优覆写入口及扩展异构硬件算力/带宽评估模型。
@@ -213,8 +213,8 @@ powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
 默认依次生成 x64 与 ARM64 安装包（可用 `-Architectures x64` 或 `-Architectures arm64` 只构建单个架构）：
 
 ```text
-dist\BasaltControlPanel-Setup-3.1.25.exe
-dist\BasaltControlPanel-Install-3.1.25-arm64.exe
+dist\BasaltControlPanel-Setup-3.1.26.exe
+dist\BasaltControlPanel-Install-3.1.26-arm64.exe
 dist\SHA256SUMS.txt
 ```
 

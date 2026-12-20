@@ -2412,7 +2412,6 @@ internal static class RuntimeChecks
         };
         Action cache = () => type.GetMethod("StoreRuntimeStatusCache", flags)
             .Invoke(null, new object[] { root, status });
-        cache();
         WizardTuningChecks(root);
         WizardRestartDisplayChecks();
         using (var form = new SetupWizardForm(root, 0))
@@ -2422,36 +2421,40 @@ internal static class RuntimeChecks
             var label = (Control)type.GetField("venvStatus", flags).GetValue(form);
             Action<bool> refresh = force => type.GetMethod("RefreshEnvironment", flags)
                 .Invoke(form, new object[] { force });
-            Assert(save.Enabled && library.Enabled, "Fresh successful cache enables both actions");
+            Assert(save.Enabled && library.Enabled && label.Text.Contains("Python"),
+                "Local runtime is immediately usable before Show without cached diagnostics");
+            cache();
+            refresh(false);
+            Assert(save.Enabled && library.Enabled && label.Text.Contains("3.12"), "Fresh successful cache enables both actions");
             type.GetField("runtimeStatusCacheUtc", flags).SetValue(null, DateTime.UtcNow.AddHours(-25));
             refresh(false);
-            Assert(!save.Enabled && library.Enabled && label.Text.Contains("3.12"), "Expired result is display only");
+            Assert(save.Enabled && library.Enabled && !label.Text.Contains("3.12"), "Expired diagnostics fall back to local files");
             cache();
             File.Delete(python);
             refresh(false);
-            Assert(!save.Enabled && !library.Enabled && !label.Text.Contains("3.12"), "Missing Python overrides cache");
+            Assert(save.Enabled && !library.Enabled && !label.Text.Contains("3.12"), "Missing Python overrides cache");
             File.WriteAllText(python, "");
             refresh(false);
-            Assert(!save.Enabled && library.Enabled, "Restored Python requires a new probe");
+            Assert(save.Enabled && library.Enabled && label.Text.Contains("Python"), "Restored Python is immediately usable");
             cache();
             refresh(true);
             refresh(false);
-            Assert(!save.Enabled && library.Enabled, "Forced check discards old success");
+            Assert(save.Enabled && library.Enabled && label.Text.Contains("3.12"), "Resolving the folder preserves fresh diagnostics");
             cache();
             type.GetField("installPaused", flags).SetValue(form, true);
             refresh(false);
             Assert(!save.Enabled && !library.Enabled, "Paused installation blocks actions");
             type.GetMethod("CompleteCancel", flags).Invoke(form, null);
-            Assert(!save.Enabled && library.Enabled, "Cancelling pause restores only eligible actions");
+            Assert(save.Enabled && library.Enabled, "Cancelling pause restores local actions");
             cache();
             File.Delete(Path.Combine(root, "requirements.txt"));
             refresh(false);
-            Assert(!save.Enabled && library.Enabled && !label.Text.Contains("3.12"),
+            Assert(save.Enabled && library.Enabled && !label.Text.Contains("3.12"),
                 "Missing requirements invalidates cached verification but keeps local deployment");
             cache();
             File.Delete(Path.Combine(root, "bin", "basalt.exe"));
             refresh(false);
-            Assert(!save.Enabled && !library.Enabled && !label.Text.Contains("3.12"), "Missing engine overrides cache");
+            Assert(save.Enabled && !library.Enabled && !label.Text.Contains("3.12"), "Missing engine overrides cache");
         }
     }
 
@@ -2490,6 +2493,25 @@ internal static class RuntimeChecks
                     File.WriteAllText(Path.Combine(folder, file), "");
                 return folder;
             };
+
+            string advisory = makeRoot("advisory");
+            CreateModel(Path.Combine(advisory, "models", "local.basalt"),
+                "qwen4exp", 262144, true, true, true);
+            using (var wizard = new SetupWizardForm(advisory, 0))
+            {
+                var save = (Control)type.GetField("finishButton", flags).GetValue(wizard);
+                wizard.ShowInTaskbar = false;
+                wizard.Opacity = 0;
+                wizard.Show();
+                type.GetMethod("RefreshEnvironmentCore", flags).Invoke(wizard, new object[] { true, true });
+                Assert(save.Enabled, "Manual diagnostics leave Save enabled while running");
+                type.GetMethod("ApplyEnvironmentStatusCore", flags).Invoke(wizard,
+                    new object[] { new RuntimeEnvironmentStatus(), true });
+                Assert(save.Enabled, "Failed diagnostics leave Save enabled");
+                type.GetMethod("FinishSetup", flags).Invoke(wizard, null);
+                Assert(wizard.DialogResult == DialogResult.OK && wizard.SelectedRoot == advisory,
+                    "Save accepts the local model and folder despite a failed diagnostic");
+            }
 
             // A deep check finishing after install/model scan must seed presets
             // and turn the chip green without clicking Save.

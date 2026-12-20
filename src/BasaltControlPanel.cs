@@ -24,8 +24,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.25.0")]
-[assembly: AssemblyFileVersion("3.1.25.0")]
+[assembly: AssemblyVersion("3.1.26.0")]
+[assembly: AssemblyFileVersion("3.1.26.0")]
 
 namespace BasaltLauncher
 {
