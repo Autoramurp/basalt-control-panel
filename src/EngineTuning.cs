@@ -5143,7 +5143,10 @@ internal static class GpuMemory
             {
                 return -1;
             }
-            return Math.Max(1, (int)Math.Round(tokens * (double)bytes / (1024.0 * 1024.0)));
+            double variableMib = tokens * (double)bytes / (1024.0 * 1024.0);
+            int fixedMib = FixedKvMib(info);
+            if (fixedMib > 0) return fixedMib + (int)Math.Ceiling(variableMib);
+            return Math.Max(1, (int)Math.Round(variableMib));
         }
 
         /// <summary>
@@ -5153,6 +5156,18 @@ internal static class GpuMemory
         /// not expose its KV-bearing layer count, so the UI should show
         /// positions instead of a made-up MiB figure.
         /// </summary>
+        internal static int FixedKvMib(BasaltModelInfo info)
+        {
+            // Per slot: window rings (conservative fp16 bound) or DeltaProduct state.
+            if (info == null || !info.Valid) return 0;
+            switch ((info.Architecture ?? "").Trim().ToLowerInvariant())
+            {
+                case "museglimmer": return 156;
+                case "mistral5": return 201;
+                default: return 0;
+            }
+        }
+
         internal static long KvBytesPerPosition(BasaltModelInfo info, string kv)
         {
             if (info == null || !info.Valid)
@@ -5162,6 +5177,19 @@ internal static class GpuMemory
             string format = (kv ?? "").Trim().ToLowerInvariant();
             switch ((info.Architecture ?? "").Trim().ToLowerInvariant())
             {
+                case "museglimmer":
+                    // 13 global layers, one key and one value per layer.
+                    switch (format)
+                    {
+                        case "fp16": return 26 * 512;
+                        case "int8": return 26 * 272;
+                        case "fp8": return 26 * 256;
+                        case "nvfp4": return 26 * 144;
+                    }
+                    break;
+                case "mistral5":
+                    if (format == "fp8" || format == "int8") return 10 * (528 + 132);
+                    break;
                 case "qwen4exp":
                     {
                         // Qwen4-35B-A3B / Flash-Next keep KV on their

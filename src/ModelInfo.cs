@@ -587,7 +587,12 @@ namespace BasaltLauncher
                 // A pack name is a secondary signal only when the header has
                 // no checkpoint metadata (older packs and test fixtures).
                 string fileName = Path.GetFileName(path ?? "");
-                if (fileName.IndexOf("MXFP8", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (string.Equals(result.Architecture, "mistral5", StringComparison.OrdinalIgnoreCase) &&
+                    fileName.IndexOf("MXFP4", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    result.ExpertFormat = "mxfp4";
+                }
+                else if (fileName.IndexOf("MXFP8", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     result.ExpertFormat = "mxfp8";
                 }
@@ -882,13 +887,18 @@ namespace BasaltLauncher
                 result.HasDspark = true;
                 result.DrafterBlockCount = drafterBlocks;
             }
-            if (TryPositiveInt(text, "inkling2.dflash2.block_count", out drafterBlocks))
+            if (TryPositiveInt(text, "inkling2.dflash2.block_count", out drafterBlocks) ||
+                TryPositiveInt(text, "museglimmer.dflash.block_count", out drafterBlocks))
             {
                 result.HasDrafter = true;
                 result.HasDflash2 = true;
                 result.DrafterBlockCount = drafterBlocks;
             }
-            if (TryPositiveInt(text, "qwen35.nextn_predict_layers", out drafterBlocks))
+            if (TryPositiveInt(text, "museglimmer.vision.block_count", out drafterBlocks) ||
+                TryPositiveInt(text, "mistral5.vision.block_count", out drafterBlocks))
+                result.HasVision = true;
+            if (TryPositiveInt(text, "qwen35.nextn_predict_layers", out drafterBlocks) ||
+                TryPositiveInt(text, "mistral5.nextn_predict_layers", out drafterBlocks))
             {
                 result.HasDrafter = true;
                 result.HasMtp = true;
@@ -1096,6 +1106,7 @@ namespace BasaltLauncher
                 case "deepseek41":
                 case "qwen35":
                 case "hy4flash":
+                case "mistral5":
                 case "inkling2":
                 case "ernie55":
                 case "glm5next":
@@ -1123,7 +1134,8 @@ namespace BasaltLauncher
             if (architecture == "deepseek41") return "fp8";      // DeepSeek refuses int8/fp16 defaults
             if (architecture == "qwen35" || architecture == "qwen35moe") return "fp16";
             if (architecture == "hy4flash") return "fp16";
-            if (architecture == "inkling2") return "fp16";
+            if (architecture == "mistral5") return "fp8";
+            if (architecture == "museglimmer" || architecture == "inkling2") return "fp16";
             if (architecture == "ernie55") return "fp8";
             if (architecture == "gemma4") return "fp16";
             return null;
@@ -1144,6 +1156,8 @@ namespace BasaltLauncher
                     return IsOne(kv, "fp16", "int8", "nvfp4", "k8v5");
                 case "hy4flash":
                     return IsOne(kv, "fp16", "fp8");
+                case "mistral5": return IsOne(kv, "fp8", "int8");
+                case "museglimmer":
                 case "inkling2":
                     return IsOne(kv, "fp16", "fp8", "int8", "nvfp4");
                 case "ernie55":
@@ -1174,6 +1188,8 @@ namespace BasaltLauncher
                     return new[] { "fp16", "int8", "nvfp4", "k8v5" };
                 case "hy4flash":
                     return new[] { "fp16", "fp8" };
+                case "mistral5": return new[] { "fp8", "int8" };
+                case "museglimmer":
                 case "inkling2":
                     return new[] { "fp16", "fp8", "int8", "nvfp4" };
                 case "ernie55":
@@ -1222,6 +1238,8 @@ namespace BasaltLauncher
             if (info == null || !info.Valid || !info.HasDrafter) return 0;
             switch ((info.Architecture ?? "").Trim().ToLowerInvariant())
             {
+                case "museglimmer": return 16;
+                case "mistral5": return 4;
                 case "qwen4exp":
                     return 8;
                 case "deepseek41":
@@ -1269,6 +1287,8 @@ namespace BasaltLauncher
             if (info == null || !info.Valid || !info.HasDrafter) return 0;
             switch ((info.Architecture ?? "").Trim().ToLowerInvariant())
             {
+                case "museglimmer": return 16;
+                case "mistral5": return 4;
                 case "qwen4exp":
                     return MaxMtpWindowTokens(info);
                 case "qwen35":
@@ -1365,6 +1385,8 @@ namespace BasaltLauncher
                 case "qwen35":
                 case "qwen35moe":
                 case "hy4flash":
+                case "mistral5":
+                case "museglimmer":
                 case "inkling2":
                 case "ernie55":
                 case "gemma4":
@@ -1425,7 +1447,8 @@ namespace BasaltLauncher
             if (info == null || !info.Valid) return false;
             // Prompt lookup rides the MTP drafter. The engine accepts it on
             // Qwen4 too (the docs' Flash-Next/27B table is stale).
-            return info.HasDrafter && info.HasMtp;
+            return info.HasDrafter && info.HasMtp &&
+                !string.Equals(info.Architecture, "mistral5", StringComparison.OrdinalIgnoreCase);
         }
 
         internal static bool HasDrafter(BasaltModelInfo info, string drafter)
@@ -1507,7 +1530,7 @@ namespace BasaltLauncher
             // honour --expert-cache; the other MoE packs place experts
             // automatically and must not inherit this flag.
             return architecture == "qwen4exp" || architecture == "deepseek41" ||
-                architecture == "inkling2" || IsFlashNext(info);
+                architecture == "inkling2" || architecture == "mistral5" || IsFlashNext(info);
         }
 
         internal static bool SupportsExpertResidency(BasaltModelInfo info)

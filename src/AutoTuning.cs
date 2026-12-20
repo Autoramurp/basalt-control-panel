@@ -530,7 +530,7 @@ namespace BasaltLauncher
                 plan.RamReserveMib, baseline.SupportsExpertCache);
 
             // Stage 4: Parameter solving across Quality / Balanced / Speed
-            plan.Kv = ChooseKv(info, baseline.Kv, hw, budget, combinedReserve, profile);
+            plan.Kv = ChooseKv(info, baseline.Kv, hw, budget, combinedReserve, profile, baseline.TuningContext);
             bool qwen4 = IsQwen4Pack(info);
             bool flashPack = IsFlashNvfp4(info);
             bool mx = qwen4 && BasaltModelInspector.HasMxfp8Experts(info);
@@ -732,6 +732,9 @@ namespace BasaltLauncher
             double weightGib = info != null && info.Length > 0
                 ? info.Length / 1073741824.0 : 0;
 
+            // Dynamic vision weights stay on the host. Include the optional Muse drafter.
+            if (architecture == "museglimmer" && weightGib > 0)
+                weightGib = 14.6 + (info.HasDrafter ? 1.74 : 0);
             int minVram = MinimumVram(architecture, weightGib, allWeightsOnCard,
                 dense, flashNext, knownModel);
             int preferredVram = PreferredVram(info, architecture, weightGib,
@@ -743,6 +746,7 @@ namespace BasaltLauncher
 
             // The full MXFP8 pack uses a Q8_0 table. An expert-only splice
             // can retain the smaller IQ4_NL table, so prefer the section size.
+            baseVramGib += GpuMemory.FixedKvMib(info) / 1024.0;
             double pleTableGib = 0;
             if (string.Equals(architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase) &&
                 !flashNext && weightGib > 15.0)
@@ -754,7 +758,7 @@ namespace BasaltLauncher
 
             double vramReserveGib = vramReserveMib / 1024.0;
             bool flashPack = IsFlashNvfp4(info);
-            double experts = (IsQwen4Pack(info) || flashPack) && info.ExpertBytes > 0
+            double experts = (IsQwen4Pack(info) || flashPack || architecture == "mistral5") && info.ExpertBytes > 0
                 ? info.ExpertBytes / 1073741824.0 : Math.Max(0, weightGib - pleTableGib - baseVramGib);
             double spillGib;
             double vramForExperts;
@@ -1325,6 +1329,8 @@ namespace BasaltLauncher
             if (!known || weightGib <= 0) return 0;
             switch (architecture)
             {
+                case "museglimmer": return 20;
+                case "mistral5": return 16;
                 case "gemma4":
                     if (dense) return weightGib > 20 ? 32 : 16;
                     return 16;
@@ -1415,6 +1421,8 @@ namespace BasaltLauncher
             if (!known || weightGib <= 0) return 0;
             switch (architecture)
             {
+                case "museglimmer": return 32;
+                case "mistral5": return 64;
                 case "qwen4exp":
                     if (flashNext) return 64;
                     int pack = PackVramTarget(info);
@@ -1725,7 +1733,7 @@ namespace BasaltLauncher
 
         private static string ChooseKv(BasaltModelInfo info, string current,
             HardwareProfile hw, ModelBudget budget, int vramReserveMib,
-            AutoTuningProfile profile)
+            AutoTuningProfile profile, long context)
         {
             string[] supported = budget.Known
                 ? BasaltModelInspector.SupportedKvValues(info)
@@ -1745,6 +1753,19 @@ namespace BasaltLauncher
                     return current;
                 }
                 return ContainsKv(supported, "int8") ? "int8" : supported[0];
+            }
+
+            if (budget.Architecture == "mistral5")
+                return profile == AutoTuningProfile.Quality ? "int8" : "fp8";
+            if (budget.Architecture == "museglimmer")
+            {
+                // INT8 decodes faster than NVFP4 on Muse. Compress only under pressure.
+                double room = hw.TotalVramGib - budget.BaseVramGib - vramReserveMib / 1024.0;
+                int tokens = (int)Math.Min(1048576L, context > 0 ? context : 32768L);
+                double available = (room - 0.75) * 1073741824.0;
+                if (profile == AutoTuningProfile.Quality &&
+                    available >= tokens * GpuMemory.KvBytesPerPosition(info, "fp16")) return "fp16";
+                return available >= tokens * GpuMemory.KvBytesPerPosition(info, "int8") ? "int8" : "nvfp4";
             }
 
             if (profile == AutoTuningProfile.Speed)
@@ -2083,6 +2104,10 @@ namespace BasaltLauncher
             if (allWeightsOnCard) return weightGib;
             switch (architecture)
             {
+                case "mistral5":
+                    return info.ExpertBytes > 0
+                        ? Math.Max(0, weightGib - info.ExpertBytes / 1073741824.0 - (info.HasVision ? 3.1 : 0))
+                        : 8.0;
                 case "qwen4exp":
                     if (!BasaltModelInspector.IsFlashNext(info)) return 4.5;
                     return IsFlashDq8(info) ? 20.64 : 20.0;
@@ -2171,6 +2196,8 @@ namespace BasaltLauncher
         {
             if (!budget.Known || info == null || !info.HasDrafter) return 0;
             if (hw.TotalVramGib + 0.25 < budget.MinVram) return 0;
+            if (budget.Architecture == "museglimmer" || budget.Architecture == "mistral5")
+                return BasaltModelInspector.DefaultSpec(info);
             if (supportsExpertCache && !residentExperts) return 0;
 
             if (string.Equals(budget.Architecture, "inkling2", StringComparison.OrdinalIgnoreCase) &&

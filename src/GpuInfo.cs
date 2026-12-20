@@ -342,6 +342,12 @@ namespace BasaltLauncher
             }
         }
 
+        internal static string MultiCardMode(BasaltModelInfo info)
+        {
+            return info != null && string.Equals(info.Architecture, "museglimmer",
+                StringComparison.OrdinalIgnoreCase) ? "split" : "peer";
+        }
+
         internal static int PeerCardLimit(BasaltModelInfo info)
         {
             if (info == null || !info.Valid)
@@ -360,6 +366,8 @@ namespace BasaltLauncher
                 case "deepseek41": return 5;
                 case "qwen35": return 2;        // Qwen3.8-27B
                 case "hy4flash": return 4;
+                case "museglimmer": return 8;
+                case "mistral5": return 6;
                 case "inkling2": return 2;
                 case "ernie55": return 4;
                 case "glm5next": return 2;
@@ -457,9 +465,9 @@ namespace BasaltLauncher
                 return 0;
             }
             int engineLimit = PeerCardLimit(info);
-            // Unknown architectures are still allowed to run on one card;
-            // only an explicitly peer-capable architecture gets a second
-            // slot, and the console never grows past two.
+            if (string.Equals(info.Architecture, "museglimmer", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(info.Architecture, "mistral5", StringComparison.OrdinalIgnoreCase))
+                return engineLimit;
             return engineLimit <= 0 ? 1 : Math.Min(2, engineLimit);
         }
 

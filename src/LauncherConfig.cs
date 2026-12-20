@@ -422,26 +422,15 @@ namespace BasaltLauncher
             return text;
         }
 
-        /// <summary>
-        /// A config generated for one model can outlive that model's selection.
-        /// Enforce the requested context and the selected model's dialect at
-        /// launch so switching models cannot leave a KV format the engine
-        /// refuses, a vision flag without a projector, or flash-only flags on
-        /// a dense model.
-        /// </summary>
-        /// <summary>
-        /// The console owns the local card selection. A model that runs peer
-        /// gets every usable card, main card first; a model that does not run
-        /// multi-card gets one card so a stale two-card config cannot survive
-        /// a model switch.
-        /// </summary>
+        // The main card comes first. Replace stale GPU mode and shares on model switches.
         private static void ApplyGpuSelection(Dictionary<string, object> selected,
-            IList<int> gpuCards, int peerLimit)
+            IList<int> gpuCards, BasaltModelInfo info)
         {
             if (selected == null || gpuCards == null)
             {
                 return;
             }
+            int peerLimit = GpuInfo.SelectionLimit(info);
             if (gpuCards.Count >= 2 && peerLimit >= 2)
             {
                 var parts = new List<string>();
@@ -451,17 +440,12 @@ namespace BasaltLauncher
                     {
                         parts.Add(card.ToString(CultureInfo.InvariantCulture));
                     }
-                    if (parts.Count >= 2)
-                    {
-                        // The console exposes two slots; an engine that takes
-                        // more cards never receives an extra hidden card.
-                        break;
-                    }
+                    if (parts.Count >= peerLimit) break;
                 }
                 if (parts.Count >= 2)
                 {
                     selected["gpu"] = string.Join(",", parts.ToArray());
-                    selected["gpu-mode"] = "peer";
+                    selected["gpu-mode"] = GpuInfo.MultiCardMode(info);
                     selected.Remove("gpu-share");
                     return;
                 }
@@ -801,7 +785,7 @@ namespace BasaltLauncher
             // The selected cards are authoritative even for an unknown
             // architecture: a stale peer mode from an earlier model must not
             // leak into a single-card launch.
-            ApplyGpuSelection(selected, gpuCards, GpuInfo.PeerCardLimit(info));
+            ApplyGpuSelection(selected, gpuCards, info);
             if (!BasaltModelInspector.IsKnownArchitecture(info))
             {
                 // Unknown dialects do not get speculative tuning keys copied

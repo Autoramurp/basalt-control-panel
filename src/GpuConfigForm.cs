@@ -7,8 +7,8 @@ namespace BasaltLauncher
 {
     /// <summary>
     /// Local GPU selection. Every row has three mutually exclusive roles:
-    /// main, peer, or stopped. Exactly one main card drives the launch; a
-    /// compatible second card may join it as peer. Cards are persisted by UUID
+    /// main, secondary, or stopped. The model limits the number of secondary
+    /// cards and selects peer or split mode. Cards are persisted by UUID
     /// outside this dialog, because nvidia-smi indexes are not stable when the
     /// driver or the slot order changes.
     /// </summary>
@@ -45,7 +45,8 @@ namespace BasaltLauncher
         private readonly bool multiAllowed;
         private readonly EngineChannelSnapshot channel;
         private int mainIndex = -1;
-        private int peerIndex = -1;
+        private readonly List<int> peers = new List<int>();
+        private int peerIndex { get { return peers.Count == 0 ? -1 : peers[0]; } }
 
         internal bool SuppressRoleConfirmation { get; set; }
         internal int MainCardIndex { get { return mainIndex; } }
@@ -271,12 +272,7 @@ namespace BasaltLauncher
             }
             else
             {
-                int preferredMain = selected.Count > 0 ? IndexOfGpu(selected[0]) : -1;
-                int preferredPeer = selected.Count > 1 ? IndexOfGpu(selected[1]) : -1;
-                if (!UsableMain(preferredMain)) preferredMain = -1;
-                if (!UsablePeer(preferredPeer) || preferredPeer == preferredMain) preferredPeer = -1;
-                mainIndex = preferredMain;
-                peerIndex = preferredPeer;
+                RestoreRoles(selected);
             }
             NormalizeSelection();
             RefreshRoles();
@@ -317,6 +313,9 @@ namespace BasaltLauncher
                 return UiLanguage.T("当前 CUDA 环境只露出 1 张卡；副卡不可用",
                     "This CUDA environment exposes one card; peer mode is unavailable.");
             }
+            if (selectionLimit > 2)
+                return GpuInfo.MultiCardMode(info) + UiLanguage.T(" 模式 · 最多 ", " mode · up to ") +
+                    selectionLimit + UiLanguage.T(" 张显卡（含主卡）", " GPUs including main");
             return UiLanguage.T("主卡调度，副卡参与 peer 推理；保存前验证角色",
                 "Main schedules, peer assists; roles are checked before saving.");
         }
@@ -370,12 +369,21 @@ namespace BasaltLauncher
                 if (view.Contains(gpu)) visible.Add(gpu);
             }
             List<int> autoCards = GpuInfo.AutomaticCards(info, visible, channel);
-            mainIndex = autoCards != null && autoCards.Count > 0 ? IndexOfGpu(autoCards[0]) : -1;
-            peerIndex = multiAllowed && autoCards != null && autoCards.Count > 1
-                ? IndexOfGpu(autoCards[1])
-                : -1;
+            RestoreRoles(autoCards);
             NormalizeSelection();
             RefreshRoles();
+        }
+
+        private void RestoreRoles(IList<int> cards)
+        {
+            mainIndex = cards != null && cards.Count > 0 ? IndexOfGpu(cards[0]) : -1;
+            peers.Clear();
+            if (cards == null) return;
+            for (int i = 1; i < cards.Count && peers.Count + 1 < selectionLimit; i++)
+            {
+                int row = IndexOfGpu(cards[i]);
+                if (row != mainIndex && UsablePeer(row) && !peers.Contains(row)) peers.Add(row);
+            }
         }
 
         private int IndexOfGpu(int index)
@@ -393,146 +401,83 @@ namespace BasaltLauncher
             {
                 mainIndex = FirstUsableMain();
             }
-            if (!multiAllowed || mainIndex < 0)
-            {
-                peerIndex = -1;
-            }
-            else if (peerIndex >= 0 && (peerIndex == mainIndex || !UsablePeer(peerIndex)))
-            {
-                peerIndex = -1;
-            }
+            if (!multiAllowed || mainIndex < 0) peers.Clear();
+            peers.RemoveAll(delegate(int row) { return row == mainIndex || !UsablePeer(row); });
         }
 
         private void ChooseMain(int rowIndex)
         {
             if (!UsableMain(rowIndex) || rowIndex == mainIndex) return;
-            if (rowIndex == peerIndex)
+            int slot = peers.IndexOf(rowIndex);
+            if (multiAllowed && UsablePeer(mainIndex))
             {
-                int oldMain = mainIndex;
-                if (UsablePeer(oldMain))
-                {
-                    mainIndex = rowIndex;
-                    peerIndex = oldMain;
-                }
+                if (slot >= 0) peers[slot] = mainIndex;
                 else
                 {
-                    mainIndex = rowIndex;
-                    peerIndex = -1;
-                }
-                RefreshRoles();
-                return;
-            }
-
-            int previousMain = mainIndex;
-            int previousPeer = peerIndex;
-            if (previousMain < 0)
-            {
-                mainIndex = rowIndex;
-                peerIndex = -1;
-                RefreshRoles();
-                return;
-            }
-            bool oldMainCanPeer = UsablePeer(previousMain);
-            int newPeer = oldMainCanPeer ? previousMain : -1;
-            if (previousPeer >= 0 && previousPeer != newPeer)
-            {
-                if (!ConfirmReplace(UiLanguage.T(
-                        "主卡将切换为 GPU " + GpuInfo.DisplayNumber(gpus[rowIndex]) +
-                        "；原副卡 GPU " + GpuInfo.DisplayNumber(gpus[previousPeer]) +
-                        " 将停用。继续？",
-                        "Make GPU " + GpuInfo.DisplayNumber(gpus[rowIndex]) + " main? GPU " +
-                        GpuInfo.DisplayNumber(gpus[previousPeer]) + " will stop.")))
-                {
-                    return;
+                    if (peers.Count + 1 >= selectionLimit)
+                    {
+                        int last = peers[peers.Count - 1];
+                        if (!ConfirmReplace(UiLanguage.T("切换主卡将停用副卡 GPU ",
+                            "Changing main will disable GPU ") + GpuInfo.DisplayNumber(gpus[last]) + "?")) return;
+                        peers.RemoveAt(peers.Count - 1);
+                    }
+                    peers.Insert(0, mainIndex);
                 }
             }
+            else peers.Remove(rowIndex);
             mainIndex = rowIndex;
-            peerIndex = newPeer;
             RefreshRoles();
         }
 
         private void ChoosePeer(int rowIndex)
         {
-            if (!multiAllowed || !UsablePeer(rowIndex)) return;
-            if (rowIndex == peerIndex) return;
+            if (!multiAllowed || !UsablePeer(rowIndex) || peers.Contains(rowIndex)) return;
             if (rowIndex == mainIndex)
             {
-                if (peerIndex < 0 || !UsableMain(peerIndex))
-                {
-                    SetStatus(UiLanguage.T("没有可接任主卡的副卡。",
-                        "There is no peer that can take over as main."));
-                    return;
-                }
-                int oldMain = mainIndex;
-                mainIndex = peerIndex;
-                peerIndex = oldMain;
-                RefreshRoles();
+                int next = peers.FindIndex(UsableMain);
+                if (next >= 0) ChooseMain(peers[next]);
                 return;
             }
-            if (mainIndex < 0)
+            if (mainIndex < 0) return;
+            if (peers.Count + 1 >= selectionLimit)
             {
-                SetStatus(UiLanguage.T("请先选择一张主卡。", "Choose a main GPU first."));
-                return;
-            }
-            if (peerIndex >= 0 && peerIndex != rowIndex)
-            {
-                if (!ConfirmReplace(UiLanguage.T(
-                        "副卡将从 GPU " + GpuInfo.DisplayNumber(gpus[peerIndex]) +
-                        " 替换为 GPU " + GpuInfo.DisplayNumber(gpus[rowIndex]) +
-                        "；原副卡将停用。继续？",
-                        "Replace peer GPU " + GpuInfo.DisplayNumber(gpus[peerIndex]) +
-                        " with GPU " + GpuInfo.DisplayNumber(gpus[rowIndex]) + "?")))
+                if (selectionLimit > 2)
                 {
+                    SetStatus(UiLanguage.T("已达显卡上限，请先停用一张副卡。",
+                        "GPU limit reached. Disable a peer first."));
                     return;
                 }
+                if (!ConfirmReplace(UiLanguage.T("替换当前副卡 GPU ", "Replace peer GPU ") +
+                    GpuInfo.DisplayNumber(gpus[peerIndex]) + "?")) return;
+                peers.Clear();
             }
-            peerIndex = rowIndex;
+            peers.Add(rowIndex);
             RefreshRoles();
         }
 
         private void ChooseOff(int rowIndex)
         {
-            if (rowIndex == peerIndex)
+            if (rowIndex == mainIndex)
             {
-                peerIndex = -1;
-                RefreshRoles();
-                return;
+                int replacement = ReplacementMain(rowIndex);
+                if (replacement < 0)
+                {
+                    SetStatus(UiLanguage.T("至少保留一张参与推理的主卡。", "Keep at least one main GPU."));
+                    return;
+                }
+                mainIndex = replacement;
+                peers.Remove(replacement);
             }
-            if (rowIndex != mainIndex) return;
-            int replacement = ReplacementMain(rowIndex);
-            if (replacement < 0)
-            {
-                SetStatus(UiLanguage.T("至少保留一张参与推理的主卡。",
-                    "Keep at least one main GPU participating."));
-                return;
-            }
-            int oldPeer = peerIndex;
-            mainIndex = replacement;
-            if (oldPeer == replacement)
-            {
-                peerIndex = -1;
-            }
-            else if (oldPeer >= 0 && oldPeer != mainIndex && UsablePeer(oldPeer))
-            {
-                peerIndex = oldPeer;
-            }
-            else
-            {
-                peerIndex = -1;
-            }
+            else peers.Remove(rowIndex);
             RefreshRoles();
         }
 
         private int ReplacementMain(int exceptRow)
         {
-            if (peerIndex >= 0 && peerIndex != exceptRow && UsableMain(peerIndex))
-            {
-                return peerIndex;
-            }
+            foreach (int peer in peers)
+                if (peer != exceptRow && UsableMain(peer)) return peer;
             for (int i = 0; i < gpus.Count; i++)
-            {
                 if (i != exceptRow && UsableMain(i)) return i;
-            }
             return -1;
         }
 
@@ -557,9 +502,9 @@ namespace BasaltLauncher
             {
                 result.Add(gpus[mainIndex].Index);
             }
-            if (multiAllowed && result.Count > 0 && UsablePeer(peerIndex) && peerIndex != mainIndex)
+            foreach (int peer in peers)
             {
-                result.Add(gpus[peerIndex].Index);
+                if (result.Count > 0 && UsablePeer(peer) && peer != mainIndex) result.Add(gpus[peer].Index);
             }
             SelectedCards = result;
             SelectedUuids = UuidsFor(result);
@@ -632,7 +577,7 @@ namespace BasaltLauncher
             {
                 GpuRow row = rows[i];
                 bool isMain = i == mainIndex;
-                bool isPeer = i == peerIndex;
+                bool isPeer = peers.Contains(i);
                 bool canMain = UsableMain(i);
                 bool canPeer = multiAllowed && UsablePeer(i);
                 bool canOff = isMain ? ReplacementMain(i) >= 0 : true;
@@ -642,7 +587,7 @@ namespace BasaltLauncher
                 row.Off.Selected = !isMain && !isPeer;
                 row.Main.Enabled = canMain;
                 row.Peer.Enabled = isMain
-                    ? peerIndex >= 0 && UsableMain(peerIndex)
+                    ? canPeer && peers.Exists(UsableMain)
                     : canPeer && mainIndex >= 0;
                 row.Off.Enabled = canOff;
 
@@ -787,7 +732,11 @@ namespace BasaltLauncher
             string plan = UiLanguage.T("主卡 GPU ", "Main GPU ") +
                 GpuInfo.DisplayNumber(gpus[mainIndex]) + " " +
                 GpuInfo.ShortName(gpus[mainIndex].Name);
-            if (peerIndex >= 0)
+            if (peers.Count > 1)
+            {
+                plan += " · " + GpuInfo.MultiCardMode(info) + " × " + (peers.Count + 1);
+            }
+            else if (peerIndex >= 0)
             {
                 plan += UiLanguage.T(" · 副卡 GPU ", " · Peer GPU ") +
                     GpuInfo.DisplayNumber(gpus[peerIndex]) + " " +

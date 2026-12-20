@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 param(
-    [string]$Version = '3.1.26',
-    [string]$FileVersion = '3.1.26.0',
+    [string]$Version = '3.1.27',
+    [string]$FileVersion = '3.1.27.0',
     [string[]]$Architectures = @('x64', 'arm64'),
     [switch]$SkipBuild,
     [string]$LauncherSha256 = ''
@@ -22,10 +22,10 @@ function Get-VersionQuad([string]$text, [string]$label) {
 }
 
 if ($Version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
-    throw "版本标签无效：$Version（需要形如 3.1.26 或 3.1.26-rc1，不能带 v 前缀）"
+    throw "版本标签无效：$Version（需要形如 3.1.27 或 3.1.27-rc1，不能带 v 前缀）"
 }
 if ($FileVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
-    throw "文件版本号无效：$FileVersion（需要四段数字，例如 3.1.26.0）"
+    throw "文件版本号无效：$FileVersion（需要四段数字，例如 3.1.27.0）"
 }
 $baseVersion = ($Version -split '[-+]')[0]
 if (-not $FileVersion.StartsWith($baseVersion + '.', [System.StringComparison]::Ordinal)) {

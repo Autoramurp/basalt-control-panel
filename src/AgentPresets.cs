@@ -534,11 +534,8 @@ namespace BasaltLauncher
             target["useCustomProtocol"] = false;
 
             var reasoning = new Dictionary<string, object>();
-            bool qwen4 = IsQwen4Model(model);
-            reasoning["defaultEffort"] = "max";
-            reasoning["supportedEfforts"] = qwen4
-                ? new ArrayList { "low", "high", "max" }
-                : new ArrayList { "low", "medium", "high", "max" };
+            reasoning["defaultEffort"] = DefaultReasoningEffort(model);
+            reasoning["supportedEfforts"] = new ArrayList(ReasoningEfforts(model));
             reasoning["canDisableThinking"] = false;
             target["reasoning"] = reasoning;
             target["maxInputTokens"] = 524000;
@@ -983,20 +980,15 @@ namespace BasaltLauncher
         {
             string child = parentIndent + "  ";
             string field = child + "  ";
-            bool qwen4 = IsQwen4Model(model);
             string effort = DefaultReasoningEffort(model);
             long window = contextWindow > 0
                 ? contextWindow
                 : SetupWizardForm.ContextTokens[SetupWizardForm.DefaultContextIndex];
             string windowText = window.ToString(CultureInfo.InvariantCulture);
-            string levels = qwen4
-                ? field + "    low: low\n" +
-                  field + "    high: high\n" +
-                  field + "    max: max"
-                : field + "    low: low\n" +
-                  field + "    medium: medium\n" +
-                  field + "    high: high\n" +
-                  field + "    max: max";
+            var rows = new List<string>();
+            foreach (string level in ReasoningEfforts(model))
+                rows.Add(field + "    " + level + ": " + level);
+            string levels = string.Join("\n", rows.ToArray());
             return child + "basalt-qwen:\n" +
                    field + "apiKeyEnv: BASALT_API_KEY\n" +
                    field + "api: openai-completions\n" +
@@ -1026,17 +1018,21 @@ namespace BasaltLauncher
             return value;
         }
 
-        private static bool IsQwen4Model(string model)
+        internal static string[] ReasoningEfforts(string model)
         {
-            return !string.IsNullOrWhiteSpace(model) &&
-                model.IndexOf("Qwen4", StringComparison.OrdinalIgnoreCase) >= 0;
+            string id = Regex.Replace((model ?? "").ToLowerInvariant(), "[^a-z0-9]", "");
+            if (id.Contains("qwen4")) return new[] { "low", "high", "xhigh" };
+            if (id.Contains("museglimmer") || id.Contains("qwen38"))
+                return new[] { "low", "medium", "high", "xhigh" };
+            if (id.Contains("ernie55")) return new[] { "low", "medium", "high" };
+            if (id.Contains("mistral5")) return new[] { "low", "high", "max" };
+            return new[] { "low", "medium", "high", "max" };
         }
 
         private static string DefaultReasoningEffort(string model)
         {
-            // Qwen4's encoder calls its top level xhigh; Basalt exposes it as max.
-            // max is the portable name across DSH, WorkBuddy and OpenAI clients.
-            return "max";
+            string[] levels = ReasoningEfforts(model);
+            return levels[levels.Length - 1];
         }
 
         private static int FindDshYamlBlockEnd(string text, int start, int indentLength)

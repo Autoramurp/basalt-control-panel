@@ -24,8 +24,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.26.0")]
-[assembly: AssemblyFileVersion("3.1.26.0")]
+[assembly: AssemblyVersion("3.1.27.0")]
+[assembly: AssemblyFileVersion("3.1.27.0")]
 
 namespace BasaltLauncher
 {
@@ -3999,11 +3999,6 @@ namespace BasaltLauncher
                 message = "显卡映射不完整，请重新打开“多卡配置”。";
                 return false;
             }
-            if (physicalCards.Count > 2)
-            {
-                message = "控制台最多使用 2 张显卡，请重新打开“多卡配置”选择主卡和副卡。";
-                return false;
-            }
             EngineChannelSnapshot readyChannel = ValidationEngineChannel();
             int allowed = GpuInfo.SelectionLimit(info, readyChannel);
             if (allowed <= 0)
@@ -4079,7 +4074,7 @@ namespace BasaltLauncher
             }
             if (launchCards.Count >= 2)
             {
-                argument.Append(" --gpu-mode peer");
+                argument.Append(" --gpu-mode ").Append(GpuInfo.MultiCardMode(info));
             }
 
             if (trace != null) trace.Step("GPU 预检", "物理卡=" + string.Join(",", physicalCards) +

@@ -2602,6 +2602,73 @@ internal static class RuntimeChecks
         }
     }
 
+    private static void Basalt010Checks(string root)
+    {
+        foreach (bool muse in new[] { true, false })
+        {
+            string arch = muse ? "museglimmer" : "mistral5";
+            string dir = Path.Combine(root, arch);
+            var pack = ModelCatalog.Find(muse ? "muse-glimmer-1.5-30b" : "mistral-5-nano");
+            string model = CreateModel(Path.Combine(dir, "models", pack.FileName),
+                arch, 1048576, false, !muse, false, extraMeta: muse
+                    ? ",\"museglimmer.vision.block_count\":50,\"museglimmer.dflash.block_count\":5"
+                    : ",\"mistral5.vision.block_count\":30,\"mistral5.nextn_predict_layers\":1");
+            var info = BasaltModelInspector.Inspect(model);
+            Assert(info.Valid && info.HasVision && info.HasDrafter && info.HasDflash2 == muse &&
+                info.HasMtp != muse && BasaltModelInspector.IsKnownArchitecture(info), arch + " metadata");
+            Assert(BasaltModelInspector.DefaultSpec(info) == (muse ? 16 : 4) &&
+                BasaltModelInspector.MaxSpec(info) == (muse ? 16 : 4) &&
+                !BasaltModelInspector.SupportsSuffixDraft(info), arch + " draft policy");
+            Assert(BasaltModelInspector.SupportsKv(info, "nvfp4") == muse &&
+                !BasaltModelInspector.SupportsKv(info, "k8v5") &&
+                GpuMemory.KvBytesPerPosition(info, "int8") == (muse ? 7072 : 6600) &&
+                GpuMemory.EstimatedKvResidentMib(16384, "int8", info) == (muse ? 267 : 305),
+                arch + " KV and fixed slot cost");
+            info.Length = pack.Length;
+            var baseline = new EngineTuning { ModelInfo = info, ModelAlias = arch,
+                Kv = BasaltModelInspector.DefaultKv(info), MaxRunningLimit = 64,
+                DefaultSpecValue = BasaltModelInspector.DefaultSpec(info), TuningContext = 131072 };
+            var gpus = new[] { new GpuReading { Index = 0, Name = "RTX 5090",
+                MemoryTotalMib = 32607, PowerLimit = 575, ComputeCapability = 12.0 } };
+            foreach (var profile in new[] { AutoTuningProfile.Balanced, AutoTuningProfile.Speed, AutoTuningProfile.Quality })
+            {
+                var plan = AutoTuning.Recommend(baseline, gpus, 131072, profile);
+                Assert(BasaltModelInspector.SupportsKv(info, plan.Kv) &&
+                    plan.Spec == (muse ? 16 : 4) && plan.KvResidentTokens == 0,
+                    arch + " " + profile + " KV=" + plan.Kv + " spec=" + plan.Spec);
+            }
+            var devices = new List<GpuReading>();
+            for (int index = 0; index < 8; index++)
+                devices.Add(new GpuReading { Index = index, ComputeCapability = 12.0,
+                    Name = "RTX 5090", Uuid = "GPU-test-" + index, MemoryTotalMib = 32607 });
+            using (var dialog = new GpuConfigForm(devices, new[] { 0 }, info))
+            {
+                for (int index = 1; index < 8; index++) dialog.ActivateRole(index, "peer");
+                Assert(dialog.BuildSelection().Count == (muse ? 8 : 6), arch + " role limit");
+                dialog.ActivateRole(3, "main");
+                dialog.ActivateRole(2, "off");
+                var chosen = dialog.BuildSelection();
+                Assert(chosen[0] == 3 && chosen.Contains(0) && !chosen.Contains(2) &&
+                    chosen.Count == (muse ? 7 : 5), arch + " swap and disable");
+                using (var restored = new GpuConfigForm(devices, chosen, info))
+                    Assert(ControlForm.SameGpuSelection(chosen, restored.BuildSelection()),
+                        arch + " restores all GPUs");
+            }
+            SetupWizardForm.EnsureConfigs(dir, model, arch);
+            var doc = LauncherConfig.DocumentForLaunch(dir, "basalt_config_1m.json", model, arch,
+                8081, false, new[] { 2, 0, 1, 3, 4, 5, 6, 7 }, false, 768);
+            var entry = (Dictionary<string, object>)((IList)doc["models"])[0];
+            Assert(Equals(entry["gpu"], muse ? "2,0,1,3,4,5,6,7" : "2,0,1,3,4,5") &&
+                Equals(entry["gpu-mode"], muse ? "split" : "peer"), arch + " ordered launch GPUs");
+            Assert(AgentPresets.ReasoningEfforts(pack.FileName)[muse ? 3 : 2] ==
+                (muse ? "xhigh" : "max"), arch + " reasoning");
+        }
+        var plain = BasaltModelInspector.Inspect(CreateModel(Path.Combine(root, "plain.basalt"),
+            "museglimmer", 1048576, false, false, false));
+        Assert(!plain.HasVision && BasaltModelInspector.DefaultSpec(plain) == 0,
+            "Muse without optional vision or drafter");
+    }
+
     private static void ModelCatalogChecks()
     {
         Assert(ModelCatalog.All.Length >= 12, "official catalog includes every published model");
@@ -2697,6 +2764,8 @@ internal static class RuntimeChecks
             { "gemma-4-12b", 262144 },
             { "gemma-4-26b-a4b", 262144 },
             { "gemma-4-31b", 262144 },
+            { "muse-glimmer-1.5-30b", 1048576 },
+            { "mistral-5-nano", 1048576 },
             { "inkling-2-mini", 1048576 },
             { "qwen3.6-35b-a3b", 262144 },
             { "qwen4-35b-a3b", 1048576 },
@@ -2729,8 +2798,8 @@ internal static class RuntimeChecks
             Assert(entry.Snapshot().ContextLimit == limit,
                 "Snapshot keeps the verified context limit: " + entry.Key);
         }
-        Assert(catalogCount == 21 && expected.Count == 21,
-            "Catalog covers all 21 packages; actual " + catalogCount);
+        Assert(catalogCount == expected.Count,
+            "Catalog covers all expected packages; actual " + catalogCount);
         Assert(ModelCatalog.FormatContext(262144) == "256K" &&
             ModelCatalog.FormatContext(1048576) == "1M" &&
             ModelCatalog.FormatContext(200000) == "200K",
@@ -3817,7 +3886,7 @@ internal static class RuntimeChecks
     private static string CreateModel(string path, string architecture, long context,
         bool vision, bool experts, bool drafter, string expertFormat = null,
         bool dmtp = false, int prefixPadding = 0, string packName = null, int blocks = 0,
-        bool tokenizer = true)
+        bool tokenizer = true, string extraMeta = "")
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         string meta = "{\"padding\":\"" +
@@ -3839,7 +3908,7 @@ internal static class RuntimeChecks
         {
             meta += ",\"checkpoint\":{\"experts\":{\"format\":\"" + expertFormat + "\"}}";
         }
-        meta += "}";
+        meta += extraMeta + "}";
         byte[] metaBytes = Encoding.UTF8.GetBytes(meta);
         var sections = new List<string> { "meta", "gguf" };
         if (tokenizer) sections.Add("tokenizer/tokenizer.json");
@@ -6861,7 +6930,7 @@ internal static class RuntimeChecks
             new object[] { model, hw, poolGib, vramReserve, ramReserve, true });
         double computeSpill = FieldDouble(budget, "SpillGib");
         plan.Kv = (string)chooseKv.Invoke(null,
-            new object[] { model, plan.Kv, hw, budget, vramReserve, AutoTuningProfile.Balanced });
+            new object[] { model, plan.Kv, hw, budget, vramReserve, AutoTuningProfile.Balanced, baseline.TuningContext });
         fitKv.Invoke(null, new object[] { plan, model, hw, budget, baseline.TuningContext, poolGib });
         plan.KvResidentTokens = (int)chooseTokens.Invoke(null,
             new object[] { model, hw, budget, plan.Kv, vramReserve, AutoTuningProfile.Balanced, poolGib });
@@ -18557,6 +18626,7 @@ private static string[] BenchFixtureLines(string profile)
             }
             Configs(Path.Combine(root, "configs"));
             ModelCatalogChecks();
+            Basalt010Checks(Path.Combine(root, "basalt010"));
             ContextLimitChecks(Path.Combine(root, "context-limit"));
             DeepSeek1214Checks(Path.Combine(root, "deepseek-1214"));
             YarnChecks(Path.Combine(root, "yarn"));
