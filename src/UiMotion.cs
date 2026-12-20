@@ -485,12 +485,12 @@ namespace BasaltLauncher
             catch (EntryPointNotFoundException) { return false; }
         }
 
-        internal static void PaintAndRevealCloakedWindow(Form form, ref bool cloaked)
+        internal static bool PaintAndRevealCloakedWindow(Form form, ref bool cloaked)
         {
             if (form == null || form.IsDisposed || !form.IsHandleCreated)
             {
                 cloaked = false;
-                return;
+                return false;
             }
             bool visible = form.Visible && IsWindowVisible(form.Handle);
             if (visible)
@@ -511,6 +511,7 @@ namespace BasaltLauncher
                 cloaked = false;
                 SetWindowCloaked(form.Handle, false);
             }
+            return visible;
         }
 
         internal static void ClearCloakIfNeeded(Form form, ref bool cloaked)

@@ -2042,6 +2042,14 @@ internal static class RuntimeChecks
                     !(bool)cloakField.GetValue(autoStop) && !(bool)cloakField.GetValue(settings) &&
                     (bool)paintedField.GetValue(autoStop) && (bool)paintedField.GetValue(settings),
                     "Shown ScaledForms always paint synchronously and leave no active cloak");
+                using (var fallback = new FirstFrameTestWindow())
+                {
+                    fallback.Show();
+                    System.Windows.Forms.Application.DoEvents();
+                    Assert(fallback.HasBeenShown && !(bool)cloakField.GetValue(fallback) &&
+                        (bool)paintedField.GetValue(fallback),
+                        "First paint is recorded when native open transitions are disabled");
+                }
                 Assert(UiScale.AppIcon != null,
                     "Cached UiScale.AppIcon loads without throwing");
                 using (var unshown = new AutoStopForm(0))
@@ -9269,6 +9277,11 @@ internal static class RuntimeChecks
         update.CommitRuntime();
         update.Cleanup();
         Assert(Directory.Exists(pending), "Committed runtime survives staging cleanup");
+    }
+
+    private sealed class FirstFrameTestWindow : ScaledForm
+    {
+        protected override bool UseNativeOpenTransition { get { return false; } }
     }
 
     private sealed class TrayTestWindow : ScaledForm { }

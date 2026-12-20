@@ -283,7 +283,7 @@ namespace BasaltLauncher
             {
                 // Synchronously paint and uncloak before subclass Shown handlers
                 // run so the first visible frame is always 100% populated.
-                UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+                firstVisiblePainted = UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
             }
             else if (!firstVisiblePainted && IsHandleCreated && Visible)
             {
@@ -298,7 +298,7 @@ namespace BasaltLauncher
             base.OnVisibleChanged(e);
             if (Visible && windowShown && cloakedForFirstFrame)
             {
-                UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+                firstVisiblePainted = UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
             }
         }
 
