@@ -689,7 +689,7 @@ namespace BasaltLauncher
                     for (int i = 1; i < rates.Length; i++)
                     {
                         float next = bottom - height * rates[i] / peak;
-                        path.AddBezier(x, y, x + dx * 0.45f, y, x + dx * 0.55f, next, x + dx, next);
+                        path.AddBezier(x, y, x + dx * 0.25f, y, x + dx * 0.75f, next, x + dx, next);
                         x += dx;
                         y = next;
                     }

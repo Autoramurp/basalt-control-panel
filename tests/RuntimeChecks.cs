@@ -5332,9 +5332,9 @@ internal static class RuntimeChecks
             p5070TiQ.PrefillCpuSharePercent == 15 && p5070TiQ.PleIo == "direct",
             "5070 Ti 16G Quality keeps the quality tier with a 16K prefill chunk");
         Assert(p5070TiQ.Kv == "fp16" && p5070TiB.Kv == "int8" && p5070TiS.Kv == "nvfp4" &&
-            p5070TiQ.KvResidentTokens == 65536 && p5070TiB.KvResidentTokens == 131072 &&
+            p5070TiQ.KvResidentTokens == 131072 && p5070TiB.KvResidentTokens == 131072 &&
             p5070TiS.KvResidentTokens == 65536,
-            "5070 Ti 16G + 48GB retains FP16 while reserving more space for hot experts");
+            "5070 Ti 16G + 48GB widens lossless FP16 KV residency to 128K for Quality");
         AutoTuningPlan p5090Q = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Quality);
         AutoTuningPlan p5090B = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Balanced);
         AutoTuningPlan p5090S = AutoTuning.Recommend(q4Base, gpuConfigs[7], 49152, AutoTuningProfile.Speed);
@@ -5402,9 +5402,9 @@ internal static class RuntimeChecks
         Assert(p5070TiQ.Drafter == "" && p5070TiB.Drafter == "" &&
             p5070TiS.Drafter == "" &&
             p5070TiQ.MtpMaxT == 6 && p5070TiB.MtpMaxT == 6 && p5070TiS.MtpMaxT == 8 &&
-            p5070TiQ.MtpWindow == 32768 && p5070TiB.MtpWindow == 32768 &&
+            p5070TiQ.MtpWindow == 65536 && p5070TiB.MtpWindow == 32768 &&
             p5070TiS.MtpWindow == 32768,
-            "Automatic profiles keep the engine drafter choice and compact MTP windows");
+            "Automatic profiles keep the engine drafter choice and widen Quality MTP window on 48GB+ RAM");
         Assert(p5070TiQ.AdaptSwaps == 96 && p5070TiB.AdaptSwaps == 96 &&
             p5070TiS.AdaptSwaps == 128 &&
             p5070TiQ.ConversationCacheMib == 512 && p5070TiB.ConversationCacheMib == 512 &&
@@ -5479,7 +5479,7 @@ internal static class RuntimeChecks
 
         var gpu48 = new[] { gpu("NVIDIA RTX PRO 5000 Blackwell", 49152, 300, 0) };
         int[] ladderDevices = { 6, 7, 10 };
-        int[] qualityWindows = { 32768, 32768, 32768 };
+        int[] qualityWindows = { 65536, 65536, 65536 };
         int[] balancedWindows = { 32768, 32768, 32768 };
         int[] speedWindows = { 32768, 32768, 32768 };
         int[] qualityCache = { 768, 1024, 1024 };
@@ -5509,7 +5509,7 @@ internal static class RuntimeChecks
             AutoTuningProfile.Balanced);
         AutoTuningPlan pPro5000S = AutoTuning.Recommend(q4Base, gpu48, 49152,
             AutoTuningProfile.Speed);
-        Assert(pPro5000Q.MtpWindow == 32768 && pPro5000B.MtpWindow == 32768 &&
+        Assert(pPro5000Q.MtpWindow == 65536 && pPro5000B.MtpWindow == 32768 &&
             pPro5000S.MtpWindow == 32768 &&
             pPro5000Q.ConversationCacheMib == 1024 &&
             pPro5000S.ConversationCacheMib == 1024 &&
@@ -5536,11 +5536,11 @@ internal static class RuntimeChecks
             AutoTuningProfile.Balanced);
         AutoTuningPlan pPro6000S48 = AutoTuning.Recommend(q4Base, gpuConfigs[10], 49152,
             AutoTuningProfile.Speed);
-        Assert(pPro6000Q48.MtpWindow == 32768 && pPro6000B48.MtpWindow == 32768 &&
+        Assert(pPro6000Q48.MtpWindow == 65536 && pPro6000B48.MtpWindow == 32768 &&
             pPro6000S48.MtpWindow == 32768 &&
             pPro6000Q48.PleInflight == 1536 &&
             pPro6000S48.ConversationCacheMib == 1024,
-            "96GB VRAM keeps the largest PLE tier and a compact MTP window");
+            "96GB VRAM keeps the largest PLE tier and widened Quality MTP window");
 
         // 11. Virtual memory (pagefile) adaptation & Laptop bandwidth scaling
         var q4UncBase = q4Base.Copy();
@@ -5564,22 +5564,22 @@ internal static class RuntimeChecks
             "RTX 5080 Laptop scales bandwidth below desktop RTX 5080");
 
         // 11b. Speed acceleration matrix across GPUs, RAM tiers, models, and legacy engines
-        Assert(Math.Abs(p5070TiS.RelaxedDrafting - 0.5) < 0.001 &&
-            p5070TiS.RouteTailSkip == "auto" && !string.IsNullOrEmpty(p5070TiS.RoutePrior) &&
+        Assert(Math.Abs(p5070TiS.RelaxedDrafting - 0.3) < 0.001 &&
+            p5070TiS.RouteTailSkip == "6" && p5070TiS.RoutePrior == "1" &&
             !p5070TiS.Summary.Contains("宽松草稿") && !p5070TiS.Summary.Contains("路由"),
-            "5070 Ti 16G Speed enables relaxed drafting and light lossy routing without appending detail suffix to Summary");
+            "5070 Ti 16G Speed enables tuned relaxed drafting (0.3) and lossy routing (prior=1, skip=6) without appending detail suffix to Summary");
         Assert(p5070TiQ.RelaxedDrafting == 0 && string.IsNullOrEmpty(p5070TiQ.RoutePrior) &&
             p5070TiB.RelaxedDrafting == 0 && string.IsNullOrEmpty(p5070TiB.RouteTailSkip),
             "Quality and Balanced keep exact drafting and exact routing");
-        Assert(Math.Abs(p5090S.RelaxedDrafting - 0.5) < 0.001 &&
+        Assert(Math.Abs(p5090S.RelaxedDrafting - 0.3) < 0.001 &&
             string.IsNullOrEmpty(p5090S.RoutePrior) && string.IsNullOrEmpty(p5090S.RouteTailSkip),
-            "32GB 5090 Speed enables relaxed drafting but skips lossy routing when all experts fit in VRAM");
-        Assert(Math.Abs(pPro6000.RelaxedDrafting - 0.5) < 0.001 &&
+            "32GB 5090 Speed enables tuned relaxed drafting but skips lossy routing when all experts fit in VRAM");
+        Assert(Math.Abs(pPro6000.RelaxedDrafting - 0.3) < 0.001 &&
             string.IsNullOrEmpty(pPro6000.RoutePrior) && string.IsNullOrEmpty(pPro6000.RouteTailSkip),
-            "96GB PRO 6000 Speed enables relaxed drafting with zero lossy routing");
-        Assert(Math.Abs(p5060S.RelaxedDrafting - 0.5) < 0.001 &&
-            p5060S.RouteTailSkip == "auto" && !string.IsNullOrEmpty(p5060S.RoutePrior),
-            "8GB 5060 + 48GB RAM Speed enables relaxed drafting and lossy routing");
+            "96GB PRO 6000 Speed enables tuned relaxed drafting with zero lossy routing");
+        Assert(Math.Abs(p5060S.RelaxedDrafting - 0.3) < 0.001 &&
+            p5060S.RouteTailSkip == "auto" && p5060S.RoutePrior == "auto",
+            "8GB 5060 + 48GB RAM Speed enables tuned relaxed drafting and conservative auto lossy routing");
         AutoTuningPlan p5060S16 = AutoTuning.Recommend(q4Base, gpuConfigs[0], 16384, AutoTuningProfile.Speed);
         Assert(!p5060S16.ResidentExperts && p5060S16.RelaxedDrafting == 0 &&
             string.IsNullOrEmpty(p5060S16.RoutePrior) && string.IsNullOrEmpty(p5060S16.RouteTailSkip),
@@ -5599,7 +5599,65 @@ internal static class RuntimeChecks
         AutoTuningPlan pDsS = AutoTuning.Recommend(dsBase, gpuConfigs[6], 65536, AutoTuningProfile.Speed);
         Assert(pDsS.Spec == 8 && pDsS.RelaxedDrafting == 0 &&
             pDsS.RouteTailSkip == "auto" && pDsS.RoutePrior == "auto",
-            "DeepSeek V4.1 24GB Speed boosts spec=8 and enables lossy routing without relaxed drafting");
+            "DeepSeek V4.1 24GB Speed boosts spec=8 and defers lossy routing to architecture auto defaults");
+        var hyInfo = new BasaltModelInfo
+        {
+            Valid = true, Name = "Hy4-Flash", Architecture = "hy4flash",
+            HasExperts = true, HasDrafter = false,
+            ExpertBytes = 20L * 1024 * 1024 * 1024, Length = 28L * 1024 * 1024 * 1024,
+            ContextLength = 131072
+        };
+        AutoTuningPlan pHyS = AutoTuning.Recommend(
+            new EngineTuning { ModelInfo = hyInfo, ModelAlias = "hy", Kv = "fp8", MaxRunningLimit = 64 },
+            gpuConfigs[4], 65536, AutoTuningProfile.Speed);
+        Assert(pHyS.RelaxedDrafting == 0 && pHyS.RoutePrior == "auto" && pHyS.RouteTailSkip == "auto",
+            "Hy4-Flash Speed keeps architecture auto routing defaults instead of Qwen4 prior=1");
+        var ernieInfo = new BasaltModelInfo
+        {
+            Valid = true, Name = "ERNIE-5.5-Flash", Architecture = "ernie55",
+            HasExperts = true, HasDrafter = false,
+            ExpertBytes = 20L * 1024 * 1024 * 1024, Length = 30L * 1024 * 1024 * 1024,
+            ContextLength = 131072
+        };
+        AutoTuningPlan pErnieS = AutoTuning.Recommend(
+            new EngineTuning { ModelInfo = ernieInfo, ModelAlias = "ernie", Kv = "fp8", MaxRunningLimit = 64 },
+            gpuConfigs[4], 65536, AutoTuningProfile.Speed);
+        Assert(pErnieS.RelaxedDrafting == 0 && pErnieS.RoutePrior == "auto" && pErnieS.RouteTailSkip == "auto",
+            "ERNIE-5.5-Flash Speed keeps architecture auto routing defaults instead of Qwen4 prior=1");
+        var q4Mxfp8Info = new BasaltModelInfo
+        {
+            Valid = true, Name = "Qwen4-35B-A3B-MXFP8", Architecture = "qwen4exp",
+            HasExperts = true, HasDrafter = true, HasMtp = true, HasDflash2 = true,
+            DrafterBlockCount = 8, ExpertFormat = "mxfp8",
+            ExpertBytes = 37L * 1024 * 1024 * 1024, Length = 42L * 1024 * 1024 * 1024,
+            ContextLength = 262144
+        };
+        var q4Mxfp8Base = new EngineTuning { ModelInfo = q4Mxfp8Info, ModelAlias = "q4mx", Kv = "fp8", MaxRunningLimit = 64 };
+        AutoTuningPlan pMx16S = AutoTuning.Recommend(q4Mxfp8Base, gpuConfigs[4], 65536, AutoTuningProfile.Speed);
+        Assert(pMx16S.RoutePrior == "auto" && pMx16S.RouteTailSkip == "auto",
+            "Qwen4 MXFP8 on 16GB (extreme spill >=70%) keeps conservative auto routing");
+        AutoTuningPlan pMx24S = AutoTuning.Recommend(q4Mxfp8Base, gpuConfigs[6], 65536, AutoTuningProfile.Speed);
+        Assert(pMx24S.RoutePrior == "1" && pMx24S.RouteTailSkip == "6",
+            "Qwen4 MXFP8 on 24GB (moderate spill <70%) uses tuned prior=1 and skip=6");
+        AutoTuningPlan p5070TiQ32 = AutoTuning.Recommend(q4Base, gpuConfigs[4], 32768, AutoTuningProfile.Quality);
+        Assert(p5070TiQ32.KvResidentTokens == 65536 && p5070TiQ32.MtpWindow == 32768,
+            "5070 Ti 16GB + 32GB RAM Quality stays conservative at kv-resident=65536 and mtp-window=32768");
+        var fast12Gpu = new[] { gpu("RTX 4080", 12288, 320, 0) };
+        AutoTuningPlan pFast12Q = AutoTuning.Recommend(q4Base, fast12Gpu, 49152, AutoTuningProfile.Quality);
+        Assert(pFast12Q.MtpWindow == 32768,
+            "High-compute 12GB GPU (tier < 2) never widens Quality MTP window to 65536");
+        var q4ShortCtx = q4Base.Copy();
+        q4ShortCtx.TuningContext = 32768;
+        AutoTuningPlan p5070TiQ32Ctx = AutoTuning.Recommend(q4ShortCtx, gpuConfigs[4], 49152, AutoTuningProfile.Quality);
+        Assert(p5070TiQ32Ctx.MtpWindow == 32768,
+            "5070 Ti 16GB + 48GB RAM Quality clamps MTP window to active TuningContext (32K)");
+        var sparkGpu = new[] { gpu("NVIDIA GB10 Spark", 131072, 140, 0) };
+        AutoTuningPlan pSparkS = AutoTuning.Recommend(q4Base, sparkGpu, 131072, AutoTuningProfile.Speed);
+        AutoTuningPlan pSparkQ = AutoTuning.Recommend(q4Base, sparkGpu, 131072, AutoTuningProfile.Quality);
+        Assert(Math.Abs(pSparkS.RelaxedDrafting - 0.3) < 0.001 &&
+            string.IsNullOrEmpty(pSparkS.RoutePrior) && string.IsNullOrEmpty(pSparkS.RouteTailSkip) &&
+            pSparkQ.MtpWindow == 32768,
+            "Unified-memory GB10 Spark 128GB keeps zero lossy routing, relaxed=0.3 on Speed, and mtp-window=32768 on Quality");
         var q38Short = q38Base.Copy();
         q38Short.TuningContext = 131072;
         AutoTuningPlan pQ38Short = AutoTuning.Recommend(q38Short, gpuConfigs[6], 32768, AutoTuningProfile.Speed);
@@ -9781,27 +9839,25 @@ internal static class RuntimeChecks
                 aggRec.Requests.ErrorCount == 1 && aggRec.Requests.OtherCount == 0,
                 "D: request dedup and finish categories are separated");
             Assert(Math.Abs(aggRec.Requests.DecodeTokS - 200.0) < 0.01 &&
-                Math.Abs(aggRec.Requests.PrefillTokS - (1200.0 / 0.7)) < 0.5 &&
+                Math.Abs(aggRec.Requests.PrefillTokS - 1600.0) < 0.5 &&
                 aggRec.Requests.ReusedTokens == 200 && aggRec.Requests.PromptTokens == 1435 &&
                 aggRec.Requests.OutputTokens == 505,
-                "D: combined decode/prefill rates and reused tokens are computed separately [" +
+                "D: combined decode/prefill rates (>=512 new read) and reused tokens are computed separately [" +
                 aggRec.Requests.DecodeTokS + "," + aggRec.Requests.PrefillTokS + "," +
                 aggRec.Requests.ReusedTokens + "," + aggRec.Requests.PromptTokens + "," +
                 aggRec.Requests.OutputTokens + "," + aggRec.Requests.DecodeSeconds + "," +
                 aggRec.Requests.PrefillSeconds + "]");
             Assert(Math.Abs(aggRec.Requests.FirstTokenMeanS - 0.5) < 0.001 &&
-                Math.Abs(aggRec.Requests.FirstTokenMinS - 0.4) < 0.001 &&
                 Math.Abs(aggRec.Requests.FirstTokenMaxS - 0.6) < 0.001 &&
                 aggRec.Requests.FirstTokenNote.Contains("ttft_s") &&
                 aggRec.Requests.FirstTokenNote.Contains("排队"),
-                "D: first-token mean/min/max and its measurement note are stored");
-            Assert(Math.Abs(aggRec.Requests.DecodeMinTokS - 200.0) < 0.01 &&
-                Math.Abs(aggRec.Requests.DecodeMaxTokS - 200.0) < 0.01 &&
-                Math.Abs(aggRec.Requests.PrefillMinTokS - 1600.0) < 0.01 &&
-                Math.Abs(aggRec.Requests.PrefillMaxTokS - 2000.0) < 0.01,
-                "D: per-request decode/prefill min/max are stored [" +
-                aggRec.Requests.DecodeMinTokS + "," + aggRec.Requests.DecodeMaxTokS + "," +
-                aggRec.Requests.PrefillMinTokS + "," + aggRec.Requests.PrefillMaxTokS + "]");
+                "D: first-token mean/max and its measurement note are stored");
+            Assert(Math.Abs(aggRec.Requests.DecodeMaxTokS - 200.0) < 0.01 &&
+                Math.Abs(aggRec.Requests.PrefillMaxTokS - 1600.0) < 0.01 &&
+                aggRec.Requests.ActualPrefillShortSkippedCount >= 1,
+                "D: per-request decode/prefill max are stored and short prompts skipped [" +
+                aggRec.Requests.DecodeMaxTokS + "," + aggRec.Requests.PrefillMaxTokS + "," +
+                aggRec.Requests.ActualPrefillShortSkippedCount + "]");
             Assert(aggRec.Requests.MaxConcurrentAvailable && aggRec.Requests.MaxConcurrent == 1 &&
                 aggRec.Requests.WallThroughputAvailable &&
                 Math.Abs(aggRec.Requests.WallThroughputTokS - 100.0) < 0.01,
@@ -9904,17 +9960,15 @@ internal static class RuntimeChecks
             noneAgg.ObserveRequests(new[]
             {
                 new RunRequestRow { Key = "n1", Sequence = 1, Slot = "0", Finish = "stop",
-                    PromptTokens = 100, PromptMs = 0, OutputTokens = 50, DecodeTokS = 0,
+                    PromptTokens = 1000, PromptMs = 0, OutputTokens = 50, DecodeTokS = 0,
                     DecodeMs = 0, StartTimeSec = 0, DurationS = 0 }
             });
             RunRequestSummary none = noneAgg.Build(new RunRecord()).Requests;
             Assert(none.OutputTokens == 50 && !none.WallThroughputAvailable &&
                 !none.MaxConcurrentAvailable && none.MaxConcurrent == 0 &&
                 none.DecodeMissingCount == 1 && none.PrefillMissingCount == 1 &&
-                none.DecodeMinTokS == 0 && none.DecodeMaxTokS == 0 &&
-                none.PrefillMinTokS == 0 && none.PrefillMaxTokS == 0 &&
-                none.FirstTokenMinS == 0 && none.FirstTokenMaxS == 0 &&
-                none.WallTimingMissingCount == 1,
+                none.DecodeMaxTokS == 0 && none.PrefillMaxTokS == 0 &&
+                none.FirstTokenMaxS == 0 && none.WallTimingMissingCount == 1,
                 "D: all-missing timing marks rate/concurrency unavailable instead of zero");
 
             // Concurrency: per-slot rounding clamp, observed limit and unknown limit.
@@ -10063,21 +10117,27 @@ internal static class RuntimeChecks
                 Assert(historyDialog.RecordCount >= 2 && defaultDetails.Length > 0 &&
                     defaultDetails.IndexOf("速度", StringComparison.Ordinal) >= 0 &&
                     defaultDetails.IndexOf("全程平均", StringComparison.Ordinal) >= 0 &&
-                    defaultDetails.IndexOf("采样最低", StringComparison.Ordinal) >= 0 &&
+                    defaultDetails.IndexOf("单请求最佳", StringComparison.Ordinal) >= 0 &&
                     defaultDetails.IndexOf("采样最高", StringComparison.Ordinal) >= 0 &&
+                    defaultDetails.IndexOf("采样最低", StringComparison.Ordinal) < 0 &&
                     defaultDetails.IndexOf("用量", StringComparison.Ordinal) >= 0 &&
                     defaultDetails.IndexOf("硬件", StringComparison.Ordinal) >= 0 &&
                     defaultDetails.IndexOf("更多详情", StringComparison.Ordinal) >= 0 &&
                     defaultDetails.IndexOf("请求与 Token", StringComparison.Ordinal) < 0 &&
                     defaultDetails.IndexOf("仅保存摘要", StringComparison.Ordinal) < 0,
-                    "D: history dialog shows compact speed/usage/hardware tables by default without old footer");
+                    "D: history dialog shows compact speed/usage/hardware tables by default without minimum column");
             }
             string csvPath = Path.Combine(root, "history", "export.csv");
+            string csvContent = "";
             Assert(RunHistoryStore.ExportCsv(csvPath, aggStore.Load().Runs) &&
-                File.ReadAllText(csvPath).StartsWith("id,started_at,ended_at,status", StringComparison.Ordinal) &&
-                File.ReadAllText(csvPath).Contains("decode_min_tok_s,decode_max_tok_s") &&
-                File.ReadAllText(csvPath).Contains(agg.Id),
-                "D: CSV export includes header, rate ranges and rows");
+                (csvContent = File.ReadAllText(csvPath)).StartsWith("id,started_at,ended_at,status", StringComparison.Ordinal) &&
+                csvContent.Contains("decode_max_tok_s") &&
+                !csvContent.Contains("decode_min_tok_s") &&
+                !csvContent.Contains("prefill_min_tok_s") &&
+                !csvContent.Contains("runtime_decode_min_tok_s") &&
+                !csvContent.Contains("runtime_prefill_min_tok_s") &&
+                csvContent.Contains(agg.Id),
+                "D: CSV export includes header, max rates, official columns and omits min columns");
             Assert(aggStore.Delete(agg.Id) &&
                 aggStore.Load().Runs.Find(delegate(RunRecord r) { return r.Id == agg.Id; }) == null,
                 "D: single run delete works");
@@ -10597,7 +10657,11 @@ internal static class RuntimeChecks
                             Thread.Sleep(45);
                             mock.SetLive("generating", 200, 0, 0.7, 60, 100, 1, 0);
                             refresh();
-                            mock.SetLive("reading", 0, 500, 0.8, 0, 100, 1, 0);
+                            mock.SetLive("reading", 0, 184.8, 0.1, 0, 16700, 1, 0);
+                            mock.SetSlotReading(false, 0, 0);
+                            refresh();
+                            mock.SetLive("reading", 0, 500, 0.8, 0, 1024, 1, 0);
+                            mock.SetSlotReading(true, 512, 0);
                             refresh();
 
                             completeMethod.Invoke(panel, new object[] { "manual_stop", 0 });
@@ -10632,22 +10696,23 @@ internal static class RuntimeChecks
                 Assert(cloudFile.Runs[0].StopReason == "manual_stop",
                     "D mock: final active record closes with the requested reason");
                 RunRequestSummary mockRuntime = cloudFile.Runs[0].Requests;
-                Assert(mockRuntime.ScopeVersion == 2 && mockRuntime.RuntimeRates != null &&
+                Assert(mockRuntime.ScopeVersion == 3 && mockRuntime.RuntimeRates != null &&
                     mockRuntime.RuntimeRates.Decode.Samples == 2 &&
-                    Math.Abs(mockRuntime.RuntimeRates.Decode.MinTokS - 200) < 0.01 &&
                     Math.Abs(mockRuntime.RuntimeRates.Decode.MaxTokS - 200) < 0.01 &&
                     Math.Abs(mockRuntime.RuntimeRates.Decode.MeanTokS - 200) < 0.01 &&
                     mockRuntime.RuntimeRates.Decode.MeanTimeWeighted &&
                     mockRuntime.RuntimeRates.Decode.CoveredSeconds > 0 &&
                     mockRuntime.RuntimeRates.Prefill.Samples == 1 &&
                     Math.Abs(mockRuntime.RuntimeRates.Prefill.MeanTokS - 500) < 0.01 &&
+                    mockRuntime.RuntimeRates.Prefill.MaxTokS == 500 &&
                     mockRuntime.ActualDecodeSamples == 1 && mockRuntime.ActualOutputTokens == 444,
-                    "D mock: real ControlForm polling records runtime samples without value-dedupe [" +
+                    "D mock: real ControlForm polling records runtime samples, rejects stale batch prefill and keeps no value-dedupe [" +
                     (mockRuntime.RuntimeRates == null ? "null" :
                         mockRuntime.RuntimeRates.Decode.Samples + "," +
                         mockRuntime.RuntimeRates.Decode.MeanTokS + "," +
                         mockRuntime.RuntimeRates.Decode.CoveredSeconds + "," +
-                        mockRuntime.RuntimeRates.Prefill.Samples) + "]");
+                        mockRuntime.RuntimeRates.Prefill.Samples + "," +
+                        mockRuntime.RuntimeRates.Prefill.MeanTokS) + "]");
                 using (var runDialog = new RunHistoryDialog(checkStore))
                 {
                     string defaultText = runDialog.DetailsText;
@@ -11024,10 +11089,13 @@ private static string[] BenchFixtureLines(string profile)
         using (var dlg = new RunHistoryDialog(store))
         {
             string text = dlg.DetailsText;
-            Assert(text.IndexOf("解码 tok/s\t269.7\t4.0\t516.0", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("预填充 tok/s\t8423.1\t232.0\t16520.4", StringComparison.Ordinal) >= 0,
-                "D compact: 11:04 homepage speed rows show average=269.7/8423.1 and sample extrema=4.0..516.0 / 232.0..16520.4 [\n" +
+            Assert(text.IndexOf("解码 tok/s\t269.7\t288.1\t516.0", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("预填充 tok/s\t8423.1\t—\t16520.4", StringComparison.Ordinal) >= 0,
+                "D compact: 11:04 homepage speed rows show average, best req and peak sample without min [\n" +
                 text + "]");
+            Assert(text.IndexOf("采样最低", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("最小值", StringComparison.Ordinal) < 0,
+                "D compact: homepage hides all minimum values");
             Assert(text.IndexOf("用量（Token）", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("输入\t输出\t总量", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("828,504\t76,024\t904,528", StringComparison.Ordinal) >= 0 &&
@@ -11035,10 +11103,12 @@ private static string[] BenchFixtureLines(string profile)
                 text.IndexOf("766,841\t61,663\t92.6%", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("请求 12 · 完成 10 · 取消 2　　平均首 token 0.726 s", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("12 · 完成 10 · 取消 2", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("系统内存峰值\t29.3 GiB", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("GPU 1 显存峰值\t14.4 GiB", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("基准测试 · Bench (tok/s)", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("Conversation\t—\tStructured JSON\t—", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("Prose\t—\tPrefill (16K)\t—", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("内存 / GPU 1 显存峰值\t29.3 GiB / 14.4 GiB", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("解码 CPU / GPU 均值\t35.0% / 97.0%", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("GPU 峰值功耗 / 温度\t310.0 W / 76.0 °C", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("GPU 峰值功耗 / 温度", StringComparison.Ordinal) < 0 &&
                 text.IndexOf("更多详情", StringComparison.Ordinal) >= 0,
                 "D compact: homepage shows token grid, compact hardware peaks and more-details toggle [\n" + text + "]");
             Assert(CountOccurrences(text, "Qwen4-35B-A3B-NVFP4") == 1 &&
@@ -11070,17 +11140,19 @@ private static string[] BenchFixtureLines(string profile)
             string expanded = dlg.DetailsText;
             Assert(dlg.DetailsExpanded &&
                 expanded.IndexOf("自然完成对照（仅 stop）", StringComparison.Ordinal) >= 0 &&
-                expanded.IndexOf("不是全程采样峰谷", StringComparison.Ordinal) >= 0 &&
-                expanded.IndexOf("解码请求均速 (tok/s)\t280.07\t98.10\t288.10\t10", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("不是全程采样峰值", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("解码请求均速 (tok/s)\t280.07\t288.10\t10", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("预填充请求均速 (tok/s)\t8434.37", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("实际墙钟吞吐\t247.87 tok/s", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("点数 281 · 覆盖 271.03 s · 样本算术平均", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("均值 4777.60 tok/s · 点数 11 · 覆盖 2.03 s · 样本算术平均", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("GPU 峰值功耗 / 温度\t310.0 W / 76.0 °C", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("硬件分阶段 · 解码", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("最小值", StringComparison.Ordinal) < 0 &&
                 expanded.IndexOf("生效参数", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("退出码\t—", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("收起详情", StringComparison.Ordinal) >= 0,
-                "D compact: expanded details hold natural comparison, wall throughput, sample counts/coverage, phase hardware, tuning and diagnostics [\n" +
+                "D compact: expanded details hold natural comparison, wall throughput, sample counts/coverage, phase hardware, tuning and diagnostics without min [\n" +
                 expanded + "]");
             Assert(CountOccurrences(expanded, "Qwen4-35B-A3B-NVFP4") == 1,
                 "D compact: expanding does not repeat title model");
@@ -11089,29 +11161,28 @@ private static string[] BenchFixtureLines(string profile)
                 string.Join("; ", LayoutProblems(dlg).ToArray()));
         }
 
-        // 2) CSV keeps request-mean vs sampled-extrema columns distinct and blanks missing values.
+        // 2) CSV keeps request-mean vs sampled-peak columns distinct and omits min columns.
         string historicalCsv = Path.Combine(root, "history-1104.csv");
         Assert(RunHistoryStore.ExportCsv(historicalCsv, new List<RunRecord> { historical }),
             "D compact: 11:04 CSV export succeeds");
         Dictionary<string, string> map = ReadCsvRowMap(historicalCsv, 1);
         Assert(CsvCell(map, "actual_decode_tok_s") == "269.65" &&
             CsvCell(map, "actual_prefill_tok_s") == "8423.10" &&
-            CsvCell(map, "decode_min_tok_s") == "98.10" &&
             CsvCell(map, "decode_max_tok_s") == "288.10" &&
+            !map.ContainsKey("decode_min_tok_s") &&
+            !map.ContainsKey("runtime_decode_min_tok_s") &&
+            !map.ContainsKey("runtime_prefill_min_tok_s") &&
             CsvCell(map, "runtime_decode_mean_tok_s") == "268.40" &&
-            CsvCell(map, "runtime_decode_min_tok_s") == "4.00" &&
             CsvCell(map, "runtime_decode_max_tok_s") == "516.00" &&
             CsvCell(map, "runtime_decode_samples") == "281" &&
             CsvCell(map, "runtime_decode_covered_s") == "271.03" &&
             CsvCell(map, "runtime_decode_mean_method") == "arithmetic" &&
             CsvCell(map, "runtime_prefill_mean_tok_s") == "4777.60" &&
-            CsvCell(map, "runtime_prefill_min_tok_s") == "232.00" &&
             CsvCell(map, "runtime_prefill_max_tok_s") == "16520.40" &&
             CsvCell(map, "runtime_prefill_samples") == "11" &&
             CsvCell(map, "runtime_prefill_covered_s") == "2.03",
-            "D compact: CSV distinguishes request averages from runtime sample extrema [" +
-            CsvCell(map, "actual_decode_tok_s") + "," + CsvCell(map, "runtime_decode_min_tok_s") + "," +
-            CsvCell(map, "runtime_decode_max_tok_s") + "]");
+            "D compact: CSV distinguishes request averages from runtime peak and omits min columns [" +
+            CsvCell(map, "actual_decode_tok_s") + "," + CsvCell(map, "runtime_decode_max_tok_s") + "]");
 
         // 3) One request with multiple runtime samples: extrema come only from runtime samples.
         var longAgg = new RunAggregator();
@@ -11140,9 +11211,9 @@ private static string[] BenchFixtureLines(string profile)
         };
         string longText = RunHistoryContent.FullText(longRec, false);
         RunHistorySection longSpeed = RunHistoryContent.Build(longRec, false)[0];
-        Assert(longText.IndexOf("解码 tok/s\t500.0\t4.0\t516.0", StringComparison.Ordinal) >= 0 &&
+        Assert(longText.IndexOf("解码 tok/s\t500.0\t—\t516.0", StringComparison.Ordinal) >= 0 &&
             longSpeed.Rows[0].Tooltip.IndexOf("采样点数 5", StringComparison.Ordinal) >= 0,
-            "D compact: single request with multiple samples keeps average independent from sample min/max [4.0..516.0]");
+            "D compact: single request with multiple samples keeps average independent from sample peak [516.0]");
 
         // 4) Switching records collapses more-details and resets scroll to the top.
         string switchPath = Path.Combine(root, "history-switch.json");
@@ -11180,7 +11251,7 @@ private static string[] BenchFixtureLines(string profile)
                 scaled.Show();
                 Application.DoEvents();
                 string scaledText = scaled.DetailsText;
-                bool scaledDecode = scaledText.IndexOf("解码 tok/s\t269.7\t4.0\t516.0", StringComparison.Ordinal) >= 0;
+                bool scaledDecode = scaledText.IndexOf("解码 tok/s\t269.7\t288.1\t516.0", StringComparison.Ordinal) >= 0;
                 bool scaledMore = scaledText.IndexOf("更多详情", StringComparison.Ordinal) >= 0;
                 var scaledProblems = LayoutProblems(scaled);
                 // The form clamps zoom to the monitor work area, so small CI
@@ -11227,27 +11298,26 @@ private static string[] BenchFixtureLines(string profile)
         }
         RunRequestSummary replay = replayAgg.Build(new RunRecord()).Requests;
         Assert(Math.Abs(replay.DecodeTokS - 157.2) < 0.01 &&
-            Math.Abs(replay.PrefillTokS - 517.04) < 0.1 &&
+            replay.PrefillTokS == 0 &&
             Math.Abs(replay.FirstTokenMeanS - 58.57) < 0.001 &&
-            replay.DecodeSamples == 1 && replay.PrefillSamples == 1 && replay.FirstTokenSamples == 1,
-            "D rate replay: legacy natural-complete fields stay stop-only [" +
+            replay.DecodeSamples == 1 && replay.PrefillSamples == 0 && replay.FirstTokenSamples == 1,
+            "D rate replay: legacy natural-complete fields stay stop-only and skip <512 prefill [" +
             replay.DecodeTokS + "," + replay.PrefillTokS + "," + replay.FirstTokenMeanS + "]");
         double expectedActualDecode = 13709.0 / (13654.0 / 239.9 + 55.0 / 157.2);
-        double expectedActualPrefill = 7590.0 / (7411.0 / 6186.0 + stopPromptMs / 1000.0);
-        Assert(replay.ScopeVersion == 2 && replay.ActualDecodeSamples == 2 &&
+        double expectedActualPrefill = 6186.0;
+        Assert(replay.ScopeVersion == 3 && replay.ActualDecodeSamples == 2 &&
             replay.ActualDecodeMissingCount == 0 && replay.ActualOutputTokens == 13709 &&
             Math.Abs(replay.ActualDecodeSeconds - (13654.0 / 239.9 + 55.0 / 157.2)) < 0.01 &&
             Math.Abs(replay.ActualDecodeTokS - expectedActualDecode) < 0.02 &&
             Math.Abs(replay.ActualDecodeTokS - 239.39) < 0.03 &&
-            replay.ActualPrefillSamples == 2 && replay.ActualNewReadTokens == 7590 &&
+            replay.ActualPrefillSamples == 1 && replay.ActualPrefillShortSkippedCount == 1 &&
+            replay.ActualNewReadTokens == 7411 &&
             Math.Abs(replay.ActualPrefillTokS - expectedActualPrefill) < 0.5 &&
-            Math.Abs(replay.ActualPrefillTokS - 4915.0) < 1.0 &&
             replay.ActualFirstTokenSamples == 2 &&
             Math.Abs(replay.ActualFirstTokenMeanS - 29.935) < 0.001 &&
-            Math.Abs(replay.ActualFirstTokenMinS - 1.3) < 0.001 &&
             Math.Abs(replay.ActualFirstTokenMaxS - 58.57) < 0.001 &&
             !replay.ActualWallThroughputAvailable && replay.ActualWallTimingMissingCount == 2,
-            "D rate replay: actual combined rates use output/time ratios, include cancelled output, no invented wall [" +
+            "D rate replay: actual combined rates use output/time ratios, include cancelled output, skip <512 prefill [" +
             replay.ActualDecodeTokS + "," + replay.ActualPrefillTokS + "," +
             replay.ActualOutputTokens + "," + replay.ActualNewReadTokens + "]");
         Assert(replay.RuntimeRates != null && replay.RuntimeRates.Decode.Samples == 5 &&
@@ -11281,10 +11351,11 @@ private static string[] BenchFixtureLines(string profile)
             string text = dlg.DetailsText;
             Assert(text.IndexOf("ReplayModel", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("全程平均", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("采样最低", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("单请求最佳", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("采样最高", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("解码 tok/s\t239.4\t180.0\t260.0", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("预填充 tok/s\t4915.1\t未采到\t未采到", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("采样最低", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("解码 tok/s\t239.4\t239.9\t260.0", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("预填充 tok/s\t6186.0\t6186.0\t6186.0", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("用量（Token）", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("输入\t输出\t总量", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("27,443\t13,709\t41,152", StringComparison.Ordinal) >= 0 &&
@@ -11297,7 +11368,7 @@ private static string[] BenchFixtureLines(string profile)
                 text.IndexOf("解码运行采样", StringComparison.Ordinal) < 0 &&
                 text.IndexOf("采样点数", StringComparison.Ordinal) < 0 &&
                 text.IndexOf("仅保存摘要", StringComparison.Ordinal) < 0,
-                "D compact: default dialog shows only speed/usage/hardware, no sampling counts or long notes");
+                "D compact: default dialog shows only speed/usage/hardware, no min or long notes [\n" + text + "]");
             Assert(CountOccurrences(text, "ReplayModel") == 1,
                 "D compact: title displays model once");
             RunHistorySection replaySpeed = RunHistoryContent.Build(replayRec, false)[0];
@@ -11305,13 +11376,14 @@ private static string[] BenchFixtureLines(string profile)
                 replaySpeed.Rows[0].Tooltip.IndexOf("采样点数 5", StringComparison.Ordinal) >= 0 &&
                 replaySpeed.Rows[0].Tooltip.IndexOf("覆盖 4.00 s", StringComparison.Ordinal) >= 0 &&
                 replaySpeed.Rows[0].Tooltip.IndexOf("时间加权", StringComparison.Ordinal) >= 0 &&
-                replaySpeed.Rows[1].Tooltip.IndexOf("未采到有效采样点", StringComparison.Ordinal) >= 0,
-                "D compact: sampling point count lives in hover tooltip [" +
-                replaySpeed.Rows[0].Tooltip + "]");
+                replaySpeed.Rows[1].Tooltip.IndexOf("未采到有效运行采样点", StringComparison.Ordinal) >= 0 &&
+                replaySpeed.Rows[1].Tooltip.IndexOf("已跳过短提示 1 条", StringComparison.Ordinal) >= 0,
+                "D compact: sampling point count and skipped short prompts live in hover tooltip [" +
+                replaySpeed.Rows[1].Tooltip + "]");
             dlg.SetDetailsExpanded(true);
             string expanded = dlg.DetailsText;
             Assert(dlg.DetailsExpanded && expanded.IndexOf("自然完成对照（仅 stop）", StringComparison.Ordinal) >= 0 &&
-                expanded.IndexOf("解码请求均速 (tok/s)\t157.20\t—\t—\t1", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("解码请求均速 (tok/s)\t157.20\t—\t1", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("实际墙钟吞吐", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("解码运行采样", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("点数 5 · 覆盖 4.00 s · 时间加权", StringComparison.Ordinal) >= 0 &&
@@ -11329,38 +11401,38 @@ private static string[] BenchFixtureLines(string profile)
         Assert(RunHistoryStore.ExportCsv(replayCsv, new List<RunRecord> { replayRec }),
             "D rate replay: CSV export succeeds");
         Dictionary<string, string> replayMap = ReadCsvRowMap(replayCsv, 1);
-        Assert(CsvCell(replayMap, "stats_version") == "2" &&
+        Assert(CsvCell(replayMap, "stats_version") == "3" &&
             CsvCell(replayMap, "actual_valid_output_tokens") == "13709" &&
-            CsvCell(replayMap, "actual_new_read_tokens") == "7590" &&
+            CsvCell(replayMap, "actual_new_read_tokens") == "7411" &&
             CsvCell(replayMap, "actual_decode_samples") == "2" &&
-            CsvCell(replayMap, "actual_prefill_samples") == "2" &&
+            CsvCell(replayMap, "actual_prefill_samples") == "1" &&
             CsvCell(replayMap, "actual_first_token_samples") == "2" &&
             CsvCell(replayMap, "actual_decode_tok_s") ==
                 expectedActualDecode.ToString("F2", CultureInfo.InvariantCulture) &&
             CsvCell(replayMap, "actual_prefill_tok_s") ==
                 expectedActualPrefill.ToString("F2", CultureInfo.InvariantCulture) &&
-            CsvCell(replayMap, "actual_first_token_min_s") == "1.300" &&
             CsvCell(replayMap, "actual_first_token_max_s") == "58.570" &&
+            !replayMap.ContainsKey("actual_first_token_min_s") &&
             CsvCell(replayMap, "actual_wall_tok_s") == "" &&
             CsvCell(replayMap, "runtime_recorded") == "1" &&
             CsvCell(replayMap, "runtime_decode_mean_tok_s") == "220.00" &&
-            CsvCell(replayMap, "runtime_decode_min_tok_s") == "180.00" &&
             CsvCell(replayMap, "runtime_decode_max_tok_s") == "260.00" &&
             CsvCell(replayMap, "runtime_decode_samples") == "5" &&
             CsvCell(replayMap, "runtime_decode_covered_s") == "4.00" &&
             CsvCell(replayMap, "runtime_decode_mean_method") == "time_weighted" &&
             CsvCell(replayMap, "runtime_prefill_mean_tok_s") == "" &&
+            CsvCell(replayMap, "runtime_prefill_max_tok_s") == "6186.00" &&
             CsvCell(replayMap, "runtime_prefill_samples") == "0",
-            "D rate replay: CSV keeps old columns and adds scoped actual/runtime columns with blanks for missing [" +
+            "D rate replay: CSV keeps old columns, adds scoped actual/runtime/official columns and omits min [" +
             CsvCell(replayMap, "actual_decode_tok_s") + "," +
             CsvCell(replayMap, "runtime_decode_mean_tok_s") + "," +
-            CsvCell(replayMap, "runtime_prefill_mean_tok_s") + "]");
+            CsvCell(replayMap, "runtime_prefill_max_tok_s") + "]");
 
         // 2) Additional scope edge cases.
         var cancelAgg = new RunAggregator();
         cancelAgg.ObserveRequests(new[]
         {
-            RateRow("c1", 1, "cancelled", 100, 0, 100, 50, 0, 100, 0.2, 10, 1)
+            RateRow("c1", 1, "cancelled", 1000, 0, 1000, 50, 0, 100, 0.2, 10, 1)
         });
         RunRequestSummary cancelOnly = cancelAgg.Build(new RunRecord()).Requests;
         Assert(cancelOnly.CompletedCount == 0 && cancelOnly.CancelledCount == 1 &&
@@ -11374,12 +11446,12 @@ private static string[] BenchFixtureLines(string profile)
         var lengthAgg = new RunAggregator();
         lengthAgg.ObserveRequests(new[]
         {
-            RateRow("l1", 1, "length", 200, 100, 50, 20, 0, 100, 0.1, 20, 0.2)
+            RateRow("l1", 1, "length", 1000, 200, 400, 20, 0, 100, 0.1, 20, 0.2)
         });
         RunRequestSummary lengthOnly = lengthAgg.Build(new RunRecord()).Requests;
         Assert(lengthOnly.LengthCount == 1 && lengthOnly.DecodeSamples == 0 &&
             lengthOnly.ActualDecodeSamples == 1 && Math.Abs(lengthOnly.ActualDecodeTokS - 200) < 0.01 &&
-            lengthOnly.ActualNewReadTokens == 100 && Math.Abs(lengthOnly.ActualPrefillTokS - 2000) < 0.01,
+            lengthOnly.ActualNewReadTokens == 800 && Math.Abs(lengthOnly.ActualPrefillTokS - 2000) < 0.01,
             "D scope: length-truncated request is included in actual rates, not stop-only rates");
 
         var zeroAgg = new RunAggregator();
@@ -11397,7 +11469,7 @@ private static string[] BenchFixtureLines(string profile)
         var missAgg2 = new RunAggregator();
         missAgg2.ObserveRequests(new[]
         {
-            RateRow("t1", 1, "stop", 100, 0, 0, 50, 0, 0, 0.5, 0, 0)
+            RateRow("t1", 1, "stop", 1000, 0, 0, 50, 0, 0, 0.5, 0, 0)
         });
         RunRequestSummary miss2 = missAgg2.Build(new RunRecord()).Requests;
         Assert(miss2.ActualDecodeSamples == 0 && miss2.ActualDecodeMissingCount == 1 &&
@@ -11576,11 +11648,11 @@ private static string[] BenchFixtureLines(string profile)
         RunRecord singleRtRec = new RunRecord { Id = "single-rt", StartedAt = "2026-12-17T02:00:00", EndedAt = "2026-12-17T02:00:30", Status = "manual_stop", Requests = singleRtSummary };
         string singleText = RunHistoryContent.FullText(singleRtRec, false);
         RunHistorySection singleSpeed = RunHistoryContent.Build(singleRtRec, false)[0];
-        Assert(singleText.IndexOf("解码 tok/s\t—\t200.0\t200.0", StringComparison.Ordinal) >= 0 &&
-            singleText.IndexOf("预填充 tok/s\t—\t未采到\t未采到", StringComparison.Ordinal) >= 0 &&
+        Assert(singleText.IndexOf("解码 tok/s\t—\t—\t200.0", StringComparison.Ordinal) >= 0 &&
+            singleText.IndexOf("预填充 tok/s\t—\t—\t未采到", StringComparison.Ordinal) >= 0 &&
             singleSpeed.Rows[0].Tooltip.IndexOf("仅采到 1 点", StringComparison.Ordinal) >= 0 &&
             singleSpeed.Rows[0].Tooltip.IndexOf("采样点数 1", StringComparison.Ordinal) >= 0,
-            "D runtime: one valid sample displays the same value as sample min/max with tooltip hint");
+            "D runtime: one valid sample displays as peak with tooltip hint and no min");
         string singleExpanded = RunHistoryContent.FullText(singleRtRec, true);
         Assert(singleExpanded.IndexOf("解码运行采样", StringComparison.Ordinal) >= 0 &&
             singleExpanded.IndexOf("均值 200.00 tok/s · 点数 1 · 覆盖 0.00 s · 仅采到 1 点", StringComparison.Ordinal) >= 0 &&
@@ -11592,14 +11664,13 @@ private static string[] BenchFixtureLines(string profile)
             "D runtime: single-sample CSV export succeeds");
         Dictionary<string, string> singleMap = ReadCsvRowMap(singleCsv, 1);
         Assert(CsvCell(singleMap, "runtime_decode_mean_tok_s") == "200.00" &&
-            CsvCell(singleMap, "runtime_decode_min_tok_s") == "200.00" &&
             CsvCell(singleMap, "runtime_decode_max_tok_s") == "200.00" &&
+            !singleMap.ContainsKey("runtime_decode_min_tok_s") &&
             CsvCell(singleMap, "runtime_decode_samples") == "1" &&
             CsvCell(singleMap, "runtime_decode_mean_method") == "arithmetic" &&
             CsvCell(singleMap, "runtime_prefill_mean_tok_s") == "" &&
-            CsvCell(singleMap, "runtime_prefill_min_tok_s") == "" &&
             CsvCell(singleMap, "runtime_prefill_max_tok_s") == "",
-            "D runtime: CSV writes the single valid runtime sample as min=max and blanks unsampled prefill");
+            "D runtime: CSV writes the single valid runtime sample as max and blanks unsampled prefill");
 
         // 4) Legacy schema=1 JSON compatibility: no fabricated actual scope/samples.
         string legacyPath = Path.Combine(root, "legacy.json");
@@ -11632,15 +11703,16 @@ private static string[] BenchFixtureLines(string profile)
                 legacyText.IndexOf("27,443\t13,709\t41,152", StringComparison.Ordinal) >= 0 &&
                 legacyText.IndexOf("19,853\t7,590\t72.3%", StringComparison.Ordinal) >= 0 &&
                 legacyText.IndexOf("请求 2 · 完成 1 · 取消 1　　平均首 token 58.570 s", StringComparison.Ordinal) >= 0 &&
-                legacyText.IndexOf("解码 tok/s\t157.2\t未采到\t未采到", StringComparison.Ordinal) >= 0 &&
-                legacyText.IndexOf("预填充 tok/s\t517.0\t未采到\t未采到", StringComparison.Ordinal) >= 0 &&
+                legacyText.IndexOf("解码 tok/s\t157.2\t157.2\t未采到", StringComparison.Ordinal) >= 0 &&
+                legacyText.IndexOf("预填充 tok/s\t517.0\t517.0\t未采到", StringComparison.Ordinal) >= 0 &&
+                legacyText.IndexOf("采样最低", StringComparison.Ordinal) < 0 &&
                 legacyText.IndexOf("旧记录未采集", StringComparison.Ordinal) < 0 &&
                 legacyText.IndexOf("自然完成对照", StringComparison.Ordinal) < 0,
-                "D legacy: default compact view marks stop-only averages and not-collected runtime extrema");
+                "D legacy: default compact view marks stop-only averages and not-collected runtime peak");
             legacyDialog.SetDetailsExpanded(true);
             string legacyExpanded = legacyDialog.DetailsText;
             Assert(legacyExpanded.IndexOf("自然完成对照（仅 stop）", StringComparison.Ordinal) >= 0 &&
-                legacyExpanded.IndexOf("解码请求均速 (tok/s)\t157.20\t—\t—\t1", StringComparison.Ordinal) >= 0 &&
+                legacyExpanded.IndexOf("解码请求均速 (tok/s)\t157.20\t—\t1", StringComparison.Ordinal) >= 0 &&
                 legacyExpanded.IndexOf("自然完成墙钟吞吐（仅 stop）", StringComparison.Ordinal) >= 0 &&
                 legacyExpanded.IndexOf("旧记录未采集", StringComparison.Ordinal) >= 0 &&
                 legacyExpanded.IndexOf("旧记录（schema 1）", StringComparison.Ordinal) >= 0 &&
@@ -11693,11 +11765,14 @@ private static string[] BenchFixtureLines(string profile)
             string englishDefault = RunHistoryContent.FullText(replayRec, false);
             string englishExpanded = RunHistoryContent.FullText(replayRec, true);
             RunHistorySection englishSpeed = RunHistoryContent.Build(replayRec, false)[0];
-            RunHistorySection englishUsage = RunHistoryContent.Build(replayRec, false)[1];
+            RunHistorySection englishBench = RunHistoryContent.Build(replayRec, false)[1];
+            RunHistorySection englishUsage = RunHistoryContent.Build(replayRec, false)[2];
             Assert(englishDefault.IndexOf("Speed", StringComparison.Ordinal) >= 0 &&
+                englishBench.Title == "Bench (tok/s)" &&
                 englishDefault.IndexOf("Average", StringComparison.Ordinal) >= 0 &&
-                englishDefault.IndexOf("Sample min", StringComparison.Ordinal) >= 0 &&
-                englishDefault.IndexOf("Sample max", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Best req", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Peak sample", StringComparison.Ordinal) >= 0 &&
+                englishDefault.IndexOf("Sample min", StringComparison.Ordinal) < 0 &&
                 englishDefault.IndexOf("Usage (Token)", StringComparison.Ordinal) >= 0 &&
                 englishDefault.IndexOf("Input\tOutput\tTotal", StringComparison.Ordinal) >= 0 &&
                 englishDefault.IndexOf("Cache hit\tNew read\tCache hit rate", StringComparison.Ordinal) >= 0 &&
@@ -11714,10 +11789,11 @@ private static string[] BenchFixtureLines(string profile)
                 englishExpanded.IndexOf("Additional stats", StringComparison.Ordinal) >= 0 &&
                 englishExpanded.IndexOf("Decode runtime sampling", StringComparison.Ordinal) >= 0 &&
                 englishExpanded.IndexOf("Hardware by phase", StringComparison.Ordinal) >= 0 &&
+                englishExpanded.IndexOf("\tMin\t", StringComparison.Ordinal) < 0 &&
                 englishExpanded.IndexOf("Effective tuning", StringComparison.Ordinal) >= 0 &&
                 englishExpanded.IndexOf("Diagnostics", StringComparison.Ordinal) >= 0 &&
                 englishExpanded.IndexOf("Less details", StringComparison.Ordinal) >= 0,
-                "D bilingual: English UI covers compact speed/usage/hardware, hover tooltip and expanded details");
+                "D bilingual: English UI covers compact speed/usage/hardware, hover tooltip and expanded details without min");
         }
         finally
         {
@@ -11726,7 +11802,464 @@ private static string[] BenchFixtureLines(string profile)
 
         RunHistoryReminderChecks(Path.Combine(root, "reminder"));
         RunHistoryCompactChecks(Path.Combine(root, "compact-display"));
+        RunHistoryOfficialParityChecks(Path.Combine(root, "official-parity"));
+        BasaltBenchmarkRunnerChecks(Path.Combine(root, "bench-runner"));
         RunUsageScopeChecks(Path.Combine(root, "usage-scope"));
+    }
+
+    private static void RunHistoryOfficialParityChecks(string root)
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        Directory.CreateDirectory(root);
+
+        // 1) Replay the exact 2026-12-21 22:32 4-request Official Bench run.
+        var agg = new RunAggregator();
+        agg.SetConcurrencyLimit(1);
+        agg.ObserveRequests(new[]
+        {
+            new RunRequestRow {
+                Id = "r_0001", Key = "r_0001|100|0", Sequence = 1, Slot = "0", Path = "/v1/chat/completions", Finish = "stop",
+                PromptTokens = 49, Reused = 0, PromptMs = 175.1, OutputTokens = 724, DecodeTokS = 252.1, DecodeMs = 2872, TtftS = 0.22,
+                StartTimeSec = 100, DurationS = 3.1, DraftsAccepted = 455, DraftsOffered = 723, DraftLen = 2.7, HasHitRate = true, HitRate = 0.887, HasPcieShare = true, PcieShare = 0.0
+            },
+            new RunRequestRow {
+                Id = "r_0002", Key = "r_0002|103|0", Sequence = 2, Slot = "0", Path = "/v1/chat/completions", Finish = "stop",
+                PromptTokens = 109, Reused = 0, PromptMs = 277.0, OutputTokens = 7230, DecodeTokS = 554.0, DecodeMs = 13051, TtftS = 0.33,
+                StartTimeSec = 103, DurationS = 13.3, DraftsAccepted = 5996, DraftsOffered = 6159, DraftLen = 5.8, HasHitRate = true, HitRate = 0.961, HasPcieShare = true, PcieShare = 0.0
+            },
+            new RunRequestRow {
+                Id = "r_0003", Key = "r_0003|116|0", Sequence = 3, Slot = "0", Path = "/v1/chat/completions", Finish = "length",
+                PromptTokens = 30, Reused = 0, PromptMs = 135.6, OutputTokens = 1200, DecodeTokS = 227.7, DecodeMs = 5271, TtftS = 0.18,
+                StartTimeSec = 116, DurationS = 5.4, DraftsAccepted = 589, DraftsOffered = 1164, DraftLen = 2.0, HasHitRate = true, HitRate = 0.947, HasPcieShare = true, PcieShare = 0.0
+            },
+            new RunRequestRow {
+                Id = "r_0004", Key = "r_0004|122|0", Sequence = 4, Slot = "0", Path = "/v1/chat/completions", Finish = "length",
+                PromptTokens = 16700, Reused = 0, PromptMs = 1414.5, OutputTokens = 32, DecodeTokS = 107.2, DecodeMs = 299, TtftS = 1.47,
+                StartTimeSec = 122, DurationS = 1.7, DraftsAccepted = 16, DraftsOffered = 35, DraftLen = 2.0, HasHitRate = true, HitRate = 0.628, HasPcieShare = true, PcieShare = 0.0
+            }
+        });
+        // Stale batch-mode carry-over (184.8 while prefill_done == 0) must be rejected.
+        agg.ObserveRuntimeRate(new RunRuntimeRateSample {
+            Phase = "prefill", Rate = 184.8, MonotonicSeconds = 100.5, InstanceKey = "svc", RequestKey = "3|16700",
+            PollId = 1, PromptTokens = 16700, ReusedTokens = 0, PrefillDone = 0, HasSlotPrefillState = true
+        });
+        // Short prompt (<512 new read) live prefill must be rejected.
+        agg.ObserveRuntimeRate(new RunRuntimeRateSample {
+            Phase = "prefill", Rate = 179.0, MonotonicSeconds = 101.5, InstanceKey = "svc", RequestKey = "0|49",
+            PollId = 2, PromptTokens = 49, ReusedTokens = 0, PrefillDone = 49, HasSlotPrefillState = true
+        });
+        // Legitimate decode burst peak.
+        agg.ObserveRuntimeRate(new RunRuntimeRateSample {
+            Phase = "decode", Rate = 587.7, MonotonicSeconds = 105.0, InstanceKey = "svc", RequestKey = "1|109", PollId = 3
+        });
+        // Engine /metrics.best figures.
+        agg.ObserveBest(554.0, 103.0, 11806.3, 122.0);
+
+        var rec = agg.Build(new RunRecord {
+            Id = "official-parity-2232",
+            StartedAt = "2026-12-21T22:32:16",
+            EndedAt = "2026-12-21T22:33:32",
+            Status = "manual_stop",
+            Profile = "custom",
+            ModelAlias = "Qwen4-35B-A3B-abliterated-NVFP4",
+            ContextLabel = "512K",
+            EngineVersion = "0.10.0",
+            EngineCommit = "a4cfc94f79",
+            DriverVersion = "590.10",
+            CudaVersion = "13.3",
+            ExpertSlots = 3693,
+            ExpertTotal = 10240,
+            Conversation = new RunConversationStats { Parked = 2, Bytes = 345 * 1024L * 1024L, Evictions = 1, Restored = 512, RestoredMs = 12 },
+            Gpus = new List<RunGpuSnapshot> {
+                new RunGpuSnapshot { Name = "RTX 5070 Ti", MemoryTotalMiB = 16303, PcieLink = "Gen5 x16", H2dGbps = 52.5, PowerLimitW = 300, VramExpertsMiB = 6400, VramKvMiB = 2048 }
+            }
+        });
+        rec.Phases = new Dictionary<string, RunPhaseStats> {
+            { "decode", new RunPhaseStats { Samples = 10, Seconds = 10, Values = new Dictionary<string, MetricStats> {
+                { "systemRamUsedMiB", new MetricStats { Count = 10, Max = 40755 } },
+                { "vramGpu0MiB", new MetricStats { Count = 10, Max = 15052 } },
+                { "cpuPct", new MetricStats { Count = 10, Mean = 76.8 } },
+                { "gpuPct", new MetricStats { Count = 10, Mean = 92.6 } },
+                { "gpuPowerW", new MetricStats { Count = 10, Max = 220.9 } },
+                { "gpuTempC", new MetricStats { Count = 10, Max = 56.0 } }
+            } } }
+        };
+        RunRequestSummary q = rec.Requests;
+        Assert(Math.Abs(q.ActualDecodeTokS - 427.4) < 0.2 &&
+            Math.Abs(q.BestDecodeTokS - 554.0) < 0.1 &&
+            Math.Abs(RunHistoryStore.EffectivePeakRate(q, true) - 587.7) < 0.1 &&
+            Math.Abs(q.ActualPrefillTokS - 11806.3) < 1.0 &&
+            Math.Abs(q.BestPrefillTokS - 11806.3) < 1.0 &&
+            Math.Abs(RunHistoryStore.EffectivePeakRate(q, false) - 11806.3) < 1.0 &&
+            q.ActualPrefillShortSkippedCount == 3 &&
+            q.DraftsAccepted == 7056 && q.DraftsOffered == 8081 &&
+            Math.Abs(q.ExpertHitRate - 0.952) < 0.005 &&
+            Math.Abs(q.TotalPromptMs - 2002.2) < 0.2 &&
+            Math.Abs(q.TotalDecodeMs - 21493.0) < 1.0 &&
+            q.RuntimeRates.Prefill.Samples == 0,
+            "D parity: 2026-12-21 22:32 replay matches Official Basalt bench/totals and rejects stale 184.8 [" +
+            q.ActualDecodeTokS + "," + q.ActualPrefillTokS + "," + q.BestPrefillTokS + "," +
+            RunHistoryStore.EffectivePeakRate(q, false) + "," + q.ExpertHitRate + "]");
+
+        string path = Path.Combine(root, "parity.json");
+        var store = new RunHistoryStore(path);
+        Assert(store.Save(rec), "D parity: record saves");
+        using (var dlg = new RunHistoryDialog(store))
+        {
+            string compact = dlg.DetailsText;
+            Assert(compact.IndexOf("解码 tok/s\t427.4\t554.0\t587.7", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("预填充 tok/s\t11806.3\t11806.3\t11806.3", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("基准测试 · Bench (tok/s)", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("官方", StringComparison.Ordinal) < 0 &&
+                compact.IndexOf("Conversation\t252.1\tStructured JSON\t554.0", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("Prose\t227.7\tPrefill (16K)\t11,806", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("内存 / GPU 1 显存峰值\t39.8 GiB / 14.7 GiB", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("解码 CPU / GPU 均值\t76.8% / 92.6%", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("草稿接受 / 专家显存命中", StringComparison.Ordinal) < 0 &&
+                compact.IndexOf("GPU 峰值功耗 / 温度", StringComparison.Ordinal) < 0 &&
+                compact.IndexOf("采样最低", StringComparison.Ordinal) < 0 &&
+                compact.IndexOf("184.8", StringComparison.Ordinal) < 0 &&
+                !dlg.DetailsNeedScroll &&
+                LayoutProblems(dlg).Count == 0,
+                "D parity: compact dialog shows BOTH Speed summary and Official Bench items, folds power/temp & draft/expert, fits 900x600 without scroll [\n" + compact + "]");
+            dlg.SetDetailsExpanded(true);
+            string expanded = dlg.DetailsText;
+            Assert(expanded.IndexOf("请求明细", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("Conversation\t", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("Structured JSON\t", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("Prose\t", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("Prefill (16K)\t", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("252.1", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("554.0", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("227.7", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("11,806", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("GPU 峰值功耗 / 温度\t220.9 W / 56.0 °C", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("读取 / 生成总耗时", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("草稿明细\t87.3%", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("专家分布与驻留", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("3,693 / 10,240", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("对话缓存", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("Basalt 引擎\t0.10.0 · a4cfc94f79", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("驱动 / CUDA\t590.10 · CUDA 13.3", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("最小值", StringComparison.Ordinal) < 0 &&
+                LayoutProblems(dlg).Count == 0,
+                "D parity: expanded dialog preserves folded power/temp & draft% and covers all fields without min [\n" + expanded + "]");
+        }
+        string csvPath = Path.Combine(root, "parity.csv");
+        Assert(RunHistoryStore.ExportCsv(csvPath, new List<RunRecord> { rec }), "D parity: CSV exports");
+        Dictionary<string, string> row = ReadCsvRowMap(csvPath, 1);
+        Assert(CsvCell(row, "runtime_prefill_max_tok_s") == "11806.30" &&
+            CsvCell(row, "actual_prefill_tok_s") == "11806.29" &&
+            CsvCell(row, "best_decode_tok_s") == "554.00" &&
+            CsvCell(row, "draft_accepted") == "7056" &&
+            CsvCell(row, "draft_offered") == "8081" &&
+            CsvCell(row, "expert_slots") == "3693" &&
+            CsvCell(row, "expert_total") == "10240" &&
+            !row.ContainsKey("runtime_prefill_min_tok_s"),
+            "D parity: CSV exports exact prefill peak and official columns");
+
+        // 2) Replay the 2026-12-21 23:01 live Official Bench run.
+        var agg2301 = new RunAggregator();
+        agg2301.SetConcurrencyLimit(1);
+        agg2301.ObserveRequests(new[]
+        {
+            new RunRequestRow {
+                Id = "r_0049", Key = "r_0049|200|0", Sequence = 1, Slot = "0", Path = "/v1/chat/completions", Finish = "stop",
+                PromptTokens = 49, Reused = 0, PromptMs = 143.0, OutputTokens = 910, DecodeTokS = 280.6, DecodeMs = 3243.0, TtftS = 0.18,
+                StartTimeSec = 200, DurationS = 3.4, DraftsAccepted = 571, DraftsOffered = 958, DraftLen = 2.67, HasHitRate = true, HitRate = 0.924
+            },
+            new RunRequestRow {
+                Id = "r_0050", Key = "r_0050|204|0", Sequence = 2, Slot = "0", Path = "/v1/chat/completions", Finish = "stop",
+                PromptTokens = 109, Reused = 0, PromptMs = 170.5, OutputTokens = 7230, DecodeTokS = 693.7, DecodeMs = 10422.4, TtftS = 0.21,
+                StartTimeSec = 204, DurationS = 10.6, DraftsAccepted = 6273, DraftsOffered = 6615, DraftLen = 7.54, HasHitRate = true, HitRate = 0.975
+            },
+            new RunRequestRow {
+                Id = "r_0051", Key = "r_0051|215|0", Sequence = 3, Slot = "0", Path = "/v1/chat/completions", Finish = "length",
+                PromptTokens = 30, Reused = 0, PromptMs = 81.6, OutputTokens = 1200, DecodeTokS = 242.5, DecodeMs = 4948.5, TtftS = 0.12,
+                StartTimeSec = 215, DurationS = 5.0, DraftsAccepted = 585, DraftsOffered = 1188, DraftLen = 1.95, HasHitRate = true, HitRate = 0.957
+            },
+            new RunRequestRow {
+                Id = "r_0052", Key = "r_0052|220|0", Sequence = 4, Slot = "0", Path = "/v1/chat/completions", Finish = "length",
+                PromptTokens = 16700, Reused = 0, PromptMs = 1339.7, OutputTokens = 32, DecodeTokS = 117.5, DecodeMs = 272.3, TtftS = 1.40,
+                StartTimeSec = 220, DurationS = 1.6, DraftsAccepted = 14, DraftsOffered = 28, DraftLen = 1.78, HasHitRate = true, HitRate = 0.721
+            }
+        });
+        agg2301.ObserveRuntimeRate(new RunRuntimeRateSample {
+            Phase = "decode", Rate = 769.3, MonotonicSeconds = 208.0, InstanceKey = "svc", RequestKey = "r_0050", PollId = 10
+        });
+        agg2301.ObserveRuntimeRate(new RunRuntimeRateSample {
+            Phase = "prefill", Rate = 12468.1, MonotonicSeconds = 221.0, InstanceKey = "svc", RequestKey = "r_0052", PollId = 11,
+            PromptTokens = 16700, ReusedTokens = 0, PrefillDone = 16700, HasSlotPrefillState = true
+        });
+        agg2301.ObserveBest(693.7, 204.0, 12465.5, 220.0);
+        var rec2301 = agg2301.Build(new RunRecord {
+            Id = "official-parity-2301", StartedAt = "2026-12-21T23:01:22", EndedAt = "2026-12-21T23:02:14",
+            Status = "manual_stop", Profile = "custom", ModelAlias = "Qwen4-35B-A3B-NVFP4", ContextLabel = "512K"
+        });
+        string path2301 = Path.Combine(root, "parity-2301.json");
+        var store2301 = new RunHistoryStore(path2301);
+        Assert(store2301.Save(rec2301), "D parity 2301: record saves");
+        using (var dlg2301 = new RunHistoryDialog(store2301))
+        {
+            string compact = dlg2301.DetailsText;
+            Assert(compact.IndexOf("解码 tok/s\t496.2\t693.7\t769.3", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("预填充 tok/s\t12465.5\t12465.5\t12468.1", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("基准测试 · Bench (tok/s)", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("官方", StringComparison.Ordinal) < 0 &&
+                compact.IndexOf("Conversation\t280.6\tStructured JSON\t693.7", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("Prose\t242.5\tPrefill (16K)\t12,465", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("内存 / GPU 显存峰值", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("草稿接受 / 专家显存命中", StringComparison.Ordinal) < 0 &&
+                compact.IndexOf("GPU 峰值功耗 / 温度", StringComparison.Ordinal) < 0 &&
+                !dlg2301.DetailsNeedScroll &&
+                LayoutProblems(dlg2301).Count == 0,
+                "D parity 2301: compact dual-table Bench view matches screenshot and fits without scroll [\n" + compact + "]");
+        }
+
+        // 3) Non-bench scope-v3 run keeps standard 4-column table and non-clipped subtitle.
+        var normalAgg = new RunAggregator();
+        normalAgg.SetConcurrencyLimit(1);
+        normalAgg.ObserveRequests(new[]
+        {
+            new RunRequestRow {
+                Id = "r_0100", Key = "r_0100|300|0", Sequence = 1, Slot = "0", Path = "/v1/chat/completions", Finish = "stop",
+                PromptTokens = 2048, Reused = 0, PromptMs = 200.0, OutputTokens = 512, DecodeTokS = 260.0, DecodeMs = 1969.2, TtftS = 0.25,
+                StartTimeSec = 300, DurationS = 2.2
+            }
+        });
+        var normalRec = normalAgg.Build(new RunRecord {
+            Id = "normal-v3", StartedAt = "2026-12-21T23:10:00", EndedAt = "2026-12-21T23:11:00",
+            Status = "manual_stop", Profile = "balanced", ModelAlias = "Qwen4-35B-A3B-NVFP4", ContextLabel = "512K"
+        });
+        Assert(RunHistoryStore.TryExtractBenchSummary(normalRec.Requests) == null,
+            "D parity: non-bench run does not match Official Bench");
+        var normalSections = RunHistoryContent.BuildCompactSections(normalRec);
+        Assert(normalSections[0].Title == "速度" &&
+            normalSections[1].Title == "基准测试 · Bench (tok/s)" &&
+            normalSections[1].Rows[0].Cells[0] == "Conversation" &&
+            normalSections[1].Rows[0].Cells[1] == "—" &&
+            normalSections[1].Rows[0].Cells[2] == "Structured JSON" &&
+            normalSections[1].Rows[0].Cells[3] == "—" &&
+            normalSections[1].Rows[1].Cells[0] == "Prose" &&
+            normalSections[1].Rows[1].Cells[1] == "—" &&
+            normalSections[1].Rows[1].Cells[2] == "Prefill (16K)" &&
+            normalSections[1].Rows[1].Cells[3] == "—",
+            "D parity: non-bench run keeps both Speed table and Bench section with dashes");
+        string normalPath = Path.Combine(root, "normal-v3.json");
+        var normalStore = new RunHistoryStore(normalPath);
+        Assert(normalStore.Save(normalRec), "D parity: normal-v3 saves");
+        using (var normalDlg = new RunHistoryDialog(normalStore))
+        {
+            string normalCompact = normalDlg.DetailsText;
+            Assert(normalCompact.IndexOf("官方", StringComparison.Ordinal) < 0 &&
+                !normalDlg.DetailsNeedScroll &&
+                LayoutProblems(normalDlg).Count == 0,
+                "D parity: non-bench dialog shows Bench dashes without scroll or Official wording [\n" + normalCompact + "]");
+        }
+
+        // 4) Live decode smoothing: light 0.8 EMA on small deltas, snap on boundary or large jump.
+        double small = ControlForm.SmoothLiveDecodeRate(200.0, true, false, 220.0);
+        double boundary = ControlForm.SmoothLiveDecodeRate(693.7, true, true, 242.5);
+        double jump = ControlForm.SmoothLiveDecodeRate(240.0, true, false, 600.0);
+        Assert(Math.Abs(small - 216.0) < 0.01 &&
+            Math.Abs(boundary - 242.5) < 0.01 &&
+            Math.Abs(jump - 600.0) < 0.01,
+            "D parity: SmoothLiveDecodeRate uses light 0.8 EMA and snaps on boundary/jump [" +
+            small + "," + boundary + "," + jump + "]");
+
+        // 5) Legacy schema-2 record with corrupted stale prefill max (184.8 < 8434.7) never shows 184.8.
+        var staleLegacy = new RunRecord {
+            Id = "legacy-stale-v2", StartedAt = "2026-12-21T22:32:16", EndedAt = "2026-12-21T22:33:32",
+            Status = "manual_stop",
+            Requests = new RunRequestSummary {
+                ScopeVersion = 2, ActualPrefillSamples = 4, ActualPrefillTokS = 8434.7, PrefillMaxTokS = 393.5,
+                RuntimeRates = new RunRuntimeSamplingSummary {
+                    Prefill = new RunRuntimeRateStats { Samples = 2, MinTokS = 179.0, MaxTokS = 184.8, MeanTokS = 181.9 }
+                }
+            }
+        };
+        double fixedPeak = RunHistoryStore.EffectivePeakRate(staleLegacy.Requests, false);
+        Assert(fixedPeak >= 8434.7 && RunHistoryContent.FullText(staleLegacy, false).IndexOf("184.8", StringComparison.Ordinal) < 0,
+            "D parity: schema-2 stale prefill peak guard prevents peak < average [fixed=" + fixedPeak + "]");
+    }
+
+    private static void BasaltBenchmarkRunnerChecks(string root)
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        Directory.CreateDirectory(root);
+
+        // 1) Deterministic 32,700-char prefill filler matching bench.js shape.
+        string f1 = BasaltBenchmarkRunner.BenchFiller();
+        string f2 = BasaltBenchmarkRunner.BenchFiller();
+        Assert(f1.Length == BasaltBenchmarkRunner.PrefillFillerChars && f1 == f2 &&
+            f1.IndexOf("\t\t", StringComparison.Ordinal) >= 0 &&
+            f1.IndexOf("\t\t# ", StringComparison.Ordinal) >= 0 &&
+            (f1.IndexOf("/tcp", StringComparison.Ordinal) >= 0 || f1.IndexOf("/udp", StringComparison.Ordinal) >= 0),
+            "Bench runner: BenchFiller is deterministic 32,700 chars matching bench.js format");
+
+        // 2) Timings & usage-fallback math.
+        var withTimings = new Dictionary<string, object>
+        {
+            { "timings", new Dictionary<string, object> {
+                { "predicted_n", 1000 }, { "predicted_per_second", 250.5 },
+                { "prompt_n", 16700 }, { "prompt_per_second", 12465.8 },
+                { "draft_n", 800 }, { "draft_n_accepted", 600 }
+            } }
+        };
+        BenchTimings t1 = BasaltBenchmarkRunner.ParseTimings(withTimings, 5000);
+        BenchRowResult rConv = BasaltBenchmarkRunner.BuildRow("conv", t1);
+        BenchRowResult rPre = BasaltBenchmarkRunner.BuildRow("prefill", t1);
+        Assert(t1 != null && !t1.Estimated &&
+            Math.Abs(rConv.TokS - 250.5) < 0.01 &&
+            Math.Abs(rConv.DraftAcceptPct - 75.0) < 0.01 &&
+            Math.Abs(rConv.DraftLen - 2.5) < 0.01 &&
+            Math.Abs(rPre.TokS - 12465.8) < 0.01 &&
+            rPre.Tokens == 16700,
+            "Bench runner: ParseTimings & BuildRow match bench.js");
+
+        var usageOnly = new Dictionary<string, object>
+        {
+            { "usage", new Dictionary<string, object> { { "completion_tokens", 200 }, { "prompt_tokens", 50 } } }
+        };
+        BenchTimings t2 = BasaltBenchmarkRunner.ParseTimings(usageOnly, 2000);
+        Assert(t2 != null && t2.Estimated && Math.Abs(t2.DecodeTokS - 100.0) < 0.1,
+            "Bench runner: usage fallback estimates rate from wall clock");
+
+        // 3) Loopback HTTP mock matching real Basalt /v1/models + /metrics schema (no top-level status in /metrics).
+        string modelsBody = "{\"data\":[{\"id\":\"test-model\",\"status\":{\"value\":\"loading\"},\"asleep\":false}]}";
+        string metricsBody = "{\"live\":{\"state\":\"idle\",\"queued\":0,\"slots\":{\"total\":1,\"active\":0}}}";
+        var requests = new List<Dictionary<string, object>>();
+        var authHeaders = new List<string>();
+        int port;
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        try
+        {
+            probe.Start();
+            port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        }
+        finally
+        {
+            try { probe.Stop(); } catch { }
+        }
+        string prefix = "http://127.0.0.1:" + port + "/";
+        using (var listener = new HttpListener())
+        {
+            listener.Prefixes.Add(prefix);
+            listener.Start();
+            var serverCts = new CancellationTokenSource();
+            var ser = new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+            var serverTask = System.Threading.Tasks.Task.Run(delegate
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = listener.GetContext(); }
+                    catch { break; }
+                    try
+                    {
+                        authHeaders.Add(ctx.Request.Headers["Authorization"] ?? "");
+                        byte[] respBytes;
+                        if (ctx.Request.Url.AbsolutePath == "/v1/models")
+                        {
+                            respBytes = Encoding.UTF8.GetBytes(modelsBody);
+                        }
+                        else if (ctx.Request.Url.AbsolutePath == "/metrics")
+                        {
+                            respBytes = Encoding.UTF8.GetBytes(metricsBody);
+                        }
+                        else
+                        {
+                            string reqBody;
+                            using (var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8))
+                                reqBody = reader.ReadToEnd();
+                            var reqDict = ser.Deserialize<Dictionary<string, object>>(reqBody);
+                            requests.Add(reqDict);
+                            int idx = requests.Count - 1;
+                            double decRate = idx == 0 ? 280.6 : idx == 1 ? 693.7 : idx == 2 ? 242.5 : 117.5;
+                            long outTok = idx == 0 ? 910 : idx == 1 ? 7230 : idx == 2 ? 1200 : 32;
+                            long pTok = idx == 3 ? 16700 : 49;
+                            double pRate = idx == 3 ? 12465.5 : 300.0;
+                            string json = "{\"timings\":{\"predicted_n\":" + outTok +
+                                ",\"predicted_per_second\":" + decRate.ToString(CultureInfo.InvariantCulture) +
+                                ",\"prompt_n\":" + pTok +
+                                ",\"prompt_per_second\":" + pRate.ToString(CultureInfo.InvariantCulture) +
+                                "}}";
+                            respBytes = Encoding.UTF8.GetBytes(json);
+                        }
+                        ctx.Response.ContentType = "application/json";
+                        ctx.Response.ContentLength64 = respBytes.Length;
+                        ctx.Response.OutputStream.Write(respBytes, 0, respBytes.Length);
+                        ctx.Response.Close();
+                    }
+                    catch { try { ctx.Response.Close(); } catch { } }
+                }
+            });
+
+            try
+            {
+                string baseUrl = "http://127.0.0.1:" + port;
+                BenchRunResult loadingRes = BasaltBenchmarkRunner.RunAsync(baseUrl, "k1", null, CancellationToken.None).GetAwaiter().GetResult();
+                Assert(!loadingRes.Success && loadingRes.Rows.Count == 0,
+                    "Bench runner: refuses to run when model is loading");
+
+                modelsBody = "{\"data\":[{\"id\":\"test-model\",\"status\":{\"value\":\"loaded\"},\"asleep\":false}]}";
+                metricsBody = "{\"live\":{\"state\":\"generating\",\"queued\":0,\"slots\":{\"total\":1,\"active\":1}}}";
+                BenchRunResult busyRes = BasaltBenchmarkRunner.RunAsync(baseUrl, "k1", null, CancellationToken.None).GetAwaiter().GetResult();
+                Assert(!busyRes.Success && busyRes.Rows.Count == 0,
+                    "Bench runner: refuses to run when service is busy (live.state)");
+
+                metricsBody = "{\"live\":{\"state\":\"idle\",\"queued\":0,\"slots\":{\"total\":1,\"active\":1}}}";
+                BenchRunResult busySlotRes = BasaltBenchmarkRunner.RunAsync(baseUrl, "k1", null, CancellationToken.None).GetAwaiter().GetResult();
+                Assert(!busySlotRes.Success && busySlotRes.Rows.Count == 0,
+                    "Bench runner: refuses to run when service is busy (live.slots.active)");
+
+                metricsBody = "{\"live\":{\"state\":\"idle\",\"queued\":0,\"slots\":{\"total\":1,\"active\":0}}}";
+                authHeaders.Clear();
+                var steps = new List<int>();
+                BenchRunResult ok = BasaltBenchmarkRunner.RunAsync(baseUrl, "secret-key", delegate(BenchProgress p)
+                {
+                    if (p.Completed) steps.Add(p.Step);
+                }, CancellationToken.None).GetAwaiter().GetResult();
+
+                Assert(ok.Success && ok.Rows.Count == 4 && steps.Count == 4 &&
+                    ok.Rows[0].Label == "Conversation" && Math.Abs(ok.Rows[0].TokS - 280.6) < 0.01 &&
+                    ok.Rows[1].Label == "Structured JSON" && Math.Abs(ok.Rows[1].TokS - 693.7) < 0.01 &&
+                    ok.Rows[2].Label == "Prose" && Math.Abs(ok.Rows[2].TokS - 242.5) < 0.01 &&
+                    ok.Rows[3].Label == "Prefill (16K)" && Math.Abs(ok.Rows[3].TokS - 12465.5) < 0.01,
+                    "Bench runner: 4-step loopback run returns exact Bench rows");
+                Assert(requests.Count == 4 &&
+                    Convert.ToInt32(requests[0]["max_tokens"]) == 1200 &&
+                    Convert.ToInt32(requests[1]["max_tokens"]) == 8192 &&
+                    Convert.ToInt32(requests[2]["max_tokens"]) == 1200 &&
+                    Convert.ToInt32(requests[3]["max_tokens"]) == 32 &&
+                    authHeaders.TrueForAll(h => h == "Bearer secret-key"),
+                    "Bench runner: sends exact max_tokens order and Bearer auth header");
+                var pMsgs = (System.Collections.ArrayList)requests[3]["messages"];
+                var pMsg0 = (Dictionary<string, object>)pMsgs[0];
+                string pContent = Convert.ToString(pMsg0["content"]);
+                Assert(pContent.Length >= BasaltBenchmarkRunner.PrefillFillerChars,
+                    "Bench runner: prefill request carries full 32,700-char filler");
+            }
+            finally
+            {
+                serverCts.Cancel();
+                try { listener.Stop(); } catch { }
+                try { serverTask.Wait(1000); } catch { }
+                serverCts.Dispose();
+            }
+        }
+
+        // 4) RunHistoryDialog layout check with the new Benchmark button at 900x600 and 780x500.
+        string storePath = Path.Combine(root, "bench-ui.json");
+        var store = new RunHistoryStore(storePath);
+        using (var dlg = new RunHistoryDialog(store))
+        {
+            Assert(LayoutProblems(dlg).Count == 0,
+                "Bench UI: 900x600 layout has no overlaps/clipping: " + string.Join("; ", LayoutProblems(dlg).ToArray()));
+            dlg.ClientSize = new Size(780, 500);
+            Assert(LayoutProblems(dlg).Count == 0,
+                "Bench UI: 780x500 layout has no overlaps/clipping: " + string.Join("; ", LayoutProblems(dlg).ToArray()));
+        }
     }
 
     private static void RunHistoryReminderChecks(string root)
@@ -11897,16 +12430,17 @@ private static string[] BenchFixtureLines(string profile)
         gridRec.ModelAlias = "UsageModel";
         gridRec.Requests = MakeUsageSummary();
         List<RunHistorySection> compact = RunHistoryContent.Build(gridRec, false);
-        Assert(compact.Count == 3 &&
-            compact[1].Title == "用量（Token）" &&
-            compact[1].Columns.Count == 3 &&
-            compact[1].Rows.Count == 2 &&
-            compact[1].Rows[0].Labels != null && compact[1].Rows[0].Labels.Length == 3 &&
-            compact[1].Rows[1].Labels != null && compact[1].Rows[1].Labels.Length == 3 &&
-            compact[1].Rows[0].Tooltip.IndexOf("按所有请求累计", StringComparison.Ordinal) >= 0 &&
-            compact[1].Rows[0].Tooltip.IndexOf("不代表单次上下文占用", StringComparison.Ordinal) >= 0 &&
-            compact[1].Footer.IndexOf("请求 12 · 完成 10 · 取消 2", StringComparison.Ordinal) >= 0 &&
-            compact[1].Footer.IndexOf("平均首 token 0.726 s", StringComparison.Ordinal) >= 0,
+        Assert(compact.Count == 4 &&
+            compact[1].Title == "基准测试 · Bench (tok/s)" &&
+            compact[2].Title == "用量（Token）" &&
+            compact[2].Columns.Count == 3 &&
+            compact[2].Rows.Count == 2 &&
+            compact[2].Rows[0].Labels != null && compact[2].Rows[0].Labels.Length == 3 &&
+            compact[2].Rows[1].Labels != null && compact[2].Rows[1].Labels.Length == 3 &&
+            compact[2].Rows[0].Tooltip.IndexOf("按所有请求累计", StringComparison.Ordinal) >= 0 &&
+            compact[2].Rows[0].Tooltip.IndexOf("不代表单次上下文占用", StringComparison.Ordinal) >= 0 &&
+            compact[2].Footer.IndexOf("请求 12 · 完成 10 · 取消 2", StringComparison.Ordinal) >= 0 &&
+            compact[2].Footer.IndexOf("平均首 token 0.726 s", StringComparison.Ordinal) >= 0,
             "U usage: compact layout is one 3-column x 2-row grid with explanation tooltip and status footer");
         string plain = RunHistoryContent.FullText(gridRec, false);
         Assert(plain.IndexOf("输入\t输出\t总量", StringComparison.Ordinal) >= 0 &&
@@ -12036,6 +12570,9 @@ private static string[] BenchFixtureLines(string profile)
         private long mockLiveGenerated;
         private long mockLivePromptTokens;
         private int mockLiveActive;
+        private bool mockSlotHasPrefill;
+        private long mockSlotPrefillDone;
+        private long mockSlotReused;
 
         internal int Port { get { return ((IPEndPoint)listener.LocalEndpoint).Port; } }
 
@@ -12085,6 +12622,17 @@ private static string[] BenchFixtureLines(string profile)
             }
         }
 
+        internal void SetSlotReading(bool hasProgress, long prefillDone, long reused)
+        {
+            lock (gate)
+            {
+                mockSlotHasPrefill = hasProgress;
+                mockSlotPrefillDone = prefillDone;
+                mockSlotReused = reused;
+                RebuildMetricsLocked();
+            }
+        }
+
         private void RebuildMetricsLocked()
         {
             string escaped = (mockModel ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
@@ -12101,7 +12649,11 @@ private static string[] BenchFixtureLines(string profile)
                 ",\"prompt_tokens\":" + mockLivePromptTokens.ToString(CultureInfo.InvariantCulture) +
                 ",\"slots\":{\"total\":1,\"active\":" + mockLiveActive.ToString(CultureInfo.InvariantCulture) + "}}," +
                 "\"engine\":{\"model\":\"" + escaped + "\"},\"requests\":" + mockRequestsJson + "}";
-            slotsJson = "[{\"id\":0,\"ctx_used\":0}]";
+            slotsJson = mockLiveState == "reading"
+                ? "[{\"id\":0,\"ctx_used\":0,\"state\":\"prefill\",\"is_processing\":true,\"prefill_done\":" +
+                    (mockSlotHasPrefill ? mockSlotPrefillDone.ToString(CultureInfo.InvariantCulture) : "null") +
+                    ",\"reused\":" + mockSlotReused.ToString(CultureInfo.InvariantCulture) + "}]"
+                : "[{\"id\":0,\"ctx_used\":0,\"state\":\"idle\",\"is_processing\":false}]";
         }
 
         internal static string RequestJson(int seq, long output, double start, double duration, int slot)

@@ -169,7 +169,7 @@ namespace BasaltLauncher
                 Color.FromArgb(142, 156, 171), false);
             runtimeStatusLabel = AddLabel(this,
                 DownloadMirrors.PreferOfficial
-                    ? UiLanguage.T("下载源 · 官方", "Source · Hugging Face")
+                    ? UiLanguage.T("下载源 · Hugging Face", "Source · Hugging Face")
                     : UiLanguage.T("下载源 · 国内镜像优先", "Source · CN mirror first"),
                 0, 15, 0, 20, 7.4F, Color.FromArgb(96, 198, 157), false);
             runtimeStatusLabel.AutoSize = true;
@@ -747,7 +747,7 @@ namespace BasaltLauncher
             progressBar.ShowProgress(null);
             footerStatus.ForeColor = Color.FromArgb(142, 156, 171);
             footerStatus.Text = DownloadMirrors.PreferOfficial
-                ? UiLanguage.T("正在连接官方源…", "Connecting to Hugging Face…")
+                ? UiLanguage.T("正在连接 Hugging Face…", "Connecting to Hugging Face…")
                 : UiLanguage.T("正在连接下载源（国内镜像优先）…",
                     "Connecting to a download source (domestic mirror first)…");
             ShowDownloadStats(false);

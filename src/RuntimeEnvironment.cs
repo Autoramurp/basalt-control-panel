@@ -442,7 +442,7 @@ namespace BasaltLauncher
             if (!File.Exists(requirements))
             {
                 throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Check,
-                    "运行目录缺少 pyproject.toml 或 requirements.txt，无法创建 Python 环境。请重新解压官方 ZIP。", null,
+                    "运行目录缺少 pyproject.toml 或 requirements.txt，无法创建 Python 环境。请重新解压 Basalt ZIP。", null,
                     requirements, null, 0, 0);
             }
 
@@ -1363,18 +1363,18 @@ namespace BasaltLauncher
                     DiagnosticsLog.Warn(DiagnosticsArea.Environment, "安装 Basalt 环境",
                         "第 4 / 8 步 · Python",
                         result.TimedOut
-                            ? "国内 Python 镜像超时，正在切换官方源重试"
-                            : "国内 Python 镜像未完成，正在切换官方源重试",
+                            ? "国内 Python 镜像超时，正在切换原始源重试"
+                            : "国内 Python 镜像未完成，正在切换原始源重试",
                         Tail(result.AllText, 500));
                     DeleteDirectoryQuiet(env);
                     envVars.Remove("UV_PYTHON_INSTALL_MIRROR");
-                    activeSource = "官方 astral.sh";
+                    activeSource = "astral.sh";
                     downloadClock.Restart();
                     sawExtract = false;
                     sawInterpreter = false;
                     sawDownloaded = false;
                     downloadBytes = 0;
-                    Step(progress, 4, "国内镜像未完成，正在切换官方源", 0.2,
+                    Step(progress, 4, "国内镜像未完成，正在切换原始源", 0.2,
                         null, "Python 3.13", activeSource);
                     result = RunCommand(uvExe,
                         "venv --no-config --managed-python --python 3.13 " + Quote(env),

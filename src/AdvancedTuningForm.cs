@@ -186,7 +186,7 @@ namespace BasaltLauncher
             RoutePriorValue = EngineTuning.NormalizeRoutePrior(routePrior);
             RouteTailSkipValue = EngineTuning.NormalizeRouteTailSkip(info, routeTailSkip);
 
-            var relaxedList = new List<double> { 0.0, 0.5, 0.35, 0.25 };
+            var relaxedList = new List<double> { 0.0, 0.5, 0.35, 0.3, 0.25 };
             if (RelaxedDraftingValue > 0 && !relaxedList.Exists(x => Math.Abs(x - RelaxedDraftingValue) < 0.001))
                 relaxedList.Add(RelaxedDraftingValue);
             relaxedList.Sort(delegate(double a, double b)

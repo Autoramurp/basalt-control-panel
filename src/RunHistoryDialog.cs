@@ -4,6 +4,8 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace BasaltLauncher
@@ -328,49 +330,6 @@ namespace BasaltLauncher
             return UiLanguage.T("旧记录：解码均速不可用", "Legacy record: decode mean unavailable");
         }
 
-        private static string RuntimeSampleValue(int samples, double value, string format)
-        {
-            if (samples <= 0 || samples < 2) return "—";
-            return RateCell(samples, value, format);
-        }
-
-        private static RunHistoryRow RuntimeSampleRow(RunRequestSummary q, bool decode)
-        {
-            string label = decode ? UiLanguage.T("解码 tok/s", "Decode tok/s")
-                : UiLanguage.T("预填充 tok/s", "Prefill tok/s");
-            if (q == null || q.RuntimeRates == null)
-            {
-                return new RunHistoryRow(0, label, "—", "—", "—", "—", "—");
-            }
-            RunRuntimeRateStats stats = decode ? q.RuntimeRates.Decode : q.RuntimeRates.Prefill;
-            if (stats == null || stats.Samples <= 0)
-            {
-                return new RunHistoryRow(0, label,
-                    UiLanguage.T("未采到", "Not sampled"), "—", "—", "0", "—");
-            }
-            return new RunHistoryRow(0, label,
-                RateCell(stats.Samples, stats.MeanTokS, "F2"),
-                RuntimeSampleValue(stats.Samples, stats.MinTokS, "F2"),
-                RuntimeSampleValue(stats.Samples, stats.MaxTokS, "F2"),
-                stats.Samples.ToString(CultureInfo.InvariantCulture),
-                FormatNumber(stats.CoveredSeconds, "F2"));
-        }
-
-        private static string RuntimeMeanMethodNote(string phaseLabel, RunRuntimeRateStats stats)
-        {
-            if (stats == null || stats.Samples <= 0)
-                return UiLanguage.T(phaseLabel + "：未采到有效采样点",
-                    phaseLabel + ": no valid sample points");
-            if (stats.Samples == 1)
-                return UiLanguage.T(phaseLabel + "：1 个有效采样点（仅显示该值，最低/最高为 —；无相邻间隔可加权）",
-                    phaseLabel + ": 1 valid point (value shown; min/max —; no adjacent interval to weight)");
-            if (stats.MeanTimeWeighted)
-                return UiLanguage.T(phaseLabel + "：时间加权（相邻有效点梯形积分 ÷ 覆盖秒数）",
-                    phaseLabel + ": time-weighted (trapezoid over adjacent valid points ÷ covered seconds)");
-            return UiLanguage.T(phaseLabel + "：样本算术平均（存在未形成有效间隔的点，无法可靠时间加权）",
-                phaseLabel + ": arithmetic mean of samples (some points lack a reliable adjacent interval)");
-        }
-
         internal static string StatusShortLabel(string status)
         {
             string s = (status ?? "").ToLowerInvariant();
@@ -584,38 +543,86 @@ internal static string RunTitle(RunRecord run)
             if (run == null) return sections;
             RunRequestSummary q = run.Requests ?? new RunRequestSummary();
 
-            // Speed: request-level merged average plus runtime-sampled extrema.
-            string speedSubtitle = UiLanguage.T(
-                "平均按有效 token 和耗时计算，峰谷取运行中单次采样",
-                "Average = valid tokens ÷ time; extrema = runtime sample points");
+            // Speed: always show overall average / best / peak table.
+            RunBenchSummary bench = RunHistoryStore.TryExtractBenchSummary(q);
+            string speedSubtitle = "";
             if (IsLegacyStats(q))
             {
                 speedSubtitle = q.RuntimeRates == null
                     ? UiLanguage.T("旧记录：均值仅自然完成(stop)，运行采样未采集",
                         "Old record: averages stop-only; runtime sampling not collected")
-                    : UiLanguage.T("旧记录：均值仅自然完成(stop)，峰谷取运行中采样",
-                        "Old record: averages stop-only; extrema from runtime samples");
+                    : UiLanguage.T("旧记录：均值仅自然完成(stop)，最高取运行采样",
+                        "Old record: averages stop-only; peak from runtime samples");
             }
             RunHistorySection speed = TwoColumn(UiLanguage.T("速度", "Speed"), speedSubtitle,
                 new RunHistoryColumn(UiLanguage.T("指标", "Metric"), 0.28f, false, false),
                 new RunHistoryColumn(UiLanguage.T("全程平均", "Average"), 0.24f, true, false),
-                new RunHistoryColumn(UiLanguage.T("采样最低", "Sample min"), 0.24f, true, false),
-                new RunHistoryColumn(UiLanguage.T("采样最高", "Sample max"), 0.24f, true, false));
+                new RunHistoryColumn(UiLanguage.T("单请求最佳", "Best req"), 0.24f, true, false),
+                new RunHistoryColumn(UiLanguage.T("采样最高", "Peak sample"), 0.24f, true, false));
             var decodeRow = new RunHistoryRow(0,
                 UiLanguage.T("解码 tok/s", "Decode tok/s"),
                 SpeedAverage(q, true),
-                SpeedSampleExtreme(q, true, false),
-                SpeedSampleExtreme(q, true, true));
+                SpeedBestRequest(q, true),
+                SpeedSampleMax(q, true));
             decodeRow.Tooltip = SpeedTooltip(q, true);
             speed.Rows.Add(decodeRow);
             var prefillRow = new RunHistoryRow(0,
                 UiLanguage.T("预填充 tok/s", "Prefill tok/s"),
                 SpeedAverage(q, false),
-                SpeedSampleExtreme(q, false, false),
-                SpeedSampleExtreme(q, false, true));
+                SpeedBestRequest(q, false),
+                SpeedSampleMax(q, false));
             prefillRow.Tooltip = SpeedTooltip(q, false);
             speed.Rows.Add(prefillRow);
             sections.Add(speed);
+
+            // 4-item Bench breakdown: always visible (shows "—" when Bench was not run in this session).
+            RunHistorySection benchSection = TwoColumn(
+                UiLanguage.T("基准测试 · Bench (tok/s)", "Bench (tok/s)"), "",
+                new RunHistoryColumn("", 0.31f, false, false),
+                new RunHistoryColumn("", 0.19f, true, false),
+                new RunHistoryColumn("", 0.31f, false, false),
+                new RunHistoryColumn("", 0.19f, true, false));
+            benchSection.HideHeader = true;
+            if (bench != null)
+            {
+                var row1 = new RunHistoryRow(0,
+                    "Conversation",
+                    FormatNumber(bench.ConversationTokS, "F1"),
+                    "Structured JSON",
+                    FormatNumber(bench.StructuredJsonTokS, "F1"));
+                row1.Tooltip = UiLanguage.T(
+                    "Conversation（日常问答解码）: ",
+                    "Conversation (Q&A decode): ") + FormatNumber(bench.ConversationTokS, "F1") + " tok/s · " +
+                    UiLanguage.T(
+                        "Structured JSON（结构化 JSON 生成解码）: ",
+                        "Structured JSON (structured output decode): ") + FormatNumber(bench.StructuredJsonTokS, "F1") + " tok/s";
+                benchSection.Rows.Add(row1);
+                var row2 = new RunHistoryRow(0,
+                    "Prose",
+                    FormatNumber(bench.ProseTokS, "F1"),
+                    bench.PrefillLabel,
+                    Math.Round(bench.Prefill16kTokS).ToString("N0", CultureInfo.InvariantCulture));
+                row2.Tooltip = UiLanguage.T(
+                    "Prose（散文/长文写作解码）: ",
+                    "Prose (essay decode): ") + FormatNumber(bench.ProseTokS, "F1") + " tok/s · " +
+                    bench.PrefillLabel + ": " + FormatNumber(bench.Prefill16kTokS, "F1") + " tok/s (" +
+                    bench.PrefillPromptTokens.ToString("N0", CultureInfo.InvariantCulture) + " token / " +
+                    FormatNumber(bench.PrefillPromptMs / 1000.0, "F2") + " s)";
+                benchSection.Rows.Add(row2);
+            }
+            else
+            {
+                string emptyTip = UiLanguage.T(
+                    "本次运行未执行 4 项基准测试（Bench），无单项数据；运行 Bench 后会自动识别并填入",
+                    "4-item Bench was not run in this session; values populate automatically after running Bench");
+                var row1 = new RunHistoryRow(0, "Conversation", "—", "Structured JSON", "—");
+                row1.Tooltip = emptyTip;
+                var row2 = new RunHistoryRow(0, "Prose", "—", "Prefill (16K)", "—");
+                row2.Tooltip = emptyTip;
+                benchSection.Rows.Add(row1);
+                benchSection.Rows.Add(row2);
+            }
+            sections.Add(benchSection);
 
             // Usage: 3-column x 2-row centered token grid plus one compact status line.
             RunHistorySection usage = TwoColumn(UiLanguage.T("用量（Token）", "Usage (Token)"), "",
@@ -650,10 +657,10 @@ internal static string RunTitle(RunRecord run)
             usage.Footer = UsageStatusText(q);
             sections.Add(usage);
 
-            // Hardware: compact peaks and decode means only.
+            // Hardware: unified 2-row compact block (power/temp & draft/expert live in More details).
             RunHistorySection hardware = TwoColumnSection(UiLanguage.T("硬件", "Hardware"));
             hardware.HideHeader = true;
-            AddHardwareSummaryRows(hardware, run);
+            AddCompactBenchHardwareRows(hardware, run);
             sections.Add(hardware);
             return sections;
         }
@@ -683,33 +690,60 @@ internal static string RunTitle(RunRecord run)
             return actualSamples > 0 && ValidPositiveRate(actualValue) ? FormatNumber(actualValue, "F1") : "—";
         }
 
-        internal static string SpeedSampleExtreme(RunRequestSummary q, bool decode, bool max)
+        internal static string SpeedBestRequest(RunRequestSummary q, bool decode)
         {
-            RunRuntimeRateStats stats = RuntimeStats(q, decode);
-            if (stats == null || stats.Samples <= 0)
-                return UiLanguage.T("未采到", "Not sampled");
-            double value = max ? stats.MaxTokS : stats.MinTokS;
+            if (q == null) return "—";
+            double value;
+            if (IsLegacyStats(q))
+            {
+                int samples = decode ? q.DecodeSamples : q.PrefillSamples;
+                value = decode ? q.DecodeMaxTokS : q.PrefillMaxTokS;
+                return samples > 0 && ValidPositiveRate(value) ? FormatNumber(value, "F1") : "—";
+            }
+            value = decode ? q.BestDecodeTokS : q.BestPrefillTokS;
             if (!ValidPositiveRate(value))
+                value = decode ? q.ActualDecodeMaxTokS : q.ActualPrefillMaxTokS;
+            if (!ValidPositiveRate(value))
+                value = decode ? q.DecodeMaxTokS : q.PrefillMaxTokS;
+            return ValidPositiveRate(value) ? FormatNumber(value, "F1") : "—";
+        }
+
+        internal static string SpeedSampleMax(RunRequestSummary q, bool decode)
+        {
+            if (q == null) return UiLanguage.T("未采到", "Not sampled");
+            if (IsLegacyStats(q))
+            {
+                RunRuntimeRateStats stats = RuntimeStats(q, decode);
+                if (stats == null || stats.Samples <= 0 || !ValidPositiveRate(stats.MaxTokS))
+                    return UiLanguage.T("未采到", "Not sampled");
+                return FormatNumber(stats.MaxTokS, "F1");
+            }
+            double peak = RunHistoryStore.EffectivePeakRate(q, decode);
+            if (!ValidPositiveRate(peak))
                 return UiLanguage.T("未采到", "Not sampled");
-            return FormatNumber(value, "F1");
+            return FormatNumber(peak, "F1");
         }
 
         private static string SpeedTooltip(RunRequestSummary q, bool decode)
         {
             string phase = decode ? UiLanguage.T("解码", "Decode") : UiLanguage.T("预填充", "Prefill");
             RunRuntimeRateStats stats = RuntimeStats(q, decode);
+            string prefillNote = !decode && q != null && q.ActualPrefillShortSkippedCount > 0
+                ? UiLanguage.T("；已跳过短提示 " + q.ActualPrefillShortSkippedCount + " 条（<512 新读）",
+                    "; skipped " + q.ActualPrefillShortSkippedCount + " short prompts (<512 new)")
+                : "";
             if (stats == null)
             {
-                return IsLegacyStats(q)
+                return (IsLegacyStats(q)
                     ? UiLanguage.T("旧记录未采集运行采样；均值为自然完成(stop)请求合并值",
                         "Old record has no runtime samples; average is the stop-only merged value")
                     : UiLanguage.T("未采集运行采样；平均按有效 token 和耗时计算",
-                        "Runtime sampling not collected; average uses valid tokens ÷ time");
+                        "Runtime sampling not collected; average uses valid tokens ÷ time")) + prefillNote;
             }
             if (stats.Samples <= 0)
             {
-                string empty = UiLanguage.T(phase + "：未采到有效采样点；平均按有效 token 和耗时计算",
-                    phase + ": no valid sample points; average uses valid tokens ÷ time");
+                string empty = UiLanguage.T(phase + "：未采到有效运行采样点；最高融合单请求与 /metrics.best",
+                    phase + ": no valid runtime sample points; peak fuses single-request and /metrics.best") + prefillNote;
                 if (stats.MixedConcurrencySkipped > 0)
                     empty += UiLanguage.T("；混合并发漏采 " + stats.MixedConcurrencySkipped + " 次",
                         "; mixed concurrency skipped " + stats.MixedConcurrencySkipped + " polls");
@@ -725,10 +759,10 @@ internal static string RunTitle(RunRecord run)
             string text = UiLanguage.T(
                 phase + "：采样点数 " + stats.Samples + " · 覆盖 " +
                 FormatNumber(stats.CoveredSeconds, "F2") + " s · " + method +
-                "；平均按有效 token 和耗时计算，峰谷取运行中单次采样",
+                "；单请求最佳取引擎 best 与有效请求最大值，采样最高融合运行峰值",
                 phase + ": " + stats.Samples + " sample points · covered " +
                 FormatNumber(stats.CoveredSeconds, "F2") + " s · " + method +
-                "; average uses valid tokens ÷ time, extrema are runtime sample points");
+                "; best req uses engine best and valid requests, peak sample fuses runtime maximum") + prefillNote;
             if (stats.MixedConcurrencySkipped > 0)
                 text += UiLanguage.T("；混合并发漏采 " + stats.MixedConcurrencySkipped + " 次",
                     "; mixed concurrency skipped " + stats.MixedConcurrencySkipped + " polls");
@@ -874,13 +908,8 @@ internal static string RunTitle(RunRecord run)
             return FormatNumber(mib / 1024.0, "F1") + " GiB";
         }
 
-        private static void AddHardwareSummaryRows(RunHistorySection hardware, RunRecord run)
+        private static SortedDictionary<int, double> CollectGpuVramPeaks(RunRecord run)
         {
-            double ram;
-            bool hasRam = TryPhasePeak(run, "systemRamUsedMiB", out ram);
-            AddKeyValue(hardware, UiLanguage.T("系统内存峰值", "System memory peak"),
-                hasRam ? PeakGiBText(ram) : "—", 0);
-
             var gpuPeaks = new SortedDictionary<int, double>();
             if (run != null && run.Phases != null)
             {
@@ -907,21 +936,40 @@ internal static string RunTitle(RunRecord run)
                     }
                 }
             }
-            if (gpuPeaks.Count > 0)
+            return gpuPeaks;
+        }
+
+        private static void AddCompactBenchHardwareRows(RunHistorySection hardware, RunRecord run)
+        {
+            double ram;
+            bool hasRam = TryPhasePeak(run, "systemRamUsedMiB", out ram);
+            string ramText = hasRam ? PeakGiBText(ram) : "—";
+            SortedDictionary<int, double> gpuPeaks = CollectGpuVramPeaks(run);
+            if (gpuPeaks.Count == 1)
             {
                 foreach (var gpu in gpuPeaks)
                 {
                     AddKeyValue(hardware,
-                        UiLanguage.T("GPU " + (gpu.Key + 1) + " 显存峰值", "GPU " + (gpu.Key + 1) + " VRAM peak"),
-                        PeakGiBText(gpu.Value), 0);
+                        UiLanguage.T("内存 / GPU " + (gpu.Key + 1) + " 显存峰值",
+                            "RAM / GPU " + (gpu.Key + 1) + " VRAM peak"),
+                        ramText + " / " + PeakGiBText(gpu.Value), 0);
                 }
+            }
+            else if (gpuPeaks.Count > 1)
+            {
+                var vParts = new List<string>();
+                foreach (var gpu in gpuPeaks) vParts.Add(PeakGiBText(gpu.Value));
+                AddKeyValue(hardware,
+                    UiLanguage.T("内存 / GPU 显存峰值", "RAM / GPU VRAM peak"),
+                    ramText + " / " + string.Join(" + ", vParts.ToArray()), 0);
             }
             else
             {
                 double totalVram;
                 bool hasVram = TryPhasePeak(run, "vramUsedMiB", out totalVram);
-                AddKeyValue(hardware, UiLanguage.T("GPU 显存峰值", "GPU VRAM peak"),
-                    hasVram ? PeakGiBText(totalVram) : "—", 0);
+                AddKeyValue(hardware,
+                    UiLanguage.T("内存 / GPU 显存峰值", "RAM / GPU VRAM peak"),
+                    ramText + " / " + (hasVram ? PeakGiBText(totalVram) : "—"), 0);
             }
 
             double cpuMean, gpuMean;
@@ -931,13 +979,6 @@ internal static string RunTitle(RunRecord run)
             string gpuText = hasGpu ? FormatNumber(gpuMean, "F1") + "%" : "—";
             AddKeyValue(hardware, UiLanguage.T("解码 CPU / GPU 均值", "Decode CPU / GPU mean"),
                 cpuText + " / " + gpuText, 0);
-
-            double power, temp;
-            bool hasPower = TryPhasePeak(run, "gpuPowerW", out power);
-            bool hasTemp = TryPhasePeak(run, "gpuTempC", out temp);
-            AddKeyValue(hardware, UiLanguage.T("GPU 峰值功耗 / 温度", "GPU peak power / temperature"),
-                (hasPower ? FormatNumber(power, "F1") + " W" : "—") + " / " +
-                (hasTemp ? FormatNumber(temp, "F1") + " °C" : "—"), 0);
         }
 
         internal static bool NaturalMatchesActual(RunRequestSummary q)
@@ -962,32 +1003,153 @@ internal static string RunTitle(RunRecord run)
         {
             RunHistorySection natural = TwoColumn(
                 UiLanguage.T("自然完成对照（仅 stop）", "Natural-complete comparison (stop only)"),
-                UiLanguage.T("仅 stop；最低/最高为单请求均速，不是全程采样峰谷",
-                    "Stop only; min/max are per-request averages, not runtime sample extrema"),
-                new RunHistoryColumn(UiLanguage.T("指标", "Metric"), 0.34f, false, false),
-                new RunHistoryColumn(UiLanguage.T("平均", "Avg"), 0.17f, true, false),
-                new RunHistoryColumn(UiLanguage.T("最低", "Min"), 0.17f, true, false),
-                new RunHistoryColumn(UiLanguage.T("最高", "Max"), 0.17f, true, false),
-                new RunHistoryColumn(UiLanguage.T("样本", "N"), 0.15f, true, false));
+                UiLanguage.T("仅 stop；最高为单请求均速，不是全程采样峰值",
+                    "Stop only; max is per-request average, not runtime peak"),
+                new RunHistoryColumn(UiLanguage.T("指标", "Metric"), 0.40f, false, false),
+                new RunHistoryColumn(UiLanguage.T("平均", "Avg"), 0.22f, true, false),
+                new RunHistoryColumn(UiLanguage.T("最高", "Max"), 0.22f, true, false),
+                new RunHistoryColumn(UiLanguage.T("样本", "N"), 0.16f, true, false));
             natural.Rows.Add(new RunHistoryRow(0,
                 UiLanguage.T("解码请求均速 (tok/s)", "Decode request rate (tok/s)"),
                 RateCell(q.DecodeSamples, q.DecodeTokS, "F2"),
-                RangeCell(q.DecodeSamples, q.DecodeMinTokS, "F2"),
                 RangeCell(q.DecodeSamples, q.DecodeMaxTokS, "F2"),
                 q.DecodeSamples.ToString(CultureInfo.InvariantCulture)));
             natural.Rows.Add(new RunHistoryRow(0,
                 UiLanguage.T("预填充请求均速 (tok/s)", "Prefill request rate (tok/s)"),
                 RateCell(q.PrefillSamples, q.PrefillTokS, "F2"),
-                RangeCell(q.PrefillSamples, q.PrefillMinTokS, "F2"),
                 RangeCell(q.PrefillSamples, q.PrefillMaxTokS, "F2"),
                 q.PrefillSamples.ToString(CultureInfo.InvariantCulture)));
             natural.Rows.Add(new RunHistoryRow(0,
                 UiLanguage.T("首 token (s)", "First token (s)"),
                 RateCell(q.FirstTokenSamples, q.FirstTokenMeanS, "F3"),
-                RangeCell(q.FirstTokenSamples, q.FirstTokenMinS, "F3"),
                 RangeCell(q.FirstTokenSamples, q.FirstTokenMaxS, "F3"),
                 q.FirstTokenSamples.ToString(CultureInfo.InvariantCulture)));
             return natural;
+        }
+
+        private static string CompactTokenShort(long tokens)
+        {
+            if (tokens >= 1000000L) return (tokens / 1000000.0).ToString("F1", CultureInfo.InvariantCulture) + "M";
+            if (tokens >= 100000L) return Math.Round(tokens / 1000.0).ToString("F0", CultureInfo.InvariantCulture) + "k";
+            if (tokens >= 1000L) return (tokens / 1000.0).ToString("F1", CultureInfo.InvariantCulture) + "k";
+            return tokens.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static RunHistorySection RequestDetailsSection(List<RunRequestEntry> entries, RunBenchSummary bench)
+        {
+            bool anyDraft = false;
+            bool anyExpert = false;
+            foreach (RunRequestEntry e in entries)
+            {
+                if (e == null) continue;
+                if (e.DraftsOffered > 0) anyDraft = true;
+                if (e.HasHitRate) anyExpert = true;
+            }
+            bool hasExtra = anyDraft || anyExpert;
+            var cols = new List<RunHistoryColumn>
+            {
+                new RunHistoryColumn(UiLanguage.T("请求", "Req"), hasExtra ? 0.21f : 0.24f, false, true),
+                new RunHistoryColumn(UiLanguage.T("提示词", "Prompt"), hasExtra ? 0.14f : 0.17f, true, true),
+                new RunHistoryColumn(UiLanguage.T("预填充", "Prefill"), hasExtra ? 0.13f : 0.16f, true, false),
+                new RunHistoryColumn(UiLanguage.T("输出", "Output"), hasExtra ? 0.13f : 0.15f, true, false),
+                new RunHistoryColumn(UiLanguage.T("解码", "Decode"), hasExtra ? 0.13f : 0.15f, true, false),
+                new RunHistoryColumn("TTFT", hasExtra ? 0.11f : 0.13f, true, false)
+            };
+            if (hasExtra)
+            {
+                string colName = (anyDraft && anyExpert)
+                    ? UiLanguage.T("草稿/专家", "Draft/Exp")
+                    : (anyDraft ? UiLanguage.T("草稿", "Draft") : UiLanguage.T("专家", "Expert"));
+                cols.Add(new RunHistoryColumn(colName, 0.15f, true, true));
+            }
+            RunHistorySection sec = TwoColumn(
+                UiLanguage.T("请求明细", "Request details"),
+                UiLanguage.T("最近 " + entries.Count + " 条（预填充仅显示新读 ≥512 token）",
+                    "Last " + entries.Count + " requests (prefill shown for ≥512 new)"),
+                cols.ToArray());
+            for (int i = 0; i < entries.Count; i++)
+            {
+                RunRequestEntry e = entries[i];
+                if (e == null) continue;
+                string finish = (e.Finish ?? "").Trim().ToLowerInvariant();
+                string reqLabel;
+                if (bench != null && i == bench.ConvIndex) reqLabel = "Conversation";
+                else if (bench != null && i == bench.StructIndex) reqLabel = "Structured JSON";
+                else if (bench != null && i == bench.ProseIndex) reqLabel = "Prose";
+                else if (bench != null && i == bench.PrefillIndex) reqLabel = bench.PrefillLabel;
+                else
+                {
+                    reqLabel = e.Id ?? "—";
+                    if (finish == "length") reqLabel += UiLanguage.T("·截断", "·len");
+                    else if (finish.IndexOf("cancel", StringComparison.Ordinal) >= 0) reqLabel += UiLanguage.T("·取消", "·cnl");
+                    else if (finish.IndexOf("error", StringComparison.Ordinal) >= 0) reqLabel += UiLanguage.T("·错", "·err");
+                }
+                string promptText = e.PromptTokens > 0 ? CompactTokenShort(e.PromptTokens) : "—";
+                if (e.PromptTokens > 0 && e.ReusedTokens > 0)
+                {
+                    int pct = (int)Math.Round(100.0 * Math.Min(e.PromptTokens, e.ReusedTokens) / e.PromptTokens);
+                    promptText += " (" + pct + "%)";
+                }
+                long newRead = Math.Max(0, e.PromptTokens - Math.Min(e.PromptTokens, e.ReusedTokens));
+                double prefillRate = (newRead >= RunAggregator.MinPrefillRateTokens && e.PromptMs > 0)
+                    ? newRead / (e.PromptMs / 1000.0) : 0;
+                string prefillText = (prefillRate > 0 && prefillRate <= RunAggregator.MaxPlausiblePrefillTokS)
+                    ? Math.Round(prefillRate).ToString("N0", CultureInfo.InvariantCulture) : "—";
+                string outText = e.OutputTokens > 0 ? e.OutputTokens.ToString("N0", CultureInfo.InvariantCulture) : "0";
+                string decText = ValidPositiveRate(e.DecodeTokS) ? FormatNumber(e.DecodeTokS, "F1") : "—";
+                string ttftText = e.TtftS > 0 ? FormatNumber(e.TtftS, "F2") + "s" : "—";
+                var cells = new List<string> { reqLabel, promptText, prefillText, outText, decText, ttftText };
+                if (anyDraft || anyExpert)
+                {
+                    string dStr = e.DraftsOffered > 0
+                        ? Math.Round(100.0 * e.DraftsAccepted / e.DraftsOffered).ToString("F0", CultureInfo.InvariantCulture) + "%"
+                        : "—";
+                    string hStr = e.HasHitRate
+                        ? (100.0 * e.HitRate).ToString("F1", CultureInfo.InvariantCulture) + "%"
+                        : "—";
+                    if (anyDraft && anyExpert) cells.Add(dStr + " / " + hStr);
+                    else if (anyDraft) cells.Add(dStr);
+                    else cells.Add(hStr);
+                }
+                var row = new RunHistoryRow(0, cells.ToArray());
+                var tip = new StringBuilder();
+                tip.Append(e.Id ?? "—");
+                if (!string.IsNullOrEmpty(e.Path)) tip.Append(" · ").Append(e.Path);
+                if (!string.IsNullOrEmpty(e.Finish)) tip.Append(" · ").Append(e.Finish);
+                if (e.DurationS > 0) tip.Append(" · ").Append(FormatNumber(e.DurationS, "F1")).Append(" s");
+                tip.Append("\n").Append(UiLanguage.T("提示词 ", "Prompt "))
+                    .Append(e.PromptTokens.ToString("N0", CultureInfo.InvariantCulture));
+                if (e.ReusedTokens > 0)
+                    tip.Append(UiLanguage.T("（缓存 ", " (cached "))
+                        .Append(e.ReusedTokens.ToString("N0", CultureInfo.InvariantCulture))
+                        .Append(UiLanguage.T("）", ")"));
+                if (e.PromptMs > 0)
+                    tip.Append(" · ").Append(FormatNumber(e.PromptMs / 1000.0, "F2")).Append(" s");
+                if (prefillRate > 0 && prefillRate <= RunAggregator.MaxPlausiblePrefillTokS)
+                    tip.Append(" · ").Append(Math.Round(prefillRate).ToString("N0", CultureInfo.InvariantCulture)).Append(" tok/s");
+                tip.Append("\n").Append(UiLanguage.T("输出 ", "Output "))
+                    .Append(e.OutputTokens.ToString("N0", CultureInfo.InvariantCulture));
+                if (ValidPositiveRate(e.DecodeTokS))
+                    tip.Append(" · ").Append(FormatNumber(e.DecodeTokS, "F1")).Append(" tok/s");
+                if (e.DraftsOffered > 0)
+                    tip.Append(" · ").Append(UiLanguage.T("草稿 ", "draft "))
+                        .Append(e.DraftsAccepted.ToString("N0", CultureInfo.InvariantCulture))
+                        .Append("/").Append(e.DraftsOffered.ToString("N0", CultureInfo.InvariantCulture));
+                if (e.DraftLen > 0)
+                    tip.Append(" dl=").Append(FormatNumber(e.DraftLen, "F1"));
+                if (e.HasHitRate)
+                {
+                    tip.Append(" · ").Append(UiLanguage.T("显存命中 ", "VRAM hit "))
+                        .Append((100.0 * e.HitRate).ToString("F1", CultureInfo.InvariantCulture)).Append("%");
+                    if (e.HasPcieShare && e.PcieShare > 0)
+                        tip.Append(" PCIe=").Append((100.0 * e.PcieShare).ToString("F1", CultureInfo.InvariantCulture)).Append("%");
+                    if (e.HasSsdShare && e.SsdShare > 0)
+                        tip.Append(" SSD=").Append((100.0 * e.SsdShare).ToString("F1", CultureInfo.InvariantCulture)).Append("%");
+                }
+                row.Tooltip = tip.ToString();
+                sec.Rows.Add(row);
+            }
+            return sec;
         }
 
         private static string RuntimeSamplingDetail(RunRequestSummary q, bool decode)
@@ -1030,11 +1192,98 @@ internal static string RunTitle(RunRecord run)
             if (run == null) return sections;
             RunRequestSummary q = run.Requests ?? new RunRequestSummary();
 
+            RunBenchSummary bench = RunHistoryStore.TryExtractBenchSummary(q);
+            if (q.RecentRequests != null && q.RecentRequests.Count > 0)
+                sections.Add(RequestDetailsSection(q.RecentRequests, bench));
+
             if (!NaturalMatchesActual(q))
                 sections.Add(NaturalCompareSection(q));
 
             RunHistorySection extra = TwoColumnSection(UiLanguage.T("统计补充", "Additional stats"));
             extra.HideHeader = true;
+            double power, temp;
+            bool hasPower = TryPhasePeak(run, "gpuPowerW", out power);
+            bool hasTemp = TryPhasePeak(run, "gpuTempC", out temp);
+            if (hasPower || hasTemp)
+            {
+                AddKeyValue(extra, UiLanguage.T("GPU 峰值功耗 / 温度", "GPU peak power / temperature"),
+                    (hasPower ? FormatNumber(power, "F1") + " W" : "—") + " / " +
+                    (hasTemp ? FormatNumber(temp, "F1") + " °C" : "—"), 0);
+            }
+            if (q.TotalPromptMs > 0 || q.TotalDecodeMs > 0)
+            {
+                AddKeyValue(extra,
+                    UiLanguage.T("读取 / 生成总耗时", "Total read / generate time"),
+                    FormatNumber(q.TotalPromptMs / 1000.0, "F2") + " s / " +
+                    FormatNumber(q.TotalDecodeMs / 1000.0, "F2") + " s", 0);
+            }
+            if (q.DraftsOffered > 0 || q.DraftLenMean > 0)
+            {
+                var dParts = new List<string>();
+                if (q.DraftsOffered > 0)
+                {
+                    dParts.Add((100.0 * q.DraftsAccepted / q.DraftsOffered).ToString("F1", CultureInfo.InvariantCulture) + "%");
+                    dParts.Add(UiLanguage.T("已接受 ", "accepted ") +
+                        q.DraftsAccepted.ToString("N0", CultureInfo.InvariantCulture) + " / " +
+                        q.DraftsOffered.ToString("N0", CultureInfo.InvariantCulture));
+                    dParts.Add(UiLanguage.T("拒绝 ", "rejected ") +
+                        Math.Max(0, q.DraftsOffered - q.DraftsAccepted).ToString("N0", CultureInfo.InvariantCulture));
+                }
+                if (q.DraftLenMean > 0)
+                    dParts.Add(UiLanguage.T("平均窗口 ", "avg window ") + FormatNumber(q.DraftLenMean, "F1"));
+                AddKeyValue(extra, UiLanguage.T("草稿明细", "Drafting details"),
+                    string.Join(" · ", dParts.ToArray()), 0);
+            }
+            if (run.ExpertTotal > 0 || q.ExpertHitSamples > 0 || run.SpillExperts > 0)
+            {
+                var eParts = new List<string>();
+                if (run.ExpertTotal > 0)
+                {
+                    eParts.Add(UiLanguage.T("显存驻留 ", "VRAM resident ") +
+                        Math.Min(run.ExpertSlots, run.ExpertTotal).ToString("N0", CultureInfo.InvariantCulture) + " / " +
+                        run.ExpertTotal.ToString("N0", CultureInfo.InvariantCulture));
+                }
+                if (run.SpillExperts > 0)
+                {
+                    eParts.Add(UiLanguage.T("SSD 溢出 ", "SSD spill ") +
+                        run.SpillExperts.ToString("N0", CultureInfo.InvariantCulture) +
+                        (run.SpillBytes > 0 ? " (" + FormatNumber(run.SpillBytes / (1024.0 * 1024.0 * 1024.0), "F1") + " GiB)" : ""));
+                }
+                if (q.ExpertHitSamples > 0)
+                {
+                    double cpuShare = Math.Max(0, 1.0 - q.ExpertHitRate - q.ExpertPcieShare - q.ExpertSsdShare);
+                    if (cpuShare > 0.0005)
+                        eParts.Add(UiLanguage.T("内存 ", "RAM ") + (100.0 * cpuShare).ToString("F1", CultureInfo.InvariantCulture) + "%");
+                    if (q.ExpertPcieShare > 0.0005)
+                        eParts.Add(UiLanguage.T("对等卡 ", "peer ") + (100.0 * q.ExpertPcieShare).ToString("F1", CultureInfo.InvariantCulture) + "%");
+                    if (q.ExpertSsdShare > 0.0005)
+                        eParts.Add("SSD " + (100.0 * q.ExpertSsdShare).ToString("F1", CultureInfo.InvariantCulture) + "%");
+                }
+                if (eParts.Count > 0)
+                    AddKeyValue(extra, UiLanguage.T("专家分布与驻留", "Expert placement"),
+                        string.Join(" · ", eParts.ToArray()), run.SpillExperts > 0 ? 1 : 0);
+            }
+            if (run.Conversation != null &&
+                (run.Conversation.Parked > 0 || run.Conversation.Bytes > 0 ||
+                 run.Conversation.Evictions > 0 || run.Conversation.Refused > 0 ||
+                 run.Conversation.Restored > 0))
+            {
+                var cParts = new List<string>();
+                if (run.Conversation.Parked > 0 || run.Conversation.Bytes > 0)
+                    cParts.Add(UiLanguage.T("已缓存 ", "cached ") + run.Conversation.Parked +
+                        UiLanguage.T(" 条", "") +
+                        (run.Conversation.Bytes > 0 ? " (" + FormatNumber(run.Conversation.Bytes / (1024.0 * 1024.0 * 1024.0), "F1") + " GiB)" : ""));
+                if (run.Conversation.Evictions > 0)
+                    cParts.Add(UiLanguage.T("逐出 ", "evicted ") + run.Conversation.Evictions);
+                if (run.Conversation.Refused > 0)
+                    cParts.Add(UiLanguage.T("暂存被拒 ", "refused ") + run.Conversation.Refused);
+                if (run.Conversation.Restored > 0)
+                    cParts.Add(UiLanguage.T("上次恢复 ", "last restore ") +
+                        run.Conversation.Restored.ToString("N0", CultureInfo.InvariantCulture) + " tok" +
+                        (run.Conversation.RestoredMs > 0 ? " (" + Math.Round(run.Conversation.RestoredMs) + " ms)" : ""));
+                AddKeyValue(extra, UiLanguage.T("对话缓存", "Conversation cache"),
+                    string.Join(" · ", cParts.ToArray()), 0);
+            }
             if (!IsLegacyStats(q))
             {
                 string wall;
@@ -1085,12 +1334,11 @@ internal static string RunTitle(RunRecord run)
                         UiLanguage.T("硬件分阶段 · ", "Hardware by phase · ") + PhaseTitle(phase),
                         UiLanguage.T("持续 ", "duration ") + FormatNumber(p.Seconds, "F1") +
                         UiLanguage.T(" 秒 · 样本 ", " s · samples ") + p.Samples,
-                        new RunHistoryColumn(UiLanguage.T("指标", "Metric"), 0.30f, false, false),
-                        new RunHistoryColumn(UiLanguage.T("均值", "Mean"), 0.14f, true, false),
-                        new RunHistoryColumn("P95", 0.14f, true, false),
-                        new RunHistoryColumn(UiLanguage.T("峰值", "Peak"), 0.14f, true, false),
-                        new RunHistoryColumn(UiLanguage.T("最小值", "Min"), 0.14f, true, false),
-                        new RunHistoryColumn(UiLanguage.T("样本", "Samples"), 0.14f, true, false));
+                        new RunHistoryColumn(UiLanguage.T("指标", "Metric"), 0.34f, false, false),
+                        new RunHistoryColumn(UiLanguage.T("均值", "Mean"), 0.17f, true, false),
+                        new RunHistoryColumn("P95", 0.17f, true, false),
+                        new RunHistoryColumn(UiLanguage.T("峰值", "Peak"), 0.17f, true, false),
+                        new RunHistoryColumn(UiLanguage.T("样本", "Samples"), 0.15f, true, false));
                     if (p.Values != null)
                     {
                         var emitted = new HashSet<string>(StringComparer.Ordinal);
@@ -1114,7 +1362,7 @@ internal static string RunTitle(RunRecord run)
                     if (metrics.Rows.Count == 0)
                     {
                         metrics.Rows.Add(new RunHistoryRow(0, UiLanguage.T("暂无采样指标", "No samples recorded"),
-                            "—", "—", "—", "—", "—"));
+                            "—", "—", "—", "—"));
                     }
                     sections.Add(metrics);
                 }
@@ -1130,10 +1378,40 @@ internal static string RunTitle(RunRecord run)
                     RunGpuSnapshot gpu = run.Gpus[i];
                     if (gpu == null) continue;
                     hasGpuRows = true;
-                    AddKeyValue(snapshot, "GPU " + (i + 1).ToString(CultureInfo.InvariantCulture),
-                        (gpu.Name ?? "GPU") + " · " +
-                        FormatNumber(gpu.MemoryTotalMiB / 1024.0, "F1") + " GiB", 0);
+                    string gLabel = (gpu.Name ?? "GPU") + " · " +
+                        FormatNumber(gpu.MemoryTotalMiB / 1024.0, "F1") + " GiB";
+                    if (!string.IsNullOrEmpty(gpu.PcieLink)) gLabel += " · " + gpu.PcieLink;
+                    if (gpu.H2dGbps > 0) gLabel += " · H2D " + FormatNumber(gpu.H2dGbps, "F1") + " GB/s";
+                    if (gpu.PowerLimitW > 0) gLabel += " · " + Math.Round(gpu.PowerLimitW) + " W";
+                    AddKeyValue(snapshot, "GPU " + (i + 1).ToString(CultureInfo.InvariantCulture), gLabel, 0);
+                    if (gpu.VramExpertsMiB > 0 || gpu.VramKvMiB > 0)
+                    {
+                        var vParts = new List<string>();
+                        if (gpu.VramExpertsMiB > 0)
+                            vParts.Add(UiLanguage.T("专家 ", "experts ") + FormatNumber(gpu.VramExpertsMiB / 1024.0, "F1") + " GiB");
+                        if (gpu.VramKvMiB > 0)
+                            vParts.Add("KV " + FormatNumber(gpu.VramKvMiB / 1024.0, "F1") + " GiB");
+                        AddKeyValue(snapshot, UiLanguage.T("显存构成", "VRAM breakdown"),
+                            string.Join(" · ", vParts.ToArray()), 0);
+                    }
+                    if (!string.IsNullOrEmpty(gpu.Throttle))
+                    {
+                        AddKeyValue(snapshot, UiLanguage.T("GPU 降频", "GPU throttling"), gpu.Throttle, 1);
+                    }
                 }
+            }
+            if (!string.IsNullOrEmpty(run.DriverVersion) || !string.IsNullOrEmpty(run.CudaVersion))
+            {
+                string drv = string.IsNullOrEmpty(run.DriverVersion) ? "—" : run.DriverVersion;
+                if (!string.IsNullOrEmpty(run.CudaVersion)) drv += " · CUDA " + run.CudaVersion;
+                AddKeyValue(snapshot, UiLanguage.T("驱动 / CUDA", "Driver / CUDA"), drv, 0);
+            }
+            if (!string.IsNullOrEmpty(run.EngineVersion) || !string.IsNullOrEmpty(run.EngineCommit))
+            {
+                string eng = string.IsNullOrEmpty(run.EngineVersion) ? "" : run.EngineVersion;
+                if (!string.IsNullOrEmpty(run.EngineCommit))
+                    eng = string.IsNullOrEmpty(eng) ? run.EngineCommit : eng + " · " + run.EngineCommit;
+                AddKeyValue(snapshot, UiLanguage.T("Basalt 引擎", "Basalt engine"), eng, 0);
             }
             if (run.Hardware != null)
             {
@@ -1175,7 +1453,9 @@ internal static string RunTitle(RunRecord run)
                 IsLegacyStats(q)
                     ? UiLanguage.T("旧记录（schema 1）：无实际请求口径与运行采样",
                         "Legacy (schema 1): no actual scope or runtime sampling")
-                    : UiLanguage.T("当前版本（schema 2）", "Current (schema 2)"), 0);
+                    : (q.ScopeVersion >= 3
+                        ? UiLanguage.T("当前版本（schema 2 · v3 口径）", "Current (schema 2 · v3)")
+                        : UiLanguage.T("当前版本（schema 2）", "Current (schema 2)")), 0);
             if (!string.IsNullOrEmpty(run.Note))
                 AddKeyValue(diagnostics, UiLanguage.T("备注", "Note"), run.Note, 0);
             sections.Add(diagnostics);
@@ -1200,7 +1480,6 @@ internal static string RunTitle(RunRecord run)
                 FormatNumber(stats.Mean, "F1"),
                 FormatNumber(stats.P95, "F1"),
                 FormatNumber(stats.Max, "F1"),
-                FormatNumber(stats.Min, "F1"),
                 stats.Count.ToString(CultureInfo.InvariantCulture)));
         }
 
@@ -2069,17 +2348,17 @@ internal static string RunTitle(RunRecord run)
 
         private int PadLeft { get { return RunHistoryPaint.Scale(this, 12); } }
         private int PadRight { get { return RunHistoryPaint.Scale(this, 24); } }
-        private int PadTop { get { return RunHistoryPaint.Scale(this, 8); } }
-        private int PadBottom { get { return RunHistoryPaint.Scale(this, 8); } }
+        private int PadTop { get { return RunHistoryPaint.Scale(this, 6); } }
+        private int PadBottom { get { return RunHistoryPaint.Scale(this, 6); } }
         private int CellPadX { get { return RunHistoryPaint.Scale(this, 7); } }
-        private int CellPadY { get { return RunHistoryPaint.Scale(this, 5); } }
-        private int SectionGap { get { return RunHistoryPaint.Scale(this, 8); } }
+        private int CellPadY { get { return RunHistoryPaint.Scale(this, 4); } }
+        private int SectionGap { get { return RunHistoryPaint.Scale(this, 6); } }
         private int ToggleHeight
         {
             get
             {
                 if (toggleHeight > 0) return toggleHeight;
-                return Math.Max(RunHistoryPaint.Scale(this, 30), Font.Height + RunHistoryPaint.Scale(this, 10));
+                return Math.Max(RunHistoryPaint.Scale(this, 28), Font.Height + RunHistoryPaint.Scale(this, 8));
             }
         }
         private int HeaderHeight
@@ -2133,7 +2412,7 @@ internal static string RunTitle(RunRecord run)
             var nextLayout = new List<LayoutSection>();
             totalHeight = 0;
             toggleY = 0;
-            toggleHeight = Math.Max(RunHistoryPaint.Scale(this, 30), Font.Height + RunHistoryPaint.Scale(this, 10));
+            toggleHeight = Math.Max(RunHistoryPaint.Scale(this, 28), Font.Height + RunHistoryPaint.Scale(this, 8));
             if (record != null && sections.Count > 0 && Width > 40)
             {
                 int width = TableWidth;
@@ -2178,7 +2457,7 @@ internal static string RunTitle(RunRecord run)
                         foreach (RunHistoryRow row in section.Rows)
                         {
                             if (row == null) continue;
-                            int rowHeight = Math.Max(RunHistoryPaint.Scale(this, 27),
+                            int rowHeight = Math.Max(RunHistoryPaint.Scale(this, 25),
                                 Font.Height + CellPadY * 2);
                             int cellsCount = row.Cells != null ? row.Cells.Length : 0;
                             for (int c = 0; c < cellsCount && c < ls.Columns.Count; c++)
@@ -2628,8 +2907,12 @@ internal static string RunTitle(RunRecord run)
     internal sealed class RunHistoryDialog : ScaledForm
     {
         private readonly RunHistoryStore store;
+        private readonly Func<string> baseUrlProvider;
+        private readonly Func<string> apiKeyProvider;
+        private readonly Func<Task> onBenchCompletedAsync;
         private readonly RunHistoryListTable list;
         private readonly RunDetailsTableView details;
+        private readonly Button benchButton;
         private readonly Button exportButton;
         private readonly Button deleteButton;
         private readonly Button clearButton;
@@ -2637,10 +2920,28 @@ internal static string RunTitle(RunRecord run)
         private readonly Label statusLabel;
         private List<RunRecord> records = new List<RunRecord>();
         private string statusText = "";
+        private bool statusTextIsInfo;
+        private CancellationTokenSource benchCts;
+        private System.Windows.Forms.Timer benchTimer;
+        private System.Diagnostics.Stopwatch benchWatch;
+        private int benchStep;
+        private string benchStepLabel = "";
 
         internal RunHistoryDialog(RunHistoryStore historyStore)
+            : this(historyStore, null, null, null)
+        {
+        }
+
+        internal RunHistoryDialog(
+            RunHistoryStore historyStore,
+            Func<string> serverBaseUrlProvider,
+            Func<string> serverApiKeyProvider,
+            Func<Task> onBenchmarkCompletedAsync)
         {
             store = historyStore ?? new RunHistoryStore(LauncherStorage.HistoryPath);
+            baseUrlProvider = serverBaseUrlProvider;
+            apiKeyProvider = serverApiKeyProvider;
+            onBenchCompletedAsync = onBenchmarkCompletedAsync;
             Text = UiLanguage.T("运行记录（最近 30 次）", "Run history (last 30)");
             ClientSize = new Size(900, 600);
             MinimumSize = new Size(780, 500);
@@ -2670,7 +2971,7 @@ internal static string RunTitle(RunRecord run)
 
             statusLabel = new Label();
             statusLabel.Location = new Point(12, 556);
-            statusLabel.Size = new Size(496, 32);
+            statusLabel.Size = new Size(400, 32);
             statusLabel.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             statusLabel.AutoEllipsis = true;
             statusLabel.TextAlign = ContentAlignment.MiddleLeft;
@@ -2706,10 +3007,17 @@ internal static string RunTitle(RunRecord run)
             clearButton.Click += delegate { ClearAll(); };
             Controls.Add(clearButton);
 
+            benchButton = MakeButton(UiLanguage.T("基准测试", "Benchmark"));
+            benchButton.Location = new Point(420, 556);
+            benchButton.Size = new Size(90, 32);
+            benchButton.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            benchButton.Click += async delegate { await RunBenchmarkAsync(); };
+            Controls.Add(benchButton);
+
             KeyDown += delegate(object sender, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Escape) Close();
-                else if (e.KeyCode == Keys.Delete) DeleteSelected();
+                else if (e.KeyCode == Keys.Delete && benchCts == null) DeleteSelected();
             };
 
             ApplyThemeColors();
@@ -2788,6 +3096,157 @@ internal static string RunTitle(RunRecord run)
             statusLabel.ForeColor = RunHistoryPalette.Muted;
             list.BackColor = RunHistoryPalette.WindowBack;
             details.BackColor = RunHistoryPalette.WindowBack;
+            if (benchButton != null)
+            {
+                benchButton.FlatAppearance.BorderColor = RunHistoryPalette.Accent;
+                benchButton.ForeColor = RunHistoryPalette.Accent;
+            }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            CancelBenchmark();
+            base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                CancelBenchmark();
+                if (benchTimer != null)
+                {
+                    benchTimer.Dispose();
+                    benchTimer = null;
+                }
+            }
+            base.Dispose(disposing);
+        }
+
+        private void CancelBenchmark()
+        {
+            if (benchCts != null)
+            {
+                try { benchCts.Cancel(); } catch { }
+            }
+            if (benchTimer != null)
+            {
+                try { benchTimer.Stop(); } catch { }
+            }
+        }
+
+        private void UpdateBenchStatusText()
+        {
+            if (benchWatch == null) return;
+            string elapsed = benchWatch.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture) + "s";
+            string text = benchStep > 0
+                ? UiLanguage.T(
+                    "基准测试 " + benchStep + "/4 · " + benchStepLabel + " (" + elapsed + ")…",
+                    "Bench " + benchStep + "/4 · " + benchStepLabel + " (" + elapsed + ")…")
+                : UiLanguage.T("正在检查服务状态…", "Checking service…");
+            statusText = text;
+            statusTextIsInfo = true;
+            UpdateStatusLabel();
+        }
+
+        private async Task RunBenchmarkAsync()
+        {
+            if (benchCts != null)
+            {
+                CancelBenchmark();
+                statusText = UiLanguage.T("正在取消基准测试…", "Cancelling benchmark…");
+                statusTextIsInfo = true;
+                UpdateStatusLabel();
+                return;
+            }
+
+            string baseUrl = baseUrlProvider != null ? baseUrlProvider() : ServerEndpoint.BaseUrl;
+            string apiKey = apiKeyProvider != null ? apiKeyProvider() : null;
+
+            var cts = new CancellationTokenSource();
+            benchCts = cts;
+            benchStep = 0;
+            benchStepLabel = "";
+            benchWatch = System.Diagnostics.Stopwatch.StartNew();
+            benchButton.Text = UiLanguage.T("取消测试", "Cancel");
+            clearButton.Enabled = false;
+            deleteButton.Enabled = false;
+            exportButton.Enabled = false;
+
+            if (benchTimer == null)
+            {
+                benchTimer = new System.Windows.Forms.Timer();
+                benchTimer.Interval = 200;
+                benchTimer.Tick += delegate
+                {
+                    if (!IsDisposed && benchCts != null) UpdateBenchStatusText();
+                };
+            }
+            UpdateBenchStatusText();
+            benchTimer.Start();
+
+            BenchRunResult result = null;
+            try
+            {
+                result = await BasaltBenchmarkRunner.RunAsync(baseUrl, apiKey, delegate(BenchProgress progress)
+                {
+                    if (IsDisposed || Disposing || progress == null) return;
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (IsDisposed || benchCts == null) return;
+                            benchStep = progress.Step;
+                            benchStepLabel = progress.Label;
+                            UpdateBenchStatusText();
+                        }));
+                    }
+                    catch { }
+                }, cts.Token);
+            }
+            finally
+            {
+                if (benchTimer != null) benchTimer.Stop();
+                if (benchWatch != null) benchWatch.Stop();
+                benchCts = null;
+                cts.Dispose();
+                if (!IsDisposed)
+                {
+                    benchButton.Text = UiLanguage.T("基准测试", "Benchmark");
+                    clearButton.Enabled = records.Count > 0;
+                    deleteButton.Enabled = records.Count > 0;
+                    exportButton.Enabled = records.Count > 0;
+                }
+            }
+
+            if (IsDisposed || Disposing || result == null) return;
+            if (result.Cancelled)
+            {
+                statusText = UiLanguage.T("已取消基准测试", "Benchmark cancelled");
+                statusTextIsInfo = true;
+                UpdateStatusLabel();
+                return;
+            }
+            if (!result.Success)
+            {
+                statusText = result.ErrorMessage;
+                statusTextIsInfo = false;
+                UpdateStatusLabel();
+                UiPrompt.Show(this, result.ErrorMessage, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (onBenchCompletedAsync != null)
+            {
+                try { await onBenchCompletedAsync(); } catch { }
+            }
+            if (IsDisposed || Disposing) return;
+
+            Reload();
+            if (records.Count > 0) SelectRecordAt(0);
+            statusText = UiLanguage.T("基准测试完成", "Benchmark complete");
+            statusTextIsInfo = true;
+            UpdateStatusLabel();
         }
 
         protected override void OnLoad(EventArgs e)
@@ -2839,6 +3298,7 @@ internal static string RunTitle(RunRecord run)
                 details.SetRecord(null);
             }
             statusText = "";
+            statusTextIsInfo = false;
             string error = store.LastError;
             if (!string.IsNullOrEmpty(error))
             {
@@ -2855,7 +3315,7 @@ internal static string RunTitle(RunRecord run)
             if (!string.IsNullOrEmpty(statusText))
             {
                 statusLabel.Text = statusText;
-                statusLabel.ForeColor = RunHistoryPalette.WarningText;
+                statusLabel.ForeColor = statusTextIsInfo ? RunHistoryPalette.BlueText : RunHistoryPalette.WarningText;
                 return;
             }
             statusLabel.ForeColor = RunHistoryPalette.Muted;

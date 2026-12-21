@@ -24,8 +24,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.27.0")]
-[assembly: AssemblyFileVersion("3.1.27.0")]
+[assembly: AssemblyVersion("3.1.28.0")]
+[assembly: AssemblyFileVersion("3.1.28.0")]
 
 namespace BasaltLauncher
 {
@@ -325,6 +325,8 @@ namespace BasaltLauncher
         private long runHistoryLastCompleted = -1;
         private long runHistoryServerStarted = -1;
         private string runHistoryModelId = "";
+        private string lastPrefillLiveRequestKey = "";
+        private double lastPrefillLiveRate;
         private bool runHistoryOwned;
         private DateTime pendingRunStartedUtc;
         private string pendingRunLaunchId = "";
@@ -2262,9 +2264,8 @@ namespace BasaltLauncher
             bool completed = lastState != null && lastState.CompletedRequests != state.CompletedRequests;
             if (state.DecodeLive)
             {
-                smoothedLiveDecodeTokS = smoothedDecodeLive && smoothedLiveDecodeTokS > 0
-                    ? smoothedLiveDecodeTokS + (state.TokS - smoothedLiveDecodeTokS) * 0.4
-                    : state.TokS;
+                smoothedLiveDecodeTokS = SmoothLiveDecodeRate(
+                    smoothedLiveDecodeTokS, smoothedDecodeLive, completed, state.TokS);
                 smoothedDecodeLive = true;
                 state.DisplayTokS = smoothedLiveDecodeTokS;
             }
@@ -2377,6 +2378,20 @@ namespace BasaltLauncher
                 ramMetric.Ratio = 0;
             }
             UpdatePerformanceOverlay(sample);
+        }
+
+        internal const double LiveDecodeSmoothingAlpha = 0.8;
+
+        internal static double SmoothLiveDecodeRate(
+            double previous, bool wasLive, bool requestBoundary, double current)
+        {
+            if (current <= 0 || double.IsNaN(current) || double.IsInfinity(current))
+                return 0;
+            if (!wasLive || previous <= 0 || requestBoundary)
+                return current;
+            if (Math.Abs(current - previous) > Math.Max(40.0, previous * 0.35))
+                return current;
+            return previous + (current - previous) * LiveDecodeSmoothingAlpha;
         }
 
         private static double DisplayedDecodeRate(ServerState state)
@@ -3864,7 +3879,7 @@ namespace BasaltLauncher
             if (!RuntimeLayout.HasServer(root))
             {
                 FailStart("无法启动", "运行环境不完整，缺少 serve/server.py 服务入口。",
-                    "重新解压官方 ZIP，或在“配置向导”里点在线修复",
+                    "重新解压 Basalt ZIP，或在“配置向导”里点在线修复",
                     "确认 Basalt 目录选择正确");
                 return;
             }
@@ -5001,8 +5016,31 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private void ShowRunHistory()
         {
-            using (var dialog = new RunHistoryDialog(runHistoryStore))
+            using (var dialog = new RunHistoryDialog(
+                runHistoryStore,
+                () => ServerEndpoint.BaseUrl,
+                () => PollingApiKey(),
+                FlushLiveHistoryAfterBenchAsync))
                 dialog.ShowDialog(this);
+        }
+
+        private async Task FlushLiveHistoryAfterBenchAsync()
+        {
+            try
+            {
+                ServerState state = await Task.Run(() => FetchState());
+                if (state != null && !IsDisposed)
+                {
+                    UpdateRunHistoryFromState(state);
+                }
+                RunHistoryRecorder rec;
+                lock (runHistoryGate) { rec = runHistoryRecorder; }
+                if (rec != null)
+                {
+                    await Task.Run(() => rec.SaveNow());
+                }
+            }
+            catch { }
         }
 
         private void OfferRunHistory(RunHistoryRecorder recorder)
@@ -9186,6 +9224,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         runHistoryLastCompleted = -1;
                         runHistoryModelId = "";
                         runHistoryServerStarted = -1;
+                        lastPrefillLiveRequestKey = "";
+                        lastPrefillLiveRate = 0;
                         rec = null;
                     }
                 }
@@ -9215,6 +9255,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     runHistoryLastCompleted = -1;
                     runHistoryModelId = "";
                     runHistoryServerStarted = -1;
+                    lastPrefillLiveRequestKey = "";
+                    lastPrefillLiveRate = 0;
                     if (owned)
                     {
                         pendingRunMeta = null;
@@ -9227,6 +9269,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         // pre-observation history. Mark them seen without
                         // counting them as new requests in this window.
                         try { rec.SeedRequests(state.RunRequests); } catch { }
+                        try { rec.SeedBestBaseline(state.BestDecodeTime, state.BestPrefillTime); } catch { }
                     }
                 }
                 int limit = 0;
@@ -9246,6 +9289,16 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             if (rec == null) return;
             try { rec.ObserveRequests(state.RunRequests); } catch { }
+            try { rec.ObserveBest(state.BestDecodeTokS, state.BestDecodeTime, state.BestPrefillTokS, state.BestPrefillTime); } catch { }
+            try
+            {
+                rec.UpdateRuntimeMetadata(state.EngineVersion, state.EngineCommit,
+                    state.DriverVersion, state.CudaVersion,
+                    state.ExpertSlots, state.ExpertTotal,
+                    state.SpillExperts, state.SpillBytes,
+                    state.Conversation, state.GpuSnapshots);
+            }
+            catch { }
             // Runtime speed sampling is tied to this successful /metrics
             // status poll and is independent of the hardware-sampler busy skip.
             try { rec.ObserveRuntimeRate(BuildRunRuntimeRateSample(state)); } catch { }
@@ -9269,11 +9322,34 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             sample.MonotonicSeconds = state.RuntimeSampleMonotonicSec;
             sample.ElapsedSeconds = state.LiveElapsedS;
             sample.GeneratedTokens = state.LiveGenerated;
+            sample.PromptTokens = state.LivePromptTokens;
+            sample.ReusedTokens = state.LiveReusedTokens;
+            sample.PrefillDone = state.LivePrefillDone;
+            sample.HasSlotPrefillState = state.HasSlotPrefillState;
             string instance = state.ServerStarted.ToString(CultureInfo.InvariantCulture) +
                 "|" + (state.ModelId ?? "");
             sample.InstanceKey = instance;
-            sample.RequestKey = state.CompletedRequests.ToString(CultureInfo.InvariantCulture) +
+            string requestKey = state.CompletedRequests.ToString(CultureInfo.InvariantCulture) +
                 "|" + state.LivePromptTokens.ToString(CultureInfo.InvariantCulture);
+            sample.RequestKey = requestKey;
+            if (sample.Phase == "prefill" && sample.Rate > 0)
+            {
+                if (!state.HasSlotPrefillState && state.LiveElapsedS > 0 && state.LiveElapsedS < 0.5 &&
+                    !string.Equals(requestKey, lastPrefillLiveRequestKey, StringComparison.Ordinal) &&
+                    Math.Abs(sample.Rate - lastPrefillLiveRate) < 0.001)
+                {
+                    // Fallback guard when /slots is unavailable: batch mode
+                    // carries over the previous request's prefill_tok_s_mean.
+                    sample.Rate = 0;
+                }
+                else if (sample.Rate <= RunAggregator.MaxPlausiblePrefillTokS &&
+                    (!state.HasSlotPrefillState || state.LivePrefillDone > Math.Max(0, state.LiveReusedTokens)) &&
+                    (state.LivePromptTokens <= 0 || Math.Max(0, state.LivePromptTokens - Math.Max(0, state.LiveReusedTokens)) >= RunAggregator.MinPrefillRateTokens))
+                {
+                    lastPrefillLiveRequestKey = requestKey;
+                    lastPrefillLiveRate = sample.Rate;
+                }
+            }
             return sample;
         }
 
@@ -9379,6 +9455,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 runHistoryLastCompleted = -1;
                 runHistoryModelId = "";
                 runHistoryServerStarted = -1;
+                lastPrefillLiveRequestKey = "";
+                lastPrefillLiveRate = 0;
             }
             pendingRunMeta = null;
             pendingRunPid = 0;
@@ -9471,17 +9549,48 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 state.LastDecodeTokS = LastDecodeRate(metrics);
                 state.DecodeLive = string.Equals(state.LiveState, "generating",
                     StringComparison.OrdinalIgnoreCase) && state.TokS > 0;
-                // The engine keeps its last prefill mean after decode starts, so a
-                // live value is valid only while reading. Otherwise mirror the web
-                // UI: newest request's newly read tokens / prompt time.
+                // The engine keeps its last prefill mean after decode starts, and
+                // batch mode does not clear it at request start. Read /slots first
+                // so we can verify prefill_done > reused before trusting the live value.
                 double livePrefill = Double(Get(metrics, "live"), "prefill_tok_s_mean");
-                state.PrefillLive = string.Equals(state.LiveState, "reading",
-                    StringComparison.OrdinalIgnoreCase) && livePrefill > 0;
-                state.PrefillTokS = state.PrefillLive ? livePrefill : LastPrefillRate(metrics);
-                state.PrefillAvailable = state.PrefillTokS > 0;
                 state.ExpertSlots = Long(Get(metrics, "engine"), "expert_slots");
                 state.ExpertTotal = Long(Get(metrics, "engine"), "expert_total");
-
+                state.EngineVersion = Str(Get(metrics, "engine"), "version");
+                state.EngineCommit = Str(Get(metrics, "engine"), "commit");
+                object spillObj = Get(metrics, "engine", "spill");
+                if (spillObj != null)
+                {
+                    state.SpillExperts = Long(spillObj, "experts");
+                    state.SpillBytes = Long(spillObj, "bytes");
+                }
+                object hwStatic = Get(metrics, "hardware_static");
+                if (hwStatic != null)
+                {
+                    state.DriverVersion = Str(hwStatic, "driver");
+                    state.CudaVersion = Str(hwStatic, "cuda");
+                }
+                object convObj = Get(metrics, "conversation");
+                if (convObj != null)
+                {
+                    long parked = Long(convObj, "parked");
+                    long bytes = Long(convObj, "bytes");
+                    long evictions = Long(convObj, "evictions");
+                    long refused = Long(convObj, "refused");
+                    long restored = Long(convObj, "restored");
+                    double restoredMs = Double(convObj, "restored_ms");
+                    if (parked > 0 || bytes > 0 || evictions > 0 || refused > 0 || restored > 0 || restoredMs > 0)
+                    {
+                        state.Conversation = new RunConversationStats
+                        {
+                            Parked = parked,
+                            Bytes = bytes,
+                            Evictions = evictions,
+                            Refused = refused,
+                            Restored = restored,
+                            RestoredMs = restoredMs
+                        };
+                    }
+                }
 
                 IList slots = ReadJsonList(baseUrl + "/slots",
                     PollingApiKey(), timeoutMs);
@@ -9496,8 +9605,32 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         {
                             state.ContextUsed = used;
                         }
+                        string slotState = Str(item, "state");
+                        bool isReadingSlot = string.Equals(slotState, "prefill", StringComparison.OrdinalIgnoreCase) ||
+                            (Bool(item, "is_processing") && string.Equals(state.LiveState, "reading", StringComparison.OrdinalIgnoreCase));
+                        if (isReadingSlot && !string.IsNullOrEmpty(slotState))
+                        {
+                            state.HasSlotPrefillState = true;
+                            if (Get(item, "prefill_done") != null)
+                                state.LivePrefillDone = Long(item, "prefill_done");
+                            if (Get(item, "reused") != null)
+                                state.LiveReusedTokens = Long(item, "reused");
+                        }
                     }
                 }
+
+                long liveNewRead = state.LivePromptTokens > 0
+                    ? Math.Max(0, state.LivePromptTokens - Math.Max(0, state.LiveReusedTokens))
+                    : -1;
+                bool prefillFresh = !state.HasSlotPrefillState ||
+                    state.LivePrefillDone > Math.Max(0, state.LiveReusedTokens);
+                bool prefillSizeOk = liveNewRead < 0 || liveNewRead >= RunAggregator.MinPrefillRateTokens;
+                state.PrefillLive = string.Equals(state.LiveState, "reading",
+                    StringComparison.OrdinalIgnoreCase) &&
+                    livePrefill > 0 && livePrefill <= RunAggregator.MaxPlausiblePrefillTokS &&
+                    prefillFresh && prefillSizeOk;
+                state.PrefillTokS = state.PrefillLive ? livePrefill : LastPrefillRate(metrics);
+                state.PrefillAvailable = state.PrefillTokS > 0;
 
                 object hardware = Get(metrics, "hardware");
                 state.CpuPercent = Get(hardware, "cpu") != null
@@ -9528,6 +9661,29 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             reading.MemoryTotalMib = Double(item, "mem_total") / (1024.0 * 1024.0);
                         }
                         state.Gpus.Add(reading);
+                        var gpuSnap = new RunGpuSnapshot
+                        {
+                            Name = reading.Name ?? "",
+                            MemoryTotalMiB = reading.MemoryTotalMib,
+                            PowerLimitW = reading.PowerLimit > 0 ? reading.PowerLimit : 0,
+                            H2dGbps = Get(item, "h2d_gbps") != null ? Double(item, "h2d_gbps") : 0,
+                            Throttle = Str(item, "throttle")
+                        };
+                        long pcieGen = Long(item, "pcie_gen_max");
+                        if (pcieGen <= 0) pcieGen = Long(item, "pcie_gen");
+                        long pcieWidth = Long(item, "pcie_width");
+                        if (pcieGen > 0)
+                            gpuSnap.PcieLink = "Gen" + pcieGen.ToString(CultureInfo.InvariantCulture) +
+                                (pcieWidth > 0 ? " x" + pcieWidth.ToString(CultureInfo.InvariantCulture) : "");
+                        object vramParts = Get(item, "vram_parts");
+                        if (vramParts != null)
+                        {
+                            double expBytes = Double(vramParts, "experts");
+                            double kvBytes = Double(vramParts, "kv");
+                            if (expBytes > 0) gpuSnap.VramExpertsMiB = expBytes / (1024.0 * 1024.0);
+                            if (kvBytes > 0) gpuSnap.VramKvMiB = kvBytes / (1024.0 * 1024.0);
+                        }
+                        state.GpuSnapshots.Add(gpuSnap);
                         state.VramUsed += Double(item, "mem_used");
                         state.VramTotal += Double(item, "mem_total");
                         if (firstGpu)
@@ -9565,6 +9721,18 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             state.EnginePoolWorkers = Long(Get(metrics, "engine"), "pool_workers");
             state.CompletedRequests = Long(Get(metrics, "totals"), "requests");
             state.ServerStarted = Long(metrics, "started");
+            object bestDecode = Get(metrics, "best", "decode");
+            if (bestDecode != null)
+            {
+                state.BestDecodeTokS = Double(bestDecode, "tok_s");
+                state.BestDecodeTime = Double(bestDecode, "time");
+            }
+            object bestPrefill = Get(metrics, "best", "prefill");
+            if (bestPrefill != null)
+            {
+                state.BestPrefillTokS = Double(bestPrefill, "tok_s");
+                state.BestPrefillTime = Double(bestPrefill, "time");
+            }
             IList recent = AsList(Get(metrics, "requests"));
             if (recent != null && recent.Count > 0)
             {
@@ -9585,6 +9753,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     string id = Str(item, "id");
                     string slot = Str(item, "slot");
                     double time = Double(item, "time");
+                    row.Id = id;
+                    row.Path = Str(item, "path");
                     row.Key = id + "|" + time.ToString("R", CultureInfo.InvariantCulture) + "|" + slot;
                     row.Sequence = RequestSequence(id);
                     row.Slot = slot;
@@ -9598,6 +9768,24 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     row.DecodeMs = Double(item, "decode_ms");
                     row.TtftS = Double(item, "ttft_s");
                     if (row.TtftS <= 0) row.TtftS = Double(item, "first_token_s");
+                    row.DraftsOffered = Long(item, "drafts_offered");
+                    row.DraftsAccepted = Long(item, "drafts_accepted");
+                    row.DraftLen = Double(item, "draft_len");
+                    if (Get(item, "hit_rate") != null)
+                    {
+                        row.HasHitRate = true;
+                        row.HitRate = Double(item, "hit_rate");
+                    }
+                    if (Get(item, "pcie_share") != null)
+                    {
+                        row.HasPcieShare = true;
+                        row.PcieShare = Double(item, "pcie_share");
+                    }
+                    if (Get(item, "ssd_share") != null)
+                    {
+                        row.HasSsdShare = true;
+                        row.SsdShare = Double(item, "ssd_share");
+                    }
                     // Request line "time" is the request start time; duration_s
                     // is only a 0.1 s rounded value. Prefer an explicit end or
                     // millisecond duration when the engine exposes one.
@@ -10747,6 +10935,21 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             public double LiveElapsedS;
             public long LiveGenerated;
             public long LivePromptTokens;
+            public long LiveReusedTokens;
+            public long LivePrefillDone;
+            public bool HasSlotPrefillState;
+            public double BestDecodeTokS;
+            public double BestDecodeTime;
+            public double BestPrefillTokS;
+            public double BestPrefillTime;
+            public string EngineVersion = "";
+            public string EngineCommit = "";
+            public string DriverVersion = "";
+            public string CudaVersion = "";
+            public long SpillExperts;
+            public long SpillBytes;
+            public RunConversationStats Conversation;
+            public List<RunGpuSnapshot> GpuSnapshots = new List<RunGpuSnapshot>();
             public long ActiveSlots;
             public long PollId;
             public double RuntimeSampleMonotonicSec;

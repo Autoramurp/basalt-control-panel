@@ -546,12 +546,12 @@ namespace BasaltLauncher
                 hw.PrimaryVramGib >= 14 && hw.PrimaryVramGib < 20 &&
                 hw.ComputeScore >= 62;
             bool quality16 = fastQwen16 && profile == AutoTuningProfile.Quality;
+            // Only widen verification and FP16 KV residency with the measured RAM headroom
+            // (48 GiB nominal, allowing 1 GiB for hardware-reserved memory).
+            bool fastQuality = quality16 && plan.Kv == "fp16" && ramGib >= 47;
             if (quality16)
                 plan.KvResidentTokens = Math.Min(plan.KvResidentTokens,
-                    plan.Kv == "fp16" ? 65536 : 131072);
-            // Only widen verification with the measured RAM headroom (48 GiB
-            // nominal, allowing 1 GiB for hardware-reserved memory).
-            bool fastQuality = quality16 && plan.Kv == "fp16" && ramGib >= 47;
+                    plan.Kv == "fp16" ? (fastQuality ? 131072 : 65536) : 131072);
             if (qwen4)
                 FitQwenCache(plan, baseline, hw, ref budget, ramGib, combinedReserve);
 
@@ -995,17 +995,49 @@ namespace BasaltLauncher
             }
             if (BasaltModelInspector.SupportsRelaxedDrafting(info) && plan.Spec > 0)
             {
-                plan.RelaxedDrafting = 0.5;
+                plan.RelaxedDrafting = 0.3;
             }
             if (BasaltModelInspector.SupportsLossyRouting(info) &&
                 !budget.Dense && !budget.AllWeightsOnCard && !budget.R4Mmap &&
                 (!baseline.SupportsExpertCache || plan.ResidentExperts) &&
                 budget.SpillGib > 0.1)
             {
-                plan.RouteTailSkip = "auto";
-                bool lightSpill = string.Equals(budget.Architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase) &&
-                    budget.ExpertGib > 0 && (budget.SpillGib / budget.ExpertGib) < 0.25;
-                plan.RoutePrior = lightSpill ? "0.25" : "auto";
+                bool isQwen4Exp = string.Equals(budget.Architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase);
+                if (!isQwen4Exp)
+                {
+                    // DeepSeek-V4.1 (0.1), ERNIE-5.5 (0.05), Hy4-Flash (0.01) have much smaller
+                    // calibrated default priors than Qwen4 (0.5); always defer to engine defaults.
+                    plan.RouteTailSkip = "auto";
+                    plan.RoutePrior = "auto";
+                }
+                else
+                {
+                    double spillRatio = budget.ExpertGib > 0 ? budget.SpillGib / budget.ExpertGib : 1.0;
+                    int tier = VramTier(ProfileVramGib(info, hw));
+                    if (spillRatio < 0.25)
+                    {
+                        // Light spill (e.g. 24 GiB card on NVFP4): keep gentle prior and safe auto tail skip.
+                        plan.RouteTailSkip = "auto";
+                        plan.RoutePrior = "0.25";
+                    }
+                    else if (tier >= 1 && spillRatio < 0.70)
+                    {
+                        // Moderate spill on 12–24 GiB cards (e.g. 5070 / 5060 Ti 16G / 5070 Ti 16G /
+                        // 5080 / 4080S / 24G MXFP8): use measured Qwen4 Speed optimum.
+                        int maxSkip = BasaltModelInspector.MaxRouteTailSkip(info);
+                        plan.RouteTailSkip = maxSkip >= 4
+                            ? (maxSkip - 1).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                            : "auto";
+                        plan.RoutePrior = "1";
+                    }
+                    else
+                    {
+                        // Extreme spill (8 GiB cards or >=70% experts spilled such as MXFP8 on 16 GiB):
+                        // stay on Basalt's calibrated auto prior (0.5) and auto tail skip.
+                        plan.RouteTailSkip = "auto";
+                        plan.RoutePrior = "auto";
+                    }
+                }
             }
         }
 
@@ -1072,7 +1104,7 @@ namespace BasaltLauncher
             else if (budget.Known && hw.TotalVramGib + 0.25 < budget.MinVram)
             {
                 plan.Warning = string.Format(
-                    UiLanguage.T("显存偏小：官方验证至少 {0}GB，当前 {1}GB；建议换卡或双卡 split。",
+                    UiLanguage.T("显存偏小：建议至少 {0}GB，当前 {1}GB；建议换卡或双卡 split。",
                         "Below the validated floor: {0}GB VRAM recommended, {1}GB present; use a larger card or split mode."),
                     budget.MinVram.ToString(CultureInfo.InvariantCulture),
                     Math.Round(hw.TotalVramGib).ToString("0", CultureInfo.InvariantCulture));
@@ -2726,6 +2758,10 @@ namespace BasaltLauncher
             // acceptance, and a lower acceptance is slower than the few cells
             // saved. Only 8GB cards use a smaller ring.
             int value = tier == 0 ? 8192 : 32768;
+            if (profile == AutoTuningProfile.Quality && tier >= 2 && hw.ComputeScore >= 62 && ramGib >= 47)
+            {
+                value = 65536;
+            }
             if (hw.ComputeScore < 45 && value > 16384)
             {
                 value = 16384;
@@ -2743,9 +2779,16 @@ namespace BasaltLauncher
                     value = Math.Min(value, 16384);
                 }
             }
-            if (info.ContextLength > 0 && value > info.ContextLength)
+            long effectiveContext = info.ContextLength;
+            if (baseline != null && baseline.TuningContext > 0)
             {
-                value = (int)Math.Min(int.MaxValue, info.ContextLength);
+                effectiveContext = effectiveContext > 0
+                    ? Math.Min(effectiveContext, baseline.TuningContext)
+                    : baseline.TuningContext;
+            }
+            if (effectiveContext > 0 && value > effectiveContext)
+            {
+                value = (int)Math.Min(int.MaxValue, effectiveContext);
             }
             return value;
         }

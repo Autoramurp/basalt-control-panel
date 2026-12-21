@@ -155,7 +155,7 @@ namespace BasaltLauncher
                     case InstallFailureKind.HttpServerError:
                         return "下载站暂时不可用，请稍后重试或切换下载源。";
                     case InstallFailureKind.HashMismatch:
-                        return "请重新下载。若校验仍失败，请切换到官方源并核对版本。";
+                        return "请重新下载。若校验仍失败，请切换到原始源并核对版本。";
                     case InstallFailureKind.DiskSpace:
                         return "请清理磁盘空间后重试。";
                     case InstallFailureKind.Permission:
@@ -167,7 +167,7 @@ namespace BasaltLauncher
                     case InstallFailureKind.CorruptEnvironment:
                         return "请在配置向导中安装或修复环境。已有的 .venv 会保留。";
                     case InstallFailureKind.MissingFiles:
-                        return "请重新解压官方 ZIP，或重试在线配置；详细信息见运行日志。";
+                        return "请重新解压 Basalt ZIP，或重试在线配置；详细信息见运行日志。";
                     case InstallFailureKind.ImportValidation:
                         return (RawDetail ?? "").Contains("No module named 'model_file'")
                             ? "请从同版本运行包补齐 tools/model_file.py，或在线修复运行包。"

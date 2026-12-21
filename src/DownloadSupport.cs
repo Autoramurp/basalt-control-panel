@@ -246,7 +246,7 @@ namespace BasaltLauncher
                 list.Add(new DownloadEndpoint("清华 PyPI 镜像", TunaPypiIndex, true));
                 list.Add(new DownloadEndpoint("中科大 PyPI 镜像", UstcPypiIndex, true));
             }
-            list.Add(new DownloadEndpoint("官方 PyPI", OfficialPypiIndex, false));
+            list.Add(new DownloadEndpoint("PyPI 源", OfficialPypiIndex, false));
             return list;
         }
 
@@ -266,9 +266,9 @@ namespace BasaltLauncher
                 list.Add(new DownloadEndpoint("阿里云 PyPI 镜像", AliyunPypiIndex, true));
                 list.Add(new DownloadEndpoint("腾讯云 PyPI 镜像", TencentPypiIndex, true));
                 list.Add(new DownloadEndpoint("华为云 PyPI 镜像", HuaweiPypiIndex, true));
-                list.Add(new DownloadEndpoint("NVIDIA 官方索引", NvidiaPypiIndex, false));
+                list.Add(new DownloadEndpoint("NVIDIA 索引", NvidiaPypiIndex, false));
             }
-            list.Add(new DownloadEndpoint("官方 PyPI", OfficialPypiIndex, false));
+            list.Add(new DownloadEndpoint("PyPI 源", OfficialPypiIndex, false));
             return list;
         }
 
@@ -281,7 +281,7 @@ namespace BasaltLauncher
                 list.Add(new DownloadEndpoint("清华 PyPI 镜像",
                     "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/" + mirrorRelativePath, true));
             }
-            list.Add(new DownloadEndpoint("官方 PyPI", officialUrl, false));
+            list.Add(new DownloadEndpoint("PyPI 源", officialUrl, false));
             return list;
         }
 
@@ -335,9 +335,9 @@ namespace BasaltLauncher
             bool arm64 = architecture == WindowsArchitectureKind.Arm64;
             return new List<DownloadEndpoint>
             {
-                new DownloadEndpoint("Microsoft 官方 VC++",
+                new DownloadEndpoint("Microsoft VC++",
                     arm64 ? VcRedistPrimaryArm64 : VcRedistPrimary, false),
-                new DownloadEndpoint("Microsoft 官方备用",
+                new DownloadEndpoint("Microsoft 备用",
                     arm64 ? VcRedistFallbackArm64 : VcRedistFallback, false)
             };
         }
@@ -356,7 +356,7 @@ namespace BasaltLauncher
         {
             return new List<DownloadEndpoint>
             {
-                new DownloadEndpoint(string.IsNullOrWhiteSpace(label) ? "官方源" : label, url, false)
+                new DownloadEndpoint(string.IsNullOrWhiteSpace(label) ? "原始源" : label, url, false)
             };
         }
 
@@ -557,7 +557,7 @@ namespace BasaltLauncher
                     switched = true;
                     switchReason = endpoint.Mirror
                         ? "前一个来源未完成，正在切换到" + endpoint.Name
-                        : "正在切换到" + endpoint.Name + "（官方源）";
+                        : "正在切换到" + endpoint.Name + "（原始源）";
                 }
                 for (int attempt = 1; attempt <= DownloadRetry.MaxAttempts; attempt++)
                 {

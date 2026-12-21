@@ -289,7 +289,7 @@ namespace BasaltLauncher
 
             envNoteLabel = AddLabel(envCard, "修复环境会保留模型和模型配置。", 56, 161, 620, 18,
                 7.1F, Color.FromArgb(96, 109, 123), false);
-            envDownloadLink = AddExternalLink(envCard, "GitHub 官方下载", 538, 131, 138, 24);
+            envDownloadLink = AddExternalLink(envCard, "GitHub 发布页", 538, 131, 138, 24);
             envDownloadLink.TextAlign = ContentAlignment.MiddleRight;
             envDownloadLink.Click += delegate { OpenExternal("https://github.com/jesdga95/basalt/releases"); };
 
@@ -3016,9 +3016,9 @@ namespace BasaltLauncher
             lastFailureHeader = "";
             currentEnginePercent = 0;
             tracker = null;
-            progressPanel.ShowContent("正在读取官方最新版本", "连接 GitHub 发布页", null, null,
+            progressPanel.ShowContent("正在读取最新版本", "连接 GitHub 发布页", null, null,
                 null, false, false, false);
-            ShowInlineProgress("正在读取官方最新版本", "连接 GitHub 发布页", null, null, false, false);
+            ShowInlineProgress("正在读取最新版本", "连接 GitHub 发布页", null, null, false, false);
 
             BasaltReleaseInfo release;
             try
@@ -3746,11 +3746,11 @@ namespace BasaltLauncher
         private void ShowReleaseFailure(Exception ex)
         {
             InstallFailure failure = InstallFailureClassifier.Classify(ex, SetupStage.Check);
-            failure.StageAction = "读取官方版本信息";
+            failure.StageAction = "读取版本信息";
             lastInstallFailure = failure;
             lastInstallOperationId = DiagnosticsLog.LastOperationId;
-            lastFailureHeader = "失败于读取官方版本信息";
-            DiagnosticsLog.Error(DiagnosticsArea.Environment, "在线安装", "读取官方版本",
+            lastFailureHeader = "失败于读取版本信息";
+            DiagnosticsLog.Error(DiagnosticsArea.Environment, "在线安装", "读取版本",
                 failure.PopupText, ex, failure.Domain, failure.Code, failure.DiagnosticSummary(),
                 lastInstallOperationId);
             FailureDialog.Show(this, failure, lastFailureHeader, lastInstallOperationId,

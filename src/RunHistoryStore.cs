@@ -75,10 +75,63 @@ namespace BasaltLauncher
         }
     }
 
+    internal sealed class RunRequestEntry
+    {
+        public string Id { get; set; }
+        public string Slot { get; set; }
+        public string Path { get; set; }
+        public string Finish { get; set; }
+        public double StartTimeSec { get; set; }
+        public double DurationS { get; set; }
+        public long PromptTokens { get; set; }
+        public long ReusedTokens { get; set; }
+        public double PromptMs { get; set; }
+        public long OutputTokens { get; set; }
+        public double DecodeTokS { get; set; }
+        public double TtftS { get; set; }
+        public long DraftsOffered { get; set; }
+        public long DraftsAccepted { get; set; }
+        public double DraftLen { get; set; }
+        public bool HasHitRate { get; set; }
+        public double HitRate { get; set; }
+        public bool HasPcieShare { get; set; }
+        public double PcieShare { get; set; }
+        public bool HasSsdShare { get; set; }
+        public double SsdShare { get; set; }
+    }
+
+    internal sealed class RunBenchSummary
+    {
+        internal int ConvIndex = -1;
+        internal int StructIndex = -1;
+        internal int ProseIndex = -1;
+        internal int PrefillIndex = -1;
+        internal double ConversationTokS;
+        internal double StructuredJsonTokS;
+        internal double ProseTokS;
+        internal double Prefill16kTokS;
+        internal string PrefillLabel = "Prefill (16K)";
+        internal long PrefillPromptTokens;
+        internal double PrefillPromptMs;
+        internal bool IsPureBenchRun;
+    }
+
+    internal sealed class RunConversationStats
+    {
+        public long Parked { get; set; }
+        public long Bytes { get; set; }
+        public long Evictions { get; set; }
+        public long Refused { get; set; }
+        public long Restored { get; set; }
+        public double RestoredMs { get; set; }
+    }
+
     internal sealed class RunRequestSummary
     {
         // 0 = legacy record (natural-complete/stop only, no runtime samples).
-        // 2 = current record with actual-request scope and runtime sampling.
+        // 2 = actual-request scope and runtime sampling.
+        // 3 = official-parity prefill (>=512 new read), best/peak fusion,
+        //     draft/expert aggregates, per-request details, no min display.
         public int ScopeVersion { get; set; }
         public int CompletedCount { get; set; }
         public int LengthCount { get; set; }
@@ -123,12 +176,15 @@ namespace BasaltLauncher
         public long ActualNewReadTokens { get; set; }
         public double ActualDecodeSeconds { get; set; }
         public double ActualDecodeTokS { get; set; }
+        public double ActualDecodeMaxTokS { get; set; }
         public int ActualDecodeSamples { get; set; }
         public int ActualDecodeMissingCount { get; set; }
         public double ActualPrefillSeconds { get; set; }
         public double ActualPrefillTokS { get; set; }
+        public double ActualPrefillMaxTokS { get; set; }
         public int ActualPrefillSamples { get; set; }
         public int ActualPrefillMissingCount { get; set; }
+        public int ActualPrefillShortSkippedCount { get; set; }
         public double ActualFirstTokenMeanS { get; set; }
         public double ActualFirstTokenMinS { get; set; }
         public double ActualFirstTokenMaxS { get; set; }
@@ -141,6 +197,20 @@ namespace BasaltLauncher
         public int ActualWallTimingMissingCount { get; set; }
         public double ActualMaxConcurrent { get; set; }
         public bool ActualMaxConcurrentAvailable { get; set; }
+        // Official-parity fields.
+        public double BestDecodeTokS { get; set; }
+        public double BestPrefillTokS { get; set; }
+        public double TotalPromptMs { get; set; }
+        public double TotalDecodeMs { get; set; }
+        public long DraftsOffered { get; set; }
+        public long DraftsAccepted { get; set; }
+        public double DraftLenMean { get; set; }
+        public int DraftSamples { get; set; }
+        public double ExpertHitRate { get; set; }
+        public double ExpertPcieShare { get; set; }
+        public double ExpertSsdShare { get; set; }
+        public int ExpertHitSamples { get; set; }
+        public List<RunRequestEntry> RecentRequests { get; set; }
         // Null on legacy JSON records: do not invent a 0 tok/s sample set.
         public RunRuntimeSamplingSummary RuntimeRates { get; set; }
     }
@@ -149,6 +219,12 @@ namespace BasaltLauncher
     {
         public string Name { get; set; }
         public double MemoryTotalMiB { get; set; }
+        public string PcieLink { get; set; }
+        public double H2dGbps { get; set; }
+        public double PowerLimitW { get; set; }
+        public double VramExpertsMiB { get; set; }
+        public double VramKvMiB { get; set; }
+        public string Throttle { get; set; }
     }
 
     internal sealed class RunRecord
@@ -168,6 +244,15 @@ namespace BasaltLauncher
         public string ContextLabel { get; set; }
         public long ContextTokens { get; set; }
         public string Note { get; set; }
+        public string EngineVersion { get; set; }
+        public string EngineCommit { get; set; }
+        public string DriverVersion { get; set; }
+        public string CudaVersion { get; set; }
+        public long ExpertSlots { get; set; }
+        public long ExpertTotal { get; set; }
+        public long SpillExperts { get; set; }
+        public long SpillBytes { get; set; }
+        public RunConversationStats Conversation { get; set; }
         public Dictionary<string, string> Effective { get; set; }
         public Dictionary<string, string> Hardware { get; set; }
         public List<RunGpuSnapshot> Gpus { get; set; }
@@ -310,6 +395,7 @@ namespace BasaltLauncher
             if (run.Gpus == null) run.Gpus = new List<RunGpuSnapshot>();
             if (run.Phases == null) run.Phases = new Dictionary<string, RunPhaseStats>();
             if (run.Requests == null) run.Requests = new RunRequestSummary();
+            if (run.Requests.RecentRequests == null) run.Requests.RecentRequests = new List<RunRequestEntry>();
             // Records saved when the console exited while the service kept
             // running were historically left as "running". They are no longer
             // observed by any console session, so normalize legacy entries too.
@@ -432,26 +518,122 @@ namespace BasaltLauncher
             }
         }
 
+        private static bool ValidPositive(double value)
+        {
+            return !double.IsNaN(value) && !double.IsInfinity(value) && value > 0;
+        }
+
+        /// <summary>
+        /// Best observed peak rate for display and CSV export. Fuses runtime
+        /// samples with completed-request maxima and /metrics.best so brief
+        /// bursts missed between 1 Hz polls still show accurate peak speed.
+        /// For legacy schema-2 records where stale batch-mode prefill carried
+        /// a small value below the average, clamps up to the known request peak.
+        /// </summary>
+        internal static double EffectivePeakRate(RunRequestSummary q, bool decode)
+        {
+            if (q == null) return 0;
+            RunRuntimeRateStats stats = q.RuntimeRates == null
+                ? null : (decode ? q.RuntimeRates.Decode : q.RuntimeRates.Prefill);
+            double peak = (stats != null && stats.Samples > 0 && ValidPositive(stats.MaxTokS))
+                ? stats.MaxTokS : 0;
+            if (q.ScopeVersion < 2) return peak;
+            double actualMax = decode ? q.ActualDecodeMaxTokS : q.ActualPrefillMaxTokS;
+            double best = decode ? q.BestDecodeTokS : q.BestPrefillTokS;
+            if (ValidPositive(actualMax) && actualMax > peak) peak = actualMax;
+            if (ValidPositive(best) && best > peak) peak = best;
+            if (!decode && q.ScopeVersion == 2 && ValidPositive(q.ActualPrefillTokS) && peak < q.ActualPrefillTokS)
+            {
+                if (ValidPositive(q.PrefillMaxTokS) && q.PrefillMaxTokS > peak) peak = q.PrefillMaxTokS;
+                if (q.ActualPrefillTokS > peak) peak = q.ActualPrefillTokS;
+            }
+            return peak;
+        }
+
+        internal static RunBenchSummary TryExtractBenchSummary(RunRequestSummary q)
+        {
+            if (q == null || q.RecentRequests == null || q.RecentRequests.Count < 4) return null;
+            List<RunRequestEntry> list = q.RecentRequests;
+            for (int i = list.Count - 4; i >= 0; i--)
+            {
+                RunRequestEntry r0 = list[i];
+                RunRequestEntry r1 = list[i + 1];
+                RunRequestEntry r2 = list[i + 2];
+                RunRequestEntry r3 = list[i + 3];
+                if (r0 == null || r1 == null || r2 == null || r3 == null) continue;
+                if (!IsBenchChatCandidate(r0) || !IsBenchChatCandidate(r1) ||
+                    !IsBenchChatCandidate(r2) || !IsBenchChatCandidate(r3)) continue;
+
+                // Official Basalt bench.js order: conv, struct, prose, prefill.
+                if (r0.PromptTokens < 20 || r0.PromptTokens > 150 ||
+                    r0.OutputTokens <= 0 || !ValidPositive(r0.DecodeTokS)) continue;
+                if (r1.PromptTokens < 55 || r1.PromptTokens > 260 ||
+                    r1.PromptTokens <= r0.PromptTokens ||
+                    r1.OutputTokens < 800 || !ValidPositive(r1.DecodeTokS)) continue;
+                if (r2.PromptTokens < 10 || r2.PromptTokens > 120 ||
+                    r2.PromptTokens >= r1.PromptTokens ||
+                    r2.OutputTokens <= 0 || !ValidPositive(r2.DecodeTokS)) continue;
+                if (r3.PromptTokens < 8000 ||
+                    r3.OutputTokens <= 0 || r3.OutputTokens > 64 ||
+                    r3.PromptMs <= 0) continue;
+
+                double prefillRate = r3.PromptTokens / (r3.PromptMs / 1000.0);
+                if (!ValidPositive(prefillRate) || prefillRate > RunAggregator.MaxPlausiblePrefillTokS)
+                    continue;
+
+                string prefillLabel = (r3.PromptTokens >= 12000 && r3.PromptTokens <= 20000)
+                    ? "Prefill (16K)"
+                    : "Prefill (" + ((long)Math.Round(r3.PromptTokens / 1000.0)).ToString(CultureInfo.InvariantCulture) + "K)";
+
+                return new RunBenchSummary
+                {
+                    ConvIndex = i,
+                    StructIndex = i + 1,
+                    ProseIndex = i + 2,
+                    PrefillIndex = i + 3,
+                    ConversationTokS = r0.DecodeTokS,
+                    StructuredJsonTokS = r1.DecodeTokS,
+                    ProseTokS = r2.DecodeTokS,
+                    Prefill16kTokS = prefillRate,
+                    PrefillLabel = prefillLabel,
+                    PrefillPromptTokens = r3.PromptTokens,
+                    PrefillPromptMs = r3.PromptMs,
+                    IsPureBenchRun = (q.TotalRequests == 4 && list.Count == 4)
+                };
+            }
+            return null;
+        }
+
+        private static bool IsBenchChatCandidate(RunRequestEntry entry)
+        {
+            if (entry == null || entry.ReusedTokens != 0) return false;
+            return string.IsNullOrEmpty(entry.Path) ||
+                string.Equals(entry.Path, "/v1/chat/completions", StringComparison.OrdinalIgnoreCase);
+        }
+
         internal static string CsvHeader()
         {
             return "id,started_at,ended_at,status,stop_reason,partial,model,profile,context_tokens," +
                 "requests_completed,requests_length,requests_cancelled,requests_error,output_tokens,reused_tokens," +
-                "decode_tok_s,decode_min_tok_s,decode_max_tok_s,prefill_tok_s,prefill_min_tok_s,prefill_max_tok_s," +
-                "first_token_s,first_token_min_s,first_token_max_s,wall_tok_s,cpu_mean_pct,gpu_mean_pct,gpu_temp_max_c," +
+                "decode_tok_s,decode_max_tok_s,prefill_tok_s,prefill_max_tok_s," +
+                "first_token_s,first_token_max_s,wall_tok_s,cpu_mean_pct,gpu_mean_pct,gpu_temp_max_c," +
                 "gpu_power_mean_w,ram_used_peak_mib,process_rss_peak_mib,vram_peak_mib,disk_read_peak_kibps," +
                 "disk_write_peak_kibps,note,decode_missing,prefill_missing,wall_timing_missing," +
                 "stats_version,actual_request_count,actual_valid_requests,actual_valid_output_tokens," +
                 "actual_new_read_tokens,actual_decode_tok_s,actual_decode_seconds,actual_decode_samples," +
                 "actual_decode_missing,actual_prefill_tok_s,actual_prefill_seconds,actual_prefill_samples," +
-                "actual_prefill_missing,actual_first_token_mean_s,actual_first_token_min_s,actual_first_token_max_s," +
+                "actual_prefill_missing,actual_first_token_mean_s,actual_first_token_max_s," +
                 "actual_first_token_samples,actual_wall_tok_s,actual_wall_output_tokens,actual_wall_seconds," +
                 "actual_wall_timing_samples,actual_wall_timing_missing,actual_max_concurrent," +
                 "actual_max_concurrent_available,runtime_recorded,runtime_decode_mean_tok_s," +
-                "runtime_decode_min_tok_s,runtime_decode_max_tok_s,runtime_decode_samples," +
+                "runtime_decode_max_tok_s,runtime_decode_samples," +
                 "runtime_decode_covered_s,runtime_decode_mean_method,runtime_decode_mixed_skipped," +
-                "runtime_prefill_mean_tok_s,runtime_prefill_min_tok_s,runtime_prefill_max_tok_s," +
+                "runtime_prefill_mean_tok_s,runtime_prefill_max_tok_s," +
                 "runtime_prefill_samples,runtime_prefill_covered_s,runtime_prefill_mean_method," +
-                "runtime_prefill_mixed_skipped";
+                "runtime_prefill_mixed_skipped," +
+                "best_decode_tok_s,best_prefill_tok_s,actual_decode_max_tok_s,actual_prefill_max_tok_s," +
+                "total_prompt_ms,total_decode_ms,draft_accepted,draft_offered,draft_accept_pct,draft_len_mean," +
+                "expert_hit_pct,expert_pcie_pct,expert_ssd_pct,expert_slots,expert_total";
         }
 
         private static string CsvRate(double value, int samples, bool available, string format)
@@ -533,13 +715,10 @@ namespace BasaltLauncher
                 q.OutputTokens.ToString(CultureInfo.InvariantCulture),
                 q.ReusedTokens.ToString(CultureInfo.InvariantCulture),
                 q.DecodeTokS.ToString("F2", CultureInfo.InvariantCulture),
-                q.DecodeMinTokS.ToString("F2", CultureInfo.InvariantCulture),
                 q.DecodeMaxTokS.ToString("F2", CultureInfo.InvariantCulture),
                 q.PrefillTokS.ToString("F2", CultureInfo.InvariantCulture),
-                q.PrefillMinTokS.ToString("F2", CultureInfo.InvariantCulture),
                 q.PrefillMaxTokS.ToString("F2", CultureInfo.InvariantCulture),
                 q.FirstTokenMeanS.ToString("F3", CultureInfo.InvariantCulture),
-                q.FirstTokenMinS.ToString("F3", CultureInfo.InvariantCulture),
                 q.FirstTokenMaxS.ToString("F3", CultureInfo.InvariantCulture),
                 q.WallThroughputAvailable ? q.WallThroughputTokS.ToString("F2", CultureInfo.InvariantCulture) : "",
                 PeakAcross(run, "cpuPct", true).ToString("F1", CultureInfo.InvariantCulture),
@@ -576,7 +755,6 @@ namespace BasaltLauncher
                 parts.Add(CsvInt(q.ActualPrefillMissingCount));
                 parts.Add(CsvRate(q.ActualFirstTokenMeanS, q.ActualFirstTokenSamples,
                     q.ActualFirstTokenSamples > 0, "F3"));
-                parts.Add(CsvRange(q.ActualFirstTokenSamples, q.ActualFirstTokenMinS, "F3"));
                 parts.Add(CsvRange(q.ActualFirstTokenSamples, q.ActualFirstTokenMaxS, "F3"));
                 parts.Add(CsvInt(q.ActualFirstTokenSamples));
                 parts.Add(q.ActualWallThroughputAvailable
@@ -593,32 +771,58 @@ namespace BasaltLauncher
             else
             {
                 // Legacy record: actual-request fields were never collected.
-                for (int i = 0; i < 23; i++) parts.Add("");
+                for (int i = 0; i < 22; i++) parts.Add("");
             }
             bool runtimeRecorded = q.RuntimeRates != null;
             parts.Add(runtimeRecorded ? "1" : "0");
-            AppendRuntimeCsv(parts, runtimeRecorded ? q.RuntimeRates.Decode : null);
-            AppendRuntimeCsv(parts, runtimeRecorded ? q.RuntimeRates.Prefill : null);
+            AppendRuntimeCsv(parts, runtimeRecorded ? q.RuntimeRates.Decode : null, EffectivePeakRate(q, true));
+            AppendRuntimeCsv(parts, runtimeRecorded ? q.RuntimeRates.Prefill : null, EffectivePeakRate(q, false));
+            if (hasActual)
+            {
+                parts.Add(ValidPositive(q.BestDecodeTokS) ? q.BestDecodeTokS.ToString("F2", CultureInfo.InvariantCulture) : "");
+                parts.Add(ValidPositive(q.BestPrefillTokS) ? q.BestPrefillTokS.ToString("F2", CultureInfo.InvariantCulture) : "");
+                parts.Add(ValidPositive(q.ActualDecodeMaxTokS) ? q.ActualDecodeMaxTokS.ToString("F2", CultureInfo.InvariantCulture) : "");
+                parts.Add(ValidPositive(q.ActualPrefillMaxTokS) ? q.ActualPrefillMaxTokS.ToString("F2", CultureInfo.InvariantCulture) : "");
+                parts.Add(ValidPositive(q.TotalPromptMs) ? q.TotalPromptMs.ToString("F1", CultureInfo.InvariantCulture) : "");
+                parts.Add(ValidPositive(q.TotalDecodeMs) ? q.TotalDecodeMs.ToString("F1", CultureInfo.InvariantCulture) : "");
+                parts.Add(q.DraftsOffered > 0 ? CsvInt(q.DraftsAccepted) : "");
+                parts.Add(q.DraftsOffered > 0 ? CsvInt(q.DraftsOffered) : "");
+                parts.Add(q.DraftsOffered > 0
+                    ? (100.0 * q.DraftsAccepted / q.DraftsOffered).ToString("F1", CultureInfo.InvariantCulture) : "");
+                parts.Add(ValidPositive(q.DraftLenMean) ? q.DraftLenMean.ToString("F2", CultureInfo.InvariantCulture) : "");
+                parts.Add(q.ExpertHitSamples > 0
+                    ? (100.0 * q.ExpertHitRate).ToString("F1", CultureInfo.InvariantCulture) : "");
+                parts.Add(q.ExpertHitSamples > 0
+                    ? (100.0 * q.ExpertPcieShare).ToString("F1", CultureInfo.InvariantCulture) : "");
+                parts.Add(q.ExpertHitSamples > 0
+                    ? (100.0 * q.ExpertSsdShare).ToString("F1", CultureInfo.InvariantCulture) : "");
+                parts.Add(run.ExpertTotal > 0 ? CsvInt(run.ExpertSlots) : "");
+                parts.Add(run.ExpertTotal > 0 ? CsvInt(run.ExpertTotal) : "");
+            }
+            else
+            {
+                for (int i = 0; i < 15; i++) parts.Add("");
+            }
             return string.Join(",", parts.ToArray());
         }
 
-        private static void AppendRuntimeCsv(List<string> parts, RunRuntimeRateStats stats)
+        private static void AppendRuntimeCsv(List<string> parts, RunRuntimeRateStats stats, double effectiveMax)
         {
-            if (stats == null)
+            if (stats == null && !ValidPositive(effectiveMax))
             {
-                // 7 columns per phase: mean, min, max, samples, covered, method, mixed-skipped.
-                for (int i = 0; i < 7; i++) parts.Add("");
+                // 6 columns per phase: mean, max, samples, covered, method, mixed-skipped.
+                for (int i = 0; i < 6; i++) parts.Add("");
                 return;
             }
-            parts.Add(CsvRate(stats.MeanTokS, stats.Samples, stats.Samples > 0, "F2"));
-            // A single valid runtime point is a valid observed extreme (min = max).
-            parts.Add(CsvRate(stats.MinTokS, stats.Samples, stats.Samples > 0, "F2"));
-            parts.Add(CsvRate(stats.MaxTokS, stats.Samples, stats.Samples > 0, "F2"));
-            parts.Add(CsvInt(stats.Samples));
-            parts.Add(stats.Samples > 0
+            int samples = stats != null ? stats.Samples : 0;
+            parts.Add(stats != null ? CsvRate(stats.MeanTokS, samples, samples > 0, "F2") : "");
+            parts.Add(ValidPositive(effectiveMax)
+                ? effectiveMax.ToString("F2", CultureInfo.InvariantCulture) : "");
+            parts.Add(stats != null ? CsvInt(samples) : "");
+            parts.Add(stats != null && samples > 0
                 ? stats.CoveredSeconds.ToString("F2", CultureInfo.InvariantCulture) : "");
-            parts.Add(stats.Samples > 0 ? (stats.MeanTimeWeighted ? "time_weighted" : "arithmetic") : "");
-            parts.Add(CsvInt(stats.MixedConcurrencySkipped));
+            parts.Add(stats != null && samples > 0 ? (stats.MeanTimeWeighted ? "time_weighted" : "arithmetic") : "");
+            parts.Add(stats != null ? CsvInt(stats.MixedConcurrencySkipped) : "");
         }
 
         internal static bool ExportCsv(string target, IList<RunRecord> runs)
@@ -646,9 +850,11 @@ namespace BasaltLauncher
 
     internal sealed class RunRequestRow
     {
+        internal string Id;
         internal string Key;
         internal long Sequence;
         internal string Slot;
+        internal string Path;
         internal string Finish;
         internal long PromptTokens;
         internal long Reused;
@@ -661,6 +867,15 @@ namespace BasaltLauncher
         internal double EndTimeSec;
         internal double DurationS;
         internal double DurationExactMs;
+        internal long DraftsOffered;
+        internal long DraftsAccepted;
+        internal double DraftLen;
+        internal bool HasHitRate;
+        internal double HitRate;
+        internal bool HasPcieShare;
+        internal double PcieShare;
+        internal bool HasSsdShare;
+        internal double SsdShare;
     }
 
     internal sealed class RunSample
@@ -683,6 +898,10 @@ namespace BasaltLauncher
         internal bool MixedConcurrency;
         internal double ElapsedSeconds;
         internal long GeneratedTokens;
+        internal long PromptTokens;
+        internal long ReusedTokens;
+        internal long PrefillDone;
+        internal bool HasSlotPrefillState;
     }
 
     internal static class RunMonotonicClock
@@ -703,6 +922,11 @@ namespace BasaltLauncher
     /// <summary>Streaming per-run aggregation: phase metrics and request summary.</summary>
     internal sealed class RunAggregator
     {
+        internal const long MinPrefillRateTokens = 512;
+        internal const double MaxPlausiblePrefillTokS = 200000.0;
+        internal const long BestMinDecodeTokens = 256;
+        internal const long MinDecodeRateTokens = 16;
+        private const int MaxStoredRequests = 50;
         private const int MaxValuesPerMetric = 20000;
         private readonly object gate = new object();
         private readonly Dictionary<string, PhaseAccumulator> phases = new Dictionary<string, PhaseAccumulator>();
@@ -744,8 +968,11 @@ namespace BasaltLauncher
         private int actualRequestCount;
         private long actualOutputTokens, actualNewReadTokens;
         private double actualDecodeSeconds, actualPrefillSeconds;
+        private double actualDecodeMax, actualDecodeBest256, actualDecodeBest16;
+        private double actualPrefillMax;
         private int actualDecodeSamples, actualDecodeMissingCount;
-        private int actualPrefillSamples, actualPrefillMissingCount;
+        private int actualPrefillSamples, actualPrefillMissingCount, actualPrefillShortSkippedCount;
+        private double totalPromptMs, totalDecodeMs;
         private double actualFirstTokenSum;
         private double actualFirstTokenMin = double.MaxValue, actualFirstTokenMax;
         private int actualFirstTokenSamples;
@@ -753,6 +980,22 @@ namespace BasaltLauncher
         private long actualWallOutputTokens;
         private double actualEarliestStart = double.MaxValue, actualLatestEnd = double.MinValue;
         private int actualWallTimingSamples, actualWallTimingMissingCount;
+
+        // Official-parity /metrics.best, drafting, expert-hit and recent-request tracking.
+        private double seedBestDecodeTime, seedBestPrefillTime;
+        private double observedBestDecode, observedBestPrefill;
+        private long draftsOffered, draftsAccepted;
+        private double draftLenWeightSum, draftLenWeight;
+        private int draftSamples;
+        private double expertHitWeightSum, expertPcieWeightSum, expertSsdWeightSum;
+        private double expertHitWeight, expertPcieWeight, expertSsdWeight;
+        private int expertHitSamples;
+        private sealed class StoredRequestItem
+        {
+            internal long Sequence;
+            internal RunRequestEntry Entry;
+        }
+        private readonly List<StoredRequestItem> storedRequests = new List<StoredRequestItem>(64);
 
         // Runtime speed samples: constant-space per-phase statistics.
         private const double MaxRuntimeSampleGapSeconds = 5.0;
@@ -838,6 +1081,37 @@ namespace BasaltLauncher
             }
         }
 
+        internal void SeedBestBaseline(double decodeTimeSec, double prefillTimeSec)
+        {
+            lock (gate)
+            {
+                if (FinitePositive(decodeTimeSec) && decodeTimeSec > seedBestDecodeTime)
+                    seedBestDecodeTime = decodeTimeSec;
+                if (FinitePositive(prefillTimeSec) && prefillTimeSec > seedBestPrefillTime)
+                    seedBestPrefillTime = prefillTimeSec;
+            }
+        }
+
+        internal void ObserveBest(double decodeTokS, double decodeTimeSec,
+            double prefillTokS, double prefillTimeSec)
+        {
+            lock (gate)
+            {
+                if (FinitePositive(decodeTokS) &&
+                    (seedBestDecodeTime <= 0 || decodeTimeSec > seedBestDecodeTime) &&
+                    decodeTokS > observedBestDecode)
+                {
+                    observedBestDecode = decodeTokS;
+                }
+                if (FinitePositive(prefillTokS) && prefillTokS <= MaxPlausiblePrefillTokS &&
+                    (seedBestPrefillTime <= 0 || prefillTimeSec > seedBestPrefillTime) &&
+                    prefillTokS > observedBestPrefill)
+                {
+                    observedBestPrefill = prefillTokS;
+                }
+            }
+        }
+
         internal void ObserveRuntimeRate(RunRuntimeRateSample sample)
         {
             if (sample == null) return;
@@ -867,6 +1141,30 @@ namespace BasaltLauncher
                     // series and break adjacency for duration weighting.
                     ResetRuntimeAdjacency();
                     return;
+                }
+                if (phase == "prefill")
+                {
+                    if (sample.Rate > MaxPlausiblePrefillTokS)
+                    {
+                        ResetRuntimeAdjacency();
+                        return;
+                    }
+                    long reused = Math.Max(0, sample.ReusedTokens);
+                    if (sample.PromptTokens > 0 &&
+                        Math.Max(0, sample.PromptTokens - reused) < MinPrefillRateTokens)
+                    {
+                        // Short prompts and cached-prefix continuations are
+                        // dominated by fixed dispatch overhead (matches Basalt MIN_PP_RATE_TOKENS).
+                        ResetRuntimeAdjacency();
+                        return;
+                    }
+                    if (sample.HasSlotPrefillState && sample.PrefillDone <= reused)
+                    {
+                        // Batch mode does not clear engine.prefill_tok_s_mean at
+                        // request start; reject stale carry-over before PP/PL advances.
+                        ResetRuntimeAdjacency();
+                        return;
+                    }
                 }
                 RuntimePhaseAccumulator acc = phase == "decode" ? runtimeDecode : runtimePrefill;
                 string instanceKey = sample.InstanceKey ?? "";
@@ -1058,30 +1356,85 @@ namespace BasaltLauncher
                     if (actualEligible)
                     {
                         actualRequestCount++;
+                        if (FinitePositive(row.PromptMs)) totalPromptMs += row.PromptMs;
                         if (output > 0)
                         {
                             if (FinitePositive(decodeSec))
                             {
+                                double reqDecodeRate = output / decodeSec;
                                 actualOutputTokens += output;
                                 actualDecodeSeconds += decodeSec;
+                                totalDecodeMs += decodeSec * 1000.0;
                                 actualDecodeSamples++;
+                                if (reqDecodeRate > actualDecodeMax) actualDecodeMax = reqDecodeRate;
+                                if (output >= BestMinDecodeTokens && reqDecodeRate > actualDecodeBest256)
+                                    actualDecodeBest256 = reqDecodeRate;
+                                if (output >= MinDecodeRateTokens && reqDecodeRate > actualDecodeBest16)
+                                    actualDecodeBest16 = reqDecodeRate;
                             }
                             else
                             {
                                 actualDecodeMissingCount++;
                             }
                         }
-                        if (readTokens > 0)
+                        if (readTokens >= MinPrefillRateTokens)
                         {
                             if (FinitePositive(row.PromptMs))
                             {
-                                actualNewReadTokens += readTokens;
-                                actualPrefillSeconds += row.PromptMs / 1000.0;
-                                actualPrefillSamples++;
+                                double reqPrefillRate = readTokens / (row.PromptMs / 1000.0);
+                                if (reqPrefillRate <= MaxPlausiblePrefillTokS)
+                                {
+                                    actualNewReadTokens += readTokens;
+                                    actualPrefillSeconds += row.PromptMs / 1000.0;
+                                    actualPrefillSamples++;
+                                    if (reqPrefillRate > actualPrefillMax) actualPrefillMax = reqPrefillRate;
+                                }
                             }
                             else
                             {
                                 actualPrefillMissingCount++;
+                            }
+                        }
+                        else if (readTokens > 0 && FinitePositive(row.PromptMs))
+                        {
+                            actualPrefillShortSkippedCount++;
+                        }
+                        // Speculative drafting and expert lookup distributions.
+                        bool hasDraftSample = false;
+                        if (row.DraftsOffered > 0)
+                        {
+                            long offered = row.DraftsOffered;
+                            long accepted = Math.Max(0, Math.Min(offered, row.DraftsAccepted));
+                            draftsOffered += offered;
+                            draftsAccepted += accepted;
+                            hasDraftSample = true;
+                        }
+                        if (FinitePositive(row.DraftLen))
+                        {
+                            double w = output > 0 ? output : 1.0;
+                            draftLenWeightSum += row.DraftLen * w;
+                            draftLenWeight += w;
+                            hasDraftSample = true;
+                        }
+                        if (hasDraftSample) draftSamples++;
+                        if (row.HasHitRate && !double.IsNaN(row.HitRate) &&
+                            !double.IsInfinity(row.HitRate) && row.HitRate >= 0 && row.HitRate <= 1.0)
+                        {
+                            double w = output > 0 ? output : 1.0;
+                            expertHitWeightSum += row.HitRate * w;
+                            expertHitWeight += w;
+                            expertHitSamples++;
+                            if (row.HasPcieShare && !double.IsNaN(row.PcieShare) &&
+                                !double.IsInfinity(row.PcieShare) && row.PcieShare >= 0 && row.PcieShare <= 1.0)
+                            {
+                                expertPcieWeightSum += row.PcieShare * w;
+                                expertPcieWeight += w;
+                            }
+                            if (row.HasSsdShare && !double.IsNaN(row.SsdShare) &&
+                                !double.IsInfinity(row.SsdShare) && row.SsdShare >= 0 && row.SsdShare <= 1.0)
+                            {
+                                expertSsdWeightSum += row.SsdShare * w;
+                                expertSsdWeight += w;
                             }
                         }
                         if (FinitePositive(row.TtftS))
@@ -1115,6 +1468,52 @@ namespace BasaltLauncher
                         }
                     }
 
+                    // Store compact per-request entry (no prompt/reply text).
+                    double entryDuration = row.DurationS > 0 ? row.DurationS
+                        : (row.DurationExactMs > 0 ? row.DurationExactMs / 1000.0 : 0);
+                    double entryDecodeTokS = FinitePositive(row.DecodeTokS) ? row.DecodeTokS
+                        : (output > 0 && FinitePositive(decodeSec) ? output / decodeSec : 0);
+                    storedRequests.Add(new StoredRequestItem
+                    {
+                        Sequence = row.Sequence,
+                        Entry = new RunRequestEntry
+                        {
+                            Id = string.IsNullOrEmpty(row.Id) ? ("#" + total.ToString(CultureInfo.InvariantCulture)) : row.Id,
+                            Slot = row.Slot ?? "",
+                            Path = row.Path ?? "",
+                            Finish = row.Finish ?? "",
+                            StartTimeSec = row.StartTimeSec,
+                            DurationS = entryDuration,
+                            PromptTokens = prompt,
+                            ReusedTokens = reused,
+                            PromptMs = Math.Max(0, row.PromptMs),
+                            OutputTokens = output,
+                            DecodeTokS = entryDecodeTokS,
+                            TtftS = Math.Max(0, row.TtftS),
+                            DraftsOffered = Math.Max(0, row.DraftsOffered),
+                            DraftsAccepted = Math.Max(0, row.DraftsAccepted),
+                            DraftLen = Math.Max(0, row.DraftLen),
+                            HasHitRate = row.HasHitRate,
+                            HitRate = row.HasHitRate ? Math.Max(0, Math.Min(1, row.HitRate)) : 0,
+                            HasPcieShare = row.HasPcieShare,
+                            PcieShare = row.HasPcieShare ? Math.Max(0, Math.Min(1, row.PcieShare)) : 0,
+                            HasSsdShare = row.HasSsdShare,
+                            SsdShare = row.HasSsdShare ? Math.Max(0, Math.Min(1, row.SsdShare)) : 0
+                        }
+                    });
+                    if (storedRequests.Count > MaxStoredRequests)
+                    {
+                        storedRequests.Sort(delegate(StoredRequestItem a, StoredRequestItem b)
+                        {
+                            long sa = a.Sequence > 0 ? a.Sequence : long.MaxValue;
+                            long sb = b.Sequence > 0 ? b.Sequence : long.MaxValue;
+                            int cmp = sa.CompareTo(sb);
+                            if (cmp != 0) return cmp;
+                            return a.Entry.StartTimeSec.CompareTo(b.Entry.StartTimeSec);
+                        });
+                        storedRequests.RemoveRange(0, storedRequests.Count - MaxStoredRequests);
+                    }
+
                     // Legacy / natural-complete scope (stop only): preserve
                     // existing DecodeTokS / PrefillTokS / FirstToken fields.
                     if (cat != "stop") continue;
@@ -1133,16 +1532,19 @@ namespace BasaltLauncher
                         decodeMissingCount++;
                     }
 
-                    if (readTokens > 0)
+                    if (readTokens >= MinPrefillRateTokens)
                     {
                         if (FinitePositive(row.PromptMs))
                         {
                             double sampleRate = readTokens / (row.PromptMs / 1000.0);
-                            prefillSampleTokens += readTokens;
-                            prefillSeconds += row.PromptMs / 1000.0;
-                            prefillSamples++;
-                            if (sampleRate < prefillMin) prefillMin = sampleRate;
-                            if (sampleRate > prefillMax) prefillMax = sampleRate;
+                            if (sampleRate <= MaxPlausiblePrefillTokS)
+                            {
+                                prefillSampleTokens += readTokens;
+                                prefillSeconds += row.PromptMs / 1000.0;
+                                prefillSamples++;
+                                if (sampleRate < prefillMin) prefillMin = sampleRate;
+                                if (sampleRate > prefillMax) prefillMax = sampleRate;
+                            }
                         }
                         else
                         {
@@ -1351,7 +1753,7 @@ namespace BasaltLauncher
                 }
                 q.FirstTokenNote = "ttft_s；从请求开始计时，含排队，不含模型加载/缓存切换；仅自然完成(stop)样本";
 
-                q.ScopeVersion = 2;
+                q.ScopeVersion = 3;
                 q.ActualRequestCount = actualRequestCount;
                 q.ActualValidRequests = actualDecodeSamples;
                 q.ActualOutputTokens = actualOutputTokens;
@@ -1359,13 +1761,41 @@ namespace BasaltLauncher
                 q.ActualDecodeSeconds = actualDecodeSeconds;
                 q.ActualDecodeSamples = actualDecodeSamples;
                 q.ActualDecodeMissingCount = actualDecodeMissingCount;
+                q.ActualDecodeMaxTokS = actualDecodeMax;
                 if (actualDecodeSeconds > 0 && actualOutputTokens > 0)
                     q.ActualDecodeTokS = actualOutputTokens / actualDecodeSeconds;
                 q.ActualPrefillSeconds = actualPrefillSeconds;
                 q.ActualPrefillSamples = actualPrefillSamples;
                 q.ActualPrefillMissingCount = actualPrefillMissingCount;
+                q.ActualPrefillShortSkippedCount = actualPrefillShortSkippedCount;
+                q.ActualPrefillMaxTokS = actualPrefillMax;
                 if (actualPrefillSeconds > 0 && actualNewReadTokens > 0)
                     q.ActualPrefillTokS = actualNewReadTokens / actualPrefillSeconds;
+                q.TotalPromptMs = totalPromptMs;
+                q.TotalDecodeMs = totalDecodeMs;
+                double localBestDecode = actualDecodeBest256 > 0 ? actualDecodeBest256
+                    : (actualDecodeBest16 > 0 ? actualDecodeBest16 : actualDecodeMax);
+                q.BestDecodeTokS = Math.Max(observedBestDecode, localBestDecode);
+                q.BestPrefillTokS = Math.Max(observedBestPrefill, actualPrefillMax);
+                q.DraftsOffered = draftsOffered;
+                q.DraftsAccepted = draftsAccepted;
+                q.DraftLenMean = draftLenWeight > 0 ? draftLenWeightSum / draftLenWeight : 0;
+                q.DraftSamples = draftSamples;
+                q.ExpertHitSamples = expertHitSamples;
+                q.ExpertHitRate = expertHitWeight > 0 ? expertHitWeightSum / expertHitWeight : 0;
+                q.ExpertPcieShare = expertPcieWeight > 0 ? expertPcieWeightSum / expertPcieWeight : 0;
+                q.ExpertSsdShare = expertSsdWeight > 0 ? expertSsdWeightSum / expertSsdWeight : 0;
+                var sortedReqs = new List<StoredRequestItem>(storedRequests);
+                sortedReqs.Sort(delegate(StoredRequestItem a, StoredRequestItem b)
+                {
+                    long sa = a.Sequence > 0 ? a.Sequence : long.MaxValue;
+                    long sb = b.Sequence > 0 ? b.Sequence : long.MaxValue;
+                    int cmp = sa.CompareTo(sb);
+                    if (cmp != 0) return cmp;
+                    return a.Entry.StartTimeSec.CompareTo(b.Entry.StartTimeSec);
+                });
+                q.RecentRequests = new List<RunRequestEntry>(sortedReqs.Count);
+                foreach (StoredRequestItem item in sortedReqs) q.RecentRequests.Add(item.Entry);
                 if (actualFirstTokenSamples > 0)
                 {
                     q.ActualFirstTokenMeanS = actualFirstTokenSum / actualFirstTokenSamples;
@@ -1440,6 +1870,17 @@ namespace BasaltLauncher
         private int pid;
         private string launchId;
 
+        private string engineVersion = "";
+        private string engineCommit = "";
+        private string driverVersion = "";
+        private string cudaVersion = "";
+        private long expertSlots;
+        private long expertTotal;
+        private long spillExperts;
+        private long spillBytes;
+        private RunConversationStats conversation;
+        private readonly HashSet<string> throttleReasons = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         internal string Id { get; private set; }
         internal RunHistoryStore Store { get { return store; } }
         internal bool Closed { get { lock (gate) return closed; } }
@@ -1513,6 +1954,86 @@ namespace BasaltLauncher
             }
         }
 
+        internal void SeedBestBaseline(double decodeTimeSec, double prefillTimeSec)
+        {
+            lock (gate)
+            {
+                if (closed) return;
+                aggregator.SeedBestBaseline(decodeTimeSec, prefillTimeSec);
+            }
+        }
+
+        internal void ObserveBest(double decodeTokS, double decodeTimeSec,
+            double prefillTokS, double prefillTimeSec)
+        {
+            lock (gate)
+            {
+                if (closed) return;
+                aggregator.ObserveBest(decodeTokS, decodeTimeSec, prefillTokS, prefillTimeSec);
+                dirty = true;
+            }
+        }
+
+        internal void UpdateRuntimeMetadata(string engineVer, string engineCmt,
+            string driverVer, string cudaVer, long expSlots, long expTotal,
+            long spExperts, long spBytes, RunConversationStats conv,
+            List<RunGpuSnapshot> gpuSnaps)
+        {
+            lock (gate)
+            {
+                if (closed) return;
+                if (!string.IsNullOrEmpty(engineVer)) engineVersion = engineVer;
+                if (!string.IsNullOrEmpty(engineCmt)) engineCommit = engineCmt;
+                if (!string.IsNullOrEmpty(driverVer)) driverVersion = driverVer;
+                if (!string.IsNullOrEmpty(cudaVer)) cudaVersion = cudaVer;
+                if (expSlots > 0) expertSlots = expSlots;
+                if (expTotal > 0) expertTotal = expTotal;
+                if (spExperts > spillExperts) spillExperts = spExperts;
+                if (spBytes > spillBytes) spillBytes = spBytes;
+                if (conv != null)
+                {
+                    conversation = new RunConversationStats
+                    {
+                        Parked = conv.Parked,
+                        Bytes = conv.Bytes,
+                        Evictions = Math.Max(conversation != null ? conversation.Evictions : 0, conv.Evictions),
+                        Refused = Math.Max(conversation != null ? conversation.Refused : 0, conv.Refused),
+                        Restored = conv.Restored > 0 ? conv.Restored : (conversation != null ? conversation.Restored : 0),
+                        RestoredMs = conv.RestoredMs > 0 ? conv.RestoredMs : (conversation != null ? conversation.RestoredMs : 0)
+                    };
+                }
+                if (gpuSnaps != null && gpuSnaps.Count > 0)
+                {
+                    for (int i = 0; i < gpuSnaps.Count; i++)
+                    {
+                        RunGpuSnapshot src = gpuSnaps[i];
+                        if (src == null) continue;
+                        while (meta.Gpus.Count <= i) meta.Gpus.Add(new RunGpuSnapshot());
+                        RunGpuSnapshot dst = meta.Gpus[i];
+                        if (string.IsNullOrEmpty(dst.Name) && !string.IsNullOrEmpty(src.Name)) dst.Name = src.Name;
+                        if (dst.MemoryTotalMiB <= 0 && src.MemoryTotalMiB > 0) dst.MemoryTotalMiB = src.MemoryTotalMiB;
+                        if (!string.IsNullOrEmpty(src.PcieLink)) dst.PcieLink = src.PcieLink;
+                        if (src.H2dGbps > 0) dst.H2dGbps = src.H2dGbps;
+                        if (src.PowerLimitW > 0) dst.PowerLimitW = src.PowerLimitW;
+                        if (src.VramExpertsMiB > dst.VramExpertsMiB) dst.VramExpertsMiB = src.VramExpertsMiB;
+                        if (src.VramKvMiB > dst.VramKvMiB) dst.VramKvMiB = src.VramKvMiB;
+                        if (!string.IsNullOrEmpty(src.Throttle))
+                        {
+                            foreach (string part in src.Throttle.Split(','))
+                            {
+                                string trimmed = part.Trim();
+                                if (trimmed.Length > 0) throttleReasons.Add(trimmed);
+                            }
+                            var sorted = new List<string>(throttleReasons);
+                            sorted.Sort(StringComparer.OrdinalIgnoreCase);
+                            dst.Throttle = string.Join(", ", sorted.ToArray());
+                        }
+                    }
+                }
+                dirty = true;
+            }
+        }
+
         internal void ObserveRuntimeDisconnect()
         {
             lock (gate)
@@ -1543,6 +2064,23 @@ namespace BasaltLauncher
                 baseRecord.ContextLabel = meta.ContextLabel ?? "";
                 baseRecord.ContextTokens = meta.ContextTokens;
                 baseRecord.Note = note ?? "";
+                baseRecord.EngineVersion = engineVersion ?? "";
+                baseRecord.EngineCommit = engineCommit ?? "";
+                baseRecord.DriverVersion = driverVersion ?? "";
+                baseRecord.CudaVersion = cudaVersion ?? "";
+                baseRecord.ExpertSlots = expertSlots;
+                baseRecord.ExpertTotal = expertTotal;
+                baseRecord.SpillExperts = spillExperts;
+                baseRecord.SpillBytes = spillBytes;
+                baseRecord.Conversation = conversation == null ? null : new RunConversationStats
+                {
+                    Parked = conversation.Parked,
+                    Bytes = conversation.Bytes,
+                    Evictions = conversation.Evictions,
+                    Refused = conversation.Refused,
+                    Restored = conversation.Restored,
+                    RestoredMs = conversation.RestoredMs
+                };
                 baseRecord.Effective = new Dictionary<string, string>(meta.Effective);
                 baseRecord.Hardware = new Dictionary<string, string>(meta.Hardware);
                 baseRecord.Gpus = new List<RunGpuSnapshot>(meta.Gpus);
