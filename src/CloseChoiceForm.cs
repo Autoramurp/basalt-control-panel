@@ -16,7 +16,7 @@ namespace BasaltLauncher
         {
             using (var form = new CloseChoiceForm())
             {
-                form.ShowDialog(owner);
+                form.ShowDialog(UiPrompt.TopOwner(owner));
                 remember = form.remember;
                 return form.choice;
             }
@@ -31,9 +31,9 @@ namespace BasaltLauncher
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
+            Font = B3Fonts.TextPx(12.5f, FontStyle.Regular);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
             KeyPreview = true;
@@ -45,7 +45,7 @@ namespace BasaltLauncher
             title.Location = new Point(20, 10);
             title.Size = new Size(344, 26);
             title.Font = new Font("Microsoft YaHei UI", 14.5F, FontStyle.Bold, GraphicsUnit.Point);
-            title.ForeColor = Color.FromArgb(246, 248, 251);
+            title.ForeColor = DashboardPalette.Ink;
             title.BackColor = Color.Transparent;
             title.Text = UiLanguage.T("要保留托盘图标吗？", "Keep the tray icon?");
             Controls.Add(title);
@@ -94,14 +94,8 @@ namespace BasaltLauncher
             var cancel = new FlatButton();
             cancel.Text = UiLanguage.T("取消", "Cancel");
             cancel.Location = new Point(298, 135);
-            cancel.Size = new Size(64, 26);
-            cancel.Font = new Font("Microsoft YaHei UI", 7.6F,
-                FontStyle.Regular, GraphicsUnit.Point);
-            cancel.NormalBack = Color.FromArgb(15, 21, 29);
-            cancel.HoverBack = Color.FromArgb(29, 38, 48);
-            cancel.PressedBack = Color.FromArgb(12, 17, 23);
-            cancel.BorderColor = Color.Transparent;
-            cancel.ForeColor = Color.FromArgb(126, 139, 153);
+            cancel.Size = new Size(68, 28);
+            cancel.B3Variant = B3ButtonVariant.Ghost;
             cancel.BackColor = Color.Transparent;
             cancel.Cursor = Cursors.Hand;
             cancel.Click += delegate
@@ -132,24 +126,7 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(w, h);
-            button.Font = new Font("Microsoft YaHei UI", 8.4F,
-                accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
-            if (accent)
-            {
-                button.NormalBack = Color.FromArgb(240, 166, 58);
-                button.HoverBack = Color.FromArgb(247, 183, 89);
-                button.PressedBack = Color.FromArgb(219, 148, 46);
-                button.BorderColor = Color.Transparent;
-                button.ForeColor = Color.FromArgb(27, 20, 9);
-            }
-            else
-            {
-                button.NormalBack = Color.FromArgb(29, 37, 46);
-                button.HoverBack = Color.FromArgb(42, 53, 65);
-                button.PressedBack = Color.FromArgb(23, 30, 38);
-                button.BorderColor = Color.FromArgb(44, 55, 68);
-                button.ForeColor = Color.FromArgb(190, 200, 211);
-            }
+            button.B3Variant = accent ? B3ButtonVariant.Primary : B3ButtonVariant.Secondary;
             button.BackColor = Color.Transparent;
             button.Cursor = Cursors.Hand;
             return button;
@@ -281,13 +258,13 @@ namespace BasaltLauncher
             int box = S(15);
             int top = (Height - box) / 2;
             var rect = new Rectangle(S(1), top, box, box);
-            Color idleBorder = UiMotion.Blend(
-                UiTheme.Border(Color.FromArgb(56, 70, 86)),
-                UiTheme.Border(Color.FromArgb(88, 104, 122)), hoverT);
-            Color border = UiMotion.Blend(idleBorder, Color.FromArgb(240, 166, 58), checkT);
-            Color fill = UiMotion.Blend(
-                UiTheme.Surface(Color.FromArgb(15, 21, 29)),
-                Color.FromArgb(240, 166, 58), checkT);
+            Color idleBorder = UiMotion.Blend(DashboardPalette.Stroke,
+                DashboardPalette.Mix(DashboardPalette.Stroke, DashboardPalette.Ink, 0.30f), hoverT * 0.65f);
+            // Checked boxes keep their amber fill; the rim is a dark bronze shade,
+            // never a yellow outline.
+            Color checkedBorder = DashboardPalette.Mix(DashboardPalette.PrimaryFill, DashboardPalette.OnPrimary, 0.28f);
+            Color border = UiMotion.Blend(idleBorder, checkedBorder, checkT);
+            Color fill = UiMotion.Blend(DashboardPalette.InputBack, DashboardPalette.PrimaryFill, checkT);
             using (GraphicsPath path = CardPanel.RoundRect(rect, S(4)))
             using (var brush = new SolidBrush(fill))
             using (var pen = new Pen(border, Math.Max(1f, S(1))))
@@ -302,7 +279,7 @@ namespace BasaltLauncher
                 PointF p1 = new PointF(rect.Left + box * 0.44f, rect.Top + box * 0.70f);
                 PointF p2 = new PointF(rect.Left + box * 0.77f, rect.Top + box * 0.29f);
                 float alphaT = UiMotion.Clamp01(checkT * 1.35f);
-                using (var pen = new Pen(Color.FromArgb((int)Math.Round(255 * alphaT), 27, 20, 9),
+                using (var pen = new Pen(Color.FromArgb((int)Math.Round(255 * alphaT), DashboardPalette.OnPrimary),
                            Math.Max(1.4f, S(1.7f))))
                 {
                     pen.StartCap = LineCap.Round;

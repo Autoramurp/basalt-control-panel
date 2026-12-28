@@ -24,6 +24,7 @@ namespace BasaltLauncher
         internal static bool CloseToTray = true;
         internal static bool ClosePreferenceKnown { get; private set; }
         internal static Func<bool> CanPromptCloseChoice;
+        internal static Func<TrayServiceAction> ServiceActionProvider;
         internal static bool SuppressNotifications { get; set; }
         internal static readonly int RestoreMessage = RegisterWindowMessage("BasaltControlPanel.Restore.v3");
         internal static bool Background { get { return instance != null && instance.hidden.Count > 0; } }
@@ -94,11 +95,38 @@ namespace BasaltLauncher
                 if (Background) Restore();
                 else HideToTray(null);
             };
+            var serviceActionItem = new ToolStripMenuItem("");
+            serviceActionItem.Visible = false;
+            var secondaryActionItem = new ToolStripMenuItem("");
+            secondaryActionItem.Visible = false;
+            var serviceActionSep = new ToolStripSeparator();
+            serviceActionSep.Visible = false;
+            Action pendingServiceAction = null;
+            Action pendingSecondaryAction = null;
+            serviceActionItem.Click += delegate
+            {
+                Action act = pendingServiceAction;
+                if (act != null)
+                {
+                    try { act(); } catch { }
+                }
+            };
+            secondaryActionItem.Click += delegate
+            {
+                Action act = pendingSecondaryAction;
+                if (act != null)
+                {
+                    try { act(); } catch { }
+                }
+            };
             var closePref = new ToolStripMenuItem("关闭窗口时最小化到托盘");
             closePref.Click += delegate { SetClosePreference(!CloseToTray); };
             var exit = new ToolStripMenuItem("退出");
             exit.Click += delegate { ExitFromTray(); };
             menu.Items.Add(toggle);
+            menu.Items.Add(serviceActionSep);
+            menu.Items.Add(serviceActionItem);
+            menu.Items.Add(secondaryActionItem);
             menu.Items.Add(closePref);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exit);
@@ -108,6 +136,37 @@ namespace BasaltLauncher
                 toggle.Text = Background
                     ? UiLanguage.T("显示窗口", "Show window")
                     : UiLanguage.T("隐藏到托盘", "Hide to tray");
+                TrayServiceAction svcAct = null;
+                try { if (ServiceActionProvider != null) svcAct = ServiceActionProvider(); }
+                catch { svcAct = null; }
+                if (svcAct != null && !string.IsNullOrWhiteSpace(svcAct.Label))
+                {
+                    serviceActionItem.Text = svcAct.Label;
+                    serviceActionItem.Enabled = svcAct.Enabled;
+                    pendingServiceAction = svcAct.Invoke;
+                    serviceActionItem.Visible = true;
+                    serviceActionSep.Visible = true;
+                    if (!string.IsNullOrWhiteSpace(svcAct.SecondaryLabel) && svcAct.SecondaryInvoke != null)
+                    {
+                        secondaryActionItem.Text = svcAct.SecondaryLabel;
+                        secondaryActionItem.Enabled = svcAct.Enabled;
+                        pendingSecondaryAction = svcAct.SecondaryInvoke;
+                        secondaryActionItem.Visible = true;
+                    }
+                    else
+                    {
+                        pendingSecondaryAction = null;
+                        secondaryActionItem.Visible = false;
+                    }
+                }
+                else
+                {
+                    pendingServiceAction = null;
+                    pendingSecondaryAction = null;
+                    serviceActionItem.Visible = false;
+                    secondaryActionItem.Visible = false;
+                    serviceActionSep.Visible = false;
+                }
                 closePref.Text = UiLanguage.T("关闭窗口时最小化到托盘", "Minimize to tray on close");
                 closePref.Checked = CloseToTray;
                 bool canExit = IsWindowEnabled(main.Handle) &&
@@ -156,7 +215,7 @@ namespace BasaltLauncher
                 // The model library is a modeless tool window. Minimizing it
                 // must only collapse its own window and leave the console and
                 // any wizard fully operable (downloads keep running).
-                if (form is ModelLibraryForm) return false;
+                if (B3PageControl.FindStandaloneModelLibrary(form) != null) return false;
                 // A lone console keeps the native DWM collapse; when other
                 // app windows are open they all go down together.
                 if (form == host.main && !host.HasVisibleCompanions()) return false;
@@ -213,6 +272,12 @@ namespace BasaltLauncher
             CloseToTray = toTray;
         }
 
+        internal static void ApplyCommittedClosePreference(bool toTray)
+        {
+            CloseToTray = toTray;
+            ClosePreferenceKnown = true;
+        }
+
         internal static bool SetClosePreference(bool toTray)
         {
             CloseToTray = toTray;
@@ -235,7 +300,7 @@ namespace BasaltLauncher
         {
             foreach (Form item in Application.OpenForms)
             {
-                if (item == main || item is ModelLibraryForm ||
+                if (item == main || B3PageControl.FindStandaloneModelLibrary(item) != null ||
                     !(item is ScaledForm) || item.IsDisposed ||
                     !item.IsHandleCreated) continue;
                 if (IsWindowVisible(item.Handle)) return true;
@@ -304,7 +369,7 @@ namespace BasaltLauncher
                     // The model library is a separate tool window: it keeps
                     // downloading and stays usable while the console and its
                     // dialogs go down together.
-                    if (item is ModelLibraryForm) continue;
+                    if (B3PageControl.FindStandaloneModelLibrary(item) != null) continue;
                     minimizedStack.Add(item);
                     minimizedStates.Add(item.WindowState);
                     if (IsWindowVisible(item.Handle))
@@ -362,7 +427,7 @@ namespace BasaltLauncher
                 FormWindowState state = i < states.Count ? states[i] : FormWindowState.Normal;
                 ShowWindow(item.Handle, state == FormWindowState.Minimized ? 7 :
                     (state == FormWindowState.Maximized ? 3 : 8)); // MINNOACTIVE / MAXIMIZED / SHOWNA
-                var library = item as ModelLibraryForm;
+                ModelLibraryForm library = B3PageControl.FindStandaloneModelLibrary(item);
                 if (library != null) library.EnsureEnabled();
             }
 
@@ -418,7 +483,7 @@ namespace BasaltLauncher
             }
         }
 
-        internal static bool HideToTray(ScaledForm source)
+        internal static bool HideToTray(Control source)
         {
             var host = instance;
             if (host == null || host.restoring) return false;
@@ -433,7 +498,7 @@ namespace BasaltLauncher
                 Form activeForm = Form.ActiveForm;
                 host.active = (activeForm is ScaledForm && windows.Contains(activeForm))
                     ? activeForm
-                    : (source != null && windows.Contains(source) ? (Form)source : windows[0]);
+                    : (source != null && windows.Contains(source as Form) ? (Form)source : windows[0]);
                 // Capture first: hiding an owner can also hide its owned windows.
                 host.hidden.AddRange(windows);
                 host.hiding = true;
@@ -517,12 +582,15 @@ namespace BasaltLauncher
             }
         }
 
-        internal static void Update(Form form, string status)
+        internal static void Update(Control source, string status)
         {
+            Form form = source as Form;
+            if (form == null && source != null) form = source.FindForm();
             var scaled = form as ScaledForm;
             if (scaled != null) scaled.TrayStatus = status;
             var host = instance;
             if (host == null) return;
+            if (form == null) form = host.main;
             if (Background)
             {
                 if (host.active == null || host.active.IsDisposed || !host.active.IsHandleCreated)
@@ -629,6 +697,7 @@ namespace BasaltLauncher
         public void Dispose()
         {
             instance = null;
+            ServiceActionProvider = null;
             icon.Visible = false;
             icon.Dispose();
             menu.Dispose();
@@ -647,8 +716,8 @@ namespace BasaltLauncher
         private void ApplyMenuTheme()
         {
             if (menu == null || menu.IsDisposed) return;
-            menu.BackColor = UiTheme.Surface(Color.FromArgb(21, 27, 35));
-            menu.ForeColor = UiTheme.Ink(Color.FromArgb(226, 233, 240));
+            menu.BackColor = DashboardPalette.CardBack;
+            menu.ForeColor = DashboardPalette.Ink;
             menu.Invalidate(true);
         }
 
@@ -659,8 +728,7 @@ namespace BasaltLauncher
             protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
             {
                 Rectangle r = e.ImageRectangle;
-                using (var pen = new Pen(
-                    UiTheme.IsLight ? Color.FromArgb(217, 138, 22) : Color.FromArgb(240, 166, 58), 1.8f))
+                using (var pen = new Pen(DashboardPalette.Accent, 1.8f))
                 {
                     e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                     pen.StartCap = System.Drawing.Drawing2D.LineCap.Round;
@@ -677,10 +745,19 @@ namespace BasaltLauncher
             protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
             {
                 e.TextColor = e.Item.Enabled
-                    ? UiTheme.Ink(Color.FromArgb(226, 233, 240))
-                    : UiTheme.Ink(Color.FromArgb(115, 128, 142));
+                    ? DashboardPalette.Ink
+                    : DashboardPalette.DisabledFore;
                 TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, e.TextColor, e.TextFormat);
             }
         }
+    }
+
+    internal sealed class TrayServiceAction
+    {
+        internal string Label;
+        internal bool Enabled;
+        internal Action Invoke;
+        internal string SecondaryLabel;
+        internal Action SecondaryInvoke;
     }
 }

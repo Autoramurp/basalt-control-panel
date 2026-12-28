@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -172,11 +173,11 @@ namespace BasaltLauncher
             ClientSize = new Size(DesignWidth, DesignHeight);
             BackColor = UiTheme.WindowBack;
             ForeColor = Color.FromArgb(235, 239, 244);
-            DoubleBuffered = true;
-            Opacity = opacityPercent / 100.0;
-            SetStyle(ControlStyles.OptimizedDoubleBuffer |
-                     ControlStyles.AllPaintingInWmPaint |
-                     ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // The entire surface is presented through UpdateLayeredWindow.
         }
 
         private int DesignWidth
@@ -217,6 +218,7 @@ namespace BasaltLauncher
             {
                 CreateParams cp = base.CreateParams;
                 cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW: no Alt-Tab entry.
+                cp.ExStyle |= 0x00080000; // WS_EX_LAYERED: per-pixel alpha via UpdateLayeredWindow.
                 return cp;
             }
         }
@@ -339,7 +341,7 @@ namespace BasaltLauncher
             if (newOpacity != opacityPercent)
             {
                 opacityPercent = newOpacity;
-                Opacity = opacityPercent / 100.0;
+                Invalidate();
             }
 
             BackColor = UiTheme.WindowBack;
@@ -378,7 +380,7 @@ namespace BasaltLauncher
             }
             int clamped = Math.Max(40, Math.Min(100, percent));
             form.opacityPercent = clamped;
-            form.Opacity = clamped / 100.0;
+            form.Invalidate();
         }
 
         internal static void ApplyPreference()
@@ -574,72 +576,124 @@ namespace BasaltLauncher
             base.OnMouseMove(e);
         }
 
-        private static Color Ink { get { return UiTheme.TitleBarText; } }
-        private static Color Muted { get { return UiTheme.TextMuted; } }
-        private static Color Signal
+        private static Color Ink { get { return DashboardPalette.Ink; } }
+        private static Color Muted { get { return DashboardPalette.Muted; } }
+        private static Color Signal { get { return DashboardPalette.Accent; } }
+        private static Color Track { get { return DashboardPalette.Track; } }
+
+        private int BackgroundAlpha
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(28, 102, 141) : Color.FromArgb(247, 182, 95); }
+            get
+            {
+                int percent = Math.Max(40, Math.Min(100, opacityPercent));
+                return (int)Math.Round(255 * percent / 100.0);
+            }
         }
-        private static Color Track
+
+        internal Bitmap RenderFrame()
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(205, 214, 224) : Color.FromArgb(48, 59, 73); }
+            int width = Math.Max(1, ClientSize.Width);
+            int height = Math.Max(1, ClientSize.Height);
+            var frame = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(frame))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                g.Clear(Color.Transparent);
+                g.ScaleTransform(scale, scale);
+                int alpha = BackgroundAlpha;
+                var face = new RectangleF(0.55f, 0.55f, DesignWidth - 1.1f, DesignHeight - 1.1f);
+                using (var path = Rounded(face, CornerRadius - 0.5f))
+                using (var fill = new SolidBrush(Color.FromArgb(alpha, DashboardPalette.CardBack)))
+                using (var edge = new Pen(Color.FromArgb(Math.Min(255, alpha + 70), DashboardPalette.Line)))
+                {
+                    g.FillPath(fill, path);
+                    g.DrawPath(edge, path);
+                }
+                DrawHeader(g);
+                if (mode == PerformanceOverlayMode.Hardware)
+                {
+                    Hardware(g, 50);
+                }
+                else
+                {
+                    bool compact = mode == PerformanceOverlayMode.Compact;
+                    DrawSpeed(g, compact);
+                    if (compact)
+                    {
+                        Rule(g, 137);
+                        Meter(g, 2, 146);
+                        Meter(g, 3, 178);
+                    }
+                    else if (mode == PerformanceOverlayMode.All)
+                    {
+                        Pair(g, UiLanguage.T("上下文", "Context"), snapshot.ContextMax > 0
+                            ? FormatTokenCompact(snapshot.ContextUsed) + " / " + FormatContextMax(snapshot.ContextMax)
+                            : "—", 178, Ink);
+                        Gauge(g, 201, levels[4], Signal);
+                        Rule(g, 217);
+                        Hardware(g, 226);
+                    }
+                }
+            }
+            return frame;
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            g.ScaleTransform(scale, scale);
-            var face = new RectangleF(0.55f, 0.55f, DesignWidth - 1.1f, DesignHeight - 1.1f);
-            g.Clear(UiTheme.WindowBack);
-            using (var path = Rounded(face, CornerRadius - 0.5f))
-            using (var fill = new LinearGradientBrush(face, UiTheme.CardTopBack, UiTheme.WindowBack, 82f))
-            using (var edge = new Pen(UiTheme.CardBorderDefault))
+            if (!IsHandleCreated || IsDisposed)
             {
-                fill.InterpolationColors = new ColorBlend {
-                    Positions = new[] { 0f, 0.38f, 1f },
-                    Colors = UiTheme.IsLight
-                        ? new[] { UiTheme.CardTopBack, UiTheme.CardBottomBack, UiTheme.WindowBack }
-                        : new[] { Color.FromArgb(39, 38, 38), Color.FromArgb(23, 30, 40), Color.FromArgb(15, 20, 28) }
-                };
-                g.FillPath(fill, path);
-                g.DrawPath(edge, path);
-            }
-            DrawHeader(g);
-            if (mode == PerformanceOverlayMode.Hardware)
-            {
-                Hardware(g, 50);
                 return;
             }
-            bool compact = mode == PerformanceOverlayMode.Compact;
-            DrawSpeed(g, compact);
-            if (compact)
+            using (Bitmap frame = RenderFrame())
             {
-                Rule(g, 137);
-                Meter(g, 2, 146);
-                Meter(g, 3, 178);
+                if (Visible) PresentLayered(frame);
             }
-            else if (mode == PerformanceOverlayMode.All)
+        }
+
+        private void PresentLayered(Bitmap frame)
+        {
+            IntPtr screenDc = GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero)
             {
-                Pair(g, UiLanguage.T("上下文", "Context"), snapshot.ContextMax > 0
-                    ? FormatTokenCompact(snapshot.ContextUsed) + " / " + FormatContextMax(snapshot.ContextMax)
-                    : "—", 178, Ink);
-                Gauge(g, 201, levels[4], Signal);
-                Rule(g, 217);
-                Hardware(g, 226);
+                return;
+            }
+            IntPtr memDc = CreateCompatibleDC(screenDc);
+            IntPtr hBitmap = IntPtr.Zero;
+            IntPtr oldBitmap = IntPtr.Zero;
+            try
+            {
+                hBitmap = frame.GetHbitmap(Color.FromArgb(0));
+                oldBitmap = SelectObject(memDc, hBitmap);
+                var destination = new NativePoint { X = Left, Y = Top };
+                var size = new NativeSize { Width = frame.Width, Height = frame.Height };
+                var source = new NativePoint();
+                var blend = new BlendFunction
+                {
+                    BlendOp = 0,
+                    BlendFlags = 0,
+                    SourceConstantAlpha = 255,
+                    AlphaFormat = 1
+                };
+                UpdateLayeredWindow(Handle, screenDc, ref destination, ref size, memDc,
+                    ref source, 0, ref blend, 0x02);
+            }
+            finally
+            {
+                if (oldBitmap != IntPtr.Zero) SelectObject(memDc, oldBitmap);
+                if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
+                if (memDc != IntPtr.Zero) DeleteDC(memDc);
+                ReleaseDC(IntPtr.Zero, screenDc);
             }
         }
 
         private void DrawHeader(Graphics g)
         {
-            Color dot = snapshot.Status == "starting" ? Signal : !snapshot.ServiceRunning ? Muted :
-                Failed || snapshot.Status == "unresponsive" ? (UiTheme.IsLight ? Color.Firebrick : Color.LightCoral) :
-                !snapshot.Loaded ? Muted : (UiTheme.IsLight ? Color.FromArgb(19, 120, 92) : Color.FromArgb(99, 207, 163));
-            using (var outer = new SolidBrush(Color.FromArgb(30, dot)))
+            Color dot = snapshot.Status == "starting" ? DashboardPalette.Warning : !snapshot.ServiceRunning ? Muted :
+                Failed || snapshot.Status == "unresponsive" ? DashboardPalette.Red :
+                !snapshot.Loaded ? Muted : DashboardPalette.Green;
             using (var inner = new SolidBrush(dot))
             {
-                g.FillEllipse(outer, 11, 15, 12, 12);
                 g.FillEllipse(inner, 14, 18, 6, 6);
             }
             TextLine(g, "Basalt", TitleFont, Ink, 27, 10, 45, 21, false);
@@ -649,22 +703,31 @@ namespace BasaltLauncher
 
         private void Rule(Graphics g, float y)
         {
-            using (var pen = new Pen(Track)) g.DrawLine(pen, 14, y, DesignWidth - 14, y);
+            using (var pen = new Pen(DashboardPalette.InnerLine)) g.DrawLine(pen, 14, y, DesignWidth - 14, y);
+        }
+
+        private bool DecodeStageLive
+        {
+            get { return snapshot.DecodeLive && snapshot.Loaded && snapshot.ServiceRunning; }
         }
 
         private void DrawSpeed(Graphics g, bool compact)
         {
-            bool live = snapshot.DecodeLive && snapshot.Loaded && snapshot.ServiceRunning;
+            bool live = DecodeStageLive;
             string caption = !live && snapshot.DecodeTokS > 0
                 ? UiLanguage.T("上次解码", "Last decode") : UiLanguage.T("解码速度", "Decode");
             TextLine(g, caption, CaptionFont, Muted, 14, 47, DesignWidth - 66, 17, false);
             TextLine(g, "tok/s", CaptionFont, Muted, DesignWidth - 53, 47, 39, 17, true);
-            TextLine(g, FormatRate(snapshot.DecodeTokS), SpeedFont, live ? Signal : Ink,
+            Color decodeColor = snapshot.DecodeTokS > 0 ? DashboardPalette.SpeedValue(live) : Muted;
+            TextLine(g, FormatRate(snapshot.DecodeTokS), SpeedFont, decodeColor,
                 12, 59, DesignWidth - 24, 48, false);
             if (!compact) Plot(g, 113, 32);
+            bool prefillLive = snapshot.PrefillLive && snapshot.Loaded && snapshot.ServiceRunning;
+            Color prefillColor = snapshot.PrefillAvailable && snapshot.PrefillTokS > 0
+                ? DashboardPalette.SpeedValue(prefillLive) : Muted;
             Pair(g, UiLanguage.T("预填充", "Prefill"),
                 snapshot.PrefillAvailable ? FormatRate(snapshot.PrefillTokS) + " tok/s" : "—",
-                compact ? 110 : 155, snapshot.PrefillLive ? Signal : Ink);
+                compact ? 110 : 155, prefillColor);
         }
 
         private void Plot(Graphics g, float top, float height)
@@ -674,6 +737,8 @@ namespace BasaltLauncher
             float peak = 0;
             foreach (float v in rates) peak = Math.Max(peak, v);
             if (peak <= 0) return;
+            bool live = DecodeStageLive;
+            Color lineColor = DashboardPalette.SpeedLine(live);
             float dx = width / (Samples - 1);
             float x = 14 - dx * scroll;
             GraphicsState saved = g.Save();
@@ -681,9 +746,9 @@ namespace BasaltLauncher
             {
                 g.SetClip(new RectangleF(14, top - 2, width, height + 3), CombineMode.Intersect);
                 using (var path = new GraphicsPath())
-                using (var pen = new Pen(Signal, 1.65f))
+                using (var pen = new Pen(lineColor, 1.65f))
                 using (var wash = new LinearGradientBrush(new RectangleF(14, top, width, height + 1),
-                    Color.FromArgb(76, Signal), Color.FromArgb(0, Signal), 90f))
+                    Color.FromArgb(live ? 42 : 19, lineColor), Color.FromArgb(0, lineColor), 90f))
                 {
                     float y = bottom - height * rates[0] / peak;
                     for (int i = 1; i < rates.Length; i++)
@@ -759,7 +824,7 @@ namespace BasaltLauncher
                 index == 2 ? FormatMemory(snapshot.GpuUsedMib, snapshot.GpuTotalMib) :
                 FormatMemory(snapshot.RamUsedMib, snapshot.RamTotalMib);
             Pair(g, label, text, y, Ink);
-            Color normal = UiTheme.IsLight ? Color.FromArgb(72, 111, 143) : Color.FromArgb(132, 171, 200);
+            Color normal = DashboardPalette.Second;
             Gauge(g, y + 20, levels[index], index == 0 || index == 2 ? Signal : normal);
         }
 
@@ -834,11 +899,57 @@ namespace BasaltLauncher
             return path;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeSize
+        {
+            public int Width;
+            public int Height;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        private struct BlendFunction
+        {
+            public byte BlendOp;
+            public byte BlendFlags;
+            public byte SourceConstantAlpha;
+            public byte AlphaFormat;
+        }
+
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
 
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam,
             IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst,
+            ref NativePoint pptDst, ref NativeSize psize, IntPtr hdcSrc,
+            ref NativePoint pptSrc, int crKey, ref BlendFunction pblend, int dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr SelectObject(IntPtr hdc, IntPtr hObject);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr hObject);
     }
 }

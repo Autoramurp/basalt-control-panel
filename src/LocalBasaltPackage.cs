@@ -62,7 +62,7 @@ namespace BasaltLauncher
                     // Never pick by file timestamp: several packages (or
                     // different channels) in one folder require an explicit
                     // "Import local ZIP" choice.
-                    LastRejectReason = "目录中发现多个 Basalt ZIP 安装包，已停止自动选择；请点击“导入本地 ZIP”直接选择要安装的压缩包。";
+                    LastRejectReason = "目录中发现多个 Basalt ZIP 安装包，已停止自动选择；请点击“导入本地 Basalt.zip”直接选择要安装的压缩包。";
                     return null;
                 }
                 return valid[0];
@@ -92,40 +92,18 @@ namespace BasaltLauncher
             return target;
         }
 
-        /// <summary>Actual folder that Extract will create under destination (before collision suffixing).</summary>
-        internal string PredictExtractPath(string destination)
+        /// <summary>Stages a ZIP outside the target folder so validation cannot damage an existing installation.</summary>
+        internal LocalBasaltStagedPackage Stage()
         {
-            string dest = Path.GetFullPath(destination);
-            string name;
-            if (RootPrefix.Length == 0)
-            {
-                name = Path.GetFileNameWithoutExtension(ZipPath);
-            }
-            else
-            {
-                string trimmed = RootPrefix.Replace('/', Path.DirectorySeparatorChar)
-                    .TrimEnd(Path.DirectorySeparatorChar);
-                name = Path.GetFileName(trimmed);
-            }
-            if (string.IsNullOrWhiteSpace(name)) name = "Basalt";
-            string target = Path.Combine(dest, name);
-            int suffix = 2;
-            while (Directory.Exists(target) || File.Exists(target))
-            {
-                target = Path.Combine(dest, name + "-" + suffix++);
-            }
-            return target;
-        }
-
-        internal string Extract(string destination)
-        {
-            Directory.CreateDirectory(destination);
-            string staging = Path.Combine(destination, ".basalt-import-" + Guid.NewGuid().ToString("N"));
+            string staging = Path.Combine(Path.GetTempPath(),
+                "BasaltImport-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(staging);
             try
             {
                 BasaltUpdater.ExtractZipSafely(ZipPath, staging);
-                string root = Path.Combine(staging, RootPrefix.Replace('/', Path.DirectorySeparatorChar));
+                string root = RootPrefix.Length == 0
+                    ? staging
+                    : Path.Combine(staging, RootPrefix.Replace('/', Path.DirectorySeparatorChar));
                 string stagedEngine = Path.Combine(root, "bin", "basalt.exe");
                 if (!File.Exists(stagedEngine) ||
                     !RuntimeLayout.HasServer(root) ||
@@ -144,23 +122,21 @@ namespace BasaltLauncher
                             "，与当前系统 " + WindowsArchitecture.Label(expected) + " 不匹配，已拒绝替换。");
                     }
                 }
-
-                string name = RootPrefix.Length == 0
-                    ? Path.GetFileNameWithoutExtension(ZipPath)
-                    : Path.GetFileName(root);
-                if (string.IsNullOrWhiteSpace(name)) name = "Basalt";
-                string target = Path.Combine(destination, name);
-                int suffix = 2;
-                while (Directory.Exists(target) || File.Exists(target))
-                {
-                    target = Path.Combine(destination, name + "-" + suffix++);
-                }
-                Directory.Move(root, target);
-                return target;
+                return new LocalBasaltStagedPackage(staging, root);
             }
-            finally
+            catch
             {
-                if (Directory.Exists(staging)) Directory.Delete(staging, true);
+                try { if (Directory.Exists(staging)) Directory.Delete(staging, true); } catch { }
+                throw;
+            }
+        }
+
+        /// <summary>Extracts directly into the selected directory, overwriting files with the same names.</summary>
+        internal string Extract(string destination)
+        {
+            using (LocalBasaltStagedPackage staged = Stage())
+            {
+                return staged.Commit(destination);
             }
         }
 
@@ -292,6 +268,220 @@ namespace BasaltLauncher
                 value = value.Substring(2);
             }
             return value.TrimStart('/');
+        }
+    }
+
+    internal sealed class LocalBasaltStagedPackage : IDisposable
+    {
+        private static readonly string[] StaleRootMetadata =
+        {
+            EngineChannelDetector.SourceRecordName,
+            "basalt-channel.txt", ".basalt-channel", "ENGINE_CHANNEL", "version-rtx40.txt"
+        };
+
+        private string stagingDirectory;
+        internal string Root { get; private set; }
+
+        internal LocalBasaltStagedPackage(string stagingDirectory, string root)
+        {
+            this.stagingDirectory = stagingDirectory;
+            Root = root;
+        }
+
+        /// <summary>
+        /// Copies the staged package into the target directory, overwriting
+        /// package-owned files while leaving models, virtual environments and
+        /// user configuration intact. On failure every replaced entry is
+        /// restored from the backup folder.
+        /// </summary>
+        internal string Commit(string destination)
+        {
+            if (string.IsNullOrWhiteSpace(destination))
+            {
+                throw new InvalidDataException("无法确定压缩包的解压目录。");
+            }
+            string dest = Path.GetFullPath(destination.Trim().Trim('"'));
+            if (File.Exists(dest))
+            {
+                throw new IOException("目标路径是一个文件，无法作为目录解压：" + dest);
+            }
+            string trimmed = dest.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (trimmed.Length == 2 && trimmed[1] == ':') trimmed += Path.DirectorySeparatorChar;
+            dest = trimmed;
+
+            Directory.CreateDirectory(dest);
+            string backup = Path.Combine(dest,
+                ".basalt-import-backup-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(backup);
+            var installed = new List<string>();
+            var saved = new List<string>();
+            try
+            {
+                for (int i = 0; i < StaleRootMetadata.Length; i++)
+                {
+                    string metadata = StaleRootMetadata[i];
+                    if (File.Exists(Path.Combine(Root, metadata)) ||
+                        Directory.Exists(Path.Combine(Root, metadata)))
+                    {
+                        continue;
+                    }
+                    string existing = Path.Combine(dest, metadata);
+                    if (!File.Exists(existing) && !Directory.Exists(existing)) continue;
+                    MoveEntry(existing, Path.Combine(backup, metadata));
+                    saved.Add(metadata);
+                }
+
+                foreach (string entry in Directory.GetFileSystemEntries(Root))
+                {
+                    string name = Path.GetFileName(entry);
+                    if (string.IsNullOrEmpty(name)) continue;
+                    string target = Path.Combine(dest, name);
+                    bool hadExisting = File.Exists(target) || Directory.Exists(target);
+                    if (hadExisting)
+                    {
+                        MoveEntry(target, Path.Combine(backup, name));
+                        saved.Add(name);
+                    }
+                    try
+                    {
+                        CopyEntry(entry, target);
+                    }
+                    catch
+                    {
+                        RemoveEntry(target);
+                        if (hadExisting)
+                        {
+                            MoveEntry(Path.Combine(backup, name), target);
+                            saved.Remove(name);
+                        }
+                        throw;
+                    }
+                    installed.Add(name);
+                    if (string.Equals(name, "data", StringComparison.OrdinalIgnoreCase) &&
+                        hadExisting && Directory.Exists(target))
+                    {
+                        string oldData = Path.Combine(backup, name);
+                        if (Directory.Exists(oldData)) MergeMissing(oldData, target);
+                    }
+                }
+
+                try { if (Directory.Exists(backup)) Directory.Delete(backup, true); } catch { }
+                return dest;
+            }
+            catch
+            {
+                for (int i = installed.Count - 1; i >= 0; i--)
+                {
+                    try { RemoveEntry(Path.Combine(dest, installed[i])); } catch { }
+                }
+                for (int i = saved.Count - 1; i >= 0; i--)
+                {
+                    try
+                    {
+                        string source = Path.Combine(backup, saved[i]);
+                        string target = Path.Combine(dest, saved[i]);
+                        if (!File.Exists(source) && !Directory.Exists(source)) continue;
+                        RemoveEntry(target);
+                        MoveEntry(source, target);
+                    }
+                    catch
+                    {
+                    }
+                }
+                try { if (Directory.Exists(backup)) Directory.Delete(backup, true); } catch { }
+                throw;
+            }
+        }
+
+        private static void CopyEntry(string source, string destination)
+        {
+            if (File.Exists(source))
+            {
+                string parent = Path.GetDirectoryName(destination);
+                if (!string.IsNullOrWhiteSpace(parent)) Directory.CreateDirectory(parent);
+                File.Copy(source, destination, true);
+                return;
+            }
+            if (!Directory.Exists(source)) return;
+            Directory.CreateDirectory(destination);
+            string[] dirs = Directory.GetDirectories(source, "*", SearchOption.AllDirectories);
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                string relative = dirs[i].Substring(source.Length)
+                    .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                Directory.CreateDirectory(Path.Combine(destination, relative));
+            }
+            string[] files = Directory.GetFiles(source, "*", SearchOption.AllDirectories);
+            for (int i = 0; i < files.Length; i++)
+            {
+                string relative = files[i].Substring(source.Length)
+                    .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string target = Path.Combine(destination, relative);
+                string parent = Path.GetDirectoryName(target);
+                if (!string.IsNullOrWhiteSpace(parent)) Directory.CreateDirectory(parent);
+                File.Copy(files[i], target, true);
+            }
+        }
+
+        private static void MergeMissing(string source, string destination)
+        {
+            if (!Directory.Exists(source)) return;
+            Directory.CreateDirectory(destination);
+            foreach (string file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+            {
+                string relative = file.Substring(source.Length)
+                    .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string target = Path.Combine(destination, relative);
+                if (File.Exists(target)) continue;
+                string parent = Path.GetDirectoryName(target);
+                if (!string.IsNullOrWhiteSpace(parent)) Directory.CreateDirectory(parent);
+                File.Copy(file, target, true);
+            }
+        }
+
+        private static void RemoveEntry(string path)
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, true);
+            }
+            else if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+
+        private static void MoveEntry(string from, string to)
+        {
+            string parent = Path.GetDirectoryName(to);
+            if (!string.IsNullOrWhiteSpace(parent)) Directory.CreateDirectory(parent);
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    if (Directory.Exists(from)) Directory.Move(from, to);
+                    else if (File.Exists(from)) File.Move(from, to);
+                    return;
+                }
+                catch (IOException)
+                {
+                    if (attempt >= 10) throw;
+                    System.Threading.Thread.Sleep(150);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (attempt >= 10) throw;
+                    System.Threading.Thread.Sleep(150);
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            string staging = stagingDirectory;
+            stagingDirectory = null;
+            if (string.IsNullOrWhiteSpace(staging)) return;
+            try { if (Directory.Exists(staging)) Directory.Delete(staging, true); } catch { }
         }
     }
 }

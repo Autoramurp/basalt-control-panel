@@ -17,10 +17,43 @@ namespace BasaltLauncher
         internal UiBufferedPanel()
         {
             DoubleBuffered = true;
-            SetStyle(ControlStyles.OptimizedDoubleBuffer |
+            SetStyle(ControlStyles.SupportsTransparentBackColor |
+                     ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.AllPaintingInWmPaint |
                      ControlStyles.ResizeRedraw, true);
             Margin = new Padding(0);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Control parent = Parent;
+            if (BackColor.A == 0 && parent != null)
+            {
+                // Transparent hosts let the page's real backdrop (including the
+                // amber glow) continue behind rows and fields instead of
+                // cutting a flat, darker rectangle into it.
+                GraphicsState state = e.Graphics.Save();
+                try
+                {
+                    e.Graphics.TranslateTransform(-Left, -Top);
+                    Rectangle clip = e.ClipRectangle;
+                    Rectangle client = new Rectangle(0, 0, Width, Height);
+                    if (clip.Width <= 0 || clip.Height <= 0) clip = client;
+                    clip.Intersect(client);
+                    clip.Offset(Left, Top);
+                    using (var pe = new PaintEventArgs(e.Graphics, clip))
+                    {
+                        InvokePaintBackground(parent, pe);
+                        InvokePaint(parent, pe);
+                    }
+                }
+                finally
+                {
+                    e.Graphics.Restore(state);
+                }
+                return;
+            }
+            base.OnPaintBackground(e);
         }
     }
 

@@ -478,19 +478,18 @@ namespace BasaltLauncher
             return channel != null && channel.IsCommunity;
         }
 
-        internal static bool IsSm89(GpuReading gpu)
+        internal static bool CommunityMainEligible(GpuReading gpu, EngineChannelKind kind,
+            WindowsArchitectureKind architecture)
         {
-            return gpu != null && gpu.ComputeCapability >= 0 &&
-                Math.Abs(gpu.ComputeCapability - 8.9) < 0.01;
+            if (gpu == null || gpu.UnifiedMemory || architecture != WindowsArchitectureKind.X64 ||
+                !EngineChannelSnapshot.IsCommunityKind(kind)) return false;
+            double required = kind == EngineChannelKind.BasaltAmpere ? 8.6 : 8.9;
+            return Math.Abs(gpu.ComputeCapability - required) < 0.01;
         }
 
-        /// <summary>Community channels only accept a confirmed sm_89 card as main.</summary>
         internal static bool CommunityMainEligible(GpuReading gpu, EngineChannelSnapshot channel)
         {
-            if (gpu == null || channel == null || !channel.IsCommunity) return false;
-            if (WindowsArchitecture.CurrentOs != WindowsArchitectureKind.X64) return false;
-            if (gpu.UnifiedMemory) return false;
-            return IsSm89(gpu);
+            return channel != null && CommunityMainEligible(gpu, channel.Kind, WindowsArchitecture.CurrentOs);
         }
 
         internal static GpuTier TierOf(GpuReading gpu, EngineChannelSnapshot channel)
@@ -502,7 +501,7 @@ namespace BasaltLauncher
             {
                 return GpuTier.Unsupported;
             }
-            return IsSm89(gpu) ? GpuTier.Supported : GpuTier.Unsupported;
+            return CommunityMainEligible(gpu, channel) ? GpuTier.Supported : GpuTier.Unsupported;
         }
 
         internal static bool CanBeMain(GpuReading gpu, EngineChannelSnapshot channel)
@@ -515,9 +514,7 @@ namespace BasaltLauncher
             EngineChannelSnapshot channel)
         {
             if (!IsCommunityChannel(channel)) return CanBePeer(gpu, info);
-            // RTX40 has no dual-card mode; Ada peer requires an explicitly
-            // confirmed build capability (PEER_AMPERE), which neither pinned
-            // community build declares, so never inherit the official rule.
+            // Keep community builds single-card until peer support is verified per release.
             return false;
         }
 
@@ -539,7 +536,7 @@ namespace BasaltLauncher
             if (!IsCommunityChannel(channel)) return AutomaticCards(info, gpus);
             var result = new List<int>();
             if (gpus == null || gpus.Count == 0) return result;
-            // Only a confirmed sm_89 card is eligible. Unknown capability stays
+            // Only a confirmed channel-compatible card is eligible. Unknown capability stays
             // "pending verification" and is never auto-promoted; unsupported
             // cards never fall back to the first detected card.
             for (int i = 0; i < gpus.Count; i++)
@@ -556,7 +553,7 @@ namespace BasaltLauncher
         internal static string ChannelPreferenceSuffix(EngineChannelSnapshot channel)
         {
             if (channel == null || !channel.IsCommunity) return "";
-            return channel.Kind == EngineChannelKind.BasaltAda ? "ada" : "rtx40";
+            return channel.ChannelKey;
         }
 
         internal static List<int> ReadPreferredCardIndices(IList<GpuReading> gpus,
@@ -641,9 +638,9 @@ namespace BasaltLauncher
                     resolved.Add(gpu.Index);
                     break; // community channels are single-card
                 }
-                noticeZh = "原手选显卡在 " + channel.LabelZh + " 渠道不可用（仅确认 sm_89 主卡），已改用自动选卡；未修改已保存的偏好。";
+                noticeZh = "原手选显卡在 " + channel.LabelZh + " 渠道不可用（仅确认 " + channel.RequiredSm + " 主卡），已改用自动选卡；未修改已保存的偏好。";
                 noticeEn = "A manually selected card is unavailable for " + channel.LabelEn +
-                    " (only confirmed sm_89 main cards); automatic selection is used and saved preferences were not overwritten.";
+                    " (only confirmed " + channel.RequiredSm + " main cards); automatic selection is used and saved preferences were not overwritten.";
             }
             if (candidates.Count > 0 && resolved.Count == 0 && noticeZh.Length == 0)
             {

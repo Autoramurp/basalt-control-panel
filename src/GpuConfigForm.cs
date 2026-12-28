@@ -12,7 +12,7 @@ namespace BasaltLauncher
     /// outside this dialog, because nvidia-smi indexes are not stable when the
     /// driver or the slot order changes.
     /// </summary>
-    internal sealed class GpuConfigForm : ScaledForm
+    internal sealed class GpuConfigForm : B3PageControl
     {
         private const int RowHeight = 64;
         private const int ReservedRowsForSingle = 2;
@@ -40,6 +40,11 @@ namespace BasaltLauncher
         private readonly UiBufferedPanel rowCanvas;
         private readonly DarkScrollBar scroll;
         private readonly GpuDeviceView view;
+        private readonly Label titleLabel;
+        private readonly Label subtitleLabel;
+        private readonly Label emptyLabel;
+        private readonly CardPanel cardPanel;
+        private readonly int maxReservedRows;
         private readonly int selectionLimit;
         private readonly bool showMulti;
         private readonly bool multiAllowed;
@@ -97,6 +102,7 @@ namespace BasaltLauncher
             int reservedRows = showMulti
                 ? Math.Min(MaxVisibleRows, Math.Max(2, gpus.Count))
                 : ReservedRowsForSingle;
+            maxReservedRows = reservedRows;
             int rowsHeight = reservedRows * RowHeight;
             int cardHeight = 38 + rowsHeight + 8;
             ClientSize = new Size(520, 66 + cardHeight + 82);
@@ -104,41 +110,54 @@ namespace BasaltLauncher
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
             if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
-            var title = new Label();
-            title.AutoSize = false;
-            title.Location = new Point(20, 10);
-            title.Size = new Size(360, 32);
-            title.Font = new Font("Microsoft YaHei UI", 15.5F, FontStyle.Bold, GraphicsUnit.Point);
-            title.ForeColor = Color.FromArgb(246, 248, 251);
-            title.BackColor = Color.Transparent;
-            title.Text = UiLanguage.T("多显卡配置", "Multi-GPU");
-            Controls.Add(title);
+            titleLabel = new Label();
+            titleLabel.AutoSize = false;
+            titleLabel.Location = new Point(20, 10);
+            titleLabel.Size = new Size(360, 32);
+            titleLabel.Font = new Font("Microsoft YaHei UI", 15.5F, FontStyle.Bold, GraphicsUnit.Point);
+            titleLabel.ForeColor = DashboardPalette.Ink;
+            titleLabel.BackColor = Color.Transparent;
+            titleLabel.Text = UiLanguage.T("多显卡配置", "Multi-GPU");
+            Controls.Add(titleLabel);
 
-            var subtitle = new Label();
-            subtitle.AutoSize = false;
-            subtitle.Location = new Point(22, 41);
-            subtitle.Size = new Size(476, 18);
-            subtitle.Font = new Font("Microsoft YaHei UI", 7.6F, FontStyle.Regular, GraphicsUnit.Point);
-            subtitle.ForeColor = Color.FromArgb(136, 148, 162);
-            subtitle.BackColor = Color.Transparent;
-            subtitle.Text = SubtitleText();
-            Controls.Add(subtitle);
+            subtitleLabel = new Label();
+            subtitleLabel.AutoSize = false;
+            subtitleLabel.Location = new Point(22, 41);
+            subtitleLabel.Size = new Size(476, 18);
+            subtitleLabel.Font = new Font("Microsoft YaHei UI", 7.6F, FontStyle.Regular, GraphicsUnit.Point);
+            subtitleLabel.ForeColor = DashboardPalette.Muted;
+            subtitleLabel.BackColor = Color.Transparent;
+            subtitleLabel.Text = SubtitleText();
+            Controls.Add(subtitleLabel);
 
-            var card = new CardPanel();
-            card.Location = new Point(20, 66);
-            card.Size = new Size(480, cardHeight);
-            card.BackColor = Color.FromArgb(19, 25, 33);
-            card.FillColor = Color.FromArgb(19, 25, 33);
-            card.BorderColor = Color.FromArgb(40, 51, 63);
-            card.Radius = 14;
-            Controls.Add(card);
+            cardPanel = new CardPanel();
+            cardPanel.Location = new Point(20, 66);
+            cardPanel.Size = new Size(480, cardHeight);
+            cardPanel.BackColor = DashboardPalette.CardBack;
+            cardPanel.B3Style = true;
+            cardPanel.Radius = 9;
+            Controls.Add(cardPanel);
+            var deviceHeading = new Label {
+                Name = "deviceColumn", Text = UiLanguage.T("显卡设备", "Device"),
+                Font = B3Fonts.TextPx(12f, FontStyle.Bold), ForeColor = DashboardPalette.Muted,
+                TextAlign = ContentAlignment.MiddleLeft, BackColor = Color.Transparent,
+                AutoSize = false, Bounds = new Rectangle(16, 6, 188, 26)
+            };
+            var roleHeading = new Label {
+                Name = "roleColumn", Text = UiLanguage.T("分配角色", "Assignment"),
+                Font = deviceHeading.Font, ForeColor = DashboardPalette.Muted,
+                TextAlign = ContentAlignment.MiddleLeft, BackColor = Color.Transparent,
+                AutoSize = false, Bounds = new Rectangle(280, 6, 176, 26)
+            };
+            cardPanel.Controls.Add(deviceHeading);
+            cardPanel.Controls.Add(roleHeading);
 
             auto = AddSmallButton(this, UiLanguage.T("自动选择", "Auto"), 396, 16, 104);
             auto.TabStop = true;
@@ -147,25 +166,25 @@ namespace BasaltLauncher
 
             rowHost = new UiBufferedPanel();
             rowHost.Location = new Point(0, 38);
-            rowHost.Size = new Size(472, rowsHeight);
-            rowHost.BackColor = card.BackColor;
-            card.Controls.Add(rowHost);
+            rowHost.Size = new Size(466, rowsHeight);
+            rowHost.BackColor = cardPanel.BackColor;
+            cardPanel.Controls.Add(rowHost);
 
             rowCanvas = new UiBufferedPanel();
             rowCanvas.Location = new Point(0, 0);
             rowCanvas.Size = new Size(472, Math.Max(rowsHeight, gpus.Count * RowHeight));
-            rowCanvas.BackColor = card.BackColor;
+            rowCanvas.BackColor = cardPanel.BackColor;
             rowHost.Controls.Add(rowCanvas);
 
             scroll = new DarkScrollBar();
-            scroll.Location = new Point(472, 38);
-            scroll.Size = new Size(8, rowsHeight);
-            scroll.BackColor = card.BackColor;
+            scroll.Location = new Point(470, 38);
+            scroll.Size = new Size(10, rowsHeight);
+            scroll.BackColor = Color.Transparent;
             scroll.ValueChanged += delegate
             {
                 rowCanvas.Top = -scroll.Value;
             };
-            card.Controls.Add(scroll);
+            cardPanel.Controls.Add(scroll);
             HookWheel(rowHost);
             HookWheel(rowCanvas);
 
@@ -183,6 +202,7 @@ namespace BasaltLauncher
                 name.Font = new Font("Microsoft YaHei UI", 8.3F, FontStyle.Bold, GraphicsUnit.Point);
                 name.ForeColor = Color.FromArgb(150, 162, 175);
                 name.BackColor = Color.Transparent;
+                name.AutoEllipsis = true;
                 name.Text = "GPU " + GpuInfo.DisplayNumber(gpu) +
                     (string.IsNullOrWhiteSpace(gpu.Name) ? "" : "  " + GpuInfo.ShortName(gpu.Name));
                 rowCanvas.Controls.Add(name);
@@ -195,6 +215,7 @@ namespace BasaltLauncher
                 detail.Font = new Font("Microsoft YaHei UI", 7.1F, FontStyle.Regular, GraphicsUnit.Point);
                 detail.ForeColor = Color.FromArgb(139, 152, 166);
                 detail.BackColor = Color.Transparent;
+                detail.AutoEllipsis = true;
                 detail.Text = DetailText(gpu);
                 rowCanvas.Controls.Add(detail);
                 row.Detail = detail;
@@ -202,30 +223,30 @@ namespace BasaltLauncher
                 int captured = i;
                 row.Main = AddRoleButton(rowCanvas, UiLanguage.T("主卡", "Main"),
                     280, top + 10, captured, "main",
-                    Color.FromArgb(240, 166, 58), Color.FromArgb(27, 20, 9));
+                    DashboardPalette.PrimaryFill, DashboardPalette.OnPrimary);
                 row.Main.Click += delegate { ChooseMain(captured); };
                 row.Peer = AddRoleButton(rowCanvas, UiLanguage.T("副卡", "Peer"),
                     340, top + 10, captured, "peer",
-                    Color.FromArgb(44, 94, 146), Color.FromArgb(244, 249, 255));
+                    DashboardPalette.Second, DashboardPalette.OnAccent);
                 row.Peer.Click += delegate { ChoosePeer(captured); };
                 row.Off = AddRoleButton(rowCanvas, UiLanguage.T("停用", "Off"),
                     400, top + 10, captured, "off",
-                    Color.FromArgb(74, 85, 97), Color.FromArgb(244, 247, 250));
+                    DashboardPalette.TableHeader, DashboardPalette.Text);
                 row.Off.Click += delegate { ChooseOff(captured); };
                 rows.Add(row);
             }
 
             if (gpus.Count == 0)
             {
-                var empty = new Label();
-                empty.AutoSize = false;
-                empty.Location = new Point(16, 42);
-                empty.Size = new Size(448, 50);
-                empty.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular, GraphicsUnit.Point);
-                empty.ForeColor = Color.FromArgb(150, 162, 175);
-                empty.BackColor = Color.Transparent;
-                empty.Text = UiLanguage.T("未检测到 NVIDIA 显卡。", "No NVIDIA GPU detected.");
-                rowCanvas.Controls.Add(empty);
+                emptyLabel = new Label();
+                emptyLabel.AutoSize = false;
+                emptyLabel.Location = new Point(16, 42);
+                emptyLabel.Size = new Size(448, 50);
+                emptyLabel.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular, GraphicsUnit.Point);
+                emptyLabel.ForeColor = Color.FromArgb(150, 162, 175);
+                emptyLabel.BackColor = Color.Transparent;
+                emptyLabel.Text = UiLanguage.T("未检测到 NVIDIA 显卡。", "No NVIDIA GPU detected.");
+                rowCanvas.Controls.Add(emptyLabel);
             }
 
             int noteTop = 66 + cardHeight + 10;
@@ -255,7 +276,7 @@ namespace BasaltLauncher
                 List<int> result = BuildSelection();
                 if (result.Count == 0)
                 {
-                    status.ForeColor = Color.FromArgb(240, 151, 151);
+                    status.ForeColor = DashboardPalette.Red;
                     status.Text = UiLanguage.T("至少保留一张可用的主卡。",
                         "Keep at least one usable main GPU.");
                     return;
@@ -284,40 +305,34 @@ namespace BasaltLauncher
         {
             if (gpus.Count == 0)
             {
-                return UiLanguage.T("未检测到 NVIDIA 显卡；可取消后检查驱动。",
-                    "No NVIDIA GPU detected; check the driver or cancel.");
+                return UiLanguage.T("未检测到 NVIDIA 显卡", "No NVIDIA GPU detected");
             }
             if (view.NoDevices)
             {
-                return UiLanguage.T("当前 CUDA 环境看不到任何显卡；请修正 CUDA_VISIBLE_DEVICES。",
-                    "This CUDA environment exposes no GPU; fix CUDA_VISIBLE_DEVICES.");
+                return UiLanguage.T("当前 CUDA 环境看不到任何显卡，请检查 CUDA_VISIBLE_DEVICES",
+                    "No GPU visible in this CUDA environment; check CUDA_VISIBLE_DEVICES");
             }
             if (gpus.Count == 1 && view.Visible.Count == 1)
             {
-                return UiLanguage.T(
-                    "单卡模式：本卡固定主卡；第二槽位预留，保存前会验证",
-                    "Single GPU: this card is main; the peer slot is reserved and checked before saving.");
+                return "";
             }
             if (!multiAllowed)
             {
                 if (BasaltModelInspector.HasMxfp8Experts(info))
                 {
-                    return UiLanguage.T("MXFP8 模型仅支持单卡；第二槽位保留",
-                        "MXFP8 models run on one card; the peer slot is reserved.");
+                    return UiLanguage.T("MXFP8 模型仅支持单卡", "MXFP8 models support single GPU only");
                 }
-                return UiLanguage.T("当前模型仅支持单卡；请选择唯一主卡",
-                    "This model is single-card: choose one main GPU.");
+                return UiLanguage.T("当前模型仅支持单卡", "Current model supports single GPU only");
             }
             if (view.Restricted && view.Visible.Count < 2)
             {
-                return UiLanguage.T("当前 CUDA 环境只露出 1 张卡；副卡不可用",
-                    "This CUDA environment exposes one card; peer mode is unavailable.");
+                return UiLanguage.T("当前 CUDA 环境仅可见 1 张显卡",
+                    "Only one GPU is visible in this CUDA environment");
             }
             if (selectionLimit > 2)
                 return GpuInfo.MultiCardMode(info) + UiLanguage.T(" 模式 · 最多 ", " mode · up to ") +
-                    selectionLimit + UiLanguage.T(" 张显卡（含主卡）", " GPUs including main");
-            return UiLanguage.T("主卡调度，副卡参与 peer 推理；保存前验证角色",
-                "Main schedules, peer assists; roles are checked before saving.");
+                    selectionLimit + UiLanguage.T(" 张显卡", " GPUs");
+            return "";
         }
 
         private int VisibleMainCount()
@@ -491,7 +506,7 @@ namespace BasaltLauncher
         private void SetStatus(string text)
         {
             if (status == null) return;
-            status.ForeColor = Color.FromArgb(240, 180, 120);
+            status.ForeColor = DashboardPalette.Warning;
             status.Text = text;
         }
 
@@ -592,10 +607,10 @@ namespace BasaltLauncher
                 row.Off.Enabled = canOff;
 
                 row.Name.ForeColor = isMain
-                    ? Color.FromArgb(240, 166, 58)
+                    ? DashboardPalette.Accent
                     : isPeer
-                        ? Color.FromArgb(118, 184, 255)
-                        : Color.FromArgb(150, 162, 175);
+                        ? DashboardPalette.Second
+                        : DashboardPalette.Muted;
                 row.Detail.Text = DetailText(row.Gpu);
                 row.Detail.ForeColor = !view.Contains(row.Gpu)
                     ? Color.FromArgb(228, 147, 147)
@@ -644,8 +659,8 @@ namespace BasaltLauncher
             if (GpuInfo.TierOf(gpus[rowIndex], channel) == GpuInfo.GpuTier.Unsupported)
             {
                 return channel != null && channel.IsCommunity
-                    ? UiLanguage.T("架构不兼容：当前社区渠道仅确认 sm_89 主卡",
-                        "Incompatible: this community channel only confirms sm_89 main cards")
+                    ? UiLanguage.T("架构不兼容：当前社区渠道仅确认 " + channel.RequiredSm + " 主卡",
+                        "Incompatible: this community channel only confirms " + channel.RequiredSm + " main cards")
                     : UiLanguage.T("架构不兼容：需要 Blackwell", "Incompatible: Blackwell required");
             }
             if (channel != null && channel.IsCommunity &&
@@ -795,30 +810,165 @@ namespace BasaltLauncher
             rowCanvas.Top = -scroll.Value;
         }
 
+        private static void PlaceGpuControl(Control control, int x, int y,
+            int width, int height, float scale)
+        {
+            control.Bounds = new Rectangle(
+                (int)Math.Round(x * scale),
+                (int)Math.Round(y * scale),
+                (int)Math.Round(width * scale),
+                (int)Math.Round(height * scale));
+        }
+
+        private void ApplyResponsiveGpuLayout()
+        {
+            if (titleLabel == null || subtitleLabel == null || cardPanel == null ||
+                status == null || save == null || cancel == null || auto == null ||
+                rowHost == null || rowCanvas == null || scroll == null)
+            {
+                return;
+            }
+            float scale = EffectiveScale;
+            if (scale <= 0.01f) scale = 1f;
+            int logicalWidth = Math.Max(280,
+                (int)Math.Floor(ClientSize.Width / scale));
+            int logicalHeight = Math.Max(200,
+                (int)Math.Floor(ClientSize.Height / scale));
+
+            bool hosted = IsHostedInWindow;
+            int pad = hosted ? 1 : 20;
+            int cardWidth = Math.Max(240, (hosted ? logicalWidth : 520) - pad * 2);
+            if (!hosted) cardWidth = Math.Max(320, Math.Min(cardWidth, 480));
+
+            int buttonH = hosted ? 32 : 30;
+            int bottomMargin = hosted ? 4 : 12;
+            int buttonY = hosted ? (logicalHeight - bottomMargin - buttonH) : (66 + 38 + maxReservedRows * RowHeight + 8 + 40);
+            int statusY = buttonY - 26;
+
+            int autoW = cardWidth < 360 ? 84 : 96;
+            int autoH = 28;
+            bool hasSubtitle = !string.IsNullOrWhiteSpace(subtitleLabel.Text);
+            bool showTopBar = hasSubtitle || (auto != null && auto.Enabled);
+            int subtitleTop = hosted ? 4 : 41;
+            int top = hosted ? (showTopBar ? 40 : 4) : (hasSubtitle ? 66 : 48);
+            titleLabel.Visible = !hosted;
+            subtitleLabel.Visible = hasSubtitle;
+            auto.Visible = !hosted || auto.Enabled;
+            PlaceGpuControl(titleLabel, 20, 10, Math.Max(120, cardWidth - 40), 32, scale);
+            PlaceGpuControl(subtitleLabel, pad, subtitleTop,
+                Math.Max(80, cardWidth - (auto.Visible ? autoW + 10 : 0)), hosted ? autoH : 26, scale);
+            subtitleLabel.TextAlign = ContentAlignment.MiddleLeft;
+            subtitleLabel.AutoEllipsis = true;
+            PlaceGpuControl(auto, pad + cardWidth - autoW, hosted ? subtitleTop : 16,
+                autoW, hosted ? autoH : Math.Max(20, (int)Math.Round(auto.Height / scale)), scale);
+
+            int statusGapBelowCard = 8;
+            int maxCardHeight = hosted
+                ? Math.Max(46 + RowHeight, statusY - statusGapBelowCard - top)
+                : (38 + maxReservedRows * RowHeight + 8);
+            int rowsAreaHeight = Math.Max(RowHeight, maxCardHeight - 46);
+            if (!hosted) rowsAreaHeight = maxReservedRows * RowHeight;
+            int cardHeight = 38 + rowsAreaHeight + 8;
+            PlaceGpuControl(cardPanel, pad, top, cardWidth, cardHeight, scale);
+            PlaceGpuControl(status, pad, top + cardHeight + statusGapBelowCard, cardWidth, 20, scale);
+            status.AutoEllipsis = true;
+            if (hosted)
+            {
+                PlaceGpuControl(status, pad, statusY, cardWidth, 20, scale);
+            }
+            PlaceGpuControl(cancel, pad + cardWidth - 164, buttonY, 76, buttonH, scale);
+            PlaceGpuControl(save, pad + cardWidth - 80, buttonY, 80, buttonH, scale);
+
+            // Role button group sits on the right, anchored to inner card edge;
+            // the device text column takes whatever width remains.
+            int roleBtnW = cardWidth >= 430 ? 72 : (cardWidth >= 360 ? 64 : 58);
+            int roleBtnH = 28;
+            int roleGap = 6;
+            int groupW = roleBtnW * 3 + roleGap * 2;
+            int innerRight = cardWidth - 20; // stays clear of the 8px scrollbar + 4px card padding
+            int roleGroupX = Math.Max(120, innerRight - groupW);
+            int nameW = Math.Max(72, roleGroupX - 28);
+
+            int visibleCount = Math.Max(1, Math.Min(rows.Count, maxReservedRows));
+            int pitch = RowHeight;
+            if (hosted && rows.Count > 0 && rowsAreaHeight > visibleCount * RowHeight)
+            {
+                pitch = Math.Min(88, rowsAreaHeight / visibleCount);
+            }
+            int canvasHeightLogical = Math.Max(rowsAreaHeight,
+                Math.Max(rows.Count * pitch, visibleCount * RowHeight));
+            // With several cards and free rows below, center the group
+            // vertically. A single card stays on the top row instead.
+            int rowBaseY = 0;
+            if (hosted && rows.Count > 1 && rows.Count <= visibleCount &&
+                rowsAreaHeight > rows.Count * pitch)
+            {
+                rowBaseY = (rowsAreaHeight - rows.Count * pitch) / 2;
+            }
+
+            PlaceGpuControl(rowHost, 0, 38, cardWidth - 8, rowsAreaHeight, scale);
+            PlaceGpuControl(scroll, cardWidth - 8, 38, 8, rowsAreaHeight, scale);
+            PlaceGpuControl(rowCanvas, 0, 0, cardWidth - 8, canvasHeightLogical, scale);
+
+            int nameOffsetY = pitch >= 72 ? (pitch - 39) / 2 : 8;
+            int btnOffsetY = (pitch - roleBtnH) / 2;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                GpuRow row = rows[i];
+                int rowTop = rowBaseY + i * pitch;
+                PlaceGpuControl(row.Name, 16, rowTop + nameOffsetY, nameW, 18, scale);
+                PlaceGpuControl(row.Detail, 16, rowTop + nameOffsetY + 19, nameW, 17, scale);
+                int by = rowTop + btnOffsetY;
+                PlaceGpuControl(row.Main, roleGroupX, by, roleBtnW, roleBtnH, scale);
+                PlaceGpuControl(row.Peer, roleGroupX + roleBtnW + roleGap, by, roleBtnW, roleBtnH, scale);
+                PlaceGpuControl(row.Off, roleGroupX + (roleBtnW + roleGap) * 2, by, roleBtnW, roleBtnH, scale);
+            }
+            if (emptyLabel != null)
+                PlaceGpuControl(emptyLabel, 16, 14, nameW + groupW, 40, scale);
+
+            foreach (Control item in cardPanel.Controls)
+            {
+                if (item.Name == "roleColumn")
+                {
+                    if (item is Label) ((Label)item).TextAlign = ContentAlignment.MiddleCenter;
+                    PlaceGpuControl(item, roleGroupX, 6, groupW, 26, scale);
+                }
+                else if (item.Name == "deviceColumn")
+                {
+                    PlaceGpuControl(item, 16, 6, nameW, 26, scale);
+                }
+            }
+            UpdateScrollRange();
+        }
+
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
+            ApplyResponsiveGpuLayout();
             UpdateScrollRange();
         }
 
         protected override void OnUiScaleApplied()
         {
             base.OnUiScaleApplied();
+            ApplyResponsiveGpuLayout();
             UpdateScrollRange();
         }
 
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            ApplyResponsiveGpuLayout();
             UpdateScrollRange();
             if (save != null && save.Enabled) ActiveControl = save;
             // Position relative to the owner before the window is shown so it
             // never appears at one location and then jumps a frame later.
-            if (Owner != null)
+            Form ownerForm = OwnerForm;
+            if (ownerForm != null && !IsHostedInWindow)
             {
-                int x = Owner.Left + (Owner.Width - Width) / 2;
-                int y = Owner.Top + (Owner.Height - Height) / 2;
-                Rectangle screen = Screen.FromControl(Owner).WorkingArea;
+                int x = ownerForm.Left + (ownerForm.Width - Width) / 2;
+                int y = ownerForm.Top + (ownerForm.Height - Height) / 2;
+                Rectangle screen = Screen.FromControl(ownerForm).WorkingArea;
                 x = Math.Max(screen.Left + 12, Math.Min(x, screen.Right - Width - 12));
                 y = Math.Max(screen.Top + 12, Math.Min(y, screen.Bottom - Height - 12));
                 Location = new Point(x, y);
@@ -915,11 +1065,11 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(56, 24);
-            button.NormalBack = Color.FromArgb(29, 37, 46);
-            button.HoverBack = Color.FromArgb(42, 53, 65);
-            button.PressedBack = Color.FromArgb(23, 30, 38);
-            button.ForeColor = Color.FromArgb(214, 224, 234);
-            button.BorderColor = Color.FromArgb(44, 55, 68);
+            button.NormalBack = DashboardPalette.ButtonBack;
+            button.HoverBack = DashboardPalette.ButtonHoverBack;
+            button.PressedBack = DashboardPalette.ButtonPressedBack;
+            button.ForeColor = DashboardPalette.Text;
+            button.BorderColor = DashboardPalette.Stroke;
             button.SelectedBack = selectedBack;
             button.SelectedFore = selectedFore;
             button.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Bold, GraphicsUnit.Point);
@@ -956,10 +1106,7 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(width, 22);
-            button.NormalBack = Color.FromArgb(29, 37, 46);
-            button.HoverBack = Color.FromArgb(42, 53, 65);
-            button.PressedBack = Color.FromArgb(23, 30, 38);
-            button.ForeColor = Color.FromArgb(214, 224, 234);
+            button.B3Variant = B3ButtonVariant.Secondary;
             button.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
             parent.Controls.Add(button);
             return button;
@@ -971,21 +1118,7 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(width, 30);
-            button.NormalBack = primary
-                ? Color.FromArgb(240, 166, 58)
-                : Color.FromArgb(27, 34, 43);
-            button.HoverBack = primary
-                ? Color.FromArgb(247, 183, 89)
-                : Color.FromArgb(40, 49, 61);
-            button.PressedBack = primary
-                ? Color.FromArgb(219, 148, 46)
-                : Color.FromArgb(22, 28, 36);
-            button.ForeColor = primary
-                ? Color.FromArgb(27, 20, 9)
-                : Color.FromArgb(229, 235, 241);
-            button.BorderColor = primary
-                ? Color.Transparent
-                : Color.FromArgb(46, 58, 72);
+            button.B3Variant = primary ? B3ButtonVariant.Primary : B3ButtonVariant.Secondary;
             button.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Bold, GraphicsUnit.Point);
             Controls.Add(button);
             return button;

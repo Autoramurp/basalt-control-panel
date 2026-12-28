@@ -11,7 +11,7 @@ namespace BasaltLauncher
     /// intentionally the same size as the old spec-only dialog; categories
     /// switch in place so the main tuning page stays compact.
     /// </summary>
-    internal sealed class AdvancedTuningForm : ScaledForm
+    internal sealed class AdvancedTuningForm : B3PageControl
     {
         private static readonly int[] DraftExpertBase =
             { 0, 16, 32, 48, 64, 80, 96, 112, 128 };
@@ -65,8 +65,13 @@ namespace BasaltLauncher
 
         private readonly List<Panel> pages = new List<Panel>();
         private readonly List<string> tabTitles = new List<string>();
+        private readonly List<string> tabHints = new List<string>();
         private readonly List<FlatButton> tabs = new List<FlatButton>();
         private readonly UiBufferedPanel pageHost = new UiBufferedPanel();
+        private readonly CardPanel contentCard = new CardPanel();
+        private readonly Label categoryHeading;
+        private readonly Label categoryHint;
+        private readonly Panel categoryDivider = new Panel();
         private int currentPageIndex = -1;
 
         private int drafterIndex;
@@ -317,58 +322,83 @@ namespace BasaltLauncher
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular,
                 GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
-            AddLabel(this, UiLanguage.T("性能调优 · 高级", "Performance · advanced"),
-                18, 8, 360, 26, 14.5F, Color.FromArgb(246, 248, 251), true);
-            AddLabel(this,
-                UiLanguage.T("按分类调整高级参数；仅显示当前模型支持的项。",
-                    "Advanced tuning by category; only flags this model supports."),
-                20, 38, 480, 18, 7.2F, Color.FromArgb(126, 139, 153), false);
+            Label pageTitle = AddLabel(this, UiLanguage.T("性能调优 · 高级", "Performance · advanced"),
+                18, 8, 360, 26, 14.5F, Color.FromArgb(232, 237, 243), true);
+            Label intro = AddLabel(this, "",
+                20, 38, 480, 18, 7.2F, DashboardPalette.Muted, false);
+            intro.Visible = false;
+
+            contentCard.BackColor = DashboardPalette.CardBack;
+            contentCard.B3Style = true;
+            contentCard.Radius = 9;
+            contentCard.Visible = false;
+            Controls.Add(contentCard);
+
+            categoryHeading = AddLabel(contentCard, "", 18, 13, 200, 22, 9.4F,
+                DashboardPalette.Ink, true);
+            categoryHint = AddLabel(contentCard, "", 220, 14, 320, 20, 7.5F,
+                DashboardPalette.Muted, false);
+            categoryHint.TextAlign = ContentAlignment.MiddleRight;
+            categoryDivider.BackColor = DashboardPalette.InnerLine;
+            categoryDivider.Size = new Size(440, 1);
+            contentCard.Controls.Add(categoryDivider);
 
             pageHost.Location = new Point(18, 94);
             pageHost.Size = new Size(484, 150);
-            pageHost.BackColor = Color.FromArgb(12, 16, 22);
+            pageHost.BackColor = Color.Transparent;
             pageHost.Visible = false;
             Controls.Add(pageHost);
 
             if (supportsDrafterChoice || supportsDraftExperts ||
                 supportsMtpMaxT || supportsMtpWindow)
             {
-                AddPage(UiLanguage.T("投机解码", "Speculative"), BuildSpecPage);
+                AddPage(UiLanguage.T("投机解码", "Speculative"),
+                    UiLanguage.T("草稿模型与注意力窗口", "Drafter & MTP attention window"),
+                    BuildSpecPage);
             }
             if (supportsExpertCache)
             {
-                AddPage(UiLanguage.T("专家缓存", "Expert cache"), BuildExpertPage);
+                AddPage(UiLanguage.T("专家缓存", "Expert cache"),
+                    UiLanguage.T("MoE 专家内存驻留与换入", "MoE expert residency & swap"),
+                    BuildExpertPage);
             }
             if (EngineTuning.SupportsPoolWorkers(info, root))
             {
-                AddPage("CPU", page =>
-                {
-                    poolWorkersInput = AddNumber(page, 0, 1,
-                            UiLanguage.T("CPU 专家线程数", "CPU expert threads"),
-                            UiLanguage.T("留空跟随引擎；最多 ", "Blank = default; max ") +
-                                Math.Max(Environment.ProcessorCount, poolWorkers), poolWorkers);
-                });
+                AddPage("CPU",
+                    UiLanguage.T("专家卸载 CPU 线程池", "CPU expert worker pool"),
+                    page =>
+                    {
+                        poolWorkersInput = AddNumber(page, 0, 1,
+                                UiLanguage.T("CPU 专家线程数", "CPU expert threads"),
+                                UiLanguage.T("留空默认；上限 ", "Blank = default; max ") +
+                                    Math.Max(Environment.ProcessorCount, poolWorkers), poolWorkers);
+                    });
             }
             if (supportsPleIo)
             {
-                AddPage(UiLanguage.T("表读取", "PLE"), BuildPlePage);
+                AddPage(UiLanguage.T("表读取", "PLE"),
+                    UiLanguage.T("PLE 嵌入表 I/O 与并行深度", "PLE table I/O & queue depth"),
+                    BuildPlePage);
             }
             if (supportsRelaxedDrafting || supportsLossyRouting)
             {
-                AddPage(UiLanguage.T("速度加速", "Speed"), BuildSpeedPage);
+                AddPage(UiLanguage.T("速度加速", "Speed"),
+                    UiLanguage.T("采样与溢出专家近似加速", "Approx. speedups for sampling & spill"),
+                    BuildSpeedPage);
             }
             if (supportsConversationCache)
             {
                 bool slotsSupported = EngineCapabilities.SupportsFlag(root, "conversation-cache-slots");
                 bool minFreeSupported = EngineCapabilities.SupportsFlag(root, "conversation-cache-min-free-mib");
                 AddPage(UiLanguage.T("会话缓存", "Sessions"),
+                    UiLanguage.T("多轮前缀缓存容量与槽位", "Multi-turn prefix cache & slots"),
                     page => BuildConversationPage(page, slotsSupported, minFreeSupported));
             }
 
@@ -436,18 +466,106 @@ namespace BasaltLauncher
             Controls.Add(save);
             AcceptButton = save;
             CancelButton = cancel;
+            WorkspaceLayout = delegate(int width, int height)
+            {
+                pageTitle.Visible = false;
+                int cardW = width - 2;
+                int tabGap = 8;
+                int count = Math.Max(1, tabs.Count);
+                for (int i = 0; i < tabs.Count; i++)
+                {
+                    int next = (i + 1) * (cardW + tabGap) / count;
+                    int left = i * (cardW + tabGap) / count;
+                    PlaceInPage(tabs[i], 1 + left, 2, next - left - tabGap, 34);
+                }
+
+                contentCard.Visible = true;
+                if (pageHost.Parent != contentCard)
+                {
+                    contentCard.Controls.Add(pageHost);
+                    pageHost.Visible = true;
+                }
+
+                int contentTop = tabs.Count > 0 ? 48 : 4;
+                int footer = Math.Max(contentTop + 190, height - 36);
+                int availH = footer - contentTop - 14;
+                int contentH = Math.Max(190, availH);
+
+                PlaceInPage(contentCard, 1, contentTop, cardW, contentH);
+                int padX = 20;
+                PlaceInPage(categoryHeading, padX, 14, 180, 22);
+                PlaceInPage(categoryHint, 206, 15, Math.Max(60, cardW - 206 - padX), 20);
+                int divY = 46;
+                PlaceInPage(categoryDivider, padX, divY, cardW - padX * 2, 1);
+
+                int hostTop = divY + 8;
+                int hostH = Math.Max(128, contentH - hostTop - 14);
+                PlaceInPage(pageHost, 0, hostTop, cardW, hostH);
+
+                int controlW = Math.Max(176, Math.Min(240, (cardW - padX * 2) / 3));
+                int controlX = padX + 148 + 12;
+                int detailX = controlX + controlW + 16;
+                int detailW = Math.Max(80, cardW - detailX - padX);
+
+                foreach (Panel page in pages)
+                {
+                    if (page.Dock == DockStyle.Fill)
+                    {
+                        page.Bounds = new Rectangle(0, 0, pageHost.ClientSize.Width, pageHost.ClientSize.Height);
+                    }
+                    var rowYs = new List<int>();
+                    foreach (Control field in page.Controls)
+                    {
+                        Rectangle r = OriginalBounds(field);
+                        int anchorY = r.X == 0 ? r.Y : r.Y + 2;
+                        if (!rowYs.Contains(anchorY)) rowYs.Add(anchorY);
+                    }
+                    rowYs.Sort();
+                    int rows = Math.Max(1, rowYs.Count);
+                    int rowH = 30;
+                    int step = rows >= 4
+                        ? Math.Min(48, Math.Max(40, (hostH - 20) / 4))
+                        : 52;
+                    int startY = 14;
+
+                    foreach (Control field in page.Controls)
+                    {
+                        Rectangle r = OriginalBounds(field);
+                        int anchorY = r.X == 0 ? r.Y : r.Y + 2;
+                        int idx = Math.Max(0, rowYs.IndexOf(anchorY));
+                        int fy = startY + idx * step;
+                        if (r.X == 0)
+                        {
+                            PlaceInPage(field, padX, fy, 148, rowH);
+                        }
+                        else if (r.X == 150)
+                        {
+                            PlaceInPage(field, controlX, fy, controlW, rowH);
+                        }
+                        else
+                        {
+                            PlaceInPage(field, detailX, fy, detailW, rowH);
+                        }
+                    }
+                }
+
+                PlaceInPage(intro, 2, footer, Math.Max(120, width - 204), 32);
+                PlaceInPage(cancel, width - 184, footer, 84, 32);
+                PlaceInPage(save, width - 92, footer, 90, 32);
+            };
         }
 
-        private void AddPage(string title, Action<Panel> build)
+        private void AddPage(string title, string hint, Action<Panel> build)
         {
             var page = new UiBufferedPanel();
             page.Dock = DockStyle.Fill;
-            page.BackColor = Color.FromArgb(12, 16, 22);
+            page.BackColor = Color.Transparent;
             page.Visible = false;
             pageHost.Controls.Add(page);
             build(page);
             pages.Add(page);
             tabTitles.Add(title);
+            tabHints.Add(hint);
         }
 
         private void BuildTabs()
@@ -477,7 +595,7 @@ namespace BasaltLauncher
                 tab.Size = new Size(width, 26);
                 tab.Font = new Font("Microsoft YaHei UI", 7.8F,
                     FontStyle.Regular, GraphicsUnit.Point);
-                tab.BorderColor = Color.FromArgb(44, 55, 68);
+                tab.BorderColor = DashboardPalette.Stroke;
                 tab.Cursor = Cursors.Hand;
                 tab.Click += delegate { ShowPage(page); };
                 Controls.Add(tab);
@@ -521,12 +639,17 @@ namespace BasaltLauncher
                     FlatButton tab = tabs[i];
                     // Update the selected tab together with its page.
                     tab.AnimatePalette(
-                        selected ? Color.FromArgb(240, 166, 58) : Color.FromArgb(24, 31, 39),
-                        selected ? Color.FromArgb(247, 183, 89) : Color.FromArgb(42, 53, 65),
-                        selected ? Color.FromArgb(219, 148, 46) : Color.FromArgb(23, 30, 38),
-                        selected ? Color.FromArgb(27, 20, 9) : Color.FromArgb(190, 200, 211),
-                        selected ? Color.Transparent : Color.FromArgb(44, 55, 68),
+                        selected ? DashboardPalette.SelectionBack : DashboardPalette.CardBack,
+                        selected ? DashboardPalette.SelectionBack : DashboardPalette.ButtonHoverBack,
+                        selected ? DashboardPalette.SelectionBack : DashboardPalette.ButtonPressedBack,
+                        selected ? DashboardPalette.Accent : DashboardPalette.Text,
+                        selected ? DashboardPalette.SelectionEdge : DashboardPalette.Line,
                         0);
+                }
+                if (categoryHeading != null && index >= 0 && index < tabTitles.Count)
+                {
+                    categoryHeading.Text = tabTitles[index];
+                    categoryHint.Text = tabHints[index];
                 }
             };
             // Batch repaint without moving a snapshot over the fixed input rows.
@@ -543,7 +666,7 @@ namespace BasaltLauncher
             if (supportsDrafterChoice)
             {
                 drafterSelect = AddRow(page, row++, total, UiLanguage.T("草稿器", "Drafter"),
-                    UiLanguage.T("单卡 DFlash2/DMTP", "DFlash2/DMTP, 1 card"),
+                    UiLanguage.T("单卡可选 DFlash2 / DMTP", "Single-GPU DFlash2 / DMTP"),
                     drafterLabels, drafterIndex, delegate(int index)
                     {
                         drafterIndex = index;
@@ -562,7 +685,7 @@ namespace BasaltLauncher
             if (supportsMtpMaxT)
             {
                 mtpMaxTSelect = AddRow(page, row++, total, UiLanguage.T("MTP 草稿上限", "MTP draft cap"),
-                    UiLanguage.T("0 = 跟随 spec", "0 = follow spec"),
+                    UiLanguage.T("0 = 跟随投机步长", "0 = follow spec"),
                     mtpMaxTLabels, mtpMaxTIndex, delegate(int index)
                     {
                         mtpMaxTIndex = index;
@@ -571,7 +694,7 @@ namespace BasaltLauncher
             if (supportsMtpWindow)
             {
                 mtpWindowSelect = AddRow(page, row++, total, UiLanguage.T("MTP 注意力窗口", "MTP attention window"),
-                    UiLanguage.T("0 = 全部；默认 32768", "0 = all; default 32768"),
+                    UiLanguage.T("0 = 全上下文；默认 32768", "0 = full; default 32768"),
                     mtpWindowLabels, mtpWindowIndex, delegate(int index)
                     {
                         mtpWindowIndex = index;
@@ -630,8 +753,8 @@ namespace BasaltLauncher
             bool overridden = !string.IsNullOrEmpty(overrideText);
             label.Text = overridden ? overrideText : (original ?? "");
             label.ForeColor = overridden
-                ? Color.FromArgb(201, 161, 96)
-                : Color.FromArgb(136, 149, 164);
+                ? DashboardPalette.Warning
+                : DashboardPalette.Muted;
         }
 
         internal bool DrafterRowEnabled
@@ -653,8 +776,8 @@ namespace BasaltLauncher
             residentModeIndex = ResidentExpertsValue ? 0 : 1;
             residentModeSelect = AddRow(page, 0, 3,
                 UiLanguage.T("缓存方式", "Cache mode"),
-                UiLanguage.T("常驻内存更快；文件映射更省内存",
-                    "Resident is faster; file mapping saves RAM"),
+                UiLanguage.T("常驻更快；映射更省内存",
+                    "Resident faster; mmap saves RAM"),
                 new[]
                 {
                     UiLanguage.T("常驻内存", "Resident RAM"),
@@ -675,8 +798,8 @@ namespace BasaltLauncher
                 });
             residentBudgetSelect = AddRow(page, 2, 3,
                 UiLanguage.T("常驻上限 (GiB)", "Resident cap (GiB)"),
-                UiLanguage.T("0 = 自动；过高会启动失败",
-                    "0 = auto; too high is refused"),
+                UiLanguage.T("0 = 自动；超限将拒绝启动",
+                    "0 = auto; excess fails load"),
                 ResidentBudgetLabels(residentBudgetValues), residentBudgetIndex,
                 delegate(int index)
                 {
@@ -714,8 +837,8 @@ namespace BasaltLauncher
             {
                 relaxedDraftingSelect = AddRow(page, row++, total,
                     UiLanguage.T("宽松草稿", "Relaxed drafting"),
-                    UiLanguage.T("采样下放宽草稿校验；JSON/工具精确",
-                        "Sampling only; JSON/tools stay exact"),
+                    UiLanguage.T("仅采样放宽；JSON / 工具精确",
+                        "Sampling only; JSON/tools exact"),
                     relaxedLabels, relaxedIndex, delegate(int index)
                     {
                         relaxedIndex = index;
@@ -725,16 +848,16 @@ namespace BasaltLauncher
             {
                 routePriorSelect = AddRow(page, row++, total,
                     UiLanguage.T("显存路由偏置", "Route prior"),
-                    UiLanguage.T("溢出专家时优先命中显存专家（轻微近似）",
-                        "Favor VRAM experts when spilled (approx.)"),
+                    UiLanguage.T("优先命中显存专家（轻度近似）",
+                        "Prefer VRAM experts (approx.)"),
                     routePriorLabels, routePriorIndex, delegate(int index)
                     {
                         routePriorIndex = index;
                     });
                 routeTailSkipSelect = AddRow(page, row++, total,
                     UiLanguage.T("尾专家跳过", "Route tail skip"),
-                    UiLanguage.T("跳过低权重的溢出尾专家（轻微近似）",
-                        "Skip low-weight spilled tail experts (approx.)"),
+                    UiLanguage.T("跳过低权重溢出尾专家（轻度近似）",
+                        "Skip low-weight spilled experts"),
                     routeTailSkipLabels, routeTailSkipIndex, delegate(int index)
                     {
                         routeTailSkipIndex = index;
@@ -797,8 +920,8 @@ namespace BasaltLauncher
         {
             int total = supportsPleInflight ? 2 : 1;
             AddRow(page, 0, total, UiLanguage.T("表读取方式", "Table reads"),
-                UiLanguage.T("direct 直接读盘；ram 锁定到内存",
-                    "direct reads SSD; ram locks the table"),
+                UiLanguage.T("直接读盘省内存；锁定内存更快",
+                    "Direct saves RAM; lock is faster"),
                 new[]
                 {
                     UiLanguage.T("直接读盘", "Direct SSD"),
@@ -812,7 +935,7 @@ namespace BasaltLauncher
             {
                 pleInflightSelect = AddRow(page, 1, total,
                     UiLanguage.T("并行读取", "Parallel reads"),
-                    UiLanguage.T("direct 时有效；默认 256",
+                    UiLanguage.T("仅直接读盘生效；默认 256",
                         "Direct only; default 256"),
                     PleInflightLabels(pleInflightValues), pleInflightIndex,
                     delegate(int index)
@@ -835,16 +958,16 @@ namespace BasaltLauncher
         {
             int total = 2 + (slotsSupported ? 1 : 0) + (minFreeSupported ? 1 : 0);
             AddRow(page, 0, total, UiLanguage.T("内存缓存", "RAM cache"),
-                UiLanguage.T("独立开关；0 = 关闭（不影响磁盘缓存）",
-                    "Independent; 0 = off (disk cache unaffected)"),
+                UiLanguage.T("0 = 关闭（独立于磁盘缓存）",
+                    "0 = off (independent of disk)"),
                 ConversationRamLabels(conversationRamValues), conversationRamIndex,
                 delegate(int index)
                 {
                     conversationRamIndex = index;
                 });
             AddRow(page, 1, total, UiLanguage.T("磁盘缓存", "Disk cache"),
-                UiLanguage.T("独立开关；0 = 关闭（不影响内存缓存）",
-                    "Independent; 0 = off (RAM cache unaffected)"),
+                UiLanguage.T("0 = 关闭（独立于内存缓存）",
+                    "0 = off (independent of RAM)"),
                 ConversationDiskLabels(conversationDiskValues), conversationDiskIndex,
                 delegate(int index)
                 {
@@ -853,17 +976,17 @@ namespace BasaltLauncher
             if (slotsSupported)
                 slotsInput = AddNumber(page, 2, total,
                     UiLanguage.T("最多保留会话数", "Max parked sessions"),
-                    UiLanguage.T("留空跟随引擎；0 = 无额外保留", "Blank = engine default; 0 = no extra slots"), ConversationSlotsValue);
+                    UiLanguage.T("留空默认；0 = 不额外保留", "Blank = default; 0 = none"), ConversationSlotsValue);
             if (minFreeSupported)
                 minFreeInput = AddNumber(page, slotsSupported ? 3 : 2, total,
                     UiLanguage.T("最低可用内存 (MiB)", "Free RAM floor (MiB)"),
-                    UiLanguage.T("低于此值不缓存；留空跟随引擎", "Below this, skip parking; blank = default"), ConversationMinFreeMibValue);
+                    UiLanguage.T("低于此值跳过缓存；留空默认", "Skip below floor; blank = default"), ConversationMinFreeMibValue);
         }
 
         private SetupInput AddNumber(Panel page, int index, int count, string title, string detail, int value)
         {
             int top = RowTop(index, count);
-            AddLabel(page, title, 0, top, 148, 18, 8.8F, Color.FromArgb(226, 233, 241), true);
+            AddLabel(page, title, 0, top, 148, 18, 8.8F, Color.FromArgb(224, 230, 237), true);
             var input = new SetupInput
             {
                 Location = new Point(150, top - 2),
@@ -872,7 +995,7 @@ namespace BasaltLauncher
                 AccessibleName = title
             };
             page.Controls.Add(input);
-            AddLabel(page, detail, 312, top - 2, 172, 30, 6.8F, Color.FromArgb(126, 139, 153), false);
+            AddLabel(page, detail, 312, top - 2, 172, 30, 6.8F, Color.FromArgb(119, 132, 147), false);
             return input;
         }
 
@@ -909,7 +1032,7 @@ namespace BasaltLauncher
         {
             int top = RowTop(index, count);
             AddLabel(page, title, 0, top, 148, 18, 8.8F,
-                Color.FromArgb(226, 233, 241), true);
+                Color.FromArgb(224, 230, 237), true);
             var select = new SetupSelect();
             select.Location = new Point(150, top - 2);
             select.Size = new Size(154, 28);
@@ -931,7 +1054,7 @@ namespace BasaltLauncher
             };
             page.Controls.Add(select);
             var detailLabel = AddLabel(page, detail, 312, top - 2, 172, 28, 6.7F,
-                Color.FromArgb(136, 149, 164), false);
+                Color.FromArgb(119, 132, 147), false);
             rowDetails[select] = detailLabel;
             rowDetailDefaults[select] = detail ?? "";
             return select;
@@ -942,9 +1065,11 @@ namespace BasaltLauncher
         {
             if (activePopup != null && !activePopup.IsDisposed)
             {
-                activePopup.Close();
+                OptionPopup open = activePopup;
+                bool sameAnchor = ReferenceEquals(open.AnchorControl, anchor);
                 activePopup = null;
-                return;
+                try { open.Close(); } catch { }
+                if (sameAnchor) return;
             }
             var details = new string[labels.Length];
             for (int i = 0; i < details.Length; i++)
@@ -1135,23 +1260,9 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(w, h);
+            button.B3Variant = accent ? B3ButtonVariant.Primary : B3ButtonVariant.Secondary;
             button.Font = new Font("Microsoft YaHei UI", 8.1F,
                 accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
-            button.NormalBack = accent
-                ? Color.FromArgb(240, 166, 58)
-                : Color.FromArgb(29, 37, 46);
-            button.HoverBack = accent
-                ? Color.FromArgb(247, 183, 89)
-                : Color.FromArgb(42, 53, 65);
-            button.PressedBack = accent
-                ? Color.FromArgb(219, 148, 46)
-                : Color.FromArgb(23, 30, 38);
-            button.BorderColor = accent
-                ? Color.Transparent
-                : Color.FromArgb(44, 55, 68);
-            button.ForeColor = accent
-                ? Color.FromArgb(27, 20, 9)
-                : Color.FromArgb(190, 200, 211);
             button.BackColor = Color.Transparent;
             button.Cursor = Cursors.Hand;
             return button;

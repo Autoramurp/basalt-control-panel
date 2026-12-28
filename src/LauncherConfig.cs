@@ -251,9 +251,9 @@ namespace BasaltLauncher
         }
 
         internal static string ForLaunch(string root, string preset, string model, string alias,
-            int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0, IList<int> physicalCards = null)
+            int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0, IList<int> physicalCards = null, bool bindLocalOnly = false)
         {
-            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards, useYarn, peerReserveMib, null, physicalCards);
+            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards, useYarn, peerReserveMib, null, physicalCards, bindLocalOnly);
             string file = Path.Combine(root, ".basalt-launch.json");
             Write(file, Serialize(doc));
             return file;
@@ -265,7 +265,7 @@ namespace BasaltLauncher
         /// </summary>
         internal static Dictionary<string, object> DocumentForLaunch(string root, string preset, string model,
             string alias, int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0,
-            AutoTuningEnvironment environment = null, IList<int> physicalCards = null)
+            AutoTuningEnvironment environment = null, IList<int> physicalCards = null, bool bindLocalOnly = false)
         {
             if (port < 1 || port > 65535)
             {
@@ -357,10 +357,10 @@ namespace BasaltLauncher
                 engine["vram-reserve-mib"] = BasaltModelInspector.DefaultVramReserve(tunedInfo);
             var server = Section(doc, "server");
             // The console owns the bind address: LAN sharing uses 0.0.0.0,
-            // otherwise loopback. Do not reject an existing 0.0.0.0 config when
-            // sharing is being turned off; it must be allowed to switch back.
+            // except when the on-demand proxy owns the public address and the
+            // engine runs behind it on loopback.
             server["port"] = port;
-            server["host"] = lanShare ? "0.0.0.0" : "127.0.0.1";
+            server["host"] = (lanShare && !bindLocalOnly) ? "0.0.0.0" : "127.0.0.1";
             server["open"] = false;
             return doc;
         }

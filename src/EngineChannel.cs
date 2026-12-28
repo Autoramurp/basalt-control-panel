@@ -17,7 +17,8 @@ namespace BasaltLauncher
         Unknown,
         OfficialBlackwell,
         BasaltAda,
-        BasaltRtx40
+        BasaltRtx40,
+        BasaltAmpere
     }
 
     internal enum EngineChannelState
@@ -304,7 +305,18 @@ namespace BasaltLauncher
 
         internal bool IsCommunity
         {
-            get { return Kind == EngineChannelKind.BasaltAda || Kind == EngineChannelKind.BasaltRtx40; }
+            get { return IsCommunityKind(Kind); }
+        }
+
+        internal static bool IsCommunityKind(EngineChannelKind kind)
+        {
+            return kind == EngineChannelKind.BasaltAda || kind == EngineChannelKind.BasaltRtx40 ||
+                kind == EngineChannelKind.BasaltAmpere;
+        }
+
+        internal string RequiredSm
+        {
+            get { return Kind == EngineChannelKind.BasaltAmpere ? "sm_86" : "sm_89"; }
         }
 
         internal bool IsConfirmed
@@ -338,6 +350,7 @@ namespace BasaltLauncher
                 {
                     case EngineChannelKind.OfficialBlackwell: return "official";
                     case EngineChannelKind.BasaltAda: return "ada";
+                    case EngineChannelKind.BasaltAmpere: return "ampere";
                     case EngineChannelKind.BasaltRtx40: return "rtx40";
                     default: return "unknown";
                 }
@@ -352,6 +365,7 @@ namespace BasaltLauncher
                 {
                     case EngineChannelKind.OfficialBlackwell: return "官方 Basalt";
                     case EngineChannelKind.BasaltAda: return "Basalt-Ada";
+                    case EngineChannelKind.BasaltAmpere: return "Basalt-Ampere";
                     case EngineChannelKind.BasaltRtx40: return "Basalt-RTX40";
                     default: return "未确认引擎";
                 }
@@ -366,6 +380,7 @@ namespace BasaltLauncher
                 {
                     case EngineChannelKind.OfficialBlackwell: return "Official Basalt";
                     case EngineChannelKind.BasaltAda: return "Basalt-Ada";
+                    case EngineChannelKind.BasaltAmpere: return "Basalt-Ampere";
                     case EngineChannelKind.BasaltRtx40: return "Basalt-RTX40";
                     default: return "Unconfirmed engine";
                 }
@@ -378,6 +393,7 @@ namespace BasaltLauncher
             {
                 case EngineChannelKind.OfficialBlackwell: return "官方 Basalt";
                 case EngineChannelKind.BasaltAda: return "Basalt-Ada";
+                case EngineChannelKind.BasaltAmpere: return "Basalt-Ampere";
                 case EngineChannelKind.BasaltRtx40: return "Basalt-RTX40";
                 default: return "未确认";
             }
@@ -389,6 +405,7 @@ namespace BasaltLauncher
             {
                 case EngineChannelKind.OfficialBlackwell: return "official";
                 case EngineChannelKind.BasaltAda: return "ada";
+                case EngineChannelKind.BasaltAmpere: return "ampere";
                 case EngineChannelKind.BasaltRtx40: return "rtx40";
                 default: return "unknown";
             }
@@ -398,6 +415,7 @@ namespace BasaltLauncher
         {
             string text = (value ?? "").Trim().ToLowerInvariant();
             if (text == "official" || text == "officialblackwell") return EngineChannelKind.OfficialBlackwell;
+            if (text == "ampere" || text == "basaltampere" || text == "basalt-ampere") return EngineChannelKind.BasaltAmpere;
             if (text == "ada" || text == "basaltada" || text == "basalt-ada") return EngineChannelKind.BasaltAda;
             if (text == "rtx40" || text == "basaltrtx40" || text == "basalt-rtx40") return EngineChannelKind.BasaltRtx40;
             return EngineChannelKind.Unknown;
@@ -455,13 +473,13 @@ namespace BasaltLauncher
                 }
                 return true;
             }
-            if (Kind == EngineChannelKind.BasaltAda)
+            if (Kind == EngineChannelKind.BasaltAda || Kind == EngineChannelKind.BasaltAmpere)
             {
-                // Ada version macros derive from its upstream Basalt release.
+                // Ada and Ampere version macros derive from its upstream Basalt release.
                 // Never assume 0.8.0 for an unknown or older v0.7.3-ada.x
                 // build: only an actually extracted baseline >= 0.8.0 allows v3.
                 Version parsed;
-                string baseline = ResolveAdaBaseline();
+                string baseline = ResolveUpstreamBaseline();
                 if (TryParseSemver(baseline, out parsed) && parsed.CompareTo(new Version(0, 8, 0)) >= 0)
                 {
                     return true;
@@ -493,11 +511,11 @@ namespace BasaltLauncher
         }
 
         /// <summary>
-        /// Numeric upstream baseline for Basalt-Ada extracted from verified
+        /// Numeric upstream baseline for Ada and Ampere extracted from verified
         /// evidence only (source record tag/version, probe output or a
         /// previously derived baseline). Unknown stays empty and is refused.
         /// </summary>
-        internal string ResolveAdaBaseline()
+        internal string ResolveUpstreamBaseline()
         {
             string[] candidates = { UpstreamBaseline, CompatibleVersion, RawVersion, SourceTag };
             for (int i = 0; i < candidates.Length; i++)
@@ -1156,9 +1174,9 @@ namespace BasaltLauncher
                 snapshot.Kind = kind;
                 snapshot.State = EngineChannelState.Confirmed;
                 snapshot.HintKind = kind;
-                if (kind == EngineChannelKind.BasaltAda)
+                if (kind == EngineChannelKind.BasaltAda || kind == EngineChannelKind.BasaltAmpere)
                 {
-                    snapshot.UpstreamBaseline = snapshot.ResolveAdaBaseline();
+                    snapshot.UpstreamBaseline = snapshot.ResolveUpstreamBaseline();
                 }
                 EngineEvidenceSource primarySource;
                 if (strongSources.TryGetValue(kind, out primarySource) &&
@@ -1198,9 +1216,9 @@ namespace BasaltLauncher
                 snapshot.Kind = saved;
                 snapshot.State = EngineChannelState.Confirmed;
                 snapshot.Authentication = "user";
-                if (saved == EngineChannelKind.BasaltAda)
+                if (saved == EngineChannelKind.BasaltAda || saved == EngineChannelKind.BasaltAmpere)
                 {
-                    snapshot.UpstreamBaseline = snapshot.ResolveAdaBaseline();
+                    snapshot.UpstreamBaseline = snapshot.ResolveUpstreamBaseline();
                 }
                 return snapshot;
             }
@@ -1307,10 +1325,14 @@ namespace BasaltLauncher
             {
                 if (!kinds.Contains(EngineChannelKind.BasaltAda)) kinds.Add(EngineChannelKind.BasaltAda);
             }
+            if (Regex.IsMatch(value, @"(?i)\bbasalt[\s_-]*ampere\b"))
+                kinds.Add(EngineChannelKind.BasaltAmpere);
             Match raw = VersionPattern.Match(value);
             if (raw.Success)
             {
                 string token = raw.Value;
+                if (Regex.IsMatch(token, @"(?i)-ampere(?:[.\-_+]|$)") &&
+                    !kinds.Contains(EngineChannelKind.BasaltAmpere)) kinds.Add(EngineChannelKind.BasaltAmpere);
                 if (Regex.IsMatch(token, @"(?i)-rtx[\s_-]?40(?:[.\-_+]|$)") ||
                     Regex.IsMatch(token, @"(?i)^basalt"))
                 {
@@ -1334,6 +1356,8 @@ namespace BasaltLauncher
                 Regex.IsMatch(text, @"(?i)\bbasalt[\s_-]+v?\d+\.\d+(?:\.\d+)?-ada(?:[.\-_+]|$)");
             bool rtx = Regex.IsMatch(text, @"(?i)\bbasalt[\s_-]*rtx[\s_-]?40\b") ||
                 Regex.IsMatch(text, @"(?i)\bbasalt[\s_-]+v?\d+\.\d+(?:\.\d+)?-rtx[\s_-]?40(?:[.\-_+]|$)");
+            bool ampere = Regex.IsMatch(text, @"(?i)\bbasalt[\s_-]*(?:v?\d+\.\d+(?:\.\d+)?-)?ampere(?:[.\-_+\s]|$)");
+            if (ampere) return ada || rtx ? EngineChannelKind.Unknown : EngineChannelKind.BasaltAmpere;
             if (ada && rtx) return EngineChannelKind.Unknown;
             if (ada) return EngineChannelKind.BasaltAda;
             if (rtx) return EngineChannelKind.BasaltRtx40;
@@ -1392,7 +1416,11 @@ namespace BasaltLauncher
                     string file = Path.Combine(root, names[i]);
                     if (!File.Exists(file)) continue;
                     string text = ReadSmallText(file, HintFileMaxBytes * 2);
-                    EngineChannelKind kind = ClassifyHintText(text);
+                    // Ampere credits its Ada parent in the opening paragraph.
+                    // Only its own heading is a hint, never the upstream link.
+                    EngineChannelKind kind = Regex.IsMatch(text,
+                        @"(?im)^\*\*Basalt-Ampere\*\* is the community NVIDIA Ampere\b")
+                        ? EngineChannelKind.BasaltAmpere : ClassifyHintText(text);
                     if (kind != EngineChannelKind.Unknown) values.Add(EngineChannelSnapshot.KindKey(kind));
                 }
                 catch
@@ -1983,10 +2011,10 @@ namespace BasaltLauncher
             }
             if (snapshot.IsCommunity)
             {
-                policy.ReasonZh = snapshot.LabelZh + " 只从当前社区项目检查更新。";
-                policy.ReasonEn = snapshot.LabelEn + " checks only its own community releases.";
-                policy.MigrationZh = "可另选空目录在线配置该社区渠道，或导入本地 ZIP；模型可复用原模型目录。";
-                policy.MigrationEn = "Install the community channel into a new empty folder or import a local ZIP; reuse the existing models folder.";
+                policy.ReasonZh = snapshot.LabelZh + " 仅从当前社区项目检查并在线更新，不会切换到官方版。";
+                policy.ReasonEn = snapshot.LabelEn + " checks and updates only from its own community project and never switches to official builds.";
+                policy.MigrationZh = "可在主窗口左下角引擎版本按钮一键检查并更新该社区版本，或另选空目录重新安装；模型可复用原模型目录。";
+                policy.MigrationEn = "Use the engine version button in the main window to check and update this community build, or install into a new empty folder; reuse the existing models folder.";
                 return policy;
             }
             if (snapshot.State == EngineChannelState.Conflict)
@@ -2211,6 +2239,7 @@ namespace BasaltLauncher
         internal string Sha256 = "";
         internal WindowsArchitectureKind Architecture = WindowsArchitectureKind.X64;
         internal string CustomDownloadUrl = "";
+        internal DateTime? PublishedAt;
         internal string DownloadUrl
         {
             get
@@ -2244,6 +2273,17 @@ namespace BasaltLauncher
             lock (Gate)
             {
                 releases.Clear();
+                releases[EngineChannelKind.BasaltAmpere] = new CommunityEngineRelease
+                {
+                    Channel = EngineChannelKind.BasaltAmpere,
+                    Author = "dunkman",
+                    RepositoryUrl = "https://github.com/dunkman/Basalt-Ampere",
+                    Tag = "v0.11.0-ampere.4",
+                    AssetName = "basalt-v0.11.0-ampere.4-windows-x64.zip",
+                    Size = 92226714,
+                    Sha256 = "bd607d6033f515253e9dbb8971dd5fad78dd2144e3b4aa153ebfe7405cc50f87",
+                    Architecture = WindowsArchitectureKind.X64
+                };
                 releases[EngineChannelKind.BasaltAda] = new CommunityEngineRelease
                 {
                     Channel = EngineChannelKind.BasaltAda,
@@ -2298,6 +2338,17 @@ namespace BasaltLauncher
         internal static bool IsAllowedDownloadUrl(CommunityEngineRelease release, string url)
         {
             if (release == null || string.IsNullOrWhiteSpace(url)) return false;
+            CommunityEngineRelease entry = Find(release.Channel);
+            if (entry == null) return false;
+            if (string.IsNullOrWhiteSpace(release.CustomDownloadUrl))
+            {
+                if (!string.Equals(release.RepositoryUrl, entry.RepositoryUrl, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            else if (!string.Equals(release.CustomDownloadUrl, entry.CustomDownloadUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
             string expected = release.DownloadUrl;
             return string.Equals(url, expected, StringComparison.OrdinalIgnoreCase);
         }

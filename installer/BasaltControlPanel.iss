@@ -4,10 +4,10 @@
 ; Basalt runtime, Python environment and models are installed by the app wizard.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.1.28"
+  #define MyAppVersion "3.1.30"
 #endif
 #ifndef MyAppFileVersion
-  #define MyAppFileVersion "3.1.28.0"
+  #define MyAppFileVersion "3.1.30.0"
 #endif
 ; Target architecture must be explicit: x64 (legacy Setup name) or arm64 (Install name).
 #ifndef MyArch
@@ -60,6 +60,9 @@ AllowNoIcons=yes
 OutputDir=..\dist
 OutputBaseFilename={#MyOutputName}
 SetupIconFile=..\assets\Basalt512.ico
+WizardImageFile=..\assets\installer-wizard.bmp
+WizardSmallImageFile=..\assets\installer-small.bmp
+WizardImageStretch=no
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 PrivilegesRequired=lowest

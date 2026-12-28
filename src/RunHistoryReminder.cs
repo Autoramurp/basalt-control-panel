@@ -29,8 +29,8 @@ namespace BasaltLauncher
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             ShowInTaskbar = MinimizeBox = MaximizeBox = false;
-            BackColor = Color.FromArgb(12, 16, 22);
-            Font = new Font("Microsoft YaHei UI", 9F);
+            BackColor = DashboardPalette.WorkspaceBack;
+            Font = B3Fonts.TextPx(12.5f, FontStyle.Regular);
             if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
             var clock = new HistoryIconButton {
@@ -43,14 +43,16 @@ namespace BasaltLauncher
                 Bounds = new Rectangle(46, 13, 320, 29),
                 Font = new Font("Microsoft YaHei UI", 11.5F, FontStyle.Bold),
                 TextAlign = ContentAlignment.MiddleLeft,
-                ForeColor = Color.FromArgb(235, 239, 244),
+                BackColor = Color.Transparent,
+                ForeColor = DashboardPalette.Ink,
                 Text = UiLanguage.T("本次运行记录已保存", "Run saved")
             });
             Controls.Add(new Label {
                 Bounds = new Rectangle(17, 45, 348, 39),
-                ForeColor = Color.FromArgb(166, 178, 191),
-                Text = UiLanguage.T("点击主界面顶部的时钟图标，可查看最近 30 次运行的\r\n解码速度、显存和内存占用。",
-                    "Use the clock at the top of the main window to see speed and hardware usage for your last 30 runs.")
+                BackColor = Color.Transparent,
+                ForeColor = DashboardPalette.Muted,
+                Text = UiLanguage.T("点击主界面左侧的“运行记录”，可查看最近 30 次运行的\r\n解码速度、显存和内存占用。",
+                    "Use Run history on the left of the main window to see speed and hardware usage for your last 30 runs.")
             });
 
             remember = new ChoiceCheck(UiLanguage.T("以后不再提醒", "Don't show again")) {

@@ -8,11 +8,13 @@ namespace BasaltLauncher
 {
     internal sealed class NoticeText : Control
     {
+        private enum NoticeRole { Title, Subtitle, Hardware, Cause, PromptCause, Advice }
+
         private sealed class Row
         {
             internal string Text;
             internal Font Font;
-            internal Color Color;
+            internal NoticeRole Role;
             internal int Gap;
         }
 
@@ -44,6 +46,7 @@ namespace BasaltLauncher
             summary.RemoveAll(string.IsNullOrWhiteSpace);
             AccessibleName = string.Join(Environment.NewLine, summary);
             bar.LineMode = true;
+            bar.BackColor = Color.Transparent;
             Controls.Add(bar);
             bar.ValueChanged += delegate { Invalidate(); };
         }
@@ -67,14 +70,14 @@ namespace BasaltLauncher
             var normal = Face(9f, scale, false);
             using (Graphics measure = IsHandleCreated ? CreateGraphics() : null)
             {
-                Add(title, Face(14f, scale, true), Color.FromArgb(246, 248, 251), 0, measure);
-                Add(subtitle, normal, Color.FromArgb(240, 188, 116), 1, measure);
-                Add(hardware, Face(8f, scale, false), Color.FromArgb(153, 168, 185), 0, measure);
-                Add(cause, Face(9.6f, scale, false), prompt ? Color.FromArgb(197, 208, 222) : Color.FromArgb(255, 213, 205), prompt ? 11 : 5, measure);
+                Add(title, Face(14f, scale, true), NoticeRole.Title, 0, measure);
+                Add(subtitle, normal, NoticeRole.Subtitle, 1, measure);
+                Add(hardware, Face(8f, scale, false), NoticeRole.Hardware, 0, measure);
+                Add(cause, Face(9.6f, scale, false), prompt ? NoticeRole.PromptCause : NoticeRole.Cause, prompt ? 11 : 5, measure);
                 if (advice != null)
                 {
                     foreach (string tip in advice)
-                        if (!string.IsNullOrWhiteSpace(tip)) Add("· " + tip, normal, Color.FromArgb(198, 210, 223), 3, measure);
+                        if (!string.IsNullOrWhiteSpace(tip)) Add("· " + tip, normal, NoticeRole.Advice, 3, measure);
                 }
             }
             int contentHeight = 0;
@@ -100,7 +103,7 @@ namespace BasaltLauncher
             Invalidate();
         }
 
-        private void Add(string value, Font font, Color color, int gap, IDeviceContext dc)
+        private void Add(string value, Font font, NoticeRole role, int gap, IDeviceContext dc)
         {
             if (string.IsNullOrWhiteSpace(value)) return;
             foreach (string paragraph in value.Replace("\r\n", "\n").Replace('\r','\n').Replace("\t","    ").Split('\n'))
@@ -117,7 +120,7 @@ namespace BasaltLauncher
                         string part = paragraph.Substring(offsets[first], end - offsets[first]);
                         int measured = dc != null
                             ? TextRenderer.MeasureText(dc, part, font, Size.Empty, DrawFlags).Width
-                            : TextRenderer.MeasureText(part, font, Size.Empty, DrawFlags).Width;
+                            : UiText.Measure(part, font, Size.Empty, DrawFlags).Width;
                         if (measured <= width) low = mid;
                         else high = mid - 1;
                     }
@@ -129,10 +132,23 @@ namespace BasaltLauncher
                     }
                     int last = low == offsets.Length ? paragraph.Length : offsets[low];
                     lines.Add(new Row { Text = paragraph.Substring(offsets[first], last - offsets[first]),
-                        Font = font, Color = color, Gap = (int)Math.Round(gap * font.Size / 12f) });
+                        Font = font, Role = role, Gap = (int)Math.Round(gap * font.Size / 12f) });
                     gap = 0;
                     first = low;
                 }
+            }
+        }
+
+        private static Color ColorForRole(NoticeRole role)
+        {
+            switch (role)
+            {
+                case NoticeRole.Title: return DashboardPalette.Ink;
+                case NoticeRole.Subtitle: return DashboardPalette.Warning;
+                case NoticeRole.Hardware: return DashboardPalette.Muted;
+                case NoticeRole.Cause: return DashboardPalette.Red;
+                case NoticeRole.PromptCause: return DashboardPalette.Text;
+                default: return DashboardPalette.Text;
             }
         }
 
@@ -146,7 +162,7 @@ namespace BasaltLauncher
                 if (i > bar.Value) y += row.Gap;
                 if (y + row.Font.Height > Height) break;
                 TextRenderer.DrawText(e.Graphics, row.Text, row.Font, new Point(1, y),
-                    UiTheme.Ink(row.Color), DrawFlags);
+                    ColorForRole(row.Role), DrawFlags);
                 y += row.Font.Height;
             }
         }

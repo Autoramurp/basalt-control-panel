@@ -11,6 +11,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using BasaltLauncher;
 
@@ -218,8 +219,10 @@ internal static class RuntimeChecks
             "Recognize Python dependencies after extraction");
         string first = package.Extract(destination);
         string second = package.Extract(destination);
-        Assert(first != second && RuntimeLayout.IsRoot(first) && RuntimeLayout.IsRoot(second),
-            "Nested ZIP installs into independently selected folders without replacing earlier installs");
+        Assert(string.Equals(first, Path.GetFullPath(destination), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(second, Path.GetFullPath(destination), StringComparison.OrdinalIgnoreCase) &&
+            RuntimeLayout.IsRoot(destination),
+            "ZIP extraction overwrites the selected directory in place instead of creating subfolders");
         var model = CreateModel(Path.Combine(root, "models", "chosen.basalt"), "qwen4exp", 131072, false, true, true);
         SetupWizardForm.EnsureConfigs(root, model, "chosen");
         string preset = "basalt_config_128k.json";
@@ -1827,10 +1830,37 @@ internal static class RuntimeChecks
             try
             {
                 currentField.SetValue(null, overlay);
-                PerformanceOverlayForm.PreviewOpacity(63);
-                Assert(Math.Abs(overlay.Opacity - 0.63) < 0.01 &&
-                    (int)type.GetField("opacityPercent", flags).GetValue(overlay) == 63,
-                    "Overlay previews slider opacity live without persisting the preference");
+                type.GetField("mode", flags).SetValue(overlay, PerformanceOverlayMode.All);
+                type.GetField("scale", flags).SetValue(overlay, 1f);
+                overlay.ClientSize = new Size(164, 396);
+                var render = type.GetMethod("RenderFrame", flags);
+                Assert(render != null, "Overlay exposes per-pixel alpha rendering frame");
+                Action<int, int> checkAlpha = delegate(int percent, int expectedBg)
+                {
+                    PerformanceOverlayForm.PreviewOpacity(percent);
+                    Assert((int)type.GetField("opacityPercent", flags).GetValue(overlay) == percent &&
+                        Math.Abs(overlay.Opacity - 1.0) < 0.01,
+                        "Overlay previews background opacity live without fading the window");
+                    using (var frame = (Bitmap)render.Invoke(overlay, null))
+                    {
+                        int background = 0, opaque = 0;
+                        for (int y = 0; y < frame.Height; y++)
+                        {
+                            for (int x = 0; x < frame.Width; x++)
+                            {
+                                int a = frame.GetPixel(x, y).A;
+                                if (a == expectedBg) background++;
+                                if (a == 255) opaque++;
+                            }
+                        }
+                        Assert(background > 4000,
+                            "Overlay background alpha follows slider at " + percent + "%");
+                        Assert(opaque > 400,
+                            "Overlay text and foreground stay opaque at " + percent + "%");
+                    }
+                };
+                checkAlpha(40, (int)Math.Round(255 * 0.40));
+                checkAlpha(63, (int)Math.Round(255 * 0.63));
                 PerformanceOverlayForm.PreviewOpacity(130);
                 Assert((int)type.GetField("opacityPercent", flags).GetValue(overlay) == 100 &&
                     Math.Abs(overlay.Opacity - 1.0) < 0.01,
@@ -1840,6 +1870,2094 @@ internal static class RuntimeChecks
             {
                 currentField.SetValue(null, oldCurrent);
             }
+        }
+    }
+
+    private static void OnDemandWakeProxyChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        // 1. Internal loopback port selection avoids the public pool (8081..8089) and WebUiLocalProxy (18081).
+        int internalPort = OnDemandProxy.FindFreeInternalPort();
+        Assert(internalPort >= OnDemandProxy.InternalPortStart &&
+            internalPort <= OnDemandProxy.InternalPortEnd &&
+            !ServerEndpoint.InPool(internalPort) &&
+            internalPort != WebUiLocalProxy.PreferredPort,
+            "OnDemandProxy allocates internal engine port outside public/WebUI ranges");
+
+        // 2. LauncherConfig bindLocalOnly keeps the internal engine on 127.0.0.1 even when LAN sharing is enabled.
+        string cfgRoot = Path.Combine(root, "cfg");
+        string modelPath = CreateModel(Path.Combine(cfgRoot, "models", "wake.basalt"), "qwen4exp", 524288, true, true, true);
+        SetupWizardForm.EnsureConfigs(cfgRoot, modelPath, "wake");
+        var doc = LauncherConfig.DocumentForLaunch(cfgRoot, SetupWizardForm.ContextConfigs[0], modelPath, "wake",
+            internalPort, true, null, false, 0, null, null, true);
+        var srv = (Dictionary<string, object>)doc["server"];
+        Assert(Equals(Convert.ToString(srv["host"]), "127.0.0.1") &&
+            Convert.ToInt32(srv["port"]) == internalPort,
+            "OnDemandProxy launch config binds internal engine strictly to loopback");
+
+        // 3. Mock upstream HTTP/SSE engine server.
+        var upstreamListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        upstreamListener.Start();
+        int mockUpstreamPort = ((System.Net.IPEndPoint)upstreamListener.LocalEndpoint).Port;
+        bool stopUpstream = false;
+        int upstreamHandled = 0;
+        Task upstreamLoop = Task.Run(async delegate
+        {
+            while (!stopUpstream)
+            {
+                System.Net.Sockets.TcpClient conn = null;
+                try { conn = await upstreamListener.AcceptTcpClientAsync(); }
+                catch { break; }
+                Task ignored = Task.Run(async delegate
+                {
+                    try
+                    {
+                        using (conn)
+                        using (var ns = conn.GetStream())
+                        {
+                            var buf = new byte[8192];
+                            int n = await ns.ReadAsync(buf, 0, buf.Length);
+                            string req = Encoding.ASCII.GetString(buf, 0, Math.Max(0, n));
+                            System.Threading.Interlocked.Increment(ref upstreamHandled);
+                            if (req.IndexOf("/v1/chat/completions", StringComparison.Ordinal) >= 0)
+                            {
+                                string head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                                byte[] hb = Encoding.ASCII.GetBytes(head);
+                                await ns.WriteAsync(hb, 0, hb.Length);
+                                await ns.FlushAsync();
+                                byte[] c1 = Encoding.UTF8.GetBytes("data: {\"delta\":\"hi\"}\n\n");
+                                await ns.WriteAsync(c1, 0, c1.Length);
+                                await ns.FlushAsync();
+                                await Task.Delay(30);
+                                byte[] c2 = Encoding.UTF8.GetBytes("data: [DONE]\n\n");
+                                await ns.WriteAsync(c2, 0, c2.Length);
+                                await ns.FlushAsync();
+                            }
+                            else
+                            {
+                                string body = "{\"data\":[{\"id\":\"wake\"}]}";
+                                string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                    body.Length + "\r\nConnection: close\r\n\r\n" + body;
+                                byte[] rb = Encoding.UTF8.GetBytes(resp);
+                                await ns.WriteAsync(rb, 0, rb.Length);
+                                await ns.FlushAsync();
+                            }
+                        }
+                    }
+                    catch { }
+                });
+            }
+        });
+
+        try
+        {
+            Func<int, string, string, string, Tuple<int, string>> rawHttp = delegate(int port, string method, string path, string extraHeadersAndBody)
+            {
+                using (var tcp = new System.Net.Sockets.TcpClient())
+                {
+                    tcp.Connect(System.Net.IPAddress.Loopback, port);
+                    tcp.ReceiveTimeout = 5000;
+                    using (var ns = tcp.GetStream())
+                    {
+                        string payload = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n" + extraHeadersAndBody;
+                        byte[] bytes = Encoding.UTF8.GetBytes(payload);
+                        ns.Write(bytes, 0, bytes.Length);
+                        ns.Flush();
+                        using (var ms = new MemoryStream())
+                        {
+                            byte[] b = new byte[4096];
+                            int r;
+                            while ((r = ns.Read(b, 0, b.Length)) > 0) ms.Write(b, 0, r);
+                            string text = Encoding.UTF8.GetString(ms.ToArray());
+                            string finalPart = text;
+                            while (finalPart.StartsWith("HTTP/1.1 100 ", StringComparison.OrdinalIgnoreCase))
+                            {
+                                int sep = finalPart.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                                if (sep < 0) break;
+                                finalPart = finalPart.Substring(sep + 4);
+                            }
+                            int sp1 = finalPart.IndexOf(' ');
+                            int sp2 = sp1 > 0 ? finalPart.IndexOf(' ', sp1 + 1) : -1;
+                            int code = 0;
+                            if (sp1 > 0 && sp2 > sp1) int.TryParse(finalPart.Substring(sp1 + 1, sp2 - sp1 - 1), out code);
+                            return Tuple.Create(code, text);
+                        }
+                    }
+                }
+            };
+
+            // 4. Loopback proxy: passive probes/prefetch/status never wake; concurrent API requests singleflight-wake once and stream SSE.
+            int activeUpstream = 0;
+            int wakeCalls = 0;
+            int activityTicks = 0;
+            using (var proxy = new OnDemandProxy(
+                0,
+                false,
+                delegate { return activeUpstream; },
+                async delegate
+                {
+                    System.Threading.Interlocked.Increment(ref wakeCalls);
+                    await Task.Delay(120);
+                    activeUpstream = mockUpstreamPort;
+                    return new OnDemandWakeResult { Ready = true, UpstreamPort = mockUpstreamPort };
+                },
+                delegate
+                {
+                    return new OnDemandWakeStatus
+                    {
+                        State = activeUpstream > 0 ? "ready" : "sleeping",
+                        Progress = activeUpstream > 0 ? 100 : 0,
+                        Stage = activeUpstream > 0 ? "Ready" : "Standby",
+                        Model = "wake-model"
+                    };
+                },
+                null,
+                delegate { System.Threading.Interlocked.Increment(ref activityTicks); }))
+            {
+                var fav = rawHttp(proxy.ListenPort, "GET", "/favicon.ico", "Connection: close\r\n\r\n");
+                Assert(fav.Item1 == 204 && wakeCalls == 0,
+                    "OnDemandProxy ignores /favicon.ico while sleeping without waking");
+
+                var pref = rawHttp(proxy.ListenPort, "GET", "/", "Accept: text/html\r\nSec-Purpose: prefetch\r\nConnection: close\r\n\r\n");
+                Assert(pref.Item1 == 503 && wakeCalls == 0,
+                    "OnDemandProxy rejects browser prefetch while sleeping without waking");
+
+                var st = rawHttp(proxy.ListenPort, "GET", OnDemandProxy.WakeStatusPath, "Connection: close\r\n\r\n");
+                Assert(st.Item1 == 200 && st.Item2.Contains("\"state\":\"sleeping\"") && wakeCalls == 0,
+                    "OnDemandProxy wake-status endpoint reports sleeping without triggering wake");
+
+                // 4 concurrent POST /v1/chat/completions requests coalesce into 1 wake and receive SSE output.
+                string bodyJson = "{\"model\":\"wake\",\"stream\":true}";
+                string reqExtra = "Content-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: " +
+                    bodyJson.Length + "\r\nConnection: close\r\n\r\n" + bodyJson;
+                var tasks = new Task<Tuple<int, string>>[4];
+                for (int i = 0; i < tasks.Length; i++)
+                {
+                    tasks[i] = Task.Run(delegate { return rawHttp(proxy.ListenPort, "POST", "/v1/chat/completions", reqExtra); });
+                }
+                Task.WaitAll(tasks);
+                Assert(wakeCalls == 1, "OnDemandProxy coalesces concurrent wake requests via singleflight (got " + wakeCalls + ")");
+                for (int i = 0; i < tasks.Length; i++)
+                {
+                    Assert(tasks[i].Result.Item1 == 200 &&
+                        tasks[i].Result.Item2.Contains("data: {\"delta\":\"hi\"}") &&
+                        tasks[i].Result.Item2.Contains("data: [DONE]"),
+                        "OnDemandProxy forwards SSE stream cleanly after wake for concurrent request " + i);
+                }
+                Assert(proxy.TotalForwardedRequests == 4 && proxy.ActiveConnections == 0 && activityTicks > 0 &&
+                    proxy.LastActivityUtc > DateTime.MinValue,
+                    "OnDemandProxy tracks forwarded count, activity timestamp and releases active connections");
+            }
+
+            // 5. Browser HTML navigation gets waking page immediately while kicking off background wake;
+            //    failed wake returns 503 JSON and engages failure cooldown to prevent retry storms,
+            //    while explicit ?retry=1 bypasses cooldown.
+            int browserWakeCalls = 0;
+            using (var failProxy = new OnDemandProxy(
+                0,
+                false,
+                delegate { return 0; },
+                async delegate
+                {
+                    System.Threading.Interlocked.Increment(ref browserWakeCalls);
+                    await Task.Delay(40);
+                    return new OnDemandWakeResult { Ready = false, ErrorMessage = "VRAM busy" };
+                },
+                delegate { return new OnDemandWakeStatus { State = "waking", Progress = 33, Stage = "Starting engine", Model = "wake" }; }))
+            {
+                failProxy.WakeFailureCooldownSeconds = 10;
+                var html = rawHttp(failProxy.ListenPort, "GET", "/", "Accept: text/html,application/xhtml+xml\r\nConnection: close\r\n\r\n");
+                Assert(html.Item1 == 200 && html.Item2.Contains("wake-status") && browserWakeCalls == 1,
+                    "OnDemandProxy serves self-contained waking screen for browser HTML navigation");
+
+                System.Threading.Thread.Sleep(90);
+                var apiFail = rawHttp(failProxy.ListenPort, "GET", "/v1/models", "Accept: application/json\r\nConnection: close\r\n\r\n");
+                Assert(apiFail.Item1 == 503 && apiFail.Item2.Contains("VRAM busy") && browserWakeCalls == 1,
+                    "OnDemandProxy returns structured 503 JSON and respects failure cooldown without re-spawning");
+
+                var htmlRetry = rawHttp(failProxy.ListenPort, "GET", "/?retry=1", "Accept: text/html\r\nConnection: close\r\n\r\n");
+                Assert(htmlRetry.Item1 == 200 && browserWakeCalls == 2,
+                    "OnDemandProxy explicit ?retry=1 bypasses failure cooldown");
+            }
+
+            // 5b. Windows Job Object guard creates cleanly and disposes safely.
+            using (var job = new EngineProcessJob())
+            {
+                Assert(job.IsValid, "EngineProcessJob initializes a valid Windows Job Object");
+            }
+
+            // 6. LAN mode pre-wake auth blocks unauthenticated /v1/ requests before waking VRAM.
+            int lanWakeCalls = 0;
+            int lanUpstream = 0;
+            using (var lanProxy = new OnDemandProxy(
+                0,
+                true,
+                delegate { return lanUpstream; },
+                delegate
+                {
+                    System.Threading.Interlocked.Increment(ref lanWakeCalls);
+                    lanUpstream = mockUpstreamPort;
+                    return Task.FromResult(new OnDemandWakeResult { Ready = true, UpstreamPort = mockUpstreamPort });
+                },
+                null,
+                delegate { return "secret-lan-key-123"; }))
+            {
+                var noKey = rawHttp(lanProxy.ListenPort, "GET", "/v1/models", "Connection: close\r\n\r\n");
+                Assert(noKey.Item1 == 401 && lanWakeCalls == 0,
+                    "OnDemandProxy blocks unauthenticated LAN API request with 401 without waking engine");
+
+                var badKey = rawHttp(lanProxy.ListenPort, "GET", "/v1/models", "Authorization: Bearer wrong\r\nConnection: close\r\n\r\n");
+                Assert(badKey.Item1 == 401 && lanWakeCalls == 0,
+                    "OnDemandProxy blocks wrong Bearer token with 401 without waking engine");
+
+                var goodKey = rawHttp(lanProxy.ListenPort, "GET", "/v1/models", "Authorization: Bearer secret-lan-key-123\r\nConnection: close\r\n\r\n");
+                Assert(goodKey.Item1 == 200 && goodKey.Item2.Contains("\"id\":\"wake\"") && lanWakeCalls == 1,
+                    "OnDemandProxy wakes and forwards LAN request when Bearer key matches");
+            }
+        }
+        finally
+        {
+            stopUpstream = true;
+            try { upstreamListener.Stop(); } catch { }
+            try { upstreamLoop.Wait(500); } catch { }
+        }
+
+        // 7. SettingsForm persists on_demand_wake atomically, updates auto-stop unit text, and locks while busy.
+        string prefsDir = Path.Combine(root, "prefs");
+        string logsDir = Path.Combine(root, "logs");
+        Directory.CreateDirectory(prefsDir);
+        Directory.CreateDirectory(logsDir);
+        LauncherStorage.ConfigureForTests(prefsDir, logsDir, LauncherInstallationState.Portable, null, null);
+        string prefsFile = LauncherStorage.PrefsWritePath;
+        File.WriteAllText(prefsFile, "auto_stop_minutes=0\non_demand_wake=0\n");
+        var instFlags = BindingFlags.NonPublic | BindingFlags.Instance;
+        try
+        {
+            using (var settings = new SettingsForm(false, true, 100, false, false))
+            {
+                settings.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                settings.Location = new System.Drawing.Point(-3200, -3200);
+                settings.ShowInTaskbar = false;
+                settings.Show();
+                System.Windows.Forms.Application.DoEvents();
+                var autoSw = (B3ToggleSwitch)typeof(SettingsForm).GetField("autoStopSwitch", instFlags).GetValue(settings);
+                var autoIn = (SetupInput)typeof(SettingsForm).GetField("autoStopInput", instFlags).GetValue(settings);
+                var autoHead = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("autoStopHeading", instFlags).GetValue(settings);
+                var wakeSw = (B3ToggleSwitch)typeof(SettingsForm).GetField("onDemandWakeSwitch", instFlags).GetValue(settings);
+                var unitLbl = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("autoStopUnit", instFlags).GetValue(settings);
+                Assert(!autoSw.Checked && !wakeSw.Checked && unitLbl.Text.Contains("停止") && autoHead.Text.Contains("停止"),
+                    "Settings initializes both idle auto-stop and wake-on-request off");
+                // Turning on wake-on-request automatically enables idle auto-sleep (5 min default) so one toggle gives full sleep+wake.
+                typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(wakeSw, new object[] { true, false, true });
+                Assert(settings.SelectedOnDemandWake && autoSw.Checked && autoIn.Enabled && autoIn.Text == "5" &&
+                    autoHead.Text.Contains("休眠") && unitLbl.Text.Contains("休眠") &&
+                    (bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null),
+                    "Enabling wake-on-request auto-enables idle auto-sleep (5m) and updates labels to sleep");
+                Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null) &&
+                    LauncherStorage.ReadValue(prefsFile, "on_demand_wake") == "1" &&
+                    LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "5" &&
+                    LauncherStorage.ReadValue(prefsFile, "auto_stop_seconds") == "300" &&
+                    EngineTuning.LoadOnDemandWake() && EngineTuning.LoadAutoStopSeconds() == 300,
+                    "SaveSettings persists both on_demand_wake=1 and 5 minutes (300s) atomically");
+
+                // Custom seconds mode: 15s / 30s / 45s.
+                var setUnit = typeof(SettingsForm).GetMethod("SetAutoStopUnitChoice", instFlags);
+                setUnit.Invoke(settings, new object[] { true });
+                foreach (string customSec in new[] { "15", "30", "45" })
+                {
+                    autoIn.Text = customSec;
+                    Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null) &&
+                        LauncherStorage.ReadValue(prefsFile, "auto_stop_seconds") == customSec &&
+                        EngineTuning.LoadAutoStopSeconds() == int.Parse(customSec, CultureInfo.InvariantCulture) &&
+                        settings.SelectedAutoStopSeconds == int.Parse(customSec, CultureInfo.InvariantCulture),
+                        "SaveSettings persists custom idle seconds=" + customSec);
+                }
+                // Re-opening Settings restores custom seconds unit and value cleanly.
+                using (var reopened = new SettingsForm(false, true, 100, false, false))
+                {
+                    var reIn = reopened.AutoStopInputForTests;
+                    var reUnit = reopened.AutoStopUnitSelectForTests;
+                    Assert(reIn.Text == "45" && reUnit.Text == "秒" && reopened.SelectedAutoStopSeconds == 45 &&
+                        reopened.SelectedOnDemandWake,
+                        "Reopened SettingsForm restores custom 45s unit and wake-on-request");
+                }
+
+                settings.AutoStopPolicyLocked = true;
+                Assert(!wakeSw.Enabled && !autoSw.Enabled && !settings.AutoStopUnitSelectForTests.Enabled,
+                    "Busy policy lock disables wake-on-request, idle toggle and unit selector");
+                settings.AutoStopPolicyLocked = false;
+                Assert(wakeSw.Enabled && autoSw.Enabled && settings.AutoStopUnitSelectForTests.Enabled,
+                    "Unlocking policy re-enables wake-on-request, idle toggle and unit selector");
+                // Turning off idle auto-sleep also turns off wake-on-request to avoid a contradictory half-enabled state.
+                typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(autoSw, new object[] { false, false, true });
+                Assert(!autoSw.Checked && !wakeSw.Checked && !settings.SelectedOnDemandWake && autoHead.Text.Contains("停止"),
+                    "Disabling idle auto-sleep also disables wake-on-request and restores stop labels");
+                Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null) &&
+                    LauncherStorage.ReadValue(prefsFile, "on_demand_wake") == "0" &&
+                    LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "0" &&
+                    LauncherStorage.ReadValue(prefsFile, "auto_stop_seconds") == "0",
+                    "SaveSettings persists both off cleanly");
+            }
+        }
+        finally
+        {
+            LauncherStorage.ResetForTests();
+        }
+        Console.WriteLine("PASS on-demand wake proxy and settings checks");
+    }
+
+    private static void B3IVAutoStopSettingsChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string prefsDir = Path.Combine(root, "prefs");
+        string logsDir = Path.Combine(root, "logs");
+        Directory.CreateDirectory(prefsDir);
+        Directory.CreateDirectory(logsDir);
+        LauncherStorage.ConfigureForTests(prefsDir, logsDir, LauncherInstallationState.Portable, null, null);
+        string prefsFile = LauncherStorage.PrefsWritePath;
+        File.WriteAllText(prefsFile,
+            "language=zh\nui_zoom=100\nui_theme=light\nauto_stop_minutes=15\nopen_web_on_start=0\n");
+
+        bool origLang = UiLanguage.English;
+        bool origCommittedLang = UiLanguage.CommittedEnglish;
+        int origZoom = UiZoom.Percent;
+        UiThemeMode origTheme = UiTheme.Mode;
+        Func<Task> origRefresh = ControlForm.StartupRefreshOverride;
+        Func<Task> origAutoStop = ControlForm.AutoStopActionOverride;
+        var instFlags = BindingFlags.NonPublic | BindingFlags.Instance;
+        try
+        {
+            Program.OpenBrowserOverride = delegate { };
+            UiLanguage.SetCommitted(false);
+            UiZoom.ApplyCommitted(100);
+            UiTheme.ApplyCommitted(UiThemeMode.Light);
+            ControlForm.StartupRefreshOverride = delegate { return Task.FromResult(0); };
+            using (var cf = new ControlForm())
+            {
+                ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", instFlags).GetValue(cf)).Stop();
+                cf.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                cf.Location = new System.Drawing.Point(-3200, -3200);
+                cf.ShowInTaskbar = false;
+                cf.Show();
+                System.Windows.Forms.Application.DoEvents();
+
+                DateTime openSentinel = new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+                typeof(ControlForm).GetField("lastServiceActivityUtc", instFlags).SetValue(cf, openSentinel);
+                typeof(ControlForm).GetMethod("ShowSettingsDialog", instFlags).Invoke(cf, null);
+                System.Windows.Forms.Application.DoEvents();
+                var settings = (SettingsForm)typeof(ControlForm).GetField("settingsPage", instFlags).GetValue(cf);
+                Assert(settings != null && settings.IsHostedInWindow,
+                    "B3-IV: Settings opens inside the single main window");
+                Assert(((DateTime)typeof(ControlForm).GetField("lastServiceActivityUtc", instFlags).GetValue(cf)) == openSentinel,
+                    "B3-IV: merely opening Settings never resets the auto-stop activity timer");
+
+                var autoSwitch = (B3ToggleSwitch)typeof(SettingsForm).GetField("autoStopSwitch", instFlags).GetValue(settings);
+                var autoInput = (SetupInput)typeof(SettingsForm).GetField("autoStopInput", instFlags).GetValue(settings);
+                var statusLabel = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("statusLabel", instFlags).GetValue(settings);
+                Action<bool> setAuto = delegate(bool on)
+                {
+                    typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags)
+                        .Invoke(autoSwitch, new object[] { on, false, true });
+                };
+                Func<bool> dirty = delegate
+                {
+                    return (bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null);
+                };
+                Func<bool> save = delegate
+                {
+                    return (bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null);
+                };
+                Func<int> cfMinutes = delegate
+                {
+                    return (int)typeof(ControlForm).GetField("autoStopMinutes", instFlags).GetValue(cf);
+                };
+                Func<DateTime> cfActivity = delegate
+                {
+                    return (DateTime)typeof(ControlForm).GetField("lastServiceActivityUtc", instFlags).GetValue(cf);
+                };
+                Action<DateTime> setActivity = delegate(DateTime value)
+                {
+                    typeof(ControlForm).GetField("lastServiceActivityUtc", instFlags).SetValue(cf, value);
+                };
+
+                Assert(autoSwitch.Checked && autoInput.Enabled && autoInput.Text == "15" && !dirty(),
+                    "B3-IV: saved auto_stop_minutes=15 initializes the merged auto-stop row without dirtying Settings");
+                autoInput.Text = "20";
+                Assert(dirty(), "B3-IV: editing auto-stop minutes marks the shared Settings draft dirty");
+                typeof(SettingsForm).GetMethod("RevertPreview", instFlags).Invoke(settings, null);
+                Assert(autoSwitch.Checked && autoInput.Text == "15" && !dirty(),
+                    "B3-IV: reverting Settings restores the auto-stop draft and clears dirty state");
+
+                foreach (string bad in new[] { "0", "10081", "1.5", "", "-3", "  ", "abc" })
+                {
+                    autoInput.Text = bad;
+                    Assert(!save() && statusLabel.Text.Length > 0 &&
+                        statusLabel.ForeColor.R == DashboardPalette.Red.R &&
+                        statusLabel.ForeColor.G == DashboardPalette.Red.G &&
+                        statusLabel.ForeColor.B == DashboardPalette.Red.B,
+                        "B3-IV: enabled auto-stop rejects invalid minutes '" + bad + "' with inline feedback");
+                    Assert(LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "15" && cfMinutes() == 15 &&
+                        dirty(), "B3-IV: rejected auto-stop draft never writes disk or changes runtime policy: '" + bad + "'");
+                }
+
+                autoInput.Text = "1";
+                Assert(save() && LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "1" && cfMinutes() == 1,
+                    "B3-IV: auto-stop accepts lower bound 1 in the atomic Settings save");
+                Assert(cfActivity() > openSentinel,
+                    "B3-IV: changing the effective auto-stop minutes and saving resets the activity timer once");
+
+                setActivity(openSentinel);
+                typeof(SettingsForm).GetMethod("SetLanguageChoice", instFlags).Invoke(settings, new object[] { true });
+                Assert(save() && LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "1" &&
+                    cfActivity() == openSentinel,
+                    "B3-IV: saving a language-only change keeps auto-stop and never resets its timer");
+                typeof(SettingsForm).GetMethod("SetLanguageChoice", instFlags).Invoke(settings, new object[] { false });
+                Assert(save() && cfActivity() == openSentinel,
+                    "B3-IV: language round-trip save still leaves the auto-stop timer untouched");
+
+                setActivity(openSentinel);
+                setAuto(false);
+                Assert(dirty() && autoInput.Visible && !autoInput.Enabled && !autoInput.TabStop,
+                    "B3-IV: turning auto-stop off keeps minutes visible but disabled");
+                setAuto(true);
+                Assert(!dirty() && autoInput.Enabled && autoInput.Text == "1",
+                    "B3-IV: on/off round trip back to the saved value is not dirty");
+                Assert(save() && LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "1" &&
+                    cfActivity() == openSentinel,
+                    "B3-IV: saving an unchanged on/off round trip never resets the auto-stop timer");
+
+                setActivity(openSentinel);
+                autoInput.Text = "10080";
+                Assert(save() && LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "10080" &&
+                    cfMinutes() == 10080 && cfActivity() > openSentinel,
+                    "B3-IV: auto-stop accepts upper bound 10080 atomically and notifies the host");
+
+                setActivity(openSentinel);
+                autoInput.Text = "10081";
+                Assert(!save() && LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "10080" &&
+                    cfMinutes() == 10080 && cfActivity() == openSentinel,
+                    "B3-IV: 10081 is rejected in place without disk write or timer reset");
+
+                autoInput.Text = "broken";
+                setAuto(false);
+                setActivity(openSentinel);
+                Assert(save() && LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "0" &&
+                    cfMinutes() == 0 && cfActivity() > openSentinel,
+                    "B3-IV: disabling auto-stop ignores invalid disabled input and saves 0");
+                setAuto(true);
+                Assert(autoInput.Text == "10080" && autoInput.Enabled,
+                    "B3-IV: re-enabling auto-stop after 0 restores the last usable minutes draft");
+                setAuto(false);
+                Assert(save() && LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "0",
+                    "B3-IV: auto-stop off saves cleanly for the busy/lock checks");
+
+                setActivity(openSentinel);
+                typeof(ControlForm).GetMethod("SetOperationBusy", instFlags).Invoke(cf, new object[] { true });
+                Assert(settings.AutoStopPolicyLocked && !autoSwitch.Enabled && !autoInput.Enabled,
+                    "B3-IV: busy service locks the auto-stop row instead of allowing policy changes");
+                setAuto(true);
+                Assert(!autoSwitch.Checked, "B3-IV: locked auto-stop switch rejects changes");
+                Assert(save() && LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "0" &&
+                    cfMinutes() == 0 && cfActivity() == openSentinel,
+                    "B3-IV: saving other settings while busy preserves the original auto-stop policy and timer");
+                typeof(ControlForm).GetMethod("SetOperationBusy", instFlags).Invoke(cf, new object[] { false });
+                Assert(autoSwitch.Enabled, "B3-IV: auto-stop row unlocks when the service is no longer busy");
+
+                // Settings navigation without saving never resets the timer.
+                setActivity(openSentinel);
+                typeof(ControlForm).GetMethod("NavigateToOverview", instFlags).Invoke(cf, null);
+                Assert(cfActivity() == openSentinel,
+                    "B3-IV: leaving Settings for Overview does not reset the auto-stop timer");
+                typeof(ControlForm).GetMethod("ShowSettingsDialog", instFlags).Invoke(cf, null);
+                Assert(cfActivity() == openSentinel && settings.IsHostedInWindow,
+                    "B3-IV: reopening cached Settings preserves draft/timer state");
+                autoInput.Text = "45";
+                setActivity(openSentinel);
+                typeof(SettingsForm).GetMethod("RevertPreview", instFlags).Invoke(settings, null);
+                Assert(autoInput.Text == "0" || autoInput.Text == "10080" || !dirty(),
+                    "B3-IV: discarding an auto-stop edit reverts the draft");
+                Assert(cfActivity() == openSentinel,
+                    "B3-IV: discarding/abandoning auto-stop edits never resets the timer");
+
+                // Exercise the actual sidebar hit target, without querying a live feed.
+                var version = (B3VersionButton)typeof(ControlForm).GetField("launcherUpdateButton", instFlags).GetValue(cf);
+                var setupLock = typeof(ControlForm).GetField("setupOpen", instFlags);
+                object oldLock = setupLock.GetValue(cf);
+                try
+                {
+                    setupLock.SetValue(cf, true);
+                    Assert(cf.GetChildAtPoint(new System.Drawing.Point(version.Left + 5, version.Top + 5)) == version,
+                        "Sidebar console card has an unobstructed click target");
+                    version.PerformClick();
+                    var versions = (MaintenancePage)typeof(ControlForm).GetField("maintenancePage", instFlags).GetValue(cf);
+                    Assert(versions == null && settings.Visible,
+                        "Sidebar console card checks in place without navigating away from the current page");
+                }
+                finally { setupLock.SetValue(cf, oldLock); }
+
+                // Write failure keeps the draft and in-memory policy/timer intact.
+                File.SetAttributes(prefsFile, FileAttributes.ReadOnly);
+                try
+                {
+                    setAuto(true);
+                    autoInput.Text = "30";
+                    setActivity(openSentinel);
+                    bool failedSave = save();
+                    if (!failedSave)
+                    {
+                        Assert(dirty() && cfMinutes() == 0 && cfActivity() == openSentinel,
+                            "B3-IV: failed auto-stop write keeps the draft dirty without resetting timer or policy");
+                    }
+                }
+                finally
+                {
+                    File.SetAttributes(prefsFile, FileAttributes.Normal);
+                }
+                typeof(SettingsForm).GetMethod("RevertPreview", instFlags).Invoke(settings, null);
+
+                // Runtime expiry vs recent activity, with the stop operation stubbed.
+                string runningField = "running";
+                typeof(ControlForm).GetField(runningField, instFlags).SetValue(cf, true);
+                typeof(ControlForm).GetField("autoStopMinutes", instFlags).SetValue(cf, 30);
+                typeof(ControlForm).GetField("busy", instFlags).SetValue(cf, false);
+                typeof(ControlForm).GetField("refreshing", instFlags).SetValue(cf, false);
+                typeof(ControlForm).GetField("requestBusy", instFlags).SetValue(cf, false);
+                int autoStops = 0;
+                string reasonAtStop = "";
+                ControlForm.AutoStopActionOverride = delegate
+                {
+                    autoStops++;
+                    reasonAtStop = (string)typeof(ControlForm).GetField("stopReasonHint", instFlags).GetValue(cf);
+                    typeof(ControlForm).GetField(runningField, instFlags).SetValue(cf, false);
+                    return Task.FromResult(0);
+                };
+                var checkAuto = typeof(ControlForm).GetMethod("CheckAutoStopAsync", instFlags);
+                setActivity(DateTime.UtcNow.AddSeconds(-20));
+                ((Task)checkAuto.Invoke(cf, null)).GetAwaiter().GetResult();
+                Assert(autoStops == 0,
+                    "B3-IV: recent service activity postpones auto-stop expiry");
+                setActivity(DateTime.UtcNow.AddMinutes(-45));
+                ((Task)checkAuto.Invoke(cf, null)).GetAwaiter().GetResult();
+                Assert(autoStops == 1 && reasonAtStop == "auto_stop",
+                    "B3-IV: expired idle window triggers auto-stop with the auto_stop reason");
+                setActivity(DateTime.UtcNow.AddMinutes(-45));
+                typeof(ControlForm).GetField(runningField, instFlags).SetValue(cf, true);
+                ((Task)checkAuto.Invoke(cf, null)).GetAwaiter().GetResult();
+                Assert(autoStops == 2,
+                    "B3-IV: auto-stop remains functional with Settings hosted as a non-modal page");
+
+                ControlForm.AutoStopActionOverride = origAutoStop;
+                typeof(ControlForm).GetField(runningField, instFlags).SetValue(cf, false);
+                settings.Close();
+                System.Windows.Forms.Application.DoEvents();
+            }
+            Console.WriteLine("PASS B3-IV settings auto-stop checks");
+        }
+        finally
+        {
+            ControlForm.StartupRefreshOverride = origRefresh;
+            ControlForm.AutoStopActionOverride = origAutoStop;
+            Program.OpenBrowserOverride = null;
+            LauncherStorage.ResetForTests();
+            UiLanguage.SetCommitted(origCommittedLang);
+            UiLanguage.English = origLang;
+            UiZoom.ApplyCommitted(origZoom);
+            UiTheme.ApplyCommitted(origTheme);
+        }
+    }
+
+    private static void B3IVCachedPageAutoSleepChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string prefsDir = Path.Combine(root, "prefs");
+        string logsDir = Path.Combine(root, "logs");
+        Directory.CreateDirectory(prefsDir);
+        Directory.CreateDirectory(logsDir);
+        LauncherStorage.ConfigureForTests(prefsDir, logsDir, LauncherInstallationState.Portable, null, null);
+        string prefsFile = LauncherStorage.PrefsWritePath;
+        File.WriteAllText(prefsFile,
+            "language=zh\nui_zoom=100\nui_theme=light\nauto_stop_seconds=5\non_demand_wake=1\nlan_share=1\nopen_web_on_start=0\n");
+
+        bool origLang = UiLanguage.English;
+        bool origCommittedLang = UiLanguage.CommittedEnglish;
+        int origZoom = UiZoom.Percent;
+        UiThemeMode origTheme = UiTheme.Mode;
+        Func<Task> origRefresh = ControlForm.StartupRefreshOverride;
+        Func<Task> origAutoStop = ControlForm.AutoStopActionOverride;
+        var instFlags = BindingFlags.NonPublic | BindingFlags.Instance;
+        try
+        {
+            Program.OpenBrowserOverride = delegate { };
+            UiLanguage.SetCommitted(false);
+            UiZoom.ApplyCommitted(100);
+            UiTheme.ApplyCommitted(UiThemeMode.Light);
+            ControlForm.StartupRefreshOverride = delegate { return Task.FromResult(0); };
+            using (var cf = new ControlForm())
+            {
+                ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", instFlags).GetValue(cf)).Stop();
+                cf.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                cf.Location = new System.Drawing.Point(-3200, -3200);
+                cf.ShowInTaskbar = false;
+                cf.Show();
+                System.Windows.Forms.Application.DoEvents();
+
+                Action<string, object> setField = delegate(string name, object value)
+                {
+                    typeof(ControlForm).GetField(name, instFlags).SetValue(cf, value);
+                };
+                Func<string, object> getField = delegate(string name)
+                {
+                    return typeof(ControlForm).GetField(name, instFlags).GetValue(cf);
+                };
+                Func<Task> checkAuto = delegate
+                {
+                    return (Task)typeof(ControlForm).GetMethod("CheckAutoStopAsync", instFlags).Invoke(cf, null);
+                };
+
+                string testKey = LanShareNetwork.NewKey();
+                setField("lanShareEnabled", true);
+                setField("lanApiKey", testKey);
+                setField("lanServiceShareEnabled", true);
+                setField("lanServiceApiKey", testKey);
+                setField("lanServiceStateKnown", true);
+                setField("onDemandWakeEnabled", true);
+                setField("autoStopSeconds", 5);
+                setField("autoStopMinutes", 0);
+                setField("running", true);
+                setField("busy", false);
+                setField("refreshing", false);
+                setField("requestBusy", false);
+
+                int autoStops = 0;
+                ControlForm.AutoStopActionOverride = delegate
+                {
+                    autoStops++;
+                    setField("running", false);
+                    return Task.FromResult(0);
+                };
+
+                Task lanFlow = null;
+                B3PageControl lanPage = null;
+                try
+                {
+                    lanFlow = (Task)typeof(ControlForm).GetMethod("ShowLanShareDialogAsync", instFlags).Invoke(cf, null);
+                    Assert(PumpUntil(delegate
+                    {
+                        return (bool)getField("lanDialogOpening") &&
+                            (bool)typeof(ControlForm).GetMethod("HasOpenPrimaryPage", instFlags)
+                                .Invoke(cf, new object[] { "lanShare" });
+                    }, 8000), "LAN share page opens in-window and enters opening scope");
+
+                    var hostControl = (System.Windows.Forms.Control)typeof(ControlForm)
+                        .GetField("pageHost", instFlags).GetValue(cf);
+                    foreach (System.Windows.Forms.Control c in hostControl.Controls)
+                    {
+                        var p = c as LanShareForm;
+                        if (p != null) lanPage = p;
+                    }
+                    Assert(lanPage != null && lanPage.Visible,
+                        "LAN share page is visible and non-modal on screen");
+
+                    setField("lastServiceActivityUtc", DateTime.UtcNow.AddSeconds(-30));
+                    checkAuto().GetAwaiter().GetResult();
+                    Assert(autoStops == 1,
+                        "Auto-sleep fires while user stays on LAN share page after idle timeout (got " + autoStops + ")");
+
+                    // Switching to Overview only hides and caches a non-transient primary root.
+                    setField("running", true);
+                    setField("lastServiceActivityUtc", DateTime.UtcNow.AddSeconds(-30));
+                    typeof(ControlForm).GetMethod("NavigateToOverview", instFlags).Invoke(cf, null);
+                    System.Windows.Forms.Application.DoEvents();
+                    Assert((bool)getField("lanDialogOpening") && !lanPage.Visible && lanFlow != null && !lanFlow.IsCompleted,
+                        "B3 caches hidden LAN share root so its page-result await stays pending");
+                    checkAuto().GetAwaiter().GetResult();
+                    Assert(autoStops == 2,
+                        "Auto-sleep still fires after leaving cached LAN share page (got " + autoStops + ")");
+
+                    // Same for the multi-GPU page lifetime flag.
+                    setField("running", true);
+                    setField("gpuDialogOpen", true);
+                    setField("lastServiceActivityUtc", DateTime.UtcNow.AddSeconds(-30));
+                    checkAuto().GetAwaiter().GetResult();
+                    Assert(autoStops == 3,
+                        "Cached GPU config page open flag does not block idle auto-sleep (got " + autoStops + ")");
+                    setField("gpuDialogOpen", false);
+
+                    // Real service work, active generation and modal-disabled window still defer sleep.
+                    setField("running", true);
+                    setField("lastServiceActivityUtc", DateTime.UtcNow.AddSeconds(-30));
+                    setField("busy", true);
+                    checkAuto().GetAwaiter().GetResult();
+                    setField("busy", false);
+                    setField("requestBusy", true);
+                    checkAuto().GetAwaiter().GetResult();
+                    setField("requestBusy", false);
+                    cf.Enabled = false;
+                    checkAuto().GetAwaiter().GetResult();
+                    cf.Enabled = true;
+                    Assert(autoStops == 3 && (bool)getField("running"),
+                        "busy, requestBusy and modal-disabled states still block auto-sleep");
+                }
+                finally
+                {
+                    setField("running", false);
+                    setField("busy", false);
+                    setField("gpuDialogOpen", false);
+                    cf.Enabled = true;
+                    if (lanPage != null && !lanPage.IsDisposed) lanPage.Close();
+                    if (lanFlow != null) PumpUntil(delegate { return lanFlow.IsCompleted; }, 8000);
+                    System.Windows.Forms.Application.DoEvents();
+                }
+
+                Assert(!(bool)getField("lanDialogOpening"),
+                    "Closing cached LAN share page releases lanDialogOpening cleanly");
+
+                // Standby stop must keep LAN proxy share + companion listener alive and same instance.
+                int origServerPort = ServerEndpoint.Port;
+                string origRoot = (string)getField("root");
+                string fixtureRoot = Path.Combine(root, "standby-runtime");
+                PrepareStartupRuntimeFixture(fixtureRoot);
+                var ctxList = (System.Collections.IList)typeof(ControlForm).GetField("Contexts", instFlags).GetValue(cf);
+                int curCtx = (int)getField("selectedContext");
+                object ctxOpt = ctxList[curCtx];
+                var cfgMember = ctxOpt.GetType().GetProperty("Config") ?? null;
+                string cfgRel = cfgMember != null
+                    ? (string)cfgMember.GetValue(ctxOpt, null)
+                    : (string)ctxOpt.GetType().GetField("Config").GetValue(ctxOpt);
+                TestWriteText(Path.Combine(fixtureRoot, cfgRel), "{}\n");
+                int testPort = ServerEndpoint.FirstFree(19831);
+                Assert(testPort > 0, "Found a free port for standby LAN proxy test");
+                try
+                {
+                    setField("root", fixtureRoot);
+                    Assert(!(bool)typeof(ControlForm).GetMethod("NeedsSetup", instFlags).Invoke(cf, null),
+                        "Isolated standby fixture satisfies NeedsSetup=false");
+                    ServerEndpoint.Use(testPort);
+                    setField("lanShareEnabled", true);
+                    setField("onDemandWakeEnabled", true);
+                    setField("running", false);
+                    setField("engineInternalPort", 0);
+                    setField("busy", false);
+                    Assert((bool)typeof(ControlForm).GetMethod("EnsureOnDemandProxyRunning", instFlags).Invoke(cf, new object[] { false }),
+                        "On-demand proxy starts for standby LAN preservation test");
+                    typeof(ControlForm).GetMethod("UpdateLanShareButton", instFlags).Invoke(cf, null);
+                    Assert((bool)getField("lanServiceShareEnabled") && (bool)getField("lanServiceStateKnown"),
+                        "LAN share applied state initialized on proxy start");
+                    object companionBefore = getField("lanCompanion");
+                    var runningPropFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                    Func<object, bool> companionRunning = delegate(object c)
+                    {
+                        var prop = c == null ? null : c.GetType().GetProperty("IsRunning", runningPropFlags);
+                        return prop != null && (bool)prop.GetValue(c, null);
+                    };
+                    Assert(companionRunning(companionBefore),
+                        "LAN companion service running before standby stop");
+
+                    setField("running", true);
+                    setField("engineInternalPort", 0); // EnginePortOpen() false when proxy active; no real kill.
+                    Task stopToStandby = (Task)typeof(ControlForm).GetMethod("StopServiceAsync", instFlags)
+                        .Invoke(cf, new object[] { true });
+                    if (!stopToStandby.IsCompleted)
+                        PumpUntil(delegate { return stopToStandby.IsCompleted; }, 8000);
+                    stopToStandby.GetAwaiter().GetResult();
+
+                    Assert(!(bool)getField("running") &&
+                        (bool)typeof(ControlForm).GetMethod("IsStandbySleeping", instFlags).Invoke(cf, null),
+                        "StopServiceAsync(enterStandby:true) lands in standby sleeping");
+                    Assert((bool)getField("lanServiceShareEnabled") && (bool)getField("lanServiceStateKnown"),
+                        "Standby stop preserves lanServiceShareEnabled and lanServiceStateKnown");
+                    Assert(ReferenceEquals(companionBefore, getField("lanCompanion")) && companionRunning(companionBefore),
+                        "LAN companion service instance survives standby stop without listener churn");
+                    var lanBtn = (System.Windows.Forms.Control)getField("lanShareButton");
+                    Assert(lanBtn.AccessibleName == UiLanguage.T("局域网已开启", "LAN on"),
+                        "LAN share sidebar badge stays enabled during standby, not pending");
+
+                    // Manual full stop from standby still clears proxy and LAN state.
+                    Task fullStop = (Task)typeof(ControlForm).GetMethod("StopServiceAsync", instFlags)
+                        .Invoke(cf, new object[] { false });
+                    if (!fullStop.IsCompleted)
+                        PumpUntil(delegate { return fullStop.IsCompleted; }, 8000);
+                    fullStop.GetAwaiter().GetResult();
+                    Assert(!(bool)typeof(ControlForm).GetMethod("IsOnDemandProxyActive", instFlags).Invoke(cf, null) &&
+                        !(bool)getField("lanServiceShareEnabled") && !(bool)getField("lanServiceStateKnown") &&
+                        !companionRunning(getField("lanCompanion")),
+                        "Manual full stop from standby still releases proxy and LAN companion state");
+                }
+                finally
+                {
+                    typeof(ControlForm).GetMethod("StopOnDemandProxy", instFlags).Invoke(cf, null);
+                    ServerEndpoint.Use(origServerPort);
+                    setField("root", origRoot);
+                    setField("lanServiceShareEnabled", false);
+                    setField("lanServiceStateKnown", false);
+                    setField("lanServiceApiKey", null);
+                    setField("stoppingToStandby", false);
+                    typeof(ControlForm).GetMethod("UpdateLanShareButton", instFlags).Invoke(cf, null);
+                }
+            }
+            Console.WriteLine("PASS B3-IV cached page auto-sleep checks");
+        }
+        finally
+        {
+            ControlForm.StartupRefreshOverride = origRefresh;
+            ControlForm.AutoStopActionOverride = origAutoStop;
+            Program.OpenBrowserOverride = null;
+            LauncherStorage.ResetForTests();
+            UiLanguage.SetCommitted(origCommittedLang);
+            UiLanguage.English = origLang;
+            UiZoom.ApplyCommitted(origZoom);
+            UiTheme.ApplyCommitted(origTheme);
+        }
+    }
+
+    private static void B3IVWakeUiChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string prefsDir = Path.Combine(root, "prefs");
+        string logsDir = Path.Combine(root, "logs");
+        Directory.CreateDirectory(prefsDir);
+        Directory.CreateDirectory(logsDir);
+        LauncherStorage.ConfigureForTests(prefsDir, logsDir, LauncherInstallationState.Portable, null, null);
+        File.WriteAllText(LauncherStorage.PrefsWritePath,
+            "language=zh\nui_zoom=100\nui_theme=dark\nauto_stop_seconds=5\non_demand_wake=1\nlan_share=1\nopen_web_on_start=0\n");
+
+        bool origLang = UiLanguage.English;
+        bool origCommittedLang = UiLanguage.CommittedEnglish;
+        int origZoom = UiZoom.Percent;
+        UiThemeMode origTheme = UiTheme.Mode;
+        Action origBrowser = Program.OpenBrowserOverride;
+        var instFlags = BindingFlags.NonPublic | BindingFlags.Instance;
+        try
+        {
+            Program.OpenBrowserOverride = delegate { };
+            UiLanguage.SetCommitted(false);
+            UiZoom.ApplyCommitted(100);
+            UiTheme.ApplyCommitted(UiThemeMode.Dark);
+
+            // Part 1: Settings wake row shows a small muted "Experimental" tag with no overlap/clipping.
+            using (var settings = new SettingsForm(false, true, 100, false, false))
+            {
+                settings.StartPosition = FormStartPosition.Manual;
+                settings.Location = new System.Drawing.Point(-3200, -3200);
+                settings.ShowInTaskbar = false;
+                settings.Show();
+                System.Windows.Forms.Application.DoEvents();
+                var layoutMethod = typeof(SettingsForm).GetMethod("LayoutSettingsRows", instFlags);
+                var localizeMethod = typeof(SettingsForm).GetMethod("UpdateLocalizedTexts", instFlags);
+                var heading = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("onDemandWakeHeading", instFlags).GetValue(settings);
+                var tag = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("onDemandWakeTag", instFlags).GetValue(settings);
+                var toggle = (B3ToggleSwitch)typeof(SettingsForm).GetField("onDemandWakeSwitch", instFlags).GetValue(settings);
+                var card = (Control)typeof(SettingsForm).GetField("startupCard", instFlags).GetValue(settings);
+                Assert(tag != null, "Settings wake row owns an experimental tag label");
+                Action checkTag = delegate
+                {
+                    System.Windows.Forms.Application.DoEvents();
+                    Assert(tag.Visible && tag.BackColor == System.Drawing.Color.Transparent &&
+                        tag.ForeColor == DashboardPalette.Muted,
+                        "Experimental tag is visible, muted and transparent on card background");
+                    float esNow = settings.EffectiveScale; if (esNow < 0.01f) esNow = 1f;
+                    Func<System.Drawing.Font, float> logicalPx = delegate(System.Drawing.Font f)
+                    {
+                        return f.Unit == System.Drawing.GraphicsUnit.Point ? f.Size * (96f / 72f) : f.Size / esNow;
+                    };
+                    Assert(logicalPx(tag.Font) < logicalPx(heading.Font),
+                        "Experimental tag uses smaller font than row title (" +
+                        logicalPx(tag.Font) + "px vs " + logicalPx(heading.Font) + "px, raw " +
+                        tag.Font.Size + tag.Font.Unit + "/" + heading.Font.Size + heading.Font.Unit +
+                        ", hosted=" + settings.IsHostedInWindow + ", es=" + esNow + ")");
+                    Assert(!heading.Bounds.IntersectsWith(tag.Bounds) && !tag.Bounds.IntersectsWith(toggle.Bounds) &&
+                        tag.Left > heading.Left && tag.Left >= heading.Right &&
+                        tag.Right < toggle.Left && tag.Top >= heading.Top && tag.Bottom <= heading.Bottom,
+                        "Experimental tag sits cleanly between title and switch without overlap (" +
+                        heading.Bounds + " / " + tag.Bounds + " / " + toggle.Bounds + ")");
+                    Size tagMeasure = System.Windows.Forms.TextRenderer.MeasureText(tag.Text, tag.Font,
+                        new System.Drawing.Size(2000, 200),
+                        System.Windows.Forms.TextFormatFlags.NoPadding | System.Windows.Forms.TextFormatFlags.SingleLine);
+                    Size headMeasure = System.Windows.Forms.TextRenderer.MeasureText(heading.Text, heading.Font,
+                        new System.Drawing.Size(2000, 200),
+                        System.Windows.Forms.TextFormatFlags.NoPadding | System.Windows.Forms.TextFormatFlags.SingleLine);
+                    Assert(tagMeasure.Width <= tag.Width && headMeasure.Width <= heading.Width,
+                        "Experimental tag and wake title are never clipped");
+                    Assert(tag.Left >= 0 && tag.Right <= card.ClientSize.Width &&
+                        tag.Top >= 0 && tag.Bottom <= card.ClientSize.Height,
+                        "Experimental tag stays inside settings card bounds");
+                    List<string> problems = LayoutProblems(settings);
+                    Assert(problems.Count == 0, "Settings layout problems with experimental tag: " + string.Join("; ", problems.ToArray()));
+                };
+
+                float es = settings.EffectiveScale;
+                if (es < 0.1f) es = 1f;
+                foreach (int logicalW in new[] { 680, 460, 370 })
+                {
+                    settings.ClientSize = new System.Drawing.Size((int)Math.Round(logicalW * es), (int)Math.Round(620 * es));
+                    layoutMethod.Invoke(settings, new object[] { false });
+                    Assert(tag.Text == UiLanguage.T("（实验性功能）", "(Experimental)"),
+                        "Experimental tag copy matches UI language");
+                    checkTag();
+                }
+
+                foreach (bool english in new[] { true, false })
+                {
+                    UiLanguage.English = english;
+                    localizeMethod.Invoke(settings, null);
+                    foreach (int logicalW in new[] { 680, 460 })
+                    {
+                        // Compact vertical rhythm (height < 482 logical in hosted, < 532 standalone).
+                        settings.ClientSize = new System.Drawing.Size((int)Math.Round(logicalW * es), (int)Math.Round(490 * es));
+                        layoutMethod.Invoke(settings, new object[] { true });
+                        checkTag();
+                        settings.ClientSize = new System.Drawing.Size((int)Math.Round(logicalW * es), (int)Math.Round(620 * es));
+                        layoutMethod.Invoke(settings, new object[] { true });
+                        checkTag();
+                    }
+                }
+                UiLanguage.English = false;
+                localizeMethod.Invoke(settings, null);
+                UiTheme.ApplyCommitted(UiThemeMode.Light);
+                settings.ApplyB3Theme();
+                layoutMethod.Invoke(settings, new object[] { false });
+                checkTag();
+                UiTheme.ApplyCommitted(UiThemeMode.Dark);
+                settings.ApplyB3Theme();
+
+                // Simulate hosted 200% DPI scaling (ApplyHostScale(2f)) and verify the tag still fits.
+                settings.ApplyHostScale(2f);
+                layoutMethod.Invoke(settings, new object[] { false });
+                foreach (bool english in new[] { false, true })
+                {
+                    UiLanguage.English = english;
+                    localizeMethod.Invoke(settings, null);
+                    foreach (int logicalW in new[] { 680, 420 })
+                    {
+                        settings.ClientSize = new System.Drawing.Size((int)Math.Round(logicalW * settings.EffectiveScale), (int)Math.Round(620 * settings.EffectiveScale));
+                        layoutMethod.Invoke(settings, new object[] { false });
+                        checkTag();
+                    }
+                }
+                UiLanguage.English = false;
+                localizeMethod.Invoke(settings, null);
+            }
+
+            // Part 2: Auto-wake progress card/bar differs from manual start and reverts cleanly.
+            using (var cf = new ControlForm())
+            {
+                ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", instFlags).GetValue(cf)).Stop();
+                Action<string, object> setField = delegate(string name, object val)
+                {
+                    typeof(ControlForm).GetField(name, instFlags).SetValue(cf, val);
+                };
+                Func<string, Control> control = name => (Control)typeof(ControlForm).GetField(name, instFlags).GetValue(cf);
+                var bar = (StartupProgressBar)typeof(ControlForm).GetField("startupProgress", instFlags).GetValue(cf);
+                var milestones = (StartupMilestoneBar)typeof(ControlForm).GetField("startupMilestones", instFlags).GetValue(cf);
+                var showProgress = typeof(ControlForm).GetMethod("ShowStartupProgress", instFlags);
+                var setBusy = typeof(ControlForm).GetMethod("SetBusy", instFlags);
+                var hideProgress = typeof(ControlForm).GetMethod("HideStartupProgress", instFlags);
+                var terminal = typeof(ControlForm).GetMethod("MarkStartupTerminal", instFlags);
+                var labelsMethod = typeof(StartupMilestoneBar).GetMethod("Labels", instFlags);
+                var attempt = new StartupAttempt(true);
+
+                setField("busy", true);
+                setField("activeStartupAttempt", attempt);
+                setField("autoWakeInProgress", false);
+                hideProgress.Invoke(cf, null);
+                showProgress.Invoke(cf, new object[] { 66.0, "加载权重" });
+                string manualStatus = control("statusLabel").Text;
+                string manualStage = control("startupStage").Text;
+                string manualFeedback = control("startupFeedback").Text;
+                string manualSubtitle = control("startupSubtitle").Text;
+                string[] manualLabels = (string[])labelsMethod.Invoke(milestones, null);
+                Assert(manualStatus == UiLanguage.T("启动中", "Starting") && !bar.WakeStyle && !milestones.WakeMode,
+                    "Manual start keeps the original Starting status and solid bar style");
+
+                // Render static ribbon snapshots (bar.SetActive(false) disables sheen animation).
+                bar.Value = 66;
+                typeof(StartupProgressBar).GetField("displayValue", instFlags).SetValue(bar, 66f);
+                bar.SetActive(false);
+                Func<System.Drawing.Bitmap> renderBar = delegate
+                {
+                    var bmp = new System.Drawing.Bitmap(bar.Width, bar.Height);
+                    using (var g = System.Drawing.Graphics.FromImage(bmp))
+                    using (var pe = new PaintEventArgs(g, bar.ClientRectangle))
+                    {
+                        bar.GetType().GetMethod("OnPaint", instFlags).Invoke(bar, new object[] { pe });
+                    }
+                    return bmp;
+                };
+                using (var manualBmp = renderBar())
+                {
+                    setField("autoWakeInProgress", true);
+                    setBusy.Invoke(cf, new object[] { "收到请求，正在自动唤醒 512K" });
+                    Assert(control("statusLabel").Text == UiLanguage.T("唤醒中", "Waking"),
+                        "Pre-stage SetBusy during wake shows 唤醒中 instead of 启动中");
+                    showProgress.Invoke(cf, new object[] { 66.0, "加载权重" });
+                    Assert(control("statusLabel").Text == UiLanguage.T("唤醒中", "Waking") &&
+                        control("statusLabel").Text != manualStatus,
+                        "Wake status pill is distinct from manual Starting");
+                    Assert(control("startupStage").Text == UiLanguage.T("正在唤醒模型", "Waking model") &&
+                        control("startupStage").Text != manualStage,
+                        "Wake card title is distinct from manual loading title");
+                    Assert(control("startupFeedback").Text.Contains(UiLanguage.T("唤醒", "wake")) ||
+                        control("startupFeedback").Text.IndexOf("wake", StringComparison.OrdinalIgnoreCase) >= 0,
+                        "Wake feedback line explains request-triggered wake");
+                    Assert(control("startupSubtitle").Text != manualSubtitle &&
+                        control("startupSubtitle").Text.StartsWith(UiLanguage.T("按需唤醒 · ", "On-demand wake · "), StringComparison.Ordinal),
+                        "Wake subtitle marks on-demand wake context");
+                    Assert(bar.Value == 66 && bar.WakeStyle && milestones.WakeMode,
+                        "Wake bar keeps same progress percentage but enables wake ribbon styling");
+                    string[] wakeLabels = (string[])labelsMethod.Invoke(milestones, null);
+                    Assert(wakeLabels.Length == 4 && wakeLabels[0] != manualLabels[0] &&
+                        wakeLabels[1] != manualLabels[1] && wakeLabels[2] != manualLabels[2],
+                        "Wake milestone labels differ from manual milestone labels");
+                    for (int i = 0; i < 3; i++)
+                    {
+                        Assert(wakeLabels[i].Length == manualLabels[i].Length,
+                            "Wake milestone label length matches manual so nodes and lines never shift");
+                    }
+                    foreach (string name in new[] { "statusLabel", "startupStage", "startupSubtitle", "startupFeedback" })
+                    {
+                        Control c = control(name);
+                        int measured = UiText.Width(c.Text, c.Font);
+                        Assert(measured <= c.Width, "Wake text never clips on " + name +
+                            " (" + measured + " > " + c.Width + "): " + c.Text);
+                    }
+
+                    typeof(StartupProgressBar).GetField("displayValue", instFlags).SetValue(bar, 66f);
+                    bar.SetActive(false);
+                    bar.WakeStyle = true;
+                    using (var wakeBmp = renderBar())
+                    {
+                        int diffPixels = 0;
+                        int w = Math.Min(manualBmp.Width, wakeBmp.Width);
+                        int h = Math.Min(manualBmp.Height, wakeBmp.Height);
+                        int edgeX = (int)Math.Round(w * 0.66);
+                        bool edgeSame = true;
+                        for (int y = 0; y < h; y++)
+                        {
+                            if (manualBmp.GetPixel(edgeX, y).ToArgb() != wakeBmp.GetPixel(edgeX, y).ToArgb())
+                                edgeSame = false;
+                        }
+                        int darkPixels = 0;
+                        for (int y = h / 3; y < h * 2 / 3; y++)
+                        {
+                            for (int x = 4; x < edgeX - 12; x++)
+                            {
+                                if (manualBmp.GetPixel(x, y).ToArgb() != wakeBmp.GetPixel(x, y).ToArgb())
+                                    diffPixels++;
+                                System.Drawing.Color wc = wakeBmp.GetPixel(x, y);
+                                if (wc.R + wc.G + wc.B < 200) darkPixels++;
+                            }
+                        }
+                        Assert(diffPixels > 40, "Wake progress bar pixels visibly differ from manual ribbon (warm lift rendered)");
+                        Assert(darkPixels == 0, "Wake progress bar has no dark tick grooves");
+                        Assert(edgeSame, "Wake progress bar leading edge stays pixel-identical for milestone alignment");
+                    }
+
+                    terminal.Invoke(cf, new object[] { "测试唤醒超时", true, false });
+                    Assert(control("startupStage").Text == UiLanguage.T("自动唤醒失败", "Auto-wake failed"),
+                        "Wake terminal failure title says auto-wake failed, not startup failed");
+
+                    setField("autoWakeInProgress", false);
+                    hideProgress.Invoke(cf, null);
+                    Assert(!bar.WakeStyle && !milestones.WakeMode, "Leaving wake resets wake bar and milestone flags");
+                    showProgress.Invoke(cf, new object[] { 66.0, "加载权重" });
+                    Assert(control("statusLabel").Text == manualStatus && control("startupStage").Text == manualStage &&
+                        control("startupFeedback").Text == manualFeedback && !bar.WakeStyle && !milestones.WakeMode,
+                        "Manual start after a wake restores the exact manual progress presentation");
+                }
+                hideProgress.Invoke(cf, null);
+                setField("busy", false);
+                setField("activeStartupAttempt", null);
+                Console.WriteLine("PASS B3-IV wake UI distinction checks");
+            }
+        }
+        finally
+        {
+            Program.OpenBrowserOverride = origBrowser;
+            LauncherStorage.ResetForTests();
+            UiLanguage.SetCommitted(origCommittedLang);
+            UiLanguage.English = origLang;
+            UiZoom.ApplyCommitted(origZoom);
+            UiTheme.ApplyCommitted(origTheme);
+        }
+    }
+
+    private static void B3UiAndSettingsChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string prefsDir = Path.Combine(root, "prefs");
+        Directory.CreateDirectory(prefsDir);
+        string prefsFile = Path.Combine(prefsDir, "control_prefs.ini");
+        string logsDir = Path.Combine(root, "logs");
+        Directory.CreateDirectory(logsDir);
+
+        string seedPrefs =
+            "# user comment preserved\n" +
+            "open_web_on_start=0\n" +
+            "language=zh\n" +
+            "ui_zoom=100\n" +
+            "ui_theme=dark\n" +
+            "auto_stop_minutes=15\n" +
+            "selected_model=models\\test.basalt\n" +
+            "gpu_cards_uuid=GPU-11111111-2222-3333-4444-555555555555\n" +
+            LanCredentials.ProtectedKey + "=sentinel-secret\n";
+        File.WriteAllText(prefsFile, seedPrefs);
+
+        bool origLang = UiLanguage.English;
+        bool origCommittedLang = UiLanguage.CommittedEnglish;
+        int origZoom = UiZoom.Percent;
+        UiThemeMode origTheme = UiTheme.Mode;
+        bool origTray = TrayHost.CloseToTray;
+        bool origTrayKnown = TrayHost.ClosePreferenceKnown;
+        Action origBrowser = Program.OpenBrowserOverride;
+        int browserOpens = 0;
+
+        var instFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        LauncherStorage.ConfigureForTests(prefsDir, logsDir, LauncherInstallationState.Portable, null, null);
+        prefsFile = LauncherStorage.PrefsWritePath;
+        Directory.CreateDirectory(Path.GetDirectoryName(prefsFile));
+        File.WriteAllText(prefsFile, seedPrefs);
+        try
+        {
+            Program.OpenBrowserOverride = delegate { browserOpens++; };
+            UiLanguage.SetCommitted(false);
+            UiZoom.ApplyCommitted(100);
+            UiTheme.ApplyCommitted(UiThemeMode.Dark);
+            typeof(TrayHost).GetProperty("ClosePreferenceKnown",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                .SetValue(null, false, null);
+            TrayHost.PreviewClosePreference(true);
+
+            // 1. Settings open/toggle/revert never launches browser and never writes disk.
+            using (var settings = new SettingsForm(false, true, 100, false, false))
+            {
+                IntPtr h = settings.Handle;
+                var webSwitch = (B3ToggleSwitch)typeof(SettingsForm).GetField("openWebSwitch", instFlags).GetValue(settings);
+                var overlaySwitch = (B3ToggleSwitch)typeof(SettingsForm).GetField("overlaySwitch", instFlags).GetValue(settings);
+                var modePicker = (B3SegmentedPicker)typeof(SettingsForm).GetField("overlayModePicker", instFlags).GetValue(settings);
+                var opacitySlider = (OpacitySlider)typeof(SettingsForm).GetField("overlayOpacitySlider", instFlags).GetValue(settings);
+                settings.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                settings.Location = new System.Drawing.Point(-3200, -3200);
+                settings.ShowInTaskbar = false;
+                settings.Show();
+                System.Windows.Forms.Application.DoEvents();
+                Assert(!modePicker.Enabled && !modePicker.TabStop,
+                    "B3-III: overlay mode picker stays visible but disabled and un-tabbable when overlay is off");
+                Assert(modePicker.Visible && opacitySlider.Visible,
+                    "B3-III: overlay mode picker and opacity slider remain visible when overlay is off");
+                var overlayCard = (CardPanel)typeof(SettingsForm).GetField("overlayCard", instFlags).GetValue(settings);
+                var startupCard = (CardPanel)typeof(SettingsForm).GetField("startupCard", instFlags).GetValue(settings);
+                var uiCard = (CardPanel)typeof(SettingsForm).GetField("uiCard", instFlags).GetValue(settings);
+                Assert(settings.Controls.Find("maintenanceButton", true).Length == 0, "Updates belong only in the sidebar");
+                var autoStopSwitch = (B3ToggleSwitch)typeof(SettingsForm).GetField("autoStopSwitch", instFlags).GetValue(settings);
+                var autoStopInput = (SetupInput)typeof(SettingsForm).GetField("autoStopInput", instFlags).GetValue(settings);
+                var modeHeading = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("modeHeading", instFlags).GetValue(settings);
+                var opacityHeading = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("opacityHeading", instFlags).GetValue(settings);
+                var opacityValue = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("overlayOpacityValue", instFlags).GetValue(settings);
+                float ss = settings.EffectiveScale;
+                Assert(overlayCard.Top < startupCard.Top && startupCard.Top < uiCard.Top && uiCard.Bottom < settings.ClientSize.Height,
+                    "B3-IV: performance overlay group stays first; service and appearance follow");
+                Assert(Math.Abs(overlayCard.Top - (int)Math.Round(46f * ss)) <= 2 &&
+                    Math.Abs(overlayCard.Height - (int)Math.Round(118f * ss)) <= 2 &&
+                    Math.Abs(startupCard.Top - (int)Math.Round(172f * ss)) <= 2 &&
+                    Math.Abs(uiCard.Top - (int)Math.Round(352f * ss)) <= 2 &&
+                    autoStopSwitch.Visible && autoStopInput.Visible,
+                    "B3-IV: settings groups sit at y=46/172/352 with auto-stop and wake-on-request merged into the startup card");
+                var wakeSwitch = (B3ToggleSwitch)typeof(SettingsForm).GetField("onDemandWakeSwitch", instFlags).GetValue(settings);
+                Assert(wakeSwitch != null && wakeSwitch.Visible && wakeSwitch.Enabled,
+                    "B3-IV: wake-on-request toggle lives inside the service & close settings card");
+                Assert(!opacitySlider.Enabled && !opacitySlider.TabStop,
+                    "B3-III: overlay opacity slider stays visible but disabled and un-tabbable when overlay is off");
+                Assert(modeHeading.Visible && modeHeading.Enabled && opacityHeading.Visible && opacityHeading.Enabled &&
+                    opacityValue.Visible && opacityValue.Enabled,
+                    "B3-III: overlay sub-row labels remain visible and Enabled while interactive rows are disabled");
+                int baselineHeight = settings.ClientSize.Height;
+                Assert(Math.Abs(baselineHeight - (int)Math.Round(536f * ss)) <= 2,
+                    "B3-IV: SettingsForm always opens at the 536px logical height (got " + baselineHeight + ")");
+                int switchTopFixed = overlaySwitch.Top;
+                int modeTopFixed = modePicker.Top;
+                int sliderTopFixed = opacitySlider.Top;
+                overlaySwitch.Focus();
+                settings.SelectNextControl(overlaySwitch, true, true, true, true);
+                Assert(settings.ActiveControl == webSwitch,
+                    "B3-III: disabled overlay sub-rows are skipped in tab order");
+                overlaySwitch.GetType().GetMethod("SetChecked", instFlags)
+                    .Invoke(overlaySwitch, new object[] { true, false, true });
+                Assert(Math.Abs(settings.ClientSize.Height - baselineHeight) <= 1,
+                    "B3-III: enabling overlay never changes the settings window height");
+                Assert(Math.Abs(overlaySwitch.Top - switchTopFixed) <= 1 &&
+                    Math.Abs(modePicker.Top - modeTopFixed) <= 1 &&
+                    Math.Abs(opacitySlider.Top - sliderTopFixed) <= 1,
+                    "B3-III: overlay rows stay stationary across on/off");
+                Assert(modePicker.Visible && modePicker.Enabled && modePicker.TabStop &&
+                    opacitySlider.Visible && opacitySlider.Enabled && opacitySlider.TabStop,
+                    "B3-III: overlay sub-controls enabled and tabbable when overlay is on");
+                overlaySwitch.Focus();
+                settings.SelectNextControl(overlaySwitch, true, true, true, true);
+                Assert(settings.ActiveControl == modePicker,
+                    "B3-III: tab from overlay switch reaches the mode picker first when enabled");
+                modePicker.SetSelected(1, true);
+                opacitySlider.Value = 72;
+                int draftModeIndex = modePicker.SelectedIndex;
+                int draftOpacity = opacitySlider.Value;
+                opacitySlider.Focus();
+                System.Windows.Forms.Application.DoEvents();
+                overlaySwitch.GetType().GetMethod("SetChecked", instFlags)
+                    .Invoke(overlaySwitch, new object[] { false, false, true });
+                Assert(modePicker.Visible && !modePicker.Enabled && !modePicker.TabStop &&
+                    opacitySlider.Visible && !opacitySlider.Enabled && !opacitySlider.TabStop &&
+                    Math.Abs(settings.ClientSize.Height - baselineHeight) <= 1 &&
+                    Math.Abs(overlayCard.Height - (int)Math.Round(118f * ss)) <= 2,
+                    "B3-III: disabling overlay keeps rows visible/disabled and the card height fixed");
+                Assert(settings.ActiveControl == overlaySwitch,
+                    "B3-III: disabling while a sub-row holds focus returns focus to the master switch");
+                overlaySwitch.GetType().GetMethod("SetChecked", instFlags)
+                    .Invoke(overlaySwitch, new object[] { true, false, true });
+                Assert(modePicker.SelectedIndex == draftModeIndex && opacitySlider.Value == draftOpacity,
+                    "B3-III: overlay draft mode/opacity preserved across disable and re-enable");
+                typeof(SettingsForm).GetMethod("RevertPreview", instFlags).Invoke(settings, null);
+                Assert(!overlaySwitch.Checked && modePicker.Visible && !modePicker.Enabled &&
+                    opacitySlider.Visible && !opacitySlider.Enabled &&
+                    !(bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null),
+                    "B3-III: RevertPreview restores disabled state, keeps rows visible and clears dirty state");
+
+                // Dark backdrop glow stays available; page hosts/surfaces align
+                // the same window-anchored glow so it is never cut into blocks.
+                UiTheme.Preview(UiThemeMode.Light);
+                Assert(!B3Backdrop.ShouldPaintDarkGlow, "B3-II: dark amber glow disabled in Light mode");
+                UiTheme.Preview(UiThemeMode.Dark);
+                Assert(B3Backdrop.ShouldPaintDarkGlow, "B3-II: dark amber glow enabled in Dark mode");
+                webSwitch.GetType().GetMethod("SetChecked", instFlags)
+                    .Invoke(webSwitch, new object[] { true, false, true });
+                Assert(settings.SelectedOpenWebOnStart &&
+                    (bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null),
+                    "B3: toggling openWebSwitch marks draft dirty");
+                Assert(LauncherStorage.ReadValue(prefsFile, "open_web_on_start") == "0",
+                    "B3: toggling openWebSwitch does not write disk before Save");
+                Assert(browserOpens == 0, "B3: toggling openWebSwitch never opens browser");
+
+                typeof(SettingsForm).GetMethod("RevertPreview", instFlags).Invoke(settings, null);
+                Assert(!settings.SelectedOpenWebOnStart &&
+                    !(bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null),
+                    "B3: RevertPreview restores openWebOnStart draft");
+                Assert(browserOpens == 0, "B3: reverting settings never opens browser");
+
+                // 2. Atomic whitelist save preserves unrelated keys and does not touch close_to_tray_prompted.
+                webSwitch.GetType().GetMethod("SetChecked", instFlags)
+                    .Invoke(webSwitch, new object[] { true, false, true });
+                Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null),
+                    "B3: SaveSettings succeeds");
+                Assert(browserOpens == 0, "B3: saving open_web_on_start=1 never opens browser");
+                Assert(LauncherStorage.ReadValue(prefsFile, "open_web_on_start") == "1",
+                    "B3: open_web_on_start saved as 1");
+                Assert(LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "15" &&
+                    LauncherStorage.ReadValue(prefsFile, "selected_model") == "models\\test.basalt" &&
+                    LauncherStorage.ReadValue(prefsFile, "gpu_cards_uuid").StartsWith("GPU-11111111") &&
+                    LauncherStorage.ReadValue(prefsFile, LanCredentials.ProtectedKey) == "sentinel-secret",
+                    "B3: SettingsForm atomic whitelist save preserves unrelated prefs keys");
+                Assert(string.IsNullOrEmpty(LauncherStorage.ReadValue(prefsFile, "close_to_tray_prompted")),
+                    "B3: saving only open_web_on_start preserves unset close_to_tray_prompted");
+                Assert(File.ReadAllText(prefsFile).Contains("# user comment preserved"),
+                    "B3: SettingsForm atomic save preserves comments");
+
+                // 3. Preview language does not leak into ControlForm.SavePreferencesCore.
+                typeof(SettingsForm).GetMethod("SetLanguageChoice", instFlags).Invoke(settings, new object[] { true });
+                using (var cf = new ControlForm())
+                {
+                    ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", instFlags).GetValue(cf)).Stop();
+                    typeof(ControlForm).GetField("prefsPath", instFlags).SetValue(cf, prefsFile);
+                    typeof(ControlForm).GetField("unreadableLanKey", instFlags).SetValue(cf, true);
+                    Assert((bool)typeof(ControlForm).GetMethod("SavePreferences", instFlags).Invoke(cf, null),
+                        "B3: SavePreferences succeeds during language preview");
+                }
+                Assert(LauncherStorage.ReadValue(prefsFile, "language") == "zh",
+                    "B3: preview language does not overwrite committed language during unrelated SavePreferences");
+                typeof(SettingsForm).GetMethod("SetLanguageChoice", instFlags).Invoke(settings, new object[] { false });
+
+                // 4. Read-only file save failure keeps draft dirty and does not fire SettingsSaved.
+                int savedCount = 0;
+                settings.SettingsSaved += delegate { savedCount++; };
+                File.SetAttributes(prefsFile, FileAttributes.ReadOnly);
+                try
+                {
+                    webSwitch.GetType().GetMethod("SetChecked", instFlags)
+                        .Invoke(webSwitch, new object[] { false, false, true });
+                    bool failedSave = (bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null);
+                    if (!failedSave)
+                    {
+                        Assert(savedCount == 0 &&
+                            (bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null) &&
+                            !settings.SelectedOpenWebOnStart,
+                            "B3: failed SaveSettings keeps draft dirty and does not fire SettingsSaved");
+                    }
+                }
+                finally
+                {
+                    File.SetAttributes(prefsFile, FileAttributes.Normal);
+                }
+
+                // 5. Multi-language & zoom layout check on SettingsForm (no overlap / clipping).
+                bool[] langs = { false, true };
+                int[] zooms = { 90, 100, 110, 125 };
+                foreach (bool en in langs)
+                {
+                    foreach (int z in zooms)
+                    {
+                        UiZoom.Preview(z);
+                        UiLanguage.English = en;
+                        typeof(SettingsForm).GetMethod("UpdateLocalizedTexts", instFlags).Invoke(settings, null);
+                        settings.RefreshUiScale();
+                        List<string> probs = LayoutProblems(settings);
+                        Assert(probs.Count == 0,
+                            "B3 SettingsForm layout (" + (en ? "en" : "zh") + " " + z + "%): " + string.Join("; ", probs.ToArray()));
+                    }
+                }
+                UiZoom.Preview(100);
+                UiLanguage.SetCommitted(false);
+            }
+
+            // 6. ControlForm manual open button truth table + dual/triple GPU monitor + themes.
+            Func<Task> origRefresh = ControlForm.StartupRefreshOverride;
+            ControlForm.StartupRefreshOverride = delegate { return Task.FromResult(0); };
+            try
+            {
+            using (var cf = new ControlForm())
+            {
+                ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", instFlags).GetValue(cf)).Stop();
+                typeof(ControlForm).GetField("setupOpen", instFlags).SetValue(cf, true);
+                cf.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                cf.Location = new System.Drawing.Point(-3200, -3200);
+                cf.ShowInTaskbar = false;
+                cf.Show();
+                System.Windows.Forms.Application.DoEvents();
+                typeof(ControlForm).GetMethod("ApplyResponsiveLayout", instFlags).Invoke(cf, null);
+
+                // Manual open button opens browser once.
+                var openBtn = (FlatButton)typeof(ControlForm).GetField("openButton", instFlags).GetValue(cf);
+                openBtn.Enabled = true;
+                browserOpens = 0;
+                openBtn.PerformClick();
+                Assert(browserOpens == 1, "B3 §8.4: manual Open Web UI button opens browser exactly once");
+
+                // Single, dual, triple GPU views + confirmed roles + paging.
+                var monitor = (GpuMonitorTile)typeof(ControlForm).GetField("gpuMonitor", instFlags).GetValue(cf);
+                var gpus = new List<GpuReading>
+                {
+                    new GpuReading { Index = 0, Uuid = "GPU-AAA", Name = "RTX 5090", Utilization = 88, Temperature = 63, Power = 410, MemoryUsedMib = 24000, MemoryTotalMib = 32768 },
+                    new GpuReading { Index = 1, Uuid = "GPU-BBB", Name = "RTX 4090", Utilization = 52, Temperature = 54, Power = 215, MemoryUsedMib = 12000, MemoryTotalMib = 24576 },
+                    new GpuReading { Index = 2, Uuid = "GPU-CCC", Name = "RTX 4090 D", Utilization = 15, Temperature = 41, Power = 62, MemoryUsedMib = 3000, MemoryTotalMib = 24576 }
+                };
+                monitor.ServiceRunning = true;
+                monitor.SetConfirmedRoles(new[] { 0, 1 });
+                monitor.UpdateReadings(gpus);
+                Assert(monitor.CardCount == 3 && monitor.PageSummary().Contains("/ 3"),
+                    "B3: 3-GPU monitor exposes paging summary");
+                int beforeSel = monitor.SelectedGpuIndex;
+                monitor.SelectNextCard();
+                Assert(monitor.SelectedGpuIndex != beforeSel, "B3: SelectNextCard cycles GPU selection");
+
+                // Verify ControlForm default 900x560, compact 800x500, MinimumSize, and themes.
+                float cfScale = cf.EffectiveScale;
+                Size expectedMin = (Size)typeof(System.Windows.Forms.Control)
+                    .GetMethod("SizeFromClientSize", instFlags, null, new[] { typeof(Size) }, null)
+                    .Invoke(cf, new object[] { new Size((int)Math.Round(800 * cfScale), (int)Math.Round(500 * cfScale)) });
+                Assert(Math.Abs(cf.MinimumSize.Width - expectedMin.Width) <= 2 &&
+                    Math.Abs(cf.MinimumSize.Height - expectedMin.Height) <= 2,
+                    "B3-II: ControlForm MinimumSize matches logical 800x500");
+                int origW = cf.ClientSize.Width;
+                int origH = cf.ClientSize.Height;
+                foreach (Size logicalTarget in new[] { new Size(900, 560), new Size(800, 500) })
+                {
+                    cf.ClientSize = new Size((int)Math.Round(logicalTarget.Width * cfScale), (int)Math.Round(logicalTarget.Height * cfScale));
+                    foreach (UiThemeMode tm in new[] { UiThemeMode.Light, UiThemeMode.Dark })
+                    {
+                        UiTheme.Preview(tm);
+                        cf.ApplyB3Theme();
+                        foreach (bool en in new[] { false, true })
+                        {
+                            UiLanguage.English = en;
+                            cf.ApplyLanguage();
+                            typeof(ControlForm).GetMethod("ApplyResponsiveLayout", instFlags).Invoke(cf, null);
+                            List<string> probs = LayoutProblems(cf);
+                            Assert(probs.Count == 0,
+                                "B3-II ControlForm layout (" + logicalTarget.Width + "x" + logicalTarget.Height + " " + tm + " " + (en ? "en" : "zh") + "): " + string.Join("; ", probs.ToArray()));
+                        }
+                    }
+                }
+                cf.ClientSize = new Size(origW, origH);
+
+                // B3-III sidebar collapse: zero-width rail, widened content, fixed toggle, tab/focus hygiene, clean restore.
+                cf.ClientSize = new Size((int)Math.Round(900 * cfScale), (int)Math.Round(560 * cfScale));
+                typeof(ControlForm).GetMethod("ApplyResponsiveLayout", instFlags).Invoke(cf, null);
+                var sideToggle = cf.SidebarToggleButton;
+                var brandLogo = (PictureBox)typeof(ControlForm).GetField("logoBox", instFlags).GetValue(cf);
+                var brandTitle = (Label)typeof(ControlForm).GetField("titleLabel", instFlags).GetValue(cf);
+                var mainCard = (Control)typeof(ControlForm).GetField("mainCard", instFlags).GetValue(cf);
+                var resourcesCard = (Control)typeof(ControlForm).GetField("resourcesCard", instFlags).GetValue(cf);
+                var modelBtn = (Control)typeof(ControlForm).GetField("modelButton", instFlags).GetValue(cf);
+                string[] sidebarFieldNames = { "overviewButton", "historyButton", "modelLibraryButton", "gpuButton", "agentButton",
+                    "lanShareButton", "tuningButton", "setupButton", "settingsButton" };
+                var oldAutoStop = (Control)typeof(ControlForm).GetField("autoStopButton", instFlags).GetValue(cf);
+                Assert(oldAutoStop == null || (!oldAutoStop.Visible && !oldAutoStop.TabStop),
+                    "B3-IV: auto-stop no longer occupies a sidebar entry (merged into Settings)");
+                foreach (string versionField in new[] { "launcherUpdateButton", "updateButton" })
+                {
+                    var versionBtn = (Control)typeof(ControlForm).GetField(versionField, instFlags).GetValue(cf);
+                    Assert(versionBtn != null && versionBtn.Visible && versionBtn.TabStop,
+                        "Sidebar version card is visible and clickable again: " + versionField);
+                }
+                using (var verProbe = new B3VersionButton())
+                {
+                    var customField = typeof(B3VersionButton).GetField("customFore",
+                        BindingFlags.Instance | BindingFlags.NonPublic);
+                    verProbe.ForeColor = Color.FromArgb(146, 158, 172);
+                    Assert(!(bool)customField.GetValue(verProbe),
+                        "Legacy slate version color maps onto the shared neutral tone");
+                    verProbe.ForeColor = DashboardPalette.Ink;
+                    Assert(!(bool)customField.GetValue(verProbe),
+                        "Inherited Ink version color maps onto the shared neutral tone too");
+                    verProbe.ForeColor = DashboardPalette.Warning;
+                    Assert((bool)customField.GetValue(verProbe),
+                        "Accent update states keep their custom warning color");
+                }
+                Func<Control[]> sidebarRows = delegate
+                {
+                    var list = new List<Control>();
+                    foreach (string fn in sidebarFieldNames)
+                    {
+                        var ctrl = (Control)typeof(ControlForm).GetField(fn, instFlags).GetValue(cf);
+                        if (ctrl != null) list.Add(ctrl);
+                    }
+                    return list.ToArray();
+                };
+                Func<int> sideWidthNow = delegate
+                {
+                    return (int)typeof(ControlForm).GetField("currentSideW", instFlags).GetValue(cf);
+                };
+                Assert(!cf.SidebarCollapsed && sideToggle.Visible && sideToggle.TabStop,
+                    "B3-III: ControlForm starts with an expanded sidebar and a visible focusable toggle");
+                Assert(Math.Abs(sideToggle.Left - (int)Math.Round(12 * cfScale)) <= 2 &&
+                    Math.Abs(sideToggle.Top - (int)Math.Round(20 * cfScale)) <= 2 &&
+                    Math.Abs(sideToggle.Width - (int)Math.Round(32 * cfScale)) <= 2 &&
+                    Math.Abs(sideToggle.Height - (int)Math.Round(32 * cfScale)) <= 2,
+                    "B3-III: sidebar toggle is a 32x32 target at (12,20) logical");
+                Assert(brandLogo.Left >= sideToggle.Right + 1 && brandTitle.Left >= brandLogo.Right && brandTitle.Visible,
+                    "B3-III: brand logo and title clear the sidebar toggle");
+                Size titleNeed = TextRenderer.MeasureText(brandTitle.Text, brandTitle.Font, new Size(10000, 1000),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                Assert(titleNeed.Width <= brandTitle.Width,
+                    "B3-III: Basalt title is not truncated in the expanded sidebar (" + titleNeed.Width + " > " + brandTitle.Width + ")");
+                int expandedMainLeft = mainCard.Left;
+                int expandedMainW = mainCard.Width;
+                int expandedResW = resourcesCard.Width;
+                int expandedHeaderLeft = modelBtn.Left;
+                int sideWidth = sideWidthNow();
+                Assert(sideWidth >= 151 * cfScale - 1 && sideWidth <= 165 * cfScale + 1,
+                    "B3-III: expanded sidebar uses the 151-165 logical responsive width (got " + (sideWidth / cfScale).ToString("0.0") + ")");
+                int toggleLeftFixed = sideToggle.Left;
+                int toggleTopFixed = sideToggle.Top;
+                // Real single-click sequence via WinForms mouse messages (not PerformClick).
+                var b3MouseDown = typeof(Control).GetMethod("OnMouseDown", BindingFlags.Instance | BindingFlags.NonPublic);
+                var b3MouseUp = typeof(Control).GetMethod("OnMouseUp", BindingFlags.Instance | BindingFlags.NonPublic);
+                var singleClickArgs = new MouseEventArgs(MouseButtons.Left, 1, sideToggle.Width / 2, sideToggle.Height / 2, 0);
+                int toggleClickCount = 0;
+                sideToggle.Click += delegate { toggleClickCount++; };
+                var b3GetStyle = typeof(Control).GetMethod("GetStyle", BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert(!(bool)b3GetStyle.Invoke(sideToggle, new object[] { ControlStyles.StandardClick }),
+                    "B3-III: sidebar toggle owns its click path so one mouse press cannot raise Click twice");
+                b3MouseDown.Invoke(sideToggle, new object[] { singleClickArgs });
+                b3MouseUp.Invoke(sideToggle, new object[] { singleClickArgs });
+                Assert(toggleClickCount == 1, "B3-III: one mouse press on the sidebar toggle raises exactly one Click (got " + toggleClickCount + ")");
+                Assert(cf.SidebarCollapsed, "B3-III: a single mouse click on the sidebar toggle collapses the sidebar");
+                sideToggle.PerformClick();
+                Assert(!cf.SidebarCollapsed, "B3-III: second activation restores the expanded sidebar before further checks");
+                int clicksBeforeMessage = toggleClickCount;
+                IntPtr clickLp = (IntPtr)(((sideToggle.Height / 2) << 16) | (sideToggle.Width / 2));
+                SendMessage(sideToggle.Handle, 0x0201, (IntPtr)1, clickLp);
+                SendMessage(sideToggle.Handle, 0x0202, IntPtr.Zero, clickLp);
+                System.Windows.Forms.Application.DoEvents();
+                Assert(toggleClickCount - clicksBeforeMessage == 1,
+                    "B3-III: real WM_LBUTTONDOWN/WM_LBUTTONUP pair raises exactly one Click (got " + (toggleClickCount - clicksBeforeMessage) + ")");
+                Assert(cf.SidebarCollapsed, "B3-III: real WM_LBUTTONDOWN/WM_LBUTTONUP pair collapses the sidebar in one click");
+                sideToggle.PerformClick();
+                sideToggle.PerformClick();
+                Assert(cf.SidebarCollapsed, "B3-III: activating the toggle collapses the sidebar");
+                int collapsedSide = (int)Math.Round(56 * cfScale);
+                Assert(sideWidthNow() == collapsedSide,
+                    "Sidebar collapsed state is a narrow 56px icon rail (got " +
+                    (sideWidthNow() / cfScale).ToString("0.0") + ")");
+                Assert(mainCard.Left == collapsedSide + (int)Math.Round(24 * cfScale) &&
+                    Math.Abs(mainCard.Width - (expandedMainW + sideWidth - collapsedSide)) <= 1 &&
+                    resourcesCard.Left == collapsedSide + (int)Math.Round(24 * cfScale) &&
+                    Math.Abs(resourcesCard.Width - (expandedResW + sideWidth - collapsedSide)) <= 1,
+                    "Sidebar rail shifts content right by 56 and adds only the reclaimed sidebar width");
+                Assert(Math.Abs(modelBtn.Left - mainCard.Left) <= 3,
+                    "Header content aligns with the content column beside the icon rail");
+                Assert(sideToggle.Left == toggleLeftFixed && sideToggle.Top == toggleTopFixed && sideToggle.Visible,
+                    "B3-III: sidebar toggle stays stationary and visible while collapsed");
+                Assert(!brandLogo.Visible && !brandTitle.Visible && !sideToggle.Expanded,
+                    "B3-III: brand lockup hides and the toggle reports the collapse state");
+                foreach (Control row in sidebarRows())
+                {
+                    Assert(row.Visible && row.TabStop, "Sidebar icon stays visible and clickable when collapsed: " + row.Name);
+                    Assert(row.Left >= 0 && row.Right <= collapsedSide + 1,
+                        "Collapsed sidebar icon row stays inside the rail: " + row.Name);
+                    var compactProp = row.GetType().GetProperty("Compact", instFlags);
+                    Assert(compactProp != null && (bool)compactProp.GetValue(row, null),
+                        "Sidebar icon row uses compact icon-only mode: " + row.Name);
+                }
+                foreach (string versionField in new[] { "launcherUpdateButton", "updateButton" })
+                {
+                    var versionBtn = (Control)typeof(ControlForm).GetField(versionField, instFlags).GetValue(cf);
+                    Assert(versionBtn != null && versionBtn.Visible && versionBtn.TabStop &&
+                        versionBtn.Left >= 0 && versionBtn.Right <= collapsedSide + 1,
+                        "Version card remains visible inside the collapsed icon rail: " + versionField);
+                    var compactProp = versionBtn.GetType().GetProperty("Compact", instFlags);
+                    Assert(compactProp != null && (bool)compactProp.GetValue(versionBtn, null),
+                        "Version card switches to compact rendering when collapsed: " + versionField);
+                }
+                Assert(sideToggle.AccessibleName == UiLanguage.T("展开侧栏", "Expand sidebar"),
+                    "B3-III: collapsed toggle exposes an expand label for assistive tech");
+                List<string> collapsedProbs = LayoutProblems(cf);
+                Assert(collapsedProbs.Count == 0, "Collapsed icon-rail ControlForm layout: " + string.Join("; ", collapsedProbs.ToArray()));
+
+                // Collapse while focus sits on a sidebar row returns focus to the toggle.
+                sideToggle.PerformClick();
+                var overviewBtn = (Control)typeof(ControlForm).GetField("overviewButton", instFlags).GetValue(cf);
+                overviewBtn.Focus();
+                System.Windows.Forms.Application.DoEvents();
+                sideToggle.PerformClick();
+                Assert(cf.ActiveControl == sideToggle,
+                    "B3-III: collapsing while a sidebar row is focused returns focus to the sidebar toggle");
+                sideToggle.PerformClick();
+                Assert(!cf.SidebarCollapsed && sideToggle.Expanded && sideToggle.TabStop &&
+                    mainCard.Left == expandedMainLeft && mainCard.Width == expandedMainW &&
+                    resourcesCard.Width == expandedResW && modelBtn.Left == expandedHeaderLeft,
+                    "B3-III: expanding restores content columns, header and toggle state exactly");
+                foreach (Control row in sidebarRows())
+                {
+                    Assert(row.Visible && row.TabStop, "B3-III: sidebar rows visible and tabbable again after expand: " + row.Name);
+                    var compactProp = row.GetType().GetProperty("Compact", instFlags);
+                    Assert(compactProp != null && !(bool)compactProp.GetValue(row, null),
+                        "Expanded sidebar row leaves compact mode: " + row.Name);
+                }
+                foreach (string versionField in new[] { "launcherUpdateButton", "updateButton" })
+                {
+                    var versionBtn = (Control)typeof(ControlForm).GetField(versionField, instFlags).GetValue(cf);
+                    Assert(versionBtn.Visible && versionBtn.TabStop &&
+                        !(bool)versionBtn.GetType().GetProperty("Compact", instFlags).GetValue(versionBtn, null),
+                        "Expanded sidebar version card restores full layout: " + versionField);
+                }
+                Assert(brandLogo.Visible && brandTitle.Visible &&
+                    sideToggle.AccessibleName == UiLanguage.T("收起侧栏", "Collapse sidebar"),
+                    "B3-III: expanded brand lockup and toggle label restored");
+
+                // 10 rapid collapse/expand cycles stay geometrically stable in both themes and languages.
+                foreach (UiThemeMode tm in new[] { UiThemeMode.Light, UiThemeMode.Dark })
+                {
+                    UiTheme.Preview(tm);
+                    cf.ApplyB3Theme();
+                    foreach (bool en in new[] { false, true })
+                    {
+                        UiLanguage.English = en;
+                        cf.ApplyLanguage();
+                        for (int round = 0; round < 10; round++)
+                        {
+                            sideToggle.PerformClick();
+                            if (cf.SidebarCollapsed)
+                            {
+                                Assert(sideToggle.AccessibleName == UiLanguage.T("展开侧栏", "Expand sidebar"),
+                                    "B3-III: collapsed toggle label follows language switch");
+                            }
+                        }
+                        Assert(!cf.SidebarCollapsed && mainCard.Left == expandedMainLeft &&
+                            mainCard.Width == expandedMainW && resourcesCard.Width == expandedResW &&
+                            modelBtn.Left == expandedHeaderLeft && sideWidthNow() == sideWidth,
+                            "B3-III: sidebar geometry is stable after repeated toggles (" + tm + (en ? " en" : " zh") + ")");
+                    }
+                }
+                UiTheme.Preview(UiThemeMode.Dark);
+                cf.ApplyB3Theme();
+
+                // Compact 800x500: 151px sidebar keeps the Basalt title untruncated; collapse gives x=21 content + x=56 header.
+                cf.ClientSize = new Size((int)Math.Round(800 * cfScale), (int)Math.Round(500 * cfScale));
+                typeof(ControlForm).GetMethod("ApplyResponsiveLayout", instFlags).Invoke(cf, null);
+                int compactSide = sideWidthNow();
+                Assert(compactSide >= 151 * cfScale - 1 && compactSide <= 152 * cfScale + 1,
+                    "B3-III: compact sidebar uses the 151 logical width");
+                Size compactTitleNeed = TextRenderer.MeasureText(brandTitle.Text, brandTitle.Font, new Size(10000, 1000),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                Assert(compactTitleNeed.Width <= brandTitle.Width,
+                    "B3-III: Basalt title is not truncated in the compact 800x500 sidebar (" + compactTitleNeed.Width + " > " + brandTitle.Width + ")");
+                int compactMainLeft = mainCard.Left;
+                int compactMainW = mainCard.Width;
+                int compactResW = resourcesCard.Width;
+                int compactHeaderLeft = modelBtn.Left;
+                sideToggle.PerformClick();
+                int compactCollapsedSide = (int)Math.Round(56 * cfScale);
+                Assert(cf.SidebarCollapsed && sideWidthNow() == compactCollapsedSide &&
+                    mainCard.Left == compactCollapsedSide + (int)Math.Round(21 * cfScale) &&
+                    Math.Abs(mainCard.Width - (compactMainW + compactSide - compactCollapsedSide)) <= 1 &&
+                    resourcesCard.Left == compactCollapsedSide + (int)Math.Round(21 * cfScale) &&
+                    Math.Abs(resourcesCard.Width - (compactResW + compactSide - compactCollapsedSide)) <= 1 &&
+                    Math.Abs(modelBtn.Left - mainCard.Left) <= 3,
+                    "Compact collapsed layout keeps a 56px icon rail, x=77 content column and consistent header alignment");
+                foreach (bool en in new[] { false, true })
+                {
+                    UiLanguage.English = en;
+                    cf.ApplyLanguage();
+                    Assert(cf.SidebarCollapsed && !brandTitle.Visible &&
+                        mainCard.Left == compactCollapsedSide + (int)Math.Round(21 * cfScale),
+                        "B3-III: switching language while collapsed keeps the icon rail and content geometry (" + (en ? "en" : "zh") + ")");
+                    foreach (Control row in sidebarRows())
+                    {
+                        Assert(row.Visible && row.TabStop && row.Right <= compactCollapsedSide + 1,
+                            "B3-III: collapsed rail icons remain usable after language switch: " + row.Name);
+                    }
+                    List<string> probs = LayoutProblems(cf);
+                    Assert(probs.Count == 0,
+                        "B3-III compact collapsed layout (" + (en ? "en" : "zh") + "): " + string.Join("; ", probs.ToArray()));
+                }
+                sideToggle.PerformClick();
+                Assert(!cf.SidebarCollapsed && mainCard.Left == compactMainLeft &&
+                    mainCard.Width == compactMainW && resourcesCard.Width == compactResW &&
+                    modelBtn.Left == compactHeaderLeft && brandTitle.Visible,
+                    "B3-III: compact expand restores the original 151px sidebar geometry");
+                cf.ClientSize = new Size(origW, origH);
+                typeof(ControlForm).GetMethod("ApplyResponsiveLayout", instFlags).Invoke(cf, null);
+                UiLanguage.SetCommitted(false);
+                cf.ApplyLanguage();
+
+                // 20-round theme & zoom toggle stability check.
+                for (int round = 0; round < 20; round++)
+                {
+                    UiTheme.Preview(round % 2 == 0 ? UiThemeMode.Light : UiThemeMode.Dark);
+                    UiZoom.Preview(round % 2 == 0 ? 110 : 100);
+                    cf.ApplyB3Theme();
+                }
+                UiZoom.Preview(100);
+                UiTheme.Preview(UiThemeMode.Dark);
+                cf.ApplyB3Theme();
+            }
+            }
+            finally
+            {
+                ControlForm.StartupRefreshOverride = origRefresh;
+            }
+
+            // Full-software dialog theme sweep.
+            using (var autoStop = new AutoStopForm(15))
+            using (var lan = new LanShareForm(false, "", false, "Qwen4-35B-A3B", 8081, false, false))
+            using (var agent = new AgentConfigForm("http://127.0.0.1:8081/v1", "local", "Qwen4-35B-A3B", 32768))
+            using (var history = new RunHistoryDialog(new RunHistoryStore(Path.Combine(root, "hist.json"))))
+            using (var logForm = new LogTableForm("", Path.Combine(root, "missing.log")))
+            {
+                System.Windows.Forms.Control[] dialogs = { autoStop, lan, agent, history, logForm };
+                foreach (UiThemeMode tm in new[] { UiThemeMode.Light, UiThemeMode.Dark })
+                {
+                    UiTheme.Preview(tm);
+                    foreach (System.Windows.Forms.Control d in dialogs)
+                    {
+                        var page = d as B3PageControl;
+                        if (page != null) page.ApplyPageTheme();
+                        else
+                        {
+                            IB3ThemedForm b3 = d as IB3ThemedForm;
+                            if (b3 != null) b3.ApplyB3Theme();
+                            else UiTheme.ApplyToForm((System.Windows.Forms.Form)d);
+                        }
+                        Assert(d.IsDisposed == false, "B3-II dialog theme sweep ok: " + d.GetType().Name + " (" + tm + ")");
+                    }
+                }
+            }
+            Console.WriteLine("PASS B3 UI & settings checks");
+        }
+        finally
+        {
+            Program.OpenBrowserOverride = origBrowser;
+            LauncherStorage.ResetForTests();
+            UiLanguage.SetCommitted(origCommittedLang);
+            UiLanguage.English = origLang;
+            UiZoom.ApplyCommitted(origZoom);
+            UiTheme.ApplyCommitted(origTheme);
+            if (origTrayKnown) TrayHost.ApplyCommittedClosePreference(origTray);
+        }
+    }
+
+    private static void B3Phase3VisualChecks()
+    {
+        Func<Color, Color, bool> same = delegate(Color a, Color b)
+        {
+            return a.R == b.R && a.G == b.G && a.B == b.B;
+        };
+        Func<int, int, int, Color> rgb = delegate(int r, int g, int b) { return Color.FromArgb(r, g, b); };
+        var onPaint = typeof(Control).GetMethod("OnPaint",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Func<Control, Bitmap> render = delegate(Control c)
+        {
+            var bmp = new Bitmap(Math.Max(1, c.Width), Math.Max(1, c.Height));
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(DashboardPalette.CardBack);
+                using (var pe = new PaintEventArgs(g, new Rectangle(0, 0, c.Width, c.Height)))
+                {
+                    onPaint.Invoke(c, new object[] { pe });
+                }
+            }
+            return bmp;
+        };
+        Func<Bitmap, Color, int, int> countNear = delegate(Bitmap bmp, Color target, int tol)
+        {
+            int n = 0;
+            for (int y = 0; y < bmp.Height; y++)
+            {
+                for (int x = 0; x < bmp.Width; x++)
+                {
+                    Color p = bmp.GetPixel(x, y);
+                    if (Math.Abs(p.R - target.R) <= tol && Math.Abs(p.G - target.G) <= tol &&
+                        Math.Abs(p.B - target.B) <= tol) n++;
+                }
+            }
+            return n;
+        };
+
+        try
+        {
+            // ---- 1. B3-III palette tokens + legacy mapper pass-through ----
+            UiTheme.Preview(UiThemeMode.Light);
+            Assert(same(DashboardPalette.WorkspaceBack, rgb(245, 244, 241)) &&
+                same(DashboardPalette.SidebarBack, rgb(236, 234, 229)) &&
+                same(DashboardPalette.CardBack, rgb(253, 253, 251)) &&
+                same(DashboardPalette.ButtonBack, rgb(255, 255, 255)) &&
+                same(DashboardPalette.Ink, rgb(25, 28, 33)) &&
+                same(DashboardPalette.Text, rgb(67, 73, 84)) &&
+                same(DashboardPalette.Muted, rgb(116, 124, 136)) &&
+                same(DashboardPalette.Line, rgb(226, 224, 218)) &&
+                same(DashboardPalette.Stroke, rgb(203, 200, 192)) &&
+                same(DashboardPalette.Track, rgb(230, 228, 222)) &&
+                same(DashboardPalette.PrimaryFill, rgb(232, 144, 32)) &&
+                same(DashboardPalette.OnPrimary, rgb(34, 20, 4)) &&
+                same(DashboardPalette.Accent, rgb(184, 98, 6)) &&
+                same(DashboardPalette.OnAccent, rgb(34, 20, 4)),
+                "B3-IV: light palette uses porcelain-stone surfaces with burnished amber action and copper-amber accent roles");
+            Assert(same(DashboardPalette.CardEdgeHover, rgb(223, 135, 26)) &&
+                same(DashboardPalette.SpeedLive, rgb(196, 106, 8)) &&
+                same(DashboardPalette.SpeedLiveLine, rgb(218, 125, 18)) &&
+                same(DashboardPalette.SpeedIdle, rgb(42, 48, 58)) &&
+                same(DashboardPalette.ResourceTrend, rgb(46, 125, 150)),
+                "B3-III: light semantic tokens (amber edge, speed gold/ink, resource trend)");
+            Assert(DashboardPalette.WorkspaceBack.R >= DashboardPalette.WorkspaceBack.G &&
+                DashboardPalette.WorkspaceBack.G >= DashboardPalette.WorkspaceBack.B,
+                "B3-III: light workspace stays warm (R >= G >= B) rather than cold blue-gray");
+
+            UiTheme.Preview(UiThemeMode.Dark);
+            Assert(same(DashboardPalette.WorkspaceBack, rgb(12, 16, 23)) &&
+                same(DashboardPalette.SidebarBack, rgb(17, 23, 33)) &&
+                same(DashboardPalette.CardBack, rgb(22, 29, 41)) &&
+                same(DashboardPalette.ButtonBack, rgb(31, 40, 54)) &&
+                same(DashboardPalette.Ink, rgb(238, 242, 247)) &&
+                same(DashboardPalette.Text, rgb(196, 206, 219)) &&
+                same(DashboardPalette.Muted, rgb(134, 148, 166)) &&
+                same(DashboardPalette.Line, rgb(40, 50, 66)) &&
+                same(DashboardPalette.Stroke, rgb(54, 67, 86)) &&
+                same(DashboardPalette.Track, rgb(33, 42, 56)) &&
+                same(DashboardPalette.PrimaryFill, rgb(240, 158, 50)) &&
+                same(DashboardPalette.OnPrimary, rgb(28, 18, 6)) &&
+                same(DashboardPalette.Accent, rgb(243, 172, 70)) &&
+                same(DashboardPalette.OnAccent, rgb(28, 18, 6)),
+                "B3-IV: dark palette uses obsidian-slate basalt surfaces with burnished volcanic amber action and accent roles");
+            Assert(same(DashboardPalette.CardEdgeHover, rgb(248, 177, 74)) &&
+                same(DashboardPalette.SpeedLive, rgb(246, 180, 76)) &&
+                same(DashboardPalette.SpeedLiveLine, rgb(246, 180, 76)) &&
+                same(DashboardPalette.SpeedIdle, rgb(245, 248, 252)) &&
+                same(DashboardPalette.ResourceTrend, rgb(110, 186, 208)),
+                "B3-III: dark semantic tokens (amber edge, gold/white speed, resource trend)");
+
+            foreach (UiThemeMode tm in new[] { UiThemeMode.Light, UiThemeMode.Dark })
+            {
+                UiTheme.Preview(tm);
+                Assert(DashboardPalette.IsPaletteToken(DashboardPalette.CardBack) &&
+                    DashboardPalette.IsPaletteToken(DashboardPalette.Line) &&
+                    DashboardPalette.IsPaletteToken(DashboardPalette.SpeedLive) &&
+                    !DashboardPalette.IsPaletteToken(rgb(1, 2, 3)),
+                    "B3-III: palette token recognizer (" + tm + ")");
+                Assert(same(UiTheme.Surface(DashboardPalette.CardBack), DashboardPalette.CardBack) &&
+                    same(UiTheme.Border(DashboardPalette.Line), DashboardPalette.Line) &&
+                    same(UiTheme.Ink(DashboardPalette.Ink), DashboardPalette.Ink),
+                    "B3-III: legacy UiTheme mappers return current palette tokens untouched (" + tm + ")");
+            }
+
+            // ---- 2. Amber pointer edge light (no blue follow light) ----
+            foreach (UiThemeMode tm in new[] { UiThemeMode.Light, UiThemeMode.Dark })
+            {
+                UiTheme.Preview(tm);
+                using (var card = new CardPanel())
+                {
+                    card.Size = new Size(320, 180);
+                    var edge = card.Edge;
+                    FieldInfo fc = typeof(CardEdgeLight).GetField("center", BindingFlags.Instance | BindingFlags.NonPublic);
+                    fc.SetValue(edge, new Point(40, 12));
+                    typeof(CardEdgeLight).GetField("radius", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(edge, 85);
+                    typeof(CardEdgeLight).GetField("depth", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(edge, 36);
+                    typeof(CardEdgeLight).GetField("scale", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(edge, 1f);
+                    typeof(CardEdgeLight).GetField("strength", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(edge, 1f);
+                    using (var bmp = new Bitmap(card.Width, card.Height))
+                    using (var g = Graphics.FromImage(bmp))
+                    using (var path = CardPanel.RoundRect(new Rectangle(0, 0, card.Width - 1, card.Height - 1), card.Radius))
+                    {
+                        g.Clear(DashboardPalette.CardBack);
+                        edge.Paint(g, path, new Rectangle(0, 0, card.Width, card.Height));
+                        int amber = 0;
+                        int blueDominant = 0;
+                        for (int y = 0; y < bmp.Height; y++)
+                        {
+                            for (int x = 0; x < bmp.Width; x++)
+                            {
+                                Color p = bmp.GetPixel(x, y);
+                                if (p.R > 70 && p.R - p.B > 30 && p.G - p.B > 8) amber++;
+                                if (p.B - p.R > 25) blueDominant++;
+                            }
+                        }
+                        Assert(amber > 20, "B3-III: card edge light renders warm amber pixels in " + tm + " (found " + amber + ")");
+                        Assert(blueDominant == 0, "B3-III: card edge light has no blue-follow component in " + tm);
+                    }
+                    Assert(edge.B3Hue, "B3-III: CardEdgeLight keeps the honey-amber hue flag");
+                }
+            }
+            UiTheme.Preview(UiThemeMode.Light);
+            using (var pointerCard = new CardPanel())
+            {
+                pointerCard.Size = new Size(200, 120);
+                using (var pointer = new CardPointer())
+                {
+                    pointer.Track(pointerCard, new Point(10, 10));
+                    bool tracking = (bool)typeof(CardEdgeLight).GetField("tracking",
+                        BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pointerCard.Edge);
+                    Assert(tracking, "B3-III: CardPointer starts edge tracking when the pointer enters a card");
+                    pointer.Track(null, Point.Empty);
+                }
+            }
+
+            // ---- 3. Speed gold/white stage switching (PhaseReadout, SpeedTrendPanel) ----
+            foreach (UiThemeMode tm in new[] { UiThemeMode.Light, UiThemeMode.Dark })
+            {
+                UiTheme.Preview(tm);
+                using (var phase = new PhaseReadout())
+                {
+                    phase.B3Style = true;
+                    phase.Size = new Size(560, 92);
+                    Color live = DashboardPalette.SpeedLive;
+                    Color idle = DashboardPalette.SpeedIdle;
+                    phase.SetB3Readout("42.5", "128", UiLanguage.T("实时", "Live"), UiLanguage.T("空闲", "Idle"), true, false, true);
+                    using (Bitmap bmp = render(phase))
+                    {
+                        int livePx = countNear(bmp, live, 3);
+                        Assert(livePx >= 15, "B3-III: live decode readout turns gold in " + tm + " (" + livePx + " px)");
+                    }
+                    phase.SetB3Readout("42.5", "128", UiLanguage.T("实时", "Live"), UiLanguage.T("空闲", "Idle"), false, false, true);
+                    using (Bitmap bmp = render(phase))
+                    {
+                        int livePx = countNear(bmp, live, 3);
+                        int idlePx = countNear(bmp, idle, 3);
+                        Assert(idlePx >= 25 && livePx == 0,
+                            "B3-III: idle readouts use ink/white, not gold, in " + tm + " (idle=" + idlePx + ", live=" + livePx + ")");
+                    }
+                    phase.SetB3Readout("42.5", "128", UiLanguage.T("实时", "Live"), UiLanguage.T("实时", "Live"), false, true, true);
+                    using (Bitmap bmp = render(phase))
+                    {
+                        int livePx = countNear(bmp, live, 3);
+                        int idlePx = countNear(bmp, idle, 3);
+                        Assert(livePx >= 15 && idlePx >= 15,
+                            "B3-III: live prefill readout turns gold while idle decode stays ink in " + tm);
+                    }
+                    phase.SetB3Readout("42.5", "128", UiLanguage.T("实时", "Live"), UiLanguage.T("实时", "Live"), true, true, true);
+                    using (Bitmap bmp = render(phase))
+                    {
+                        int livePx = countNear(bmp, live, 3);
+                        int idlePx = countNear(bmp, idle, 3);
+                        Assert(livePx >= 25 && idlePx == 0,
+                            "B3-III: both live readouts are gold with no idle ink left in " + tm);
+                    }
+                }
+
+                using (var trend = new SpeedTrendPanel())
+                {
+                    trend.B3Style = true;
+                    trend.Size = new Size(560, 128);
+                    trend.ServiceRunning = true;
+                    Color liveLine = DashboardPalette.SpeedLine(true);
+                    Color idleLine = DashboardPalette.SpeedLine(false);
+                    trend.SetSample(48, 12, true, true, false);
+                    using (Bitmap bmp = render(trend))
+                    {
+                        int livePx = countNear(bmp, liveLine, 3);
+                        Assert(livePx >= 10, "B3-III: live speed curve uses the gold stage line in " + tm + " (" + livePx + " px)");
+                    }
+                    trend.SetSample(0, 0, true, false, false);
+                    using (Bitmap bmp = render(trend))
+                    {
+                        int livePx = countNear(bmp, liveLine, 3);
+                        int idlePx = countNear(bmp, idleLine, 3);
+                        Assert(idlePx >= 10 && livePx == 0,
+                            "B3-III: idle speed curves switch to the idle line color in " + tm + " (idle=" + idlePx + ", live=" + livePx + ")");
+                    }
+                    trend.ClearHistory();
+                }
+            }
+
+            // ---- 4. B3Trend geometry: real samples, newest right, NaN gaps, fixed/expanding axis ----
+            var plot = new RectangleF(10f, 5f, 100f, 40f);
+            var segs = B3Trend.BuildSegments(new double[] { 0, 50, double.NaN, 100 }, B3Trend.HistoryCapacity, plot, 100.0, 1f);
+            Assert(segs.Count == 2 && segs[0].Count == 2 && segs[1].Count == 1,
+                "B3-III: B3Trend splits the polyline on NaN instead of drawing through a fake zero");
+            float newestX = segs[1][0].X;
+            float oldestX = segs[0][0].X;
+            Assert(newestX > plot.Right - 8f && oldestX < newestX && segs[1][0].Y < segs[0][0].Y && segs[0][0].Y > plot.Bottom - 4f,
+                "B3-III: newest sample pins to the right edge and value scales upward on a 0-100 plot");
+            var full = B3Trend.BuildSegments(new double[] { 10, 20, 30 }, B3Trend.HistoryCapacity, plot, 100.0, 1f);
+            Assert(full.Count == 1 && full[0].Count == 3 &&
+                Math.Abs((full[0][2].X - full[0][1].X) - (full[0][1].X - full[0][0].X)) < 0.01f,
+                "B3-III: B3Trend advances samples at a fixed horizontal step");
+            Assert(Math.Abs(B3Trend.ResolveAxisMax(new double[] { 40, 180 }, 100.0, true) - 100.0) < 0.001 &&
+                B3Trend.ResolveAxisMax(new double[] { 40, 180 }, 100.0, false) >= 180.0 &&
+                Math.Abs(B3Trend.ResolveAxisMax(new double[] { 12, 22 }, 100.0, false) - 100.0) < 0.001,
+                "B3-III: fixed 0-100 axis stays pinned while nominal-range metrics expand safely on peaks");
+
+            UiTheme.Preview(UiThemeMode.Light);
+            using (var tile = new MetricTile("CPU", "CPU"))
+            {
+                tile.B3Style = true;
+                tile.ShowSparkline = true;
+                tile.SparkFixedScale = true;
+                tile.SparkMax = 100;
+                tile.Size = new Size(180, 84);
+                using (Bitmap empty = render(tile))
+                {
+                    Assert(countNear(empty, DashboardPalette.Accent, 10) == 0 &&
+                        countNear(empty, DashboardPalette.ResourceTrend, 12) == 0,
+                        "B3-III: empty metric trend draws neither a fake curve nor a capsule-bar fallback");
+                }
+                tile.PushHistory(20);
+                tile.PushHistory(72);
+                using (Bitmap bmp = render(tile))
+                {
+                    Assert(countNear(bmp, DashboardPalette.ResourceTrend, 12) >= 5,
+                        "B3-III: metric tile draws its real sample history as a ResourceTrend curve");
+                    Assert(countNear(bmp, DashboardPalette.Accent, 10) == 0,
+                        "B3-III: sparkline metrics never fall back to the old capsule bar");
+                }
+                tile.PushGap();
+                tile.PushGap();
+                tile.PushHistory(double.NaN);
+                List<double> hist = tile.HistorySnapshot();
+                Assert(hist.Count == 3 && double.IsNaN(hist[2]),
+                    "B3-III: missing metric readings add one NaN gap and ignore NaN/duplicate gap pushes");
+                for (int i = 0; i < 60; i++) tile.PushHistory(i);
+                hist = tile.HistorySnapshot();
+                Assert(hist.Count == 40 && Math.Abs(hist[0] - 20) < 0.001 && Math.Abs(hist[39] - 59) < 0.001,
+                    "B3-III: metric trend history is bounded to 40 newest real samples");
+                tile.ClearHistory();
+                Assert(tile.HistorySnapshot().Count == 0, "B3-III: ClearHistory empties trend samples");
+                tile.PushGap();
+                Assert(tile.HistorySnapshot().Count == 0, "B3-III: leading gap is not recorded before any real sample");
+            }
+
+            // CPU and GPU utilization tiles are pinned to the fixed 0-100 real-trend mode.
+            using (var cf = new ControlForm())
+            {
+                var cpuTile = (MetricTile)typeof(ControlForm).GetField("cpuMetric", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(cf);
+                var gpuTile = (MetricTile)typeof(ControlForm).GetField("gpuMetric", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(cf);
+                var gpuTempTile = (MetricTile)typeof(ControlForm).GetField("gpuTempMetric", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(cf);
+                Assert(cpuTile.ShowSparkline && cpuTile.SparkFixedScale && cpuTile.SparkMax == 100 &&
+                    gpuTile.ShowSparkline && gpuTile.SparkFixedScale && gpuTile.SparkMax == 100,
+                    "B3-III: CPU/GPU utilization metrics use the fixed 0-100 real trend axis");
+                Assert(gpuTempTile.ShowSparkline && !gpuTempTile.SparkFixedScale,
+                    "B3-III: GPU temperature uses an expanding nominal axis (up to 100)");
+            }
+
+            // GPU monitor: independent per-GPU histories, gaps for invalid readings, clamped 0-100, no bar fallback.
+            using (var monitor = new GpuMonitorTile())
+            {
+                monitor.ServiceRunning = true;
+                monitor.Size = new Size(560, 240);
+                monitor.UpdateReadings(new[]
+                {
+                    new GpuReading { Index = 0, Uuid = "GPU-H1", Name = "RTX 5090", Utilization = 35, Temperature = 55, Power = 200, MemoryUsedMib = 1000, MemoryTotalMib = 32768 },
+                    new GpuReading { Index = 1, Uuid = "GPU-H2", Name = "RTX 4090", Utilization = 70, Temperature = 50, Power = 180, MemoryUsedMib = 1000, MemoryTotalMib = 24576 }
+                });
+                List<double> h1 = monitor.HistorySnapshot("uuid:GPU-H1");
+                List<double> h2 = monitor.HistorySnapshot("uuid:GPU-H2");
+                Assert(h1 != null && h1.Count == 1 && Math.Abs(h1[0] - 35) < 0.001 &&
+                    h2 != null && h2.Count == 1 && Math.Abs(h2[0] - 70) < 0.001,
+                    "B3-III: GPU monitor records real per-GPU utilization history");
+                monitor.UpdateReadings(new[]
+                {
+                    new GpuReading { Index = 0, Uuid = "GPU-H1", Name = "RTX 5090", Utilization = -1, Temperature = 55, Power = 200, MemoryUsedMib = 1000, MemoryTotalMib = 32768 },
+                    new GpuReading { Index = 1, Uuid = "GPU-H2", Name = "RTX 4090", Utilization = 140, Temperature = 50, Power = 180, MemoryUsedMib = 1000, MemoryTotalMib = 24576 }
+                });
+                h1 = monitor.HistorySnapshot("uuid:GPU-H1");
+                h2 = monitor.HistorySnapshot("uuid:GPU-H2");
+                Assert(h1.Count == 2 && Math.Abs(h1[0] - 35) < 0.001 && double.IsNaN(h1[1]),
+                    "B3-III: invalid GPU utilization is stored as a gap, not zero");
+                Assert(h2.Count == 2 && Math.Abs(h2[0] - 70) < 0.001 && Math.Abs(h2[1] - 100) < 0.001,
+                    "B3-III: GPU trend samples clamp to the 0-100 axis and stay independent per GPU");
+                monitor.UpdateReadings(new[]
+                {
+                    new GpuReading { Index = 0, Uuid = "GPU-H1", Name = "RTX 5090", Utilization = double.NaN, Temperature = 55, Power = 200, MemoryUsedMib = 1000, MemoryTotalMib = 32768 },
+                    new GpuReading { Index = 1, Uuid = "GPU-H2", Name = "RTX 4090", Utilization = 82, Temperature = 50, Power = 180, MemoryUsedMib = 1000, MemoryTotalMib = 24576 }
+                });
+                Assert(monitor.HistorySnapshot("uuid:GPU-H1").Count == 2,
+                    "B3-III: consecutive missing GPU readings collapse into one gap");
+                for (int i = 0; i < 50; i++)
+                {
+                    monitor.UpdateReadings(new[]
+                    {
+                        new GpuReading { Index = 0, Uuid = "GPU-H1", Name = "RTX 5090", Utilization = i, Temperature = 55, Power = 200, MemoryUsedMib = 1000, MemoryTotalMib = 32768 },
+                        new GpuReading { Index = 1, Uuid = "GPU-H2", Name = "RTX 4090", Utilization = 60, Temperature = 50, Power = 180, MemoryUsedMib = 1000, MemoryTotalMib = 24576 }
+                    });
+                }
+                h1 = monitor.HistorySnapshot("uuid:GPU-H1");
+                Assert(h1.Count == 40 && Math.Abs(h1[39] - 49) < 0.001,
+                    "B3-III: GPU utilization history keeps the newest 40 real samples");
+
+                // Missing readings initially must render no curve and no capsule-bar fallback.
+                monitor.Clear();
+                monitor.ServiceRunning = true;
+                monitor.UpdateReadings(new[]
+                {
+                    new GpuReading { Index = 0, Uuid = "GPU-NEW", Name = "RTX 4060", Utilization = -1, Temperature = 45, Power = 80, MemoryUsedMib = 500, MemoryTotalMib = 8192 }
+                });
+                using (Bitmap empty = render(monitor))
+                {
+                    Assert(countNear(empty, DashboardPalette.ResourceTrend, 12) == 0,
+                        "B3-III: GPU monitor with no valid samples draws no fake curve or bar fallback");
+                }
+                monitor.Clear();
+                monitor.ServiceRunning = true;
+                monitor.UpdateReadings(new[]
+                {
+                    new GpuReading { Index = 0, Uuid = "GPU-NEW", Name = "RTX 4060", Utilization = 25, Temperature = 45, Power = 80, MemoryUsedMib = 500, MemoryTotalMib = 8192 }
+                });
+                monitor.UpdateReadings(new[]
+                {
+                    new GpuReading { Index = 0, Uuid = "GPU-NEW", Name = "RTX 4060", Utilization = 85, Temperature = 45, Power = 80, MemoryUsedMib = 500, MemoryTotalMib = 8192 }
+                });
+                using (Bitmap bmp = render(monitor))
+                {
+                    Assert(countNear(bmp, DashboardPalette.ResourceTrend, 12) >= 5,
+                        "B3-III: GPU monitor renders its real utilization history with ResourceTrend");
+                }
+            }
+
+            UiTheme.Preview(UiThemeMode.Dark);
+            Assert(same(DashboardPalette.ResourceTrend, rgb(110, 186, 208)) &&
+                same(DashboardPalette.SpeedLiveLine, rgb(246, 180, 76)),
+                "B3-III: dark semantic tokens remain live after theme switching");
+
+            Console.WriteLine("PASS B3-III visual & interaction checks");
+        }
+        finally
+        {
+            UiTheme.Preview(UiThemeMode.Dark);
         }
     }
 
@@ -2031,17 +4149,18 @@ internal static class RuntimeChecks
                 var cloakField = typeof(ScaledForm).GetField("cloakedForFirstFrame", initialFlags);
                 var paintedField = typeof(ScaledForm).GetField("firstVisiblePainted", initialFlags);
                 var nativeProp = typeof(ScaledForm).GetProperty("UseNativeOpenTransition", initialFlags);
+                var settingsHost = settings.FindForm() as ScaledForm;
                 using (var probeMain = new ControlForm())
                 {
                     Assert(!(bool)nativeProp.GetValue(probeMain, null) &&
                         (bool)nativeProp.GetValue(autoStop, null) &&
-                        (bool)nativeProp.GetValue(settings, null),
-                        "Main window keeps cloaked launch while dialogs use native Win11 transitions");
+                        settingsHost != null && (bool)nativeProp.GetValue(settingsHost, null),
+                        "Main window keeps cloaked launch while dialogs and standalone page hosts use native Win11 transitions");
                 }
-                Assert(autoStop.HasBeenShown && settings.HasBeenShown &&
-                    !(bool)cloakField.GetValue(autoStop) && !(bool)cloakField.GetValue(settings) &&
-                    (bool)paintedField.GetValue(autoStop) && (bool)paintedField.GetValue(settings),
-                    "Shown ScaledForms always paint synchronously and leave no active cloak");
+                Assert(autoStop.HasBeenShown && settings.HasBeenShown && settingsHost != null &&
+                    !(bool)cloakField.GetValue(autoStop) && !(bool)cloakField.GetValue(settingsHost) &&
+                    (bool)paintedField.GetValue(autoStop) && (bool)paintedField.GetValue(settingsHost),
+                    "Shown ScaledForms and standalone page hosts always paint synchronously and leave no active cloak");
                 using (var fallback = new FirstFrameTestWindow())
                 {
                     fallback.Show();
@@ -2160,7 +4279,7 @@ internal static class RuntimeChecks
                 float beforeAuto = autoStop.EffectiveScale;
                 float beforeSettings = settings.EffectiveScale;
                 var instFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-                float uiZoomFactor = (float)typeof(ScaledForm).GetProperty("UiZoomFactor",
+                float uiZoomFactor = (float)typeof(B3PageControl).GetProperty("UiZoomFactor",
                     System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
                     .GetValue(settings, null);
                 Assert(Math.Abs(uiZoomFactor - UiZoom.Factor) < 0.0001f,
@@ -2195,13 +4314,17 @@ internal static class RuntimeChecks
                 var statusLbl = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("statusLabel", instFlags).GetValue(settings);
                 Assert(!string.IsNullOrWhiteSpace(statusLbl.Text),
                     "SettingsForm displays saved status confirmation");
+                Assert(typeof(SettingsForm).GetField("openWebSwitch", instFlags) != null &&
+                    settings.SelectedOpenWebOnStart == LauncherStorage.ReadValue(realPrefs, "open_web_on_start").Equals("1", StringComparison.OrdinalIgnoreCase) ||
+                    !settings.SelectedOpenWebOnStart,
+                    "SettingsForm exposes the open_web_on_start switch as row 1");
             }
         }
         finally
         {
             if (hadRealPrefs) File.WriteAllBytes(realPrefs, realPrefsBackup);
             else if (File.Exists(realPrefs)) File.Delete(realPrefs);
-            UiLanguage.English = origLang;
+            UiLanguage.SetCommitted(origLang);
             UiZoom.Save(origZoom);
             UiTheme.Save(origTheme);
             UiTheme.Load();
@@ -2257,8 +4380,12 @@ internal static class RuntimeChecks
             type.GetMethod("SetError", flags).Invoke(form, new object[] { "test" });
             Assert(((Control)get("startButton")).Text == UiLanguage.T("停止服务", "Stop service"),
                 "A restored service retains its Stop action");
+            Assert(type.GetField("openWebToggle", flags) == null,
+                "B3: main window has no inline openWebToggle");
+            Assert(typeof(SetupWizardForm).GetField("settingsButton", flags) == null,
+                "B3: SetupWizardForm has no duplicate settingsButton");
             type.GetMethod("SetOperationBusy", flags).Invoke(form, new object[] { true });
-            Assert(!((Control)get("openWebToggle")).Enabled && !((Control)get("autoStopButton")).Enabled &&
+            Assert(!((Control)get("settingsButton")).Enabled && !((Control)get("autoStopButton")).Enabled &&
                 !((Control)get("lanShareButton")).Enabled, "Conflicting controls stay disabled during changes");
             type.GetMethod("SetOperationBusy", flags).Invoke(form, new object[] { false });
             var stateType = type.GetNestedType("ServerState", System.Reflection.BindingFlags.NonPublic);
@@ -2325,73 +4452,43 @@ internal static class RuntimeChecks
 
     private static void WizardTuningChecks(string root)
     {
+        // B3-IV follow-up: model library and performance tuning live outside the
+        // setup wizard (library has its own page; tuning is a sidebar page).
+        var type = typeof(SetupWizardForm);
+        var flags = System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public;
+        Assert(type.GetField("downloadButton", flags) == null &&
+            type.GetField("tuningButton", flags) == null,
+            "Setup wizard no longer owns Model library or Performance tuning buttons");
+        Assert(type.GetProperty("TuningChanged", flags) == null &&
+            type.GetMethod("StageTuning", flags) == null,
+            "Setup wizard no longer stages or tracks tuning edits");
+        Assert(typeof(ControlForm).GetField("tuningButton",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance) != null,
+            "Main window provides an independent Performance tuning navigation entry");
         string path = Path.Combine(root, "models", "sample.basalt");
         CreateModel(path, "qwen4exp", 1048576, true, true, true);
         SetupWizardForm.EnsureConfigs(root, path, "sample");
-        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-        var before = ControlForm.CapturePresetSnapshots(root);
-        int prompts = 0;
-        Func<string, bool> discard = delegate { return ++prompts >= 2; };
         EngineTuning initial, draft;
         using (var editor = new EngineTuningForm(root, path, null, "sample"))
         {
             initial = editor.InitialValues;
-            var input = (SetupInput)typeof(EngineTuningForm).GetField("vramInput", flags).GetValue(editor);
-            input.Text = initial.VramReserveMib == 1536 ? "1280" : "1536";
-            typeof(EngineTuningForm).GetMethod("SaveAndClose", flags).Invoke(editor, null);
+            var input = (SetupInput)typeof(EngineTuningForm).GetField("vramInput",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(editor);
+            string next = initial.VramReserveMib == 1536 ? "1280" : "1536";
+            input.Text = next;
+            var saveMethod = typeof(EngineTuningForm).GetMethod("SaveAndClose",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            saveMethod.Invoke(editor, null);
             draft = editor.EditedValues;
-            Assert(!initial.SameSettings(draft), "Changing reserve stages an edit");
+            Assert(editor.DialogResult == DialogResult.OK && !initial.SameSettings(draft) &&
+                draft.VramReserveMib.ToString(CultureInfo.InvariantCulture) == next,
+                "Standalone tuning editor still stages edits and returns OK without touching disk");
         }
-        using (var wizard = new SetupWizardForm(root, 0, path, "sample", discard))
-        {
-            wizard.StageTuning(root, path, "sample", initial, initial.Copy());
-            Assert(!wizard.TuningChanged, "Unchanged settings do not prompt");
-            wizard.StageTuning(root, path, "sample", initial, draft);
-            using (var reopened = new EngineTuningForm(root, path, draft, "sample"))
-            {
-                Assert(reopened.InitialValues.SameSettings(draft), "Reopening retains staged values");
-                wizard.StageTuning(root, path, "sample", reopened.InitialValues, initial.Copy());
-                Assert(!wizard.TuningChanged, "Reverting the edit clears the prompt");
-            }
-            wizard.StageTuning(root, path, "sample", initial, draft);
-            bool stayed = false;
-            wizard.Opacity = 0;
-            wizard.ShowInTaskbar = false;
-            wizard.Shown += delegate
-            {
-                wizard.BeginInvoke(new Action(delegate
-                {
-                    wizard.Close();
-                    stayed = wizard.Visible && wizard.DialogResult == DialogResult.None &&
-                        wizard.TuningChanged && prompts == 1;
-                    wizard.Close();
-                }));
-            };
-            Assert(wizard.ShowDialog() == DialogResult.Cancel && stayed && prompts == 2,
-                "Close asks once per attempt, supports staying and discarding");
-        }
-        using (var wizard = new SetupWizardForm(root, 0, path, "sample", discard))
-        {
-            wizard.StageTuning(root, path, "sample", initial, draft);
-            wizard.Opacity = 0;
-            wizard.ShowInTaskbar = false;
-            wizard.Shown += delegate
-            {
-                wizard.BeginInvoke(new Action(delegate
-                {
-                    typeof(SetupWizardForm).GetMethod("FinishSetup", flags).Invoke(wizard, null);
-                    if (wizard.DialogResult == DialogResult.None) wizard.Close();
-                }));
-            };
-            Assert(wizard.ShowDialog() == DialogResult.OK && wizard.TuningChanged && prompts == 2,
-                "Save configuration skips discard confirmation");
-            foreach (var item in before)
-                Assert(Convert.ToBase64String(item.Bytes) == Convert.ToBase64String(File.ReadAllBytes(item.Path)),
-                    "No preset writes before restart consent or on discard");
-            wizard.ApplyConfiguration();
-            Assert(EngineTuning.Load(root, path, "sample").VramReserveMib == draft.VramReserveMib,
-                "Approved settings persist");
-        }
+        Assert(draft.Save(root, path, "sample") > 0,
+            "Standalone tuning page can persist the edited profile directly");
+        Assert(EngineTuning.Load(root, path, "sample").VramReserveMib == draft.VramReserveMib,
+            "Edited tuning values load back after standalone save");
     }
 
     private static void WizardCacheChecks(string root)
@@ -2417,44 +4514,46 @@ internal static class RuntimeChecks
         using (var form = new SetupWizardForm(root, 0))
         {
             var save = (Control)type.GetField("finishButton", flags).GetValue(form);
-            var library = (Control)type.GetField("downloadButton", flags).GetValue(form);
             var label = (Control)type.GetField("venvStatus", flags).GetValue(form);
+            Assert(type.GetField("downloadButton", flags) == null &&
+                type.GetField("tuningButton", flags) == null,
+                "Setup wizard omits the model library and performance tuning buttons");
             Action<bool> refresh = force => type.GetMethod("RefreshEnvironment", flags)
                 .Invoke(form, new object[] { force });
-            Assert(save.Enabled && library.Enabled && label.Text.Contains("Python"),
+            Assert(save.Enabled && label.Text.Contains("Python"),
                 "Local runtime is immediately usable before Show without cached diagnostics");
             cache();
             refresh(false);
-            Assert(save.Enabled && library.Enabled && label.Text.Contains("3.12"), "Fresh successful cache enables both actions");
+            Assert(save.Enabled && label.Text.Contains("3.12"), "Fresh successful cache enables save");
             type.GetField("runtimeStatusCacheUtc", flags).SetValue(null, DateTime.UtcNow.AddHours(-25));
             refresh(false);
-            Assert(save.Enabled && library.Enabled && !label.Text.Contains("3.12"), "Expired diagnostics fall back to local files");
+            Assert(save.Enabled && !label.Text.Contains("3.12"), "Expired diagnostics fall back to local files");
             cache();
             File.Delete(python);
             refresh(false);
-            Assert(save.Enabled && !library.Enabled && !label.Text.Contains("3.12"), "Missing Python overrides cache");
+            Assert(save.Enabled && !label.Text.Contains("3.12"), "Missing Python overrides cache");
             File.WriteAllText(python, "");
             refresh(false);
-            Assert(save.Enabled && library.Enabled && label.Text.Contains("Python"), "Restored Python is immediately usable");
+            Assert(save.Enabled && label.Text.Contains("Python"), "Restored Python is immediately usable");
             cache();
             refresh(true);
             refresh(false);
-            Assert(save.Enabled && library.Enabled && label.Text.Contains("3.12"), "Resolving the folder preserves fresh diagnostics");
+            Assert(save.Enabled && label.Text.Contains("3.12"), "Resolving the folder preserves fresh diagnostics");
             cache();
             type.GetField("installPaused", flags).SetValue(form, true);
             refresh(false);
-            Assert(!save.Enabled && !library.Enabled, "Paused installation blocks actions");
+            Assert(!save.Enabled, "Paused installation blocks save");
             type.GetMethod("CompleteCancel", flags).Invoke(form, null);
-            Assert(save.Enabled && library.Enabled, "Cancelling pause restores local actions");
+            Assert(save.Enabled, "Cancelling pause restores local actions");
             cache();
             File.Delete(Path.Combine(root, "requirements.txt"));
             refresh(false);
-            Assert(save.Enabled && library.Enabled && !label.Text.Contains("3.12"),
+            Assert(save.Enabled && !label.Text.Contains("3.12"),
                 "Missing requirements invalidates cached verification but keeps local deployment");
             cache();
             File.Delete(Path.Combine(root, "bin", "basalt.exe"));
             refresh(false);
-            Assert(save.Enabled && !library.Enabled && !label.Text.Contains("3.12"), "Missing engine overrides cache");
+            Assert(save.Enabled && !label.Text.Contains("3.12"), "Missing engine overrides cache");
         }
     }
 
@@ -2503,7 +4602,7 @@ internal static class RuntimeChecks
                 wizard.ShowInTaskbar = false;
                 wizard.Opacity = 0;
                 wizard.Show();
-                type.GetMethod("RefreshEnvironmentCore", flags).Invoke(wizard, new object[] { true, true });
+                type.GetMethod("RefreshEnvironmentCore", flags).Invoke(wizard, new object[] { true, true, true });
                 Assert(save.Enabled, "Manual diagnostics leave Save enabled while running");
                 type.GetMethod("ApplyEnvironmentStatusCore", flags).Invoke(wizard,
                     new object[] { new RuntimeEnvironmentStatus(), true });
@@ -2523,7 +4622,8 @@ internal static class RuntimeChecks
                 Assert(!File.Exists(Path.Combine(fresh, SetupWizardForm.ContextConfigs[0])),
                     "Presets wait for a verified ready runtime");
                 var status = (Control)type.GetField("configStatus", flags).GetValue(wizard);
-                Assert(status.Text.Contains("△"), "Unverified runtime keeps the pending hint");
+                Assert(status.Text.Contains("自动配置") && status.ForeColor != Color.FromArgb(78, 211, 154),
+                    "Unverified runtime keeps the automatic-config hint de-emphasized");
                 type.GetMethod("ApplyEnvironmentStatusCore", flags).Invoke(wizard, new object[] {
                     new RuntimeEnvironmentStatus {
                         PythonCompatible = true, CudaReady = true, EngineReady = true,
@@ -2536,8 +4636,36 @@ internal static class RuntimeChecks
                         "Wizard auto-generates " + name + " once the runtime is ready");
                 }
                 Assert(status.Text.Contains(SetupWizardForm.ContextConfigs.Length.ToString()) && !status.Text.Contains("△") &&
-                    status.ForeColor == Color.FromArgb(78, 211, 154),
-                    "Auto-generated configs turn the status green without Save: " + status.Text);
+                    status.ForeColor == Color.FromArgb(132, 144, 158),
+                    "Auto-generated configs mark the automatic config status ready without Save: " + status.Text);
+                Assert(type.GetField("exeStatus", flags) == null && type.GetField("depsStatus", flags) == null,
+                    "Wizard merges basalt.exe into the engine status and Python deps into the Python status");
+                var pythonStatus = (Control)type.GetField("venvStatus", flags).GetValue(wizard);
+                var engineStatus = (Control)type.GetField("engineStatus", flags).GetValue(wizard);
+                Action<RuntimeEnvironmentStatus> apply = delegate(RuntimeEnvironmentStatus sample)
+                {
+                    type.GetMethod("ApplyEnvironmentStatusCore", flags).Invoke(wizard, new object[] { sample, false });
+                };
+                apply(new RuntimeEnvironmentStatus {
+                    HasEngine = true, PythonProbed = true, PythonCompatible = true,
+                    PythonVersion = "3.14.7", DependenciesReady = false, CudaReady = false
+                });
+                Assert(pythonStatus.Text == "✗ Python 依赖异常" && engineStatus.Text == "○ 引擎核心",
+                    "Dependency failure names the Python stage and leaves the engine pending");
+                apply(new RuntimeEnvironmentStatus {
+                    HasEngine = true, PythonProbed = true, PythonCompatible = true,
+                    PythonVersion = "3.14.7", DependenciesReady = true, CudaReady = true,
+                    EngineReady = false, DriverChecked = true, DriverStatus = DriverRequirementStatus.Supported
+                });
+                Assert(pythonStatus.Text == "✓ Python 3.14.7" && engineStatus.Text == "✗ 引擎启动失败",
+                    "Engine self-check failure turns the merged engine status red");
+                apply(new RuntimeEnvironmentStatus {
+                    HasEngine = false, PythonProbed = true, PythonCompatible = true,
+                    PythonVersion = "3.14.7", DependenciesReady = true, CudaReady = true,
+                    EngineReady = false
+                });
+                Assert(engineStatus.Text == "✗ basalt.exe 缺失",
+                    "Missing engine file is still named explicitly on the merged engine status");
                 var doc = LauncherConfig.Read(Path.Combine(fresh, SetupWizardForm.ContextConfigs[0]));
                 var entry = (Dictionary<string, object>)((IList)doc["models"])[0];
                 Assert(Equals(entry["alias"], "fresh"),
@@ -2559,8 +4687,8 @@ internal static class RuntimeChecks
                 }
                 var status = (Control)type.GetField("configStatus", flags).GetValue(wizard);
                 Assert(status.Text.Contains(SetupWizardForm.ContextConfigs.Length.ToString()) && !status.Text.Contains("△") &&
-                    status.ForeColor == Color.FromArgb(78, 211, 154),
-                    "Cached ready runtime starts with a green config status");
+                    status.ForeColor == Color.FromArgb(132, 144, 158),
+                    "Cached ready runtime starts with a de-emphasized ready config status");
             }
 
             string partial = makeRoot("partial");
@@ -2590,9 +4718,10 @@ internal static class RuntimeChecks
                         "No presets are generated without a usable model");
                 }
                 var status = (Control)type.GetField("configStatus", flags).GetValue(wizard);
-                Assert(status.Text.Contains("△") &&
-                    status.ForeColor == Color.FromArgb(240, 188, 116),
-                    "Fresh folder without a model keeps the pending config hint");
+                Assert(status.Text.Contains("自动配置") &&
+                    status.Text.Contains(SetupWizardForm.ContextConfigs.Length.ToString()) &&
+                    status.ForeColor == Color.FromArgb(132, 144, 158),
+                    "Fresh folder without a model keeps the automatic-config hint de-emphasized");
             }
         }
         finally
@@ -2804,27 +4933,11 @@ internal static class RuntimeChecks
             ModelCatalog.FormatContext(1048576) == "1M" &&
             ModelCatalog.FormatContext(200000) == "200K",
             "Catalog context labels stay compact and do not round up");
-        Assert(ModelLibraryRow.ContextNote("MoE · 1M context", 0) == "MoE" &&
-            ModelLibraryRow.ContextNote("MoE · 1M context · text", 0) == "MoE · text" &&
-            ModelLibraryRow.ContextNote("MoE · 1M context", 262144) == "最大上下文 256K · MoE",
-            "Legacy context notes are removed when the local limit is unknown or smaller");
         foreach (ModelCatalogEntry entry in ModelCatalog.Entries)
         {
-            Assert(ModelLibraryRow.ContextNote(entry.FitNote, 0)
-                    .IndexOf(" context", StringComparison.OrdinalIgnoreCase) < 0,
-                "No catalog entry keeps a legacy numeric context claim when the local limit is unknown");
-        }
-        bool wasEnglish = UiLanguage.English;
-        try
-        {
-            UiLanguage.English = true;
-            Assert(ModelLibraryRow.ContextNote("MoE · 1M context", 1048576) ==
-                "Max context 1M · MoE",
-                "Model library note is localized in English");
-        }
-        finally
-        {
-            UiLanguage.English = wasEnglish;
+            Assert(entry.Description.IndexOf(" context", StringComparison.OrdinalIgnoreCase) < 0 &&
+                entry.Description.IndexOf("最大上下文", StringComparison.Ordinal) < 0,
+                "Model library descriptions stay free of repeated context limits: " + entry.Key);
         }
 
         // The verified value is bound to the exact package file, not to a
@@ -3142,6 +5255,37 @@ internal static class RuntimeChecks
         Assert(AgentPresets.FindWorkBuddyConfigFiles(codeBuddyHome).Count == 1,
             "CodeBuddy top-level array config remains a compatibility fallback");
 
+        Assert(string.Join(",", AgentPresets.ReasoningEfforts("我的主力模型", "qwen4exp")) ==
+                "low,high,xhigh" &&
+            string.Join(",", AgentPresets.ReasoningEfforts("千问四-35B")) ==
+                "low,high,xhigh",
+            "Qwen4 keeps low/high/xhigh under custom aliases and Chinese names");
+        Assert(string.Join(",", AgentPresets.ReasoningEfforts("Qwen3.8-35B", "qwen38")) ==
+                "low,medium,xhigh",
+            "Qwen3.8 exposes only its three native efforts low/medium/xhigh");
+        string aliasBlock = AgentPresets.BuildDshProviderBlock("", dshUrl,
+            "我的主力模型", 524288, "qwen4exp");
+        Assert(aliasBlock.Contains("reasoning: high") &&
+            aliasBlock.Contains("xhigh: xhigh") &&
+            !aliasBlock.Contains("reasoning: xhigh") &&
+            !aliasBlock.Contains("max: max"),
+            "DSH config for an aliased Qwen4 model defaults to official high and exposes xhigh");
+        string dsBlock = AgentPresets.BuildDshProviderBlock("", dshUrl,
+            "DeepSeek-V4.1-Flash", 1048576, "deepseek41");
+        Assert(string.Join(",", AgentPresets.ReasoningEfforts("DeepSeek-V4.1-Flash", "deepseek41")) ==
+                "low,high,max" &&
+            dsBlock.Contains("reasoning: high") && dsBlock.Contains("max: max") &&
+            !dsBlock.Contains("medium"),
+            "DeepSeek 4.1 exposes low/high/max with official default high");
+        string ernieBlock = AgentPresets.BuildDshProviderBlock("", dshUrl,
+            "ERNIE-5.5-Flash", 131072, "ernie55");
+        Assert(ernieBlock.Contains("reasoning: high") && ernieBlock.Contains("medium: medium"),
+            "ERNIE 5.5 defaults to official high");
+        string museBlock = AgentPresets.BuildDshProviderBlock("", dshUrl,
+            "Muse-Glimmer-1.5-30B", 524288, "museglimmer");
+        Assert(museBlock.Contains("reasoning: xhigh") && museBlock.Contains("medium: medium"),
+            "Muse Glimmer defaults to official xhigh");
+
         string unknown = CreateModel(Path.Combine(root, "models", "unknown.basalt"),
             "unknownarch", 0, false, false, false);
         BasaltModelInfo unknownInfo = ContextPresets.Inspect(unknown);
@@ -3292,11 +5436,14 @@ internal static class RuntimeChecks
             using (var popup = new ContextSelectorPopup(menuItems, 5, 524288,
                 "模型上限 1M", scale, null))
             {
-                int expectedHeight = (int)Math.Round((6 + 42 * 8 + 30) * scale);
-                Assert(popup.ClientSize.Height == expectedHeight &&
+                int expectedHeight = ContextSelectorPopup.NaturalHeight(8, scale);
+                Assert(expectedHeight == (int)Math.Round((26 + 4 + 28 * 8 + 4) * scale) &&
+                    popup.ClientSize.Height == expectedHeight &&
+                    popup.ClientSize.Width >= (int)Math.Round(104 * scale) - 2 &&
+                    popup.ClientSize.Width <= (int)Math.Round(136 * scale) + 2 &&
                     popup.ActiveIndex == 5 &&
                     popup.FooterText.Contains("1M"),
-                    "Popup keeps height, current row and footer at " + scale + "x");
+                    "Popup keeps slim vertical height, current row and footer at " + scale + "x");
                 Assert(popup.RowBounds(7).Bottom <= popup.ClientSize.Height &&
                     popup.RowBounds(0).Top >= 0 &&
                     popup.RowBounds(7).Right <= popup.ClientSize.Width,
@@ -3315,6 +5462,14 @@ internal static class RuntimeChecks
                 fitted.RowBounds(7).Bottom <= fitted.ClientSize.Height &&
                 fitted.RowBounds(0).Top >= 0,
                 "A short work area shrinks the popup instead of clipping rows");
+        }
+        using (var yarnFooter = new ContextSelectorPopup(menuItems, 5, 524288,
+            "原生 256K · YaRN 扩展需重启", 1f, null))
+        {
+            Assert(yarnFooter.ClientSize.Height == (int)Math.Round((4 + 28 * 8 + 4 + 24) * 1f) &&
+                yarnFooter.ClientSize.Width <= (int)Math.Round(196 * 1f) &&
+                yarnFooter.FooterText.Contains("YaRN"),
+                "A long YaRN footer moves to its own bottom row instead of cramming the header");
         }
         foreach (float scale in new[] { 1f, 1.5f, 2f })
         {
@@ -3340,6 +5495,13 @@ internal static class RuntimeChecks
             Rectangle lowPlaced = new Rectangle(lowPoint, popupSize);
             Assert(host.Contains(lowPlaced) && lowPlaced.Bottom <= lowAnchor.Top - gap,
                 "Context selector flips above a low anchor without leaving the window at " + scale + "x");
+            Rectangle leftAnchor = new Rectangle(
+                host.Left + (int)Math.Round(200 * scale),
+                host.Top + (int)Math.Round(9 * scale),
+                (int)Math.Round(136 * scale), (int)Math.Round(42 * scale));
+            Point leftPoint = ControlForm.PlaceContextPopup(leftAnchor, popupSize, host, gap);
+            Assert(leftPoint.X == leftAnchor.Left + (int)Math.Round(gap * 0.5f),
+                "Context selector left edge aligns to the chip label start at " + scale + "x");
         }
 
         // Pre-64K preference files numbered 128K as slot 0. Loading one must
@@ -6743,21 +8905,36 @@ internal static class RuntimeChecks
         using (var pending = new LanShareForm(true, key, true, "fixture", 9123,
                    false, true))
         {
-            Assert(!pending.StatusText.Contains("已确认对外监听") &&
-                !pending.StatusText.Contains("listening on the LAN") &&
-                !pending.HostCopyEnabled && !pending.KeyCopyEnabled,
+            Assert(pending.StatusText.Contains("重启后生效") ||
+                pending.StatusText.Contains("restart to apply"),
+                "LAN dialog marks saved-but-not-applied sharing as needing a restart");
+            Assert(!pending.HostCopyEnabled && !pending.KeyCopyEnabled,
                 "LAN dialog does not present a reachable address when the running service is local-only");
+            Assert(typeof(LanShareForm).GetField("stateLabel",
+                    BindingFlags.NonPublic | BindingFlags.Instance) == null &&
+                typeof(LanShareForm).GetField("keyHint",
+                    BindingFlags.NonPublic | BindingFlags.Instance) == null,
+                "LAN dialog drops the redundant status line and key hint small print");
+            var dialogTexts = new List<string>();
+            foreach (Control item in Descendants(pending))
+            {
+                dialogTexts.Add(item.Text ?? "");
+            }
+            string joined = string.Join("|", dialogTexts.ToArray());
+            Assert(!joined.Contains("网络说明") && !joined.Contains("Network note"),
+                "LAN dialog no longer shows the network note small print");
             Assert(LayoutProblems(pending).Count == 0,
                 "LAN pending-state dialog has no overlapping controls");
         }
         using (var stopped = new LanShareForm(true, key, false, "fixture", 9123,
                    false, false))
         {
-            Assert(stopped.StatusText.Contains("待保存") ||
-                stopped.StatusText.Contains("Pending"),
-                "LAN dialog labels saved-but-not-running sharing as pending");
+            Assert(stopped.StatusText.Contains("未运行") || stopped.StatusText.Contains("Stopped"),
+                "LAN dialog labels a stopped service");
             Assert(!stopped.HostCopyEnabled,
                 "A stopped service has no copyable LAN address");
+            Assert(LayoutProblems(stopped).Count == 0,
+                "LAN stopped-state dialog has no overlapping controls");
         }
         using (var custom = new LanShareForm(true, "my-lan-key-2026", true, "fixture", 9123,
                    true, true))
@@ -6772,6 +8949,12 @@ internal static class RuntimeChecks
         {
             Assert(!invalid.KeyValid && !invalid.SaveEnabled,
                 "Invalid custom API key blocks saving");
+            var status = (System.Windows.Forms.Label)typeof(LanShareForm).GetField("copyStatus",
+                BindingFlags.NonPublic | BindingFlags.Instance).GetValue(invalid);
+            Assert(status != null && status.Text.Length > 0,
+                "Invalid API key explains itself in the footer status line");
+            Assert(LayoutProblems(invalid).Count == 0,
+                "LAN invalid-key dialog has no overlapping controls");
         }
         using (var prepared = new LanShareForm(false, "my-lan-key-2026", true, "fixture", 9123,
                    false, true))
@@ -6784,6 +8967,645 @@ internal static class RuntimeChecks
         {
             Assert(!preparedInvalid.SaveEnabled,
                 "Invalid custom API key cannot be saved while sharing is off");
+        }
+        WebUiLocalProxyChecks();
+        LanCompanionAndKaeloChecks();
+    }
+
+    private static void LanCompanionAndKaeloChecks()
+    {
+        // 1. ISO/IEC 18004 QR Code encoder mathematical checks
+        Assert(QrCodeEncoder.FormatInfoBits(0, 0) == 0x5412,
+            "QR format info vector for EC=M mask=0 matches ISO 18004");
+        Assert(QrCodeEncoder.FormatInfoBits(1, 0) == 0x77C4,
+            "QR format info vector for EC=L mask=0 matches ISO 18004");
+        Assert(QrCodeEncoder.VersionInfoBits(7) == 0x07C94,
+            "QR version 7 info vector matches ISO 18004");
+
+        string sampleUri = LanCompanionService.BuildConnectUri(
+            "http://192.168.1.10:8082", "kaelo-secret-key-2026", "Qwen4-35B-A3B", 18082, 18082, "WORKSTATION");
+        Assert(sampleUri.StartsWith("basalt://connect?v=1&", StringComparison.Ordinal) &&
+            sampleUri.Contains("8082") &&
+            sampleUri.Contains("pp=18082") &&
+            sampleUri.Contains("dp=18082"),
+            "Connect URI encodes live dynamic port and companion ports");
+
+        QrCodeMatrix qr = QrCodeEncoder.Encode(sampleUri);
+        Assert(qr.Version >= 1 && qr.Version <= 14 && qr.Size == qr.Version * 4 + 17,
+            "QR matrix size matches version formula");
+        Assert(qr.Get(0, 0) && !qr.Get(1, 1) && qr.Get(2, 2) && qr.Get(3, 3) && !qr.Get(7, 0),
+            "QR top-left finder pattern and separator are intact");
+        Assert(qr.Get(qr.Size - 8, 8),
+            "QR always-dark module is set");
+        using (var qrBmp = qr.RenderBitmap(4, 4))
+        {
+            Assert(qrBmp.Width == (qr.Size + 8) * 4 && qrBmp.Height == (qr.Size + 8) * 4,
+                "QR bitmap matches exact module + quiet-zone dimensions");
+        }
+
+        // Long 128-char custom key still encodes cleanly (Level M -> Level L fallback if needed)
+        string longUri = LanCompanionService.BuildConnectUri(
+            "http://192.168.100.200:8089", new string('K', 128), "Qwen4-35B-A3B-NVFP4-LongModelName", 18090, 18085, "DESKTOP-TEST");
+        QrCodeMatrix longQr = QrCodeEncoder.Encode(longUri);
+        Assert(longQr.Size >= 21, "Long connect URI with 128-char key encodes cleanly");
+
+        // 2. Peer merge and normalization checks
+        Assert(LanCompanionService.NormalizeDeviceType("phone", "", "") == LanDeviceType.Phone &&
+            LanCompanionService.NormalizeDeviceType("", "kaelo", "") == LanDeviceType.Phone &&
+            LanCompanionService.NormalizeDeviceType("mobile", "", "") == LanDeviceType.Phone &&
+            LanCompanionService.NormalizeDeviceType("tablet", "", "") == LanDeviceType.Tablet &&
+            LanCompanionService.NormalizeDeviceType("desktop", "", "") == LanDeviceType.Desktop,
+            "Device type normalization recognizes kaelo and mobile aliases");
+
+        var merged = LanCompanionService.MergePeers(
+            new[] { "192.168.1.42", "192.168.1.99" },
+            new[]
+            {
+                new LanPeerInfo
+                {
+                    Ip = "192.168.1.42",
+                    ClientId = "kaelo-1",
+                    App = "kaelo",
+                    DisplayName = "kaelo",
+                    DeviceType = LanDeviceType.Phone,
+                    DeviceModel = "Xiaomi 15",
+                    Status = "connected",
+                    Identified = true,
+                    LastSeenUtc = DateTime.UtcNow
+                }
+            });
+        Assert(merged.Count == 2 &&
+            merged[0].Identified && merged[0].DisplayName == "kaelo" && merged[0].DeviceType == LanDeviceType.Phone &&
+            !merged[1].Identified && merged[1].DisplayName == "192.168.1.99",
+            "Identified kaelo presence replaces raw IP entry without duplication");
+
+        // 3. Live companion HTTP presence + dynamic port info + UDP discovery checks (loopback)
+        int liveApiPort = 8082; // Simulate 8081 occupied -> running on 8082
+        string secretKey = "kaelo-live-key-2026";
+        string liveModel = "Qwen4-35B-A3B";
+        using (var companion = new LanCompanionService(
+            delegate
+            {
+                return new LanCompanionState
+                {
+                    ApiPort = liveApiPort,
+                    ApiKey = secretKey,
+                    ModelName = liveModel,
+                    Running = true,
+                    LanActive = true,
+                    HostName = "TEST-HOST"
+                };
+            }, 0, 0, IPAddress.Loopback))
+        {
+            Assert(companion.IsRunning && companion.PresencePort > 0 && companion.DiscoveryPort > 0,
+                "LAN companion starts both HTTP presence and UDP discovery listeners");
+
+            string hostHeader = "127.0.0.1:" + companion.PresencePort;
+            string unauth = ProxyRawRequest(companion.PresencePort,
+                "GET /v1/lan/info HTTP/1.1\r\nHost: " + hostHeader + "\r\n\r\n");
+            Assert(unauth.StartsWith("HTTP/1.1 401", StringComparison.Ordinal),
+                "Companion /v1/lan/info rejects unauthenticated requests");
+
+            string wrongAuth = ProxyRawRequest(companion.PresencePort,
+                "GET /v1/lan/info HTTP/1.1\r\nHost: " + hostHeader + "\r\nAuthorization: Bearer wrong-key\r\n\r\n");
+            Assert(wrongAuth.StartsWith("HTTP/1.1 401", StringComparison.Ordinal),
+                "Companion /v1/lan/info rejects invalid Bearer key");
+
+            string infoResp = ProxyRawRequest(companion.PresencePort,
+                "GET /v1/lan/info HTTP/1.1\r\nHost: " + hostHeader + "\r\nAuthorization: Bearer " + secretKey + "\r\n\r\n");
+            Assert(infoResp.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) &&
+                infoResp.Contains("\"api_port\":8082") &&
+                infoResp.Contains("\"model\":\"Qwen4-35B-A3B\""),
+                "Companion /v1/lan/info returns live non-8081 API port and model");
+
+            // Simulate Basalt moving to 8083 on next launch -> companion immediately serves 8083
+            liveApiPort = 8083;
+            string presenceBody = "{\"client_id\":\"kaelo-phone-1\",\"app\":\"kaelo\",\"name\":\"kaelo\",\"device_type\":\"phone\",\"device_model\":\"Xiaomi 15\",\"os\":\"android\",\"status\":\"connected\"}";
+            byte[] presenceBytes = Encoding.UTF8.GetBytes(presenceBody);
+            string presResp = ProxyRawRequest(companion.PresencePort,
+                "POST /v1/lan/presence HTTP/1.1\r\nHost: " + hostHeader +
+                "\r\nAuthorization: Bearer " + secretKey +
+                "\r\nContent-Type: application/json\r\nContent-Length: " + presenceBytes.Length +
+                "\r\n\r\n" + presenceBody);
+            Assert(presResp.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) &&
+                presResp.Contains("\"ok\":true") &&
+                presResp.Contains("\"api_port\":8083"),
+                "Presence heartbeat registers kaelo and echoes updated API port 8083");
+
+            var active = companion.ActivePeers();
+            Assert(active.Count == 1 &&
+                active[0].DisplayName == "kaelo" &&
+                active[0].DeviceType == LanDeviceType.Phone &&
+                active[0].DeviceModel == "Xiaomi 15" &&
+                !active[0].IsGenerating,
+                "Companion tracks kaelo as an identified phone peer");
+
+            string busyBody = "{\"client_id\":\"kaelo-phone-1\",\"app\":\"kaelo\",\"name\":\"kaelo\",\"device_type\":\"phone\",\"status\":\"generating\"}";
+            byte[] busyBytes = Encoding.UTF8.GetBytes(busyBody);
+            ProxyRawRequest(companion.PresencePort,
+                "POST /v1/lan/presence HTTP/1.1\r\nHost: " + hostHeader +
+                "\r\nAuthorization: Bearer " + secretKey +
+                "\r\nContent-Type: application/json\r\nContent-Length: " + busyBytes.Length +
+                "\r\n\r\n" + busyBody);
+            active = companion.ActivePeers();
+            Assert(active.Count == 1 && active[0].IsGenerating,
+                "Presence update transitions kaelo peer to generating state");
+
+            // UDP discovery probe returns live port 8083 and presence port without leaking API key
+            using (var udp = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+            {
+                udp.Client.ReceiveTimeout = 3000;
+                byte[] probe = Encoding.UTF8.GetBytes("{\"type\":\"basalt_discover\",\"protocol\":1,\"app\":\"kaelo\"}");
+                udp.Send(probe, probe.Length, new IPEndPoint(IPAddress.Loopback, companion.DiscoveryPort));
+                IPEndPoint sender = new IPEndPoint(IPAddress.Any, 0);
+                byte[] reply = udp.Receive(ref sender);
+                string replyText = Encoding.UTF8.GetString(reply);
+                Assert(replyText.Contains("\"type\":\"basalt_announce\"") &&
+                    replyText.Contains("\"api_port\":8083") &&
+                    replyText.Contains("\"presence_port\":" + companion.PresencePort) &&
+                    replyText.Contains("\"auth_required\":true") &&
+                    replyText.Contains("\"pairing\":true") &&
+                    !replyText.Contains(secretKey),
+                    "UDP discovery announces live port 8083, pairing support and companion port without leaking API key");
+            }
+
+            // LAN pairing: kaelo requests without the key; access is granted only after console approval.
+            string pairInfoResp = ProxyRawRequest(companion.PresencePort,
+                "GET /v1/lan/info HTTP/1.1\r\nHost: " + hostHeader +
+                "\r\nAuthorization: Bearer " + secretKey + "\r\n\r\n");
+            Assert(pairInfoResp.Contains("\"pairing\":true") &&
+                pairInfoResp.Contains("\"pairing_version\":1"),
+                "Companion info advertises first-party pairing capability");
+
+            // Only kaelo clients may trigger pairing; other computers/software keep needing address + API key.
+            string otherAppBody = "{\"protocol\":1,\"pairing_version\":1,\"app\":\"other-app\",\"name\":\"other-app\",\"client_id\":\"kaelo-phone-1\",\"device_type\":\"phone\",\"os\":\"android\"}";
+            byte[] otherAppBytes = Encoding.UTF8.GetBytes(otherAppBody);
+            string otherAppResp = ProxyRawRequest(companion.PresencePort,
+                "POST /v1/lan/pair/request HTTP/1.1\r\nHost: " + hostHeader +
+                "\r\nContent-Type: application/json\r\nContent-Length: " + otherAppBytes.Length +
+                "\r\n\r\n" + otherAppBody);
+            Assert(otherAppResp.StartsWith("HTTP/1.1 403", StringComparison.Ordinal) &&
+                otherAppResp.Contains("\"pairing_only_kaelo\"") &&
+                !otherAppResp.Contains(secretKey),
+                "Pairing rejects non-kaelo apps without prompting or leaking the key");
+            string spoofClientBody = "{\"protocol\":1,\"pairing_version\":1,\"app\":\"kaelo\",\"name\":\"kaelo\",\"client_id\":\"other-software-1\",\"device_type\":\"phone\",\"os\":\"android\"}";
+            byte[] spoofClientBytes = Encoding.UTF8.GetBytes(spoofClientBody);
+            string spoofClientResp = ProxyRawRequest(companion.PresencePort,
+                "POST /v1/lan/pair/request HTTP/1.1\r\nHost: " + hostHeader +
+                "\r\nContent-Type: application/json\r\nContent-Length: " + spoofClientBytes.Length +
+                "\r\n\r\n" + spoofClientBody);
+            Assert(spoofClientResp.StartsWith("HTTP/1.1 403", StringComparison.Ordinal) &&
+                spoofClientResp.Contains("\"pairing_only_kaelo\"") &&
+                companion.NextPendingPairingPrompt() == null,
+                "Pairing rejects arbitrary client ids and never opens a console prompt");
+
+            string pairBody = "{\"protocol\":1,\"pairing_version\":1,\"app\":\"kaelo\",\"name\":\"kaelo\",\"client_id\":\"kaelo-0123456789abcdef\",\"device_type\":\"phone\",\"device_model\":\"Xiaomi 15\",\"os\":\"android\",\"app_version\":\"2.9.0\"}";
+            byte[] pairBytes = Encoding.UTF8.GetBytes(pairBody);
+            string pairResp = ProxyRawRequest(companion.PresencePort,
+                "POST /v1/lan/pair/request HTTP/1.1\r\nHost: " + hostHeader +
+                "\r\nContent-Type: application/json\r\nContent-Length: " + pairBytes.Length +
+                "\r\n\r\n" + pairBody);
+            Assert(pairResp.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) &&
+                pairResp.Contains("\"status\":\"pending\"") &&
+                pairResp.Contains("\"pairing_version\":1") &&
+                !pairResp.Contains(secretKey),
+                "Pairing request returns pending status without leaking the API key");
+            var pairSer = new JavaScriptSerializer();
+            var pairFirst = pairSer.DeserializeObject(
+                pairResp.Substring(pairResp.IndexOf("\r\n\r\n", StringComparison.Ordinal) + 4))
+                as Dictionary<string, object>;
+            string pairId = Convert.ToString(pairFirst["request_id"]);
+            string pairCode = Convert.ToString(pairFirst["verify_code"]);
+            Assert(pairId.Length >= 16 && pairCode.Length == 6,
+                "Pairing request carries an opaque request id and 6-digit verify code");
+
+            string pendingStatus = ProxyRawRequest(companion.PresencePort,
+                "GET /v1/lan/pair/status?request_id=" + pairId + "&client_id=kaelo-0123456789abcdef HTTP/1.1\r\nHost: " +
+                hostHeader + "\r\n\r\n");
+            Assert(pendingStatus.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) &&
+                pendingStatus.Contains("\"status\":\"pending\"") &&
+                !pendingStatus.Contains(secretKey),
+                "Pairing status stays pending and hides the API key before approval");
+
+            string wrongClientStatus = ProxyRawRequest(companion.PresencePort,
+                "GET /v1/lan/pair/status?request_id=" + pairId + "&client_id=kaelo-ffffffffffffffff HTTP/1.1\r\nHost: " +
+                hostHeader + "\r\n\r\n");
+            Assert(wrongClientStatus.Contains("\"status\":\"expired\"") &&
+                !wrongClientStatus.Contains(secretKey),
+                "Pairing status rejects a mismatched client id without leaking the key");
+
+            LanPairRequest prompt = companion.NextPendingPairingPrompt();
+            Assert(prompt != null && prompt.RequestId == pairId && prompt.VerifyCode == pairCode &&
+                prompt.RemoteIp == "127.0.0.1" && prompt.App == "kaelo",
+                "Console surfaces a pending pairing prompt once");
+            Assert(companion.NextPendingPairingPrompt() == null,
+                "Console does not prompt twice for the same pairing request");
+            using (var pairDlg = new LanPairDialog(prompt, "Qwen4-35B-A3B"))
+            {
+                Assert(LayoutProblems(pairDlg).Count == 0,
+                    "LAN pairing consent dialog has no overlapping controls");
+            }
+
+            companion.ResolvePairing(pairId, true);
+            string approvedStatus = ProxyRawRequest(companion.PresencePort,
+                "GET /v1/lan/pair/status?request_id=" + pairId + "&client_id=kaelo-0123456789abcdef HTTP/1.1\r\nHost: " +
+                hostHeader + "\r\n\r\n");
+            Assert(approvedStatus.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) &&
+                approvedStatus.Contains("\"status\":\"approved\"") &&
+                approvedStatus.Contains("\"api_key\":\"" + secretKey + "\"") &&
+                approvedStatus.Contains("\"api_port\":8083"),
+                "Approved pairing releases the live API key and current API port");
+
+            string denyBody = "{\"protocol\":1,\"pairing_version\":1,\"app\":\"kaelo\",\"name\":\"kaelo\",\"client_id\":\"kaelo-fedcba9876543210\",\"device_type\":\"phone\",\"os\":\"android\"}";
+            byte[] denyBytes = Encoding.UTF8.GetBytes(denyBody);
+            string denyResp = ProxyRawRequest(companion.PresencePort,
+                "POST /v1/lan/pair/request HTTP/1.1\r\nHost: " + hostHeader +
+                "\r\nContent-Type: application/json\r\nContent-Length: " + denyBytes.Length +
+                "\r\n\r\n" + denyBody);
+            var denyFirst = pairSer.DeserializeObject(
+                denyResp.Substring(denyResp.IndexOf("\r\n\r\n", StringComparison.Ordinal) + 4))
+                as Dictionary<string, object>;
+            string denyId = Convert.ToString(denyFirst["request_id"]);
+            LanPairRequest denyPrompt = companion.NextPendingPairingPrompt();
+            Assert(denyPrompt != null && denyPrompt.RequestId == denyId,
+                "Second kaelo client creates its own pending pairing prompt");
+            companion.ResolvePairing(denyId, false);
+            string deniedStatus = ProxyRawRequest(companion.PresencePort,
+                "GET /v1/lan/pair/status?request_id=" + denyId + "&client_id=kaelo-fedcba9876543210 HTTP/1.1\r\nHost: " +
+                hostHeader + "\r\n\r\n");
+            Assert(deniedStatus.Contains("\"status\":\"denied\"") && !deniedStatus.Contains(secretKey),
+                "Denied pairing never discloses the API key");
+
+            // Offline status immediately clears the peer from topology
+            string offlineBody = "{\"client_id\":\"kaelo-phone-1\",\"app\":\"kaelo\",\"status\":\"offline\"}";
+            byte[] offlineBytes = Encoding.UTF8.GetBytes(offlineBody);
+            ProxyRawRequest(companion.PresencePort,
+                "POST /v1/lan/presence HTTP/1.1\r\nHost: " + hostHeader +
+                "\r\nAuthorization: Bearer " + secretKey +
+                "\r\nContent-Type: application/json\r\nContent-Length: " + offlineBytes.Length +
+                "\r\n\r\n" + offlineBody);
+            Assert(companion.ActivePeers().Count == 0,
+                "Offline presence removes kaelo peer immediately");
+        }
+
+        // 4. QR dialog and hosted topology layout checks with kaelo phone peer
+        using (var qrDlg = new LanQrDialog(sampleUri, "http://192.168.1.10:8082", "Qwen4-35B-A3B", 18082, 18082))
+        {
+            Assert(LayoutProblems(qrDlg).Count == 0,
+                "LAN QR pairing dialog has no overlapping controls");
+        }
+
+        var prevPeersOverride = LanShareNetwork.ActivePeersOverride;
+        var prevCompanionOverride = LanShareNetwork.CompanionPeersOverride;
+        try
+        {
+            LanShareNetwork.ActivePeersOverride = delegate { return new List<string> { "192.168.1.42" }; };
+            LanShareNetwork.CompanionPeersOverride = delegate
+            {
+                return new List<LanPeerInfo>
+                {
+                    new LanPeerInfo
+                    {
+                        Ip = "192.168.1.42",
+                        ClientId = "kaelo-1",
+                        App = "kaelo",
+                        DisplayName = "kaelo",
+                        DeviceType = LanDeviceType.Phone,
+                        DeviceModel = "Xiaomi 15",
+                        Status = "connected",
+                        Identified = true,
+                        LastSeenUtc = DateTime.UtcNow
+                    }
+                };
+            };
+            using (var hostWin = new Form())
+            using (var lanPage = new LanShareForm(true, secretKey, true, "Qwen4-35B-A3B", 8082, true, true))
+            {
+                hostWin.StartPosition = FormStartPosition.Manual;
+                hostWin.Location = new Point(-30000, -30000);
+                hostWin.ShowInTaskbar = false;
+                hostWin.FormBorderStyle = FormBorderStyle.None;
+                hostWin.ClientSize = new Size(760, 500);
+                lanPage.Dock = DockStyle.Fill;
+                hostWin.Controls.Add(lanPage);
+                hostWin.Show();
+                try
+                {
+                    lanPage.ApplyHostScale(1f);
+                    lanPage.ApplyPageTheme();
+                    var wsField = typeof(B3PageControl).GetField("WorkspaceLayout",
+                        BindingFlags.NonPublic | BindingFlags.Instance);
+                    var wsLayout = wsField == null ? null : wsField.GetValue(lanPage) as Action<int, int>;
+                    Assert(wsLayout != null, "LanShareForm defines WorkspaceLayout");
+                    wsLayout(740, 480);
+                    MethodInfo poll = typeof(LanShareForm).GetMethod("PollLivePeers",
+                        BindingFlags.NonPublic | BindingFlags.Instance);
+                    poll.Invoke(lanPage, null);
+
+                    var badge = (Label)typeof(LanShareForm).GetField("topologyBadge",
+                        BindingFlags.NonPublic | BindingFlags.Instance).GetValue(lanPage);
+                    Assert(badge != null && badge.Text.Contains("kaelo"),
+                        "Hosted LAN topology badge shows identified kaelo peer");
+                    var topoCard = (Control)typeof(LanShareForm).GetField("topologyCard",
+                        BindingFlags.NonPublic | BindingFlags.Instance).GetValue(lanPage);
+                    var qrBtn = (Control)typeof(LanShareForm).GetField("qrConnect",
+                        BindingFlags.NonPublic | BindingFlags.Instance).GetValue(lanPage);
+                    Assert(topoCard != null && topoCard.Visible,
+                        "Hosted LAN page displays topology companion card");
+                    wsLayout(500, 320);
+                    Assert(!topoCard.Visible && qrBtn.Visible && qrBtn.Enabled && qrBtn.Bottom <= 320,
+                        "Compact LAN layout keeps QR in the footer");
+                    Assert(LayoutProblems(lanPage).Count == 0, "Compact LAN layout has no overlaps");
+                    wsLayout(740, 480);
+                    Assert(qrBtn != null && qrBtn.Visible && qrBtn.Enabled,
+                        "Hosted LAN page enables QR connect button when LAN sharing is active");
+                    Assert(LayoutProblems(lanPage).Count == 0,
+                        "Hosted LAN page with kaelo topology and QR button has no overlapping controls");
+                    using (var bmp = new Bitmap(760, 500))
+                    {
+                        lanPage.DrawToBitmap(bmp, new Rectangle(0, 0, 760, 500));
+                    }
+                }
+                finally
+                {
+                    hostWin.Close();
+                }
+            }
+        }
+        finally
+        {
+            LanShareNetwork.ActivePeersOverride = prevPeersOverride;
+            LanShareNetwork.CompanionPeersOverride = prevCompanionOverride;
+        }
+    }
+
+    private sealed class LocalProxyFixture : IDisposable
+    {
+        private readonly TcpListener listener;
+        private readonly List<string> requests = new List<string>();
+        private readonly object gate = new object();
+        private volatile bool stopped;
+
+        internal int Port { get; private set; }
+
+        internal LocalProxyFixture()
+        {
+            listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start(16);
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Task.Factory.StartNew(AcceptLoop, TaskCreationOptions.LongRunning);
+        }
+
+        internal string[] Requests()
+        {
+            lock (gate)
+            {
+                return requests.ToArray();
+            }
+        }
+
+        private void AcceptLoop()
+        {
+            while (!stopped)
+            {
+                TcpClient client;
+                try { client = listener.AcceptTcpClient(); }
+                catch { break; }
+                Task.Factory.StartNew(delegate { Serve(client); });
+            }
+        }
+
+        private void Serve(TcpClient client)
+        {
+            try
+            {
+                using (client)
+                {
+                    client.ReceiveTimeout = 10000;
+                    client.SendTimeout = 10000;
+                    NetworkStream raw = client.GetStream();
+                    var stream = new BufferedStream(raw, 4096);
+                    var head = new MemoryStream();
+                    int match = 0;
+                    while (true)
+                    {
+                        int b = stream.ReadByte();
+                        if (b < 0) return;
+                        head.WriteByte((byte)b);
+                        if (b == (match % 2 == 0 ? 13 : 10))
+                        {
+                            match++;
+                            if (match == 4) break;
+                        }
+                        else
+                        {
+                            match = b == 13 ? 1 : 0;
+                        }
+                    }
+                    byte[] headBytes = head.ToArray();
+                    string headText = Encoding.ASCII.GetString(headBytes, 0, headBytes.Length);
+                    string[] lines = headText.Split(new[] { "\r\n" },
+                        StringSplitOptions.RemoveEmptyEntries);
+                    int contentLength = 0;
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        if (lines[i].StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            contentLength = int.Parse(lines[i].Substring(15).Trim(),
+                                CultureInfo.InvariantCulture);
+                        }
+                    }
+                    var body = new byte[contentLength];
+                    int got = 0;
+                    while (got < contentLength)
+                    {
+                        int read = stream.Read(body, got, contentLength - got);
+                        if (read <= 0) break;
+                        got += read;
+                    }
+                    lock (gate)
+                    {
+                        requests.Add(headText + Encoding.UTF8.GetString(body, 0, got));
+                    }
+                    if (lines.Length > 0 &&
+                        lines[0].IndexOf(" /stream ", StringComparison.Ordinal) >= 0)
+                    {
+                        byte[] part1 = Encoding.ASCII.GetBytes(
+                            "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: one\n\n");
+                        raw.Write(part1, 0, part1.Length);
+                        raw.Flush();
+                        Thread.Sleep(250);
+                        byte[] part2 = Encoding.ASCII.GetBytes("data: two\n\n");
+                        raw.Write(part2, 0, part2.Length);
+                        raw.Flush();
+                    }
+                    else
+                    {
+                        byte[] response = Encoding.ASCII.GetBytes(
+                            "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello");
+                        raw.Write(response, 0, response.Length);
+                        raw.Flush();
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public void Dispose()
+        {
+            stopped = true;
+            try { listener.Stop(); } catch { }
+        }
+    }
+
+    private static string ProxyRawRequest(int port, string raw)
+    {
+        using (var client = new TcpClient())
+        {
+            client.Connect(IPAddress.Loopback, port);
+            client.ReceiveTimeout = 5000;
+            client.SendTimeout = 5000;
+            NetworkStream stream = client.GetStream();
+            byte[] data = Encoding.UTF8.GetBytes(raw);
+            stream.Write(data, 0, data.Length);
+            stream.Flush();
+            var response = new MemoryStream();
+            byte[] buffer = new byte[4096];
+            while (true)
+            {
+                int read;
+                try { read = stream.Read(buffer, 0, buffer.Length); }
+                catch { break; }
+                if (read <= 0) break;
+                response.Write(buffer, 0, read);
+            }
+            return Encoding.UTF8.GetString(response.ToArray());
+        }
+    }
+
+    private static void WebUiLocalProxyChecks()
+    {
+        int originalPort = ServerEndpoint.Port;
+        string key = "relay-key-2026";
+        using (var upstream = new LocalProxyFixture())
+        using (var proxy = new WebUiLocalProxy(delegate { return key; }))
+        {
+            ServerEndpoint.Use(upstream.Port);
+            try
+            {
+                Assert(proxy.Port > 0 &&
+                    proxy.Url.StartsWith("http://127.0.0.1:", StringComparison.Ordinal) &&
+                    proxy.Url.EndsWith("/", StringComparison.Ordinal),
+                    "Web UI relay exposes a loopback URL");
+                string host = "127.0.0.1:" + proxy.Port;
+
+                string ok = ProxyRawRequest(proxy.Port,
+                    "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: test\r\n\r\n");
+                Assert(ok.Contains("hello"), "Web UI relay returns the upstream response");
+                string[] seen = upstream.Requests();
+                Assert(seen.Length == 1 && seen[0].StartsWith("GET / HTTP/1.1", StringComparison.Ordinal) &&
+                    seen[0].Contains("Authorization: Bearer relay-key-2026"),
+                    "Web UI relay injects the LAN API key");
+                Assert(seen[0].Contains("Host: " + host) &&
+                    seen[0].Contains("Connection: close"),
+                    "Web UI relay keeps the browser Host and closes the upstream connection");
+
+                string body = "{\"prompt\":\"hi\"}";
+                string posted = ProxyRawRequest(proxy.Port,
+                    "POST /v1/chat HTTP/1.1\r\nHost: " + host +
+                    "\r\nOrigin: http://" + host +
+                    "\r\nContent-Type: application/json\r\nContent-Length: " + body.Length +
+                    "\r\n\r\n" + body);
+                Assert(posted.Contains("hello"), "Web UI relay relays POST responses");
+                seen = upstream.Requests();
+                Assert(seen.Length == 2 && seen[1].EndsWith(body, StringComparison.Ordinal) &&
+                    seen[1].Contains("Authorization: Bearer relay-key-2026"),
+                    "Web UI relay forwards the POST body with the key");
+
+                key = "second-key-2026";
+                ProxyRawRequest(proxy.Port, "GET /next HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
+                seen = upstream.Requests();
+                Assert(seen.Length == 3 && seen[2].Contains("Authorization: Bearer second-key-2026"),
+                    "Web UI relay follows the current key");
+
+                key = null;
+                ProxyRawRequest(proxy.Port, "GET /local HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
+                seen = upstream.Requests();
+                Assert(seen.Length == 4 && !seen[3].Contains("Authorization:"),
+                    "Web UI relay adds no key when LAN sharing is off");
+
+                int before = upstream.Requests().Length;
+                string crossOrigin = ProxyRawRequest(proxy.Port,
+                    "POST /api/x HTTP/1.1\r\nHost: " + host +
+                    "\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n");
+                Assert(crossOrigin.StartsWith("HTTP/1.1 403", StringComparison.Ordinal) &&
+                    upstream.Requests().Length == before,
+                    "Web UI relay rejects cross-origin requests without forwarding them");
+                string crossSite = ProxyRawRequest(proxy.Port,
+                    "GET / HTTP/1.1\r\nHost: " + host + "\r\nSec-Fetch-Site: cross-site\r\n\r\n");
+                Assert(crossSite.StartsWith("HTTP/1.1 403", StringComparison.Ordinal) &&
+                    upstream.Requests().Length == before,
+                    "Web UI relay rejects cross-site fetches without forwarding them");
+                string badHost = ProxyRawRequest(proxy.Port,
+                    "GET / HTTP/1.1\r\nHost: rebinding.example:" + proxy.Port + "\r\n\r\n");
+                Assert(badHost.StartsWith("HTTP/1.1 403", StringComparison.Ordinal) &&
+                    upstream.Requests().Length == before,
+                    "Web UI relay rejects foreign Host headers without forwarding them");
+                string localhost = ProxyRawRequest(proxy.Port,
+                    "GET / HTTP/1.1\r\nHost: localhost:" + proxy.Port +
+                    "\r\nOrigin: http://localhost:" + proxy.Port + "\r\n\r\n");
+                Assert(localhost.Contains("hello"),
+                    "Web UI relay accepts the localhost loopback alias");
+
+                key = "relay-key-2026";
+                using (var client = new TcpClient())
+                {
+                    client.Connect(IPAddress.Loopback, proxy.Port);
+                    client.ReceiveTimeout = 5000;
+                    NetworkStream stream = client.GetStream();
+                    byte[] request = Encoding.ASCII.GetBytes(
+                        "GET /stream HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
+                    stream.Write(request, 0, request.Length);
+                    stream.Flush();
+                    var received = new StringBuilder();
+                    byte[] chunk = new byte[1024];
+                    bool sawFirstEventAlone = false;
+                    while (true)
+                    {
+                        int read = stream.Read(chunk, 0, chunk.Length);
+                        if (read <= 0) break;
+                        received.Append(Encoding.ASCII.GetString(chunk, 0, read));
+                        string sofar = received.ToString();
+                        if (!sawFirstEventAlone && sofar.Contains("data: one") &&
+                            !sofar.Contains("data: two"))
+                        {
+                            sawFirstEventAlone = true;
+                        }
+                    }
+                    string streamed = received.ToString();
+                    Assert(streamed.Contains("data: one") && streamed.Contains("data: two"),
+                        "Web UI relay forwards streamed event responses");
+                    Assert(sawFirstEventAlone,
+                        "Web UI relay flushes streamed events before the upstream closes");
+                }
+
+                int deadPort;
+                using (var dead = new LocalProxyFixture())
+                {
+                    deadPort = dead.Port;
+                }
+                ServerEndpoint.Use(deadPort);
+                string offline = ProxyRawRequest(proxy.Port,
+                    "GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
+                Assert(offline.StartsWith("HTTP/1.1 502", StringComparison.Ordinal),
+                    "Web UI relay reports 502 when the service is down");
+            }
+            finally
+            {
+                ServerEndpoint.Use(originalPort);
+            }
         }
     }
 
@@ -9474,6 +12296,7 @@ internal static class RuntimeChecks
                 var download = library.GetType().GetField("download", flags);
                 library.GetType().GetField("busy", flags).SetValue(library, true);
                 download.SetValue(library, cancel);
+                Func<Control, Form> pageHost = delegate(Control page) { return page.FindForm(); };
                 int step = 0;
                 timer.Tick += delegate
                 {
@@ -9486,26 +12309,30 @@ internal static class RuntimeChecks
                                 !wizard.MinimizeBox && !wizard.ShowInTaskbar &&
                                 !notice.MinimizeBox,
                                 "Model library minimizes to taskbar; wizard and compact error notice cannot minimize");
-                            SendMessage(library.Handle, 0x112, (IntPtr)0xf020, IntPtr.Zero);
+                            Assert(pageHost(library) != null && pageHost(library).MinimizeBox &&
+                                pageHost(library).ShowInTaskbar &&
+                                pageHost(wizard) != null && !pageHost(wizard).MinimizeBox && !pageHost(wizard).ShowInTaskbar,
+                                "B3-IV standalone page hosts mirror page chrome flags");
+                            SendMessage(pageHost(library).Handle, 0x112, (IntPtr)0xf020, IntPtr.Zero);
                             break;
                         case 3:
                             Assert(!TrayHost.Background && library.Modal && wizard.Modal &&
                                 library.WindowState == FormWindowState.Minimized,
                                 "Minimize button goes to taskbar, not tray");
-                            ShowWindow(library.Handle, 9);
+                            ShowWindow(pageHost(library).Handle, 9);
                             break;
                         case 4:
                             Assert(library.Visible && library.WindowState != FormWindowState.Minimized &&
                                 library.Modal && wizard.Modal && !TrayHost.Background,
                                 "Minimized model library restores from the taskbar");
-                            SendMessage(library.Handle, 0x112, (IntPtr)0xf060, IntPtr.Zero);
+                            SendMessage(pageHost(library).Handle, 0x112, (IntPtr)0xf060, IntPtr.Zero);
                             break;
                         case 5:
                             Assert(library.Modal && wizard.Modal && !TrayHost.Background &&
                                 library.WindowState == FormWindowState.Minimized &&
                                 IsWindowVisible(main.Handle) && !cancel.IsCancellationRequested,
                                 "Closing downloading library minimizes it, keeps modal state and keeps download alive without hiding the app");
-                            ShowWindow(library.Handle, 9);
+                            ShowWindow(pageHost(library).Handle, 9);
                             break;
                         case 6:
                             Assert(library.Visible && library.WindowState != FormWindowState.Minimized &&
@@ -9515,25 +12342,30 @@ internal static class RuntimeChecks
                             break;
                         case 7:
                             Assert(TrayHost.Background && !IsWindowVisible(main.Handle) &&
-                                !IsWindowVisible(wizard.Handle) && !IsWindowVisible(library.Handle) &&
+                                !IsWindowVisible(pageHost(wizard).Handle) && !IsWindowVisible(pageHost(library).Handle) &&
                                 library.Modal && wizard.Modal && !cancel.IsCancellationRequested,
                                 "Hiding to tray keeps modal state and download");
-                            notice.ShowDialog(library);
+                            notice.ShowDialog(pageHost(library));
                             break;
                         case 8:
                             Assert(notice.Modal && !IsWindowVisible(notice.Handle), "New notices stay in background");
                             SendMessage(main.Handle, TrayHost.RestoreMessage, IntPtr.Zero, IntPtr.Zero);
                             break;
                         case 9:
-                            Assert(IsWindowVisible(notice.Handle) && IsWindowVisible(library.Handle) &&
-                                IsWindowVisible(wizard.Handle) && IsWindowVisible(main.Handle) &&
-                                IsWindowEnabled(notice.Handle) && IsWindowEnabled(library.Handle) &&
-                                !IsWindowEnabled(wizard.Handle) && !cancel.IsCancellationRequested,
-                                "Restore through existing-instance signal; notice enabled, model library stays a modeless enabled tool window, wizard remains blocked");
+                            Assert(IsWindowVisible(notice.Handle) && IsWindowVisible(pageHost(library).Handle) &&
+                                IsWindowVisible(pageHost(wizard).Handle) && IsWindowVisible(main.Handle) &&
+                                IsWindowEnabled(notice.Handle) && IsWindowEnabled(pageHost(library).Handle) &&
+                                !IsWindowEnabled(pageHost(wizard).Handle) && !cancel.IsCancellationRequested,
+                                "Restore through existing-instance signal; notice enabled, model library stays a modeless enabled tool window, wizard remains blocked [n=" +
+                                IsWindowVisible(notice.Handle) + "," + IsWindowEnabled(notice.Handle) +
+                                " lib=" + IsWindowVisible(pageHost(library).Handle) + "," + IsWindowEnabled(pageHost(library).Handle) +
+                                " wiz=" + IsWindowVisible(pageHost(wizard).Handle) + "," + IsWindowEnabled(pageHost(wizard).Handle) +
+                                " main=" + IsWindowVisible(main.Handle) + " cancel=" + cancel.IsCancellationRequested +
+                                " bg=" + TrayHost.Background + "]");
                             notice.Close();
                             break;
                         case 10:
-                            Assert(IsWindowEnabled(library.Handle) && !IsWindowEnabled(wizard.Handle) && library.Modal,
+                            Assert(IsWindowEnabled(pageHost(library).Handle) && !IsWindowEnabled(pageHost(wizard).Handle) && library.Modal,
                                 "Back to the same library");
                             typeof(ModelLibraryForm).GetMethod("CancelActiveDownload", flags)
                                 .Invoke(library, new object[] { false });
@@ -9705,10 +12537,9 @@ internal static class RuntimeChecks
         {
             wizard.CreateControl();
             string display = wizard.SetImportedPackageForDestination(zipPath, targetDir);
-            Assert(string.Equals(display,
-                Path.Combine(targetDir, "basalt-v0.7.3-windows-x64.zip"),
+            Assert(string.Equals(display, Path.GetFullPath(targetDir),
                 StringComparison.OrdinalIgnoreCase),
-                "Imported ZIP display path preserves selected target folder");
+                "Imported ZIP keeps the current target directory without creating a subfolder");
 
             var flags = System.Reflection.BindingFlags.NonPublic |
                 System.Reflection.BindingFlags.Instance;
@@ -9725,9 +12556,36 @@ internal static class RuntimeChecks
                 "Wizard retains imported package and selected destination folder");
 
             string extracted = pkg.Extract(dest);
-            Assert(extracted.StartsWith(Path.GetFullPath(targetDir) + Path.DirectorySeparatorChar,
+            Assert(string.Equals(extracted, Path.GetFullPath(targetDir),
                 StringComparison.OrdinalIgnoreCase) && RuntimeLayout.IsRoot(extracted),
-                "Extracted runtime lives under the selected target folder");
+                "Extracted runtime is written directly into the selected target folder");
+            File.WriteAllText(Path.Combine(targetDir, "user-config.json"), "keep");
+            File.WriteAllText(Path.Combine(targetDir, "bin", "stale.txt"), "old");
+            pkg.Extract(dest);
+            Assert(File.Exists(Path.Combine(targetDir, "user-config.json")) &&
+                !File.Exists(Path.Combine(targetDir, "bin", "stale.txt")) &&
+                RuntimeLayout.IsRoot(dest),
+                "In-place ZIP overwrite keeps user files and replaces package directories");
+
+            wizard.SetImportedPackageForDestination(zipPath, targetDir);
+            rootBox.Text = Path.Combine(root, "another-target");
+            Assert(importedField.GetValue(wizard) == null,
+                "Changing the target directory discards the pending imported ZIP from cache");
+
+            Assert(SetupWizardForm.NormalizeImportTarget("") == null &&
+                SetupWizardForm.NormalizeImportTarget("   ") == null,
+                "ZIP import requires the import directory to be chosen in the wizard field");
+            string emptyDir = Path.Combine(root, "wizard-empty-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(emptyDir);
+            rootBox.Text = emptyDir;
+            typeof(SetupWizardForm).GetMethod("RefreshEnvironment", flags)
+                .Invoke(wizard, new object[] { true });
+            var vcLabel = (Label)typeof(SetupWizardForm).GetField("vcStatus", flags)
+                .GetValue(wizard);
+            Assert(vcLabel != null && !vcLabel.Text.StartsWith("✓"),
+                "Wizard does not mark VC++ runtime ready before the folder has a Basalt runtime");
+            Assert(typeof(SetupWizardForm).GetField("driverStatus", flags) == null,
+                "Wizard does not display a GPU driver status row");
         }
     }
 
@@ -10351,6 +13209,45 @@ internal static class RuntimeChecks
                     "feat", EngineTuning.Load(featRoot, featModel, "feat")) == "quality",
                 "C3: committing after Save writes the matching profile label");
 
+            // AutoTune success & Custom selection must not display extra status text above bottom buttons.
+            using (var statusForm = new EngineTuningForm(featRoot, featModel, null, "feat"))
+            {
+                statusForm.TuningEnvironmentForTests = MakePoolEnvironment(
+                    invariantCards.ToArray(), 49152, invariantCpu);
+                var statusLbl = (Label)typeof(EngineTuningForm).GetField("statusLabel", flags).GetValue(statusForm);
+                typeof(EngineTuningForm).GetMethod("AutoTune", flags).Invoke(statusForm, new object[] { AutoTuningProfile.Balanced });
+                Assert(string.IsNullOrEmpty(statusLbl.Text),
+                    "AutoTune success does not display extra summary/warning text in statusLabel");
+                typeof(EngineTuningForm).GetMethod("ChooseAutoProfile", flags).Invoke(statusForm, new object[] { AutoTuningProfile.Custom });
+                Assert(string.IsNullOrEmpty(statusLbl.Text),
+                    "Choosing Custom does not display extra hint text in statusLabel");
+            }
+
+            // Regenerating configs when a saved auto_profile exists must restore that profile instead of flipping to Custom.
+            string regenRoot = Path.Combine(root, "regen-balanced");
+            string regenModel = CreateModel(Path.Combine(regenRoot, "models", "regen.basalt"), "qwen4exp", 1048576, true, true, true);
+            SetupWizardForm.EnsureConfigs(regenRoot, regenModel, "regen");
+            BasaltModelInfo regenInfo = BasaltModelInspector.Inspect(regenModel);
+            EngineTuning.SaveAutoProfileSelection(regenRoot, regenInfo, "regen",
+                "balanced", EngineTuning.Load(regenRoot, regenModel, "regen"));
+            foreach (string cfgName in SetupWizardForm.ContextConfigs)
+            {
+                string cfgPath = Path.Combine(regenRoot, cfgName);
+                if (File.Exists(cfgPath)) File.Delete(cfgPath);
+            }
+            Assert(SetupWizardForm.EnsureConfigs(regenRoot, regenModel, "regen") == 8,
+                "Regenerates all eight presets after configs are cleared");
+            EngineTuning regenLoaded = EngineTuning.Load(regenRoot, regenModel, "regen");
+            Assert(EngineTuning.ReadSavedAutoProfile(regenRoot, regenInfo, "regen", regenLoaded) == "balanced",
+                "Regenerated presets preserve saved balanced profile");
+            using (var regenForm = new EngineTuningForm(regenRoot, regenModel, regenLoaded, "regen"))
+            {
+                var loadedProfile = (AutoTuningProfile)typeof(EngineTuningForm)
+                    .GetField("autoProfile", flags).GetValue(regenForm);
+                Assert(loadedProfile == AutoTuningProfile.Balanced,
+                    "EngineTuningForm stays on Balanced after config regeneration");
+            }
+
             // ---------- C2: launch document recomputes auto profile per context ----------
             string[] presetFiles = SetupWizardForm.ContextConfigs;
             string[] presetPaths = new string[presetFiles.Length];
@@ -10504,23 +13401,53 @@ internal static class RuntimeChecks
                     "C2: final preset bytes are byte-identical: " + presetFiles[i]);
             }
 
-            // Header layout: the history icon follows the rendered title and leaves a
-            // gap before the right-side context chip.
+            // B3 layout: sidebar Run history row is visible, enabled, accessible and full-width;
+            // header modelButton, contextChip and startButton do not overlap in client coordinates.
             using (var panelForm = new ControlForm())
             {
                 var cfFlags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
                 ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", cfFlags)
                     .GetValue(panelForm)).Stop();
+                IntPtr forceHandle = panelForm.Handle;
                 var layoutMethod = typeof(ControlForm).GetMethod("ApplyResponsiveLayout", cfFlags);
                 layoutMethod.Invoke(panelForm, null);
                 var hist = (Control)typeof(ControlForm).GetField("historyButton", cfFlags).GetValue(panelForm);
-                var title = (Control)typeof(ControlForm).GetField("titleLabel", cfFlags).GetValue(panelForm);
+                var modelBtn = (Control)typeof(ControlForm).GetField("modelButton", cfFlags).GetValue(panelForm);
                 var chip = (Control)typeof(ControlForm).GetField("contextChip", cfFlags).GetValue(panelForm);
-                int measured = TextRenderer.MeasureText(title.Text, title.Font).Width;
-                Assert(hist.Width >= 28 && hist.Height >= 28 &&
-                    hist.Left >= title.Left + measured &&
-                    hist.Right + 8 <= chip.Left,
-                    "D: history icon sits after the rendered title without overlapping the context chip");
+                var startBtn = (Control)typeof(ControlForm).GetField("startButton", cfFlags).GetValue(panelForm);
+                var openBtn = (Control)typeof(ControlForm).GetField("openButton", cfFlags).GetValue(panelForm);
+                Rectangle histRect = panelForm.RectangleToClient(hist.Parent.RectangleToScreen(hist.Bounds));
+                Rectangle modelRect = panelForm.RectangleToClient(modelBtn.Parent.RectangleToScreen(modelBtn.Bounds));
+                Rectangle chipRect = panelForm.RectangleToClient(chip.Parent.RectangleToScreen(chip.Bounds));
+                Rectangle startRect = panelForm.RectangleToClient(startBtn.Parent.RectangleToScreen(startBtn.Bounds));
+                Assert(ControlOwnVisible(hist) && hist.Enabled && !string.IsNullOrEmpty(hist.AccessibleName) &&
+                    histRect.Width >= 90 && histRect.Right <= 155,
+                    "B3: sidebar historyButton is visible, enabled, accessible, and full row width");
+                Assert(!modelRect.IntersectsWith(startRect) && !chipRect.IntersectsWith(startRect) &&
+                    !modelRect.IntersectsWith(chipRect),
+                    "B3: header modelButton, contextChip, and startButton do not overlap");
+                Assert(openBtn.Left > panelForm.ClientSize.Width / 2 && openBtn.Top > panelForm.ClientSize.Height - 60,
+                    "B3: standalone Open Web UI button sits at the bottom-right");
+
+                // Top-right update pill stays beside Start/Stop without overlapping a long model name or quant chip.
+                var quantBtn = (Control)typeof(ControlForm).GetField("quantChip", cfFlags).GetValue(panelForm);
+                var updatePill = (Control)typeof(ControlForm).GetField("launcherUpdateNotice", cfFlags).GetValue(panelForm);
+                modelBtn.Text = "Qwen4-35B-A3B-NVFP4";
+                quantBtn.Text = "NVFP4";
+                typeof(ControlForm).GetField("basaltUpdateAvailable", cfFlags).SetValue(panelForm, true);
+                typeof(ControlForm).GetField("latestReleaseTag", cfFlags).SetValue(panelForm, "v0.11.0");
+                typeof(ControlForm).GetMethod("RefreshUpdateNotice", cfFlags).Invoke(panelForm, null);
+                layoutMethod.Invoke(panelForm, null);
+                Rectangle pillRect = panelForm.RectangleToClient(updatePill.Parent.RectangleToScreen(updatePill.Bounds));
+                Rectangle modelRect2 = panelForm.RectangleToClient(modelBtn.Parent.RectangleToScreen(modelBtn.Bounds));
+                Rectangle quantRect2 = panelForm.RectangleToClient(quantBtn.Parent.RectangleToScreen(quantBtn.Bounds));
+                Rectangle startRect2 = panelForm.RectangleToClient(startBtn.Parent.RectangleToScreen(startBtn.Bounds));
+                Assert(ControlOwnVisible(updatePill) && pillRect.Width >= 70 &&
+                    pillRect.Right <= startRect2.Left &&
+                    !pillRect.IntersectsWith(modelRect2) &&
+                    !pillRect.IntersectsWith(quantRect2) &&
+                    !pillRect.IntersectsWith(startRect2),
+                    "B3: top-right update pill must sit cleanly left of startButton without overlapping model or quant chip");
             }
 
             // Startup progress intentionally has no cancel-start button and keeps the
@@ -10543,7 +13470,8 @@ internal static class RuntimeChecks
                 var bar = (StartupProgressBar)typeof(ControlForm).GetField("startupProgress", cfFlags).GetValue(startupForm);
                 var percent = (Label)typeof(ControlForm).GetField("startupPercent", cfFlags).GetValue(startupForm);
                 Assert(!ControlOwnVisible(trend) && ControlOwnVisible(bar) && ControlOwnVisible(percent) &&
-                    bar.Value == 42 && percent.Text == "42%", "Startup replaces idle chart with one progress value");
+                    bar.Value == 42 && (percent.Text == "约 42%" || percent.Text == "~42%"),
+                    "Startup replaces idle chart with one estimated progress value");
                 Assert(ControlOwnVisible(footer),
                     "D: footer status area stays visible while startup progress is shown");
                 bool hasCancelButton = false;
@@ -11103,9 +14031,10 @@ private static string[] BenchFixtureLines(string profile)
                 text.IndexOf("766,841\t61,663\t92.6%", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("请求 12 · 完成 10 · 取消 2　　平均首 token 0.726 s", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("12 · 完成 10 · 取消 2", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("基准测试 · Bench (tok/s)", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("Conversation\t—\tStructured JSON\t—", StringComparison.Ordinal) >= 0 &&
-                text.IndexOf("Prose\t—\tPrefill (16K)\t—", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("Bench (tok/s)", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("基准测试 ·", StringComparison.Ordinal) < 0 &&
+                text.IndexOf("日常对话\t—\t结构化 JSON\t—", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("长文写作\t—\t预填充 (16K)\t—", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("内存 / GPU 1 显存峰值\t29.3 GiB / 14.4 GiB", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("解码 CPU / GPU 均值\t35.0% / 97.0%", StringComparison.Ordinal) >= 0 &&
                 text.IndexOf("GPU 峰值功耗 / 温度", StringComparison.Ordinal) < 0 &&
@@ -11909,10 +14838,11 @@ private static string[] BenchFixtureLines(string profile)
             string compact = dlg.DetailsText;
             Assert(compact.IndexOf("解码 tok/s\t427.4\t554.0\t587.7", StringComparison.Ordinal) >= 0 &&
                 compact.IndexOf("预填充 tok/s\t11806.3\t11806.3\t11806.3", StringComparison.Ordinal) >= 0 &&
-                compact.IndexOf("基准测试 · Bench (tok/s)", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("Bench (tok/s)", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("基准测试 ·", StringComparison.Ordinal) < 0 &&
                 compact.IndexOf("官方", StringComparison.Ordinal) < 0 &&
-                compact.IndexOf("Conversation\t252.1\tStructured JSON\t554.0", StringComparison.Ordinal) >= 0 &&
-                compact.IndexOf("Prose\t227.7\tPrefill (16K)\t11,806", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("日常对话\t252.1\t结构化 JSON\t554.0", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("长文写作\t227.7\t预填充 (16K)\t11,806", StringComparison.Ordinal) >= 0 &&
                 compact.IndexOf("内存 / GPU 1 显存峰值\t39.8 GiB / 14.7 GiB", StringComparison.Ordinal) >= 0 &&
                 compact.IndexOf("解码 CPU / GPU 均值\t76.8% / 92.6%", StringComparison.Ordinal) >= 0 &&
                 compact.IndexOf("草稿接受 / 专家显存命中", StringComparison.Ordinal) < 0 &&
@@ -11925,10 +14855,10 @@ private static string[] BenchFixtureLines(string profile)
             dlg.SetDetailsExpanded(true);
             string expanded = dlg.DetailsText;
             Assert(expanded.IndexOf("请求明细", StringComparison.Ordinal) >= 0 &&
-                expanded.IndexOf("Conversation\t", StringComparison.Ordinal) >= 0 &&
-                expanded.IndexOf("Structured JSON\t", StringComparison.Ordinal) >= 0 &&
-                expanded.IndexOf("Prose\t", StringComparison.Ordinal) >= 0 &&
-                expanded.IndexOf("Prefill (16K)\t", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("日常对话\t", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("结构化 JSON\t", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("长文写作\t", StringComparison.Ordinal) >= 0 &&
+                expanded.IndexOf("预填充 (16K)\t", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("252.1", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("554.0", StringComparison.Ordinal) >= 0 &&
                 expanded.IndexOf("227.7", StringComparison.Ordinal) >= 0 &&
@@ -12004,10 +14934,11 @@ private static string[] BenchFixtureLines(string profile)
             string compact = dlg2301.DetailsText;
             Assert(compact.IndexOf("解码 tok/s\t496.2\t693.7\t769.3", StringComparison.Ordinal) >= 0 &&
                 compact.IndexOf("预填充 tok/s\t12465.5\t12465.5\t12468.1", StringComparison.Ordinal) >= 0 &&
-                compact.IndexOf("基准测试 · Bench (tok/s)", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("Bench (tok/s)", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("基准测试 ·", StringComparison.Ordinal) < 0 &&
                 compact.IndexOf("官方", StringComparison.Ordinal) < 0 &&
-                compact.IndexOf("Conversation\t280.6\tStructured JSON\t693.7", StringComparison.Ordinal) >= 0 &&
-                compact.IndexOf("Prose\t242.5\tPrefill (16K)\t12,465", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("日常对话\t280.6\t结构化 JSON\t693.7", StringComparison.Ordinal) >= 0 &&
+                compact.IndexOf("长文写作\t242.5\t预填充 (16K)\t12,465", StringComparison.Ordinal) >= 0 &&
                 compact.IndexOf("内存 / GPU 显存峰值", StringComparison.Ordinal) >= 0 &&
                 compact.IndexOf("草稿接受 / 专家显存命中", StringComparison.Ordinal) < 0 &&
                 compact.IndexOf("GPU 峰值功耗 / 温度", StringComparison.Ordinal) < 0 &&
@@ -12035,14 +14966,14 @@ private static string[] BenchFixtureLines(string profile)
             "D parity: non-bench run does not match Official Bench");
         var normalSections = RunHistoryContent.BuildCompactSections(normalRec);
         Assert(normalSections[0].Title == "速度" &&
-            normalSections[1].Title == "基准测试 · Bench (tok/s)" &&
-            normalSections[1].Rows[0].Cells[0] == "Conversation" &&
+            normalSections[1].Title == "Bench (tok/s)" &&
+            normalSections[1].Rows[0].Cells[0] == "日常对话" &&
             normalSections[1].Rows[0].Cells[1] == "—" &&
-            normalSections[1].Rows[0].Cells[2] == "Structured JSON" &&
+            normalSections[1].Rows[0].Cells[2] == "结构化 JSON" &&
             normalSections[1].Rows[0].Cells[3] == "—" &&
-            normalSections[1].Rows[1].Cells[0] == "Prose" &&
+            normalSections[1].Rows[1].Cells[0] == "长文写作" &&
             normalSections[1].Rows[1].Cells[1] == "—" &&
-            normalSections[1].Rows[1].Cells[2] == "Prefill (16K)" &&
+            normalSections[1].Rows[1].Cells[2] == "预填充 (16K)" &&
             normalSections[1].Rows[1].Cells[3] == "—",
             "D parity: non-bench run keeps both Speed table and Bench section with dashes");
         string normalPath = Path.Combine(root, "normal-v3.json");
@@ -12431,7 +15362,7 @@ private static string[] BenchFixtureLines(string profile)
         gridRec.Requests = MakeUsageSummary();
         List<RunHistorySection> compact = RunHistoryContent.Build(gridRec, false);
         Assert(compact.Count == 4 &&
-            compact[1].Title == "基准测试 · Bench (tok/s)" &&
+            compact[1].Title == "Bench (tok/s)" &&
             compact[2].Title == "用量（Token）" &&
             compact[2].Columns.Count == 3 &&
             compact[2].Rows.Count == 2 &&
@@ -15705,10 +18636,54 @@ private static string[] BenchFixtureLines(string profile)
         Assert(CommunityUpdates.VersionOf(EngineChannelKind.BasaltAda, "v0.8.0-ada.2") >
             CommunityUpdates.VersionOf(EngineChannelKind.BasaltAda, "v0.8.0-ada.1"),
             "Ada revision must not be dropped");
+        Assert(CommunityUpdates.VersionOf(EngineChannelKind.BasaltAda, "Basalt-Ada v0.11.0-ada.1") >
+            CommunityUpdates.VersionOf(EngineChannelKind.BasaltAda, "Basalt-Ada 0.11.0"),
+            "Ada brand prefix and spaced probe version must parse");
         Assert(CommunityUpdates.VersionOf(EngineChannelKind.BasaltRtx40, "Basalt-RTX40-v0.3.12") >
             CommunityUpdates.VersionOf(EngineChannelKind.BasaltRtx40, "0.3.9"),
             "RTX40 is a channel name, not the version number");
-        foreach (var kind in new[] { EngineChannelKind.BasaltAda, EngineChannelKind.BasaltRtx40 })
+        Assert(CommunityUpdates.VersionOf(EngineChannelKind.BasaltRtx40, "Basalt-RTX40-v0.3.17") >
+            CommunityUpdates.VersionOf(EngineChannelKind.BasaltRtx40, "Basalt-RTX40 0.3.12"),
+            "RTX40 spaced probe output must parse and compare cleanly");
+        Assert(CommunityUpdates.VersionOf(EngineChannelKind.BasaltRtx40, "Basalt-RTX40 v0.3.17") ==
+            CommunityUpdates.VersionOf(EngineChannelKind.BasaltRtx40, "Basalt-RTX40-v0.3.17"),
+            "RTX40 spaced v-prefix probe output must match tag version");
+        Assert(CommunityUpdates.ShortDisplayTag(EngineChannelKind.BasaltRtx40, "Basalt-RTX40-v0.3.17") == "v0.3.17" &&
+            CommunityUpdates.ShortDisplayTag(EngineChannelKind.BasaltAda, "v0.11.0-ada.1") == "v0.11.0-ada.1",
+            "ShortDisplayTag must strip redundant channel prefix without losing revision");
+        bool crossVersionRefused = false;
+        try { CommunityUpdates.VersionOf(EngineChannelKind.BasaltAda, "Basalt-RTX40 0.3.12"); }
+        catch (InvalidDataException) { crossVersionRefused = true; }
+        Assert(crossVersionRefused, "Ada VersionOf must reject RTX40 brand prefix");
+        crossVersionRefused = false;
+        try { CommunityUpdates.VersionOf(EngineChannelKind.BasaltRtx40, "v0.11.0-ada.1"); }
+        catch (InvalidDataException) { crossVersionRefused = true; }
+        Assert(crossVersionRefused, "RTX40 VersionOf must reject Ada suffix");
+
+        // Probe-only community root (e.g. manually extracted Basalt-RTX40) must
+        // persist via AutoPersistChannel so static Detect confirms channel +
+        // version for CheckForUpdatesAsync and PrepareCommunity.
+        string probeOnlyRtx = makeRoot("probe-only-rtx40");
+        File.WriteAllText(RuntimeLayout.Engine(probeOnlyRtx) + ".version", "Basalt-RTX40 0.3.12\n");
+        EngineChannelSnapshot rtxProbed = EngineChannelDetector.Detect(probeOnlyRtx,
+            new EngineDetectionOptions { AllowProbe = true });
+        Assert(rtxProbed.IsConfirmed && rtxProbed.Kind == EngineChannelKind.BasaltRtx40 &&
+            rtxProbed.Authentication == "probe",
+            "manual RTX40 root should probe as confirmed probe channel");
+        Assert(EngineChannelDetector.AutoPersistChannel(rtxProbed, out errZh, out errEn),
+            "AutoPersistChannel should persist probe-only RTX40 channel: " + errZh);
+        EngineChannelSnapshot rtxStatic = EngineChannelDetector.Detect(probeOnlyRtx, false);
+        Assert(rtxStatic.IsConfirmed && rtxStatic.Kind == EngineChannelKind.BasaltRtx40 &&
+            CommunityUpdates.VersionOf(EngineChannelKind.BasaltRtx40, CommunityUpdates.InstalledTag(rtxStatic)) ==
+                new Version(0, 3, 12, 0),
+            "persisted probe-only RTX40 root must be statically confirmed with parseable version");
+        Assert(CommunityUpdates.ProbePackage(new CommunityEngineRelease
+            {
+                Channel = EngineChannelKind.BasaltRtx40,
+                Tag = "Basalt-RTX40-v0.3.12"
+            }, RuntimeLayout.Engine(probeOnlyRtx), probeOnlyRtx, "") == "0.3.12",
+            "ProbePackage must accept real spaced Basalt-RTX40 version output");
+        foreach (var kind in new[] { EngineChannelKind.BasaltAda, EngineChannelKind.BasaltRtx40, EngineChannelKind.BasaltAmpere })
         {
             var pin = CommunityEngineCatalog.Find(kind);
             string json = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(new {
@@ -15726,7 +18701,37 @@ private static string[] BenchFixtureLines(string profile)
                 EngineChannelKind.BasaltRtx40 : EngineChannelKind.BasaltAda, json); }
             catch (InvalidDataException) { refused = true; }
             Assert(refused, "reject another channel's release");
+            string repoPath = pin.RepositoryUrl.Substring("https://github.com".Length);
+            string otherSha = new string('1', 64);
+            string expandedHtml = "<ul>" +
+                "<li><a href=\"" + repoPath + "/releases/download/" + pin.Tag + "/linux.tar.gz\">linux</a><span>sha256:" + otherSha + "</span></li>" +
+                "<li><a href=\"" + repoPath + "/releases/download/" + pin.Tag + "/" + pin.AssetName + "\">win</a><span>sha256:" + pin.Sha256 + "</span></li>" +
+                "</ul>";
+            CommunityEngineRelease parsedWeb = CommunityUpdates.ParseExpandedAssets(kind, pin.Tag, expandedHtml);
+            Assert(parsedWeb.DownloadUrl == pin.DownloadUrl &&
+                string.Equals(parsedWeb.Sha256, pin.Sha256, StringComparison.OrdinalIgnoreCase),
+                "expanded_assets fallback must select only the matching Windows x64 asset and its scoped SHA-256");
+            refused = false;
+            try
+            {
+                CommunityUpdates.ParseExpandedAssets(kind, pin.Tag,
+                    expandedHtml.Replace(repoPath, "/evil/repo"));
+            }
+            catch (InvalidDataException) { refused = true; }
+            Assert(refused, "expanded_assets fallback must reject links from a different repository");
+            refused = false;
+            try
+            {
+                CommunityUpdates.ParseExpandedAssets(kind, pin.Tag,
+                    "<ul><li><a href=\"" + repoPath + "/releases/download/" + pin.Tag + "/" + pin.AssetName + "\">win</a></li></ul>");
+            }
+            catch (InvalidDataException) { refused = true; }
+            Assert(refused, "expanded_assets fallback must reject assets without a SHA-256 digest");
         }
+        Assert(new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAmpere,
+            RawVersion = "v0.11.0" }.SupportsPackVersion(3, out reasonZh, out reasonEn) &&
+            !new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAmpere }.SupportsPackVersion(3, out reasonZh, out reasonEn),
+            "Ampere v3 model support requires a verified upstream baseline");
         // Ada baseline must come from actual evidence: v0.7.3-ada.5 rejects v3,
         // v0.8.0-ada.1 accepts v3, and an Ada snapshot without version evidence
         // rejects v3 conservatively.
@@ -15782,12 +18787,13 @@ private static string[] BenchFixtureLines(string profile)
 
         if (WindowsArchitecture.CurrentOs == WindowsArchitectureKind.X64)
         {
-            foreach (var pinKind in new[] { EngineChannelKind.BasaltAda, EngineChannelKind.BasaltRtx40 })
+            foreach (var pinKind in new[] { EngineChannelKind.BasaltAda, EngineChannelKind.BasaltRtx40, EngineChannelKind.BasaltAmpere })
             {
                 var pin = CommunityEngineCatalog.Find(pinKind);
                 string folder = CreateFixturePackage(root, "channel-test-" + pinKind, testExe, null);
                 string upgrade = CreateFixturePackage(root, "upgrade-" + pinKind, testExe, "upgrade");
-                string nextTag = pinKind == EngineChannelKind.BasaltAda ? "v0.8.0-ada.2" : "Basalt-RTX40-v0.3.13";
+                string nextTag = pinKind == EngineChannelKind.BasaltAmpere ? "v0.11.0-ampere.5" :
+                    pinKind == EngineChannelKind.BasaltAda ? "v0.8.0-ada.2" : "Basalt-RTX40-v0.3.13";
                 var nextId = EngineFileIdentity.Capture(RuntimeLayout.Engine(upgrade));
                 EngineChannelDetector.WriteSourceRecord(folder, pinKind,
                     EngineFileIdentity.Capture(RuntimeLayout.Engine(folder)), pin.Tag, pin.RepositoryUrl,
@@ -16117,9 +19123,25 @@ private static string[] BenchFixtureLines(string profile)
             "unknown compute capability must stay pending, never default official");
         EngineGpuRecommendationResult rSm30 = EngineGpuRecommendation.Evaluate(
             new[] { sm86 }, WindowsArchitectureKind.X64, null);
-        Assert(rSm30.State == EngineGpuRecommendationState.NoCompatible &&
-            rSm30.Recommended == EngineChannelKind.Unknown,
-            "unsupported sm_86-only machine has no compatible main card");
+        Assert(rSm30.State == EngineGpuRecommendationState.Recommended &&
+            rSm30.Recommended == EngineChannelKind.BasaltAmpere,
+            "sm_86 recommends Ampere");
+        var amp = EngineChannelKind.BasaltAmpere;
+        var ampChannel = new EngineChannelSnapshot { Kind = amp };
+        Assert(EngineChannelSnapshot.ParseKey(ampChannel.ChannelKey) == amp &&
+            EngineChannelDetector.ClassifyHintText("basalt-v0.11.0-ampere.4-windows-x64") == amp &&
+            EngineChannelDetector.ClassifyOutputChannels("v0.11.0-ampere.4").Contains(amp) &&
+            CommunityUpdates.VersionOf(amp, "v0.11.0-ampere.10") > CommunityUpdates.VersionOf(amp, "v0.11.0-ampere.4"),
+            "Ampere identity, folder hint, probe and revision ordering");
+        Assert(!EngineGpuRecommendation.IsChannelCompatible(new[] { sm86 }, WindowsArchitectureKind.Arm64, null, amp) &&
+            !EngineGpuRecommendation.IsChannelCompatible(new[] { sm89A }, WindowsArchitectureKind.X64, null, amp),
+            "Ampere requires x64 and sm_86");
+        if (WindowsArchitecture.CurrentOs == WindowsArchitectureKind.X64)
+        {
+            var picked = GpuInfo.AutomaticCards(null, new[] { sm89A, sm86 }, ampChannel);
+            Assert(picked.Count == 1 && picked[0] == sm86.Index && GpuInfo.ChannelPreferenceSuffix(ampChannel) == "ampere",
+                "Ampere picks only sm_86 and isolates preferences");
+        }
         EngineGpuRecommendationResult rAda = EngineGpuRecommendation.Evaluate(
             new[] { sm89A }, WindowsArchitectureKind.X64, null);
         Assert(rAda.State == EngineGpuRecommendationState.Recommended &&
@@ -16151,10 +19173,10 @@ private static string[] BenchFixtureLines(string profile)
                 WindowsArchitectureKind.X64, "GPU-bw-0001").Recommended == EngineChannelKind.OfficialBlackwell,
             "explicit physical main-card UUID wins over enumeration order");
         Assert(EngineGpuRecommendation.Evaluate(new[] { sm89A, sm86 },
-                WindowsArchitectureKind.X64, "GPU-old-0001").State == EngineGpuRecommendationState.NoCompatible &&
+                WindowsArchitectureKind.X64, "GPU-old-0001").State == EngineGpuRecommendationState.Recommended &&
             EngineGpuRecommendation.Evaluate(new[] { sm89A, sm86 },
-                WindowsArchitectureKind.X64, "GPU-old-0001").Recommended == EngineChannelKind.Unknown,
-            "an explicit incompatible primary must not fall back to another compatible card");
+                WindowsArchitectureKind.X64, "GPU-old-0001").Recommended == EngineChannelKind.BasaltAmpere,
+            "an explicit sm_86 primary takes precedence over Ada");
         EngineGpuRecommendationResult rArmAda = EngineGpuRecommendation.Evaluate(
             new[] { sm89A }, WindowsArchitectureKind.Arm64, null);
         Assert(rArmAda.State == EngineGpuRecommendationState.NoCompatible &&
@@ -16170,8 +19192,8 @@ private static string[] BenchFixtureLines(string profile)
         var fakeNameOld = new GpuReading { Index = 0, Uuid = "u-name-1", Name = "NVIDIA GeForce RTX 5090", ComputeCapability = 8.6 };
         var fakeNameAda = new GpuReading { Index = 0, Uuid = "u-name-2", Name = "NVIDIA GeForce RTX 4090", ComputeCapability = 8.9 };
         var fakeNameUnknown = new GpuReading { Index = 0, Uuid = "u-name-3", Name = "NVIDIA GeForce RTX 4090", ComputeCapability = -1 };
-        Assert(EngineGpuRecommendation.Evaluate(new[] { fakeNameOld }, WindowsArchitectureKind.X64, null).State ==
-                EngineGpuRecommendationState.NoCompatible &&
+        Assert(EngineGpuRecommendation.Evaluate(new[] { fakeNameOld }, WindowsArchitectureKind.X64, null).Recommended ==
+                EngineChannelKind.BasaltAmpere &&
             EngineGpuRecommendation.Evaluate(new[] { fakeNameAda }, WindowsArchitectureKind.X64, null).Recommended ==
                 EngineChannelKind.BasaltAda &&
             EngineGpuRecommendation.Evaluate(new[] { fakeNameUnknown }, WindowsArchitectureKind.X64, null).State ==
@@ -16183,10 +19205,12 @@ private static string[] BenchFixtureLines(string profile)
             EngineChannelKind.BasaltAda, false);
         AssertChannelChoiceForm(new[] { sm89A }, WindowsArchitectureKind.X64, null,
             EngineChannelKind.BasaltAda, true);
-        AssertChannelChoiceForm(new[] { sm86 }, WindowsArchitectureKind.X64, null,
+        AssertChannelChoiceForm(new[] { new GpuReading { ComputeCapability = 7.5 } }, WindowsArchitectureKind.X64, null,
             EngineChannelKind.Unknown, false);
         AssertChannelChoiceForm(new[] { sm86 }, WindowsArchitectureKind.X64, null,
-            EngineChannelKind.Unknown, true);
+            EngineChannelKind.BasaltAmpere, false);
+        AssertChannelChoiceForm(new[] { sm86 }, WindowsArchitectureKind.X64, null,
+            EngineChannelKind.BasaltAmpere, true);
         AssertChannelChoiceForm(new[] { blackwell, sm89A }, WindowsArchitectureKind.X64, "GPU-ada-0",
             EngineChannelKind.BasaltAda, false);
         AssertChannelChoiceForm(new[] { sm89A, blackwell }, WindowsArchitectureKind.X64, "GPU-bw-0001",
@@ -16857,6 +19881,35 @@ private static string[] BenchFixtureLines(string profile)
                 Assert(SetupWizardForm.CommunityResumeAllowed(badRelease, pinnedTarget,
                     pinnedTarget, out reasonZh, out reasonEn),
                     "unchanged empty pinned target should still be resumable");
+                CommunityEngineCatalog.ResetDefaults();
+                var dynamicAda = new CommunityEngineRelease
+                {
+                    Channel = EngineChannelKind.BasaltAda,
+                    Author = "KurrynDev13",
+                    RepositoryUrl = "https://github.com/KurrynDev13/Basalt-Ada",
+                    Tag = "v0.11.0-ada.1",
+                    AssetName = "basalt-v0.11.0-ada.1-windows-x64.zip",
+                    Size = 0,
+                    Sha256 = new string('c', 64),
+                    Architecture = WindowsArchitectureKind.X64
+                };
+                Assert(SetupWizardForm.CommunityResumeAllowed(dynamicAda, pinnedTarget,
+                    pinnedTarget, out reasonZh, out reasonEn),
+                    "dynamic latest community release from pinned repo should be resumable");
+                var spoofedAda = new CommunityEngineRelease
+                {
+                    Channel = EngineChannelKind.BasaltAda,
+                    Author = "Evil",
+                    RepositoryUrl = "https://github.com/evil/Basalt-Ada",
+                    Tag = "v0.11.0-ada.1",
+                    AssetName = "basalt-v0.11.0-ada.1-windows-x64.zip",
+                    Size = 0,
+                    Sha256 = new string('c', 64),
+                    Architecture = WindowsArchitectureKind.X64
+                };
+                Assert(!SetupWizardForm.CommunityResumeAllowed(spoofedAda, pinnedTarget,
+                    pinnedTarget, out reasonZh, out reasonEn),
+                    "spoofed repository URL must be rejected on community resume");
             }
 
             // E. Official PrepareForChannel / Install must reject community,
@@ -17432,6 +20485,7 @@ private static string[] BenchFixtureLines(string profile)
             if (!string.IsNullOrWhiteSpace(evidenceFile) && File.Exists(evidenceFile))
                 File.Delete(evidenceFile);
             BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests = null;
+            BasaltUpdateChecker.LatestReleaseFetcherOverrideForTests = null;
             OfficialEngineRecovery.CommitTestHookForTests = null;
             Action<string, string> copyRecoveryTree = null;
             copyRecoveryTree = delegate(string source, string destination)
@@ -17589,6 +20643,86 @@ private static string[] BenchFixtureLines(string profile)
                     recoveryHash(RuntimeLayout.Engine(legacyOfficialRoot)) ==
                         EngineFileIdentity.HashFile(legacyOfficialIdentity.Path),
                     "legacy official record should upgrade to paired record/credential in place");
+
+                // B3-IV case: the folder record matches the current v0.8.0 exe,
+                // while the console-side credential is still the older version
+                // with a different exe digest. It must stay unauthenticated (no
+                // write permission claimed from the folder record alone), be a
+                // recovery candidate, report missing local evidence, and recover
+                // transactionally only after independent package verification.
+                string staleCredRoot = makeOldOfficialRoot("mismatched-legacy-credential", goodOfficialZip);
+                EngineFileIdentity staleCredIdentity = EngineFileIdentity.Capture(
+                    RuntimeLayout.Engine(staleCredRoot));
+                EngineChannelDetector.WriteSourceRecord(staleCredRoot,
+                    EngineChannelKind.OfficialBlackwell, staleCredIdentity, "0.8.0",
+                    BasaltUpdateChecker.RepositoryUrl, "v0.8.0", goodOfficialZipName, goodZipSha);
+                OfficialInstallCredentialStore.Register(staleCredRoot, WindowsArchitectureKind.X64,
+                    "0.7.3", "v0.7.3", new string('e', 64), new string('f', 64));
+                OfficialInstallCredential otherRootCredential;
+                string otherCredRoot = recoveredRoot;
+                Assert(OfficialInstallCredentialStore.TryGet(otherCredRoot, out otherRootCredential),
+                    "pre-existing credential for another directory should exist before mismatch test");
+                string otherCredTagBefore = otherRootCredential.Tag;
+                EngineChannelSnapshot staleCredSnap = EngineChannelDetector.Detect(staleCredRoot,
+                    new EngineDetectionOptions { AllowProbe = true });
+                Assert(!staleCredSnap.OfficialAuthenticated &&
+                    staleCredSnap.State == EngineChannelState.InstalledUnconfirmed &&
+                    OfficialEngineRecovery.IsEligibleCandidate(staleCredSnap) &&
+                    !OfficialEngineRecovery.IsLegacyOfficialUpdatable(staleCredSnap) &&
+                    !EngineChannelDetector.PolicyFor(staleCredSnap).AllowOfficialOverwrite,
+                    "stale console credential must keep write permission blocked until verification");
+                if (!string.IsNullOrWhiteSpace(evidenceFile) && File.Exists(evidenceFile))
+                    File.Delete(evidenceFile);
+                OfficialRecoveryOutcome staleNoEvidence = OfficialEngineRecovery.PrepareFromLocalEvidence(
+                    staleCredRoot, staleCredSnap, CancellationToken.None);
+                OfficialInstallCredential staleCredBefore;
+                Assert(!staleNoEvidence.Success &&
+                    staleNoEvidence.Code == "no_local_evidence" &&
+                    OfficialInstallCredentialStore.TryGet(staleCredRoot, out staleCredBefore) &&
+                    staleCredBefore.Tag == "v0.7.3" && staleCredBefore.ExeSha256 == new string('f', 64),
+                    "no local evidence must report missing evidence without modifying credentials");
+                BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                    delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                    {
+                        Assert(tag == "v0.8.0" && arch == WindowsArchitectureKind.X64,
+                            "stale-credential recovery must fetch the exact v0.8.0 x64 manifest");
+                        return goodOfficialAsset;
+                    };
+                OfficialRecoveryOutcome staleRecovered = OfficialEngineRecovery.RecoverFromLocalZip(
+                    staleCredRoot, goodOfficialZip, CancellationToken.None);
+                EngineChannelSnapshot staleAfter = EngineChannelDetector.Detect(staleCredRoot, false);
+                OfficialInstallCredential repairedCredential;
+                Assert(staleRecovered.Success && staleRecovered.Changed &&
+                    staleAfter.OfficialAuthenticated &&
+                    OfficialInstallCredentialStore.TryGet(staleCredRoot, out repairedCredential) &&
+                    repairedCredential.Tag == "v0.8.0" &&
+                    repairedCredential.ExeSha256 == staleCredIdentity.Sha256 &&
+                    EngineChannelDetector.PolicyFor(staleAfter).AllowOfficialOverwrite &&
+                    OfficialInstallCredentialStore.TryGet(otherCredRoot, out otherRootCredential) &&
+                    otherRootCredential.Tag == otherCredTagBefore,
+                    "verified recovery must replace only this folder's stale credential and preserve other folders");
+                // A modified exe whose record no longer matches must stay blocked
+                // even when an older mismatched console credential exists.
+                string staleTamperedRoot = makeOldOfficialRoot("mismatched-credential-tampered", goodOfficialZip);
+                EngineFileIdentity staleTamperedId = EngineFileIdentity.Capture(
+                    RuntimeLayout.Engine(staleTamperedRoot));
+                EngineChannelDetector.WriteSourceRecord(staleTamperedRoot,
+                    EngineChannelKind.OfficialBlackwell, staleTamperedId, "0.8.0",
+                    BasaltUpdateChecker.RepositoryUrl, "v0.8.0", goodOfficialZipName, goodZipSha);
+                OfficialInstallCredentialStore.Register(staleTamperedRoot, WindowsArchitectureKind.X64,
+                    "0.7.3", "v0.7.3", new string('e', 64), new string('f', 64));
+                File.AppendAllText(RuntimeLayout.Engine(staleTamperedRoot), "changed");
+                string staleTamperedBefore = SnapshotDirectory(staleTamperedRoot);
+                EngineChannelSnapshot staleTamperedSnap = EngineChannelDetector.Detect(staleTamperedRoot,
+                    new EngineDetectionOptions { AllowProbe = true });
+                Assert(!staleTamperedSnap.OfficialAuthenticated &&
+                    !EngineChannelDetector.PolicyFor(staleTamperedSnap).AllowOfficialOverwrite &&
+                    !OfficialEngineRecovery.IsLegacyOfficialUpdatable(staleTamperedSnap),
+                    "modified exe with stale credential must not regain official overwrite");
+                OfficialInstallCredential staleTamperedCred;
+                Assert(OfficialInstallCredentialStore.TryGet(staleTamperedRoot, out staleTamperedCred) &&
+                    staleTamperedCred.Tag == "v0.7.3" && SnapshotDirectory(staleTamperedRoot) == staleTamperedBefore,
+                    "blocked stale-credential folder must keep its original files and credential");
 
                 // A stale task generation or a changed current folder must be
                 // refused before any metadata write.
@@ -18920,6 +22054,356 @@ private static string[] BenchFixtureLines(string profile)
                     Assert(r13PerfHit.Success && r13PerfHit.Changed && r13ScanCalls >= 1,
                         "cache hit must still fully verify target core files");
                     OfficialEngineRecovery.CoreScanTestHookForTests = null;
+
+                    // J6. B3-IV follow-up: one click on the engine version card
+                    //     auto-verifies a legacy/copied official folder through
+                    //     the signed manifest + local HTTP official package,
+                    //     commits only identity records, and never edits the
+                    //     executable/serve/config/model files.
+                    string r2ManualRoot = makeOldOfficialRoot("r2-manual-auto-verify", goodOfficialZip);
+                    string r2ManualBefore = SnapshotDirectory(r2ManualRoot);
+                    string r2PreExe = recoveryHash(Path.Combine(r2ManualRoot, "bin", "basalt.exe"));
+                    string r2PreServe = recoveryHash(Path.Combine(r2ManualRoot, "serve", "server.py"));
+                    string r2PreConfig = recoveryHash(Path.Combine(r2ManualRoot, "basalt_config_128k.json"));
+                    string r2PreModel = recoveryHash(Path.Combine(r2ManualRoot, "models", "sentinel.gguf"));
+                    if (!string.IsNullOrWhiteSpace(r13Evidence) && File.Exists(r13Evidence))
+                        File.Delete(r13Evidence);
+                    EngineChannelSnapshot r2ManualSnap = BasaltUpdateChecker.DetectChannel(
+                        r2ManualRoot, true);
+                    Assert(OfficialEngineRecovery.IsEligibleCandidate(r2ManualSnap) &&
+                        !r2ManualSnap.OfficialAuthenticated,
+                        "manual auto-verify fixture must be an unauthenticated official candidate");
+                    var r2Probe = new TcpListener(IPAddress.Loopback, 0);
+                    r2Probe.Start();
+                    int r2Port = ((IPEndPoint)r2Probe.LocalEndpoint).Port;
+                    r2Probe.Stop();
+                    var r2Listener = new HttpListener();
+                    r2Listener.Prefixes.Add("http://127.0.0.1:" + r2Port + "/");
+                    r2Listener.Start();
+                    bool r2Stop = false;
+                    var r2Worker = new Thread(delegate()
+                    {
+                        while (!r2Stop)
+                        {
+                            HttpListenerContext ctx;
+                            try { ctx = r2Listener.GetContext(); }
+                            catch { return; }
+                            try
+                            {
+                                byte[] body = goodZipBytes;
+                                ctx.Response.StatusCode = 200;
+                                ctx.Response.ContentType = "application/zip";
+                                ctx.Response.ContentLength64 = body.Length;
+                                ctx.Response.OutputStream.Write(body, 0, body.Length);
+                                ctx.Response.Close();
+                            }
+                            catch { }
+                        }
+                    });
+                    r2Worker.IsBackground = true;
+                    r2Worker.Start();
+                    try
+                    {
+                        BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                            delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                        {
+                            Assert(tag == "v0.8.0" && arch == WindowsArchitectureKind.X64,
+                                "manual auto-verify must request the detected tag/architecture");
+                            return new BasaltReleaseAsset
+                            {
+                                FileName = goodOfficialZipName,
+                                Url = "http://127.0.0.1:" + r2Port + "/" + goodOfficialZipName,
+                                Size = goodZipSize,
+                                Sha256 = goodZipSha,
+                                Architecture = WindowsArchitectureKind.X64,
+                                ManifestVerified = true
+                            };
+                        };
+                        using (var r2Form = new ControlForm())
+                        {
+                            BindingFlags r2Flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                            typeof(ControlForm).GetField("root", r2Flags).SetValue(r2Form, r2ManualRoot);
+                            typeof(ControlForm).GetField("localBasaltVersion", r2Flags)
+                                .SetValue(r2Form, "v0.8.0");
+                            int r2Revision = (int)typeof(ControlForm).GetField(
+                                "basaltStatusRevision", r2Flags).GetValue(r2Form);
+                            int r2Context = (int)typeof(ControlForm).GetField(
+                                "engineContextGeneration", r2Flags).GetValue(r2Form);
+                            MethodInfo r2Verify = typeof(ControlForm).GetMethod(
+                                "TryAutoVerifyOfficialFilesAsync", r2Flags);
+                            Assert(r2Verify != null, "manual auto-verify helper must exist");
+                            Task<OfficialRecoveryOutcome> r2Task =
+                                (Task<OfficialRecoveryOutcome>)r2Verify.Invoke(r2Form,
+                                    new object[] { r2ManualRoot, r2ManualSnap, r2Revision, r2Context });
+                            OfficialRecoveryOutcome r2Outcome = WaitWithPump(r2Task);
+                            EngineChannelSnapshot r2After = EngineChannelDetector.Detect(r2ManualRoot, false);
+                            OfficialInstallCredential r2Cred;
+                            Assert(r2Outcome != null && r2Outcome.Success && r2Outcome.Changed &&
+                                r2After.OfficialAuthenticated &&
+                                OfficialInstallCredentialStore.TryGet(r2ManualRoot, out r2Cred) &&
+                                r2Cred.Tag == "v0.8.0" && r2Cred.AssetSha256 == goodZipSha &&
+                                File.Exists(Path.Combine(r2ManualRoot, EngineChannelDetector.SourceRecordName)),
+                                "one-click auto verification must authenticate via the signed manifest and local package");
+                            EngineChannelSnapshot r2FormChannel = (EngineChannelSnapshot)typeof(ControlForm)
+                                .GetField("engineChannel", r2Flags).GetValue(r2Form);
+                            Assert(r2FormChannel != null && r2FormChannel.OfficialAuthenticated &&
+                                !(bool)typeof(ControlForm).GetField("engineRecoveryOffered", r2Flags).GetValue(r2Form),
+                                "form updates to the verified official channel and clears the recovery warning");
+                            string r2AfterSnapshot = SnapshotDirectory(r2ManualRoot);
+                            Assert(r2PreExe == recoveryHash(Path.Combine(r2ManualRoot, "bin", "basalt.exe")) &&
+                                r2PreServe == recoveryHash(Path.Combine(r2ManualRoot, "serve", "server.py")) &&
+                                r2PreConfig == recoveryHash(Path.Combine(r2ManualRoot, "basalt_config_128k.json")) &&
+                                r2PreModel == recoveryHash(Path.Combine(r2ManualRoot, "models", "sentinel.gguf")) &&
+                                r2AfterSnapshot != r2ManualBefore &&
+                                !r2AfterSnapshot.Contains("basalt-v0.8.0-windows-x64.zip"),
+                                "manual auto verification changes only identity metadata, never core/user files or downloads");
+                        }
+                    }
+                    finally
+                    {
+                        r2Stop = true;
+                        try { r2Listener.Stop(); } catch { }
+                        r2Worker.Join(2000);
+                        BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests = null;
+                    }
+
+                    // J7. Legacy historical Basalt ZIP (e.g. v0.7.3 predating signed
+                    //     release.json manifests): manual check-for-updates on the
+                    //     engine version card must NOT trigger same-version manifest
+                    //     verification when PolicyFor already allows official check
+                    //     and overwrite; stale-credential folders still require
+                    //     on-demand verification first.
+                    string legacy073Zip = makeZip(
+                        Path.Combine(recoveryRoot, "official-v073", "basalt-v0.7.3-windows-x64.zip"),
+                        "basalt-v0.7.3-windows-x64", exeBytes, "0.7.3");
+                    string legacy073Root = makeOldOfficialRoot("legacy-v073-zip-check", legacy073Zip);
+                    EngineChannelSnapshot legacy073Snap = BasaltUpdateChecker.DetectChannel(legacy073Root, true);
+                    Assert(OfficialEngineRecovery.IsLegacyOfficialUpdatable(legacy073Snap) &&
+                        EngineChannelDetector.PolicyFor(legacy073Snap).AllowOfficialCheck &&
+                        EngineChannelDetector.PolicyFor(legacy073Snap).AllowOfficialOverwrite,
+                        "legacy v0.7.3 ZIP folder should be eligible for direct official check/update");
+                    // Also cover the post-SetupWizard state where AutoPersistChannel saved official.
+                    string legacyAutoZh, legacyAutoEn;
+                    Assert(EngineChannelDetector.AutoPersistChannel(legacy073Snap,
+                        out legacyAutoZh, out legacyAutoEn),
+                        "AutoPersistChannel should persist legacy v0.7.3 official channel");
+                    int legacyAssetFetchCalls = 0;
+                    int legacyLatestCalls = 0;
+                    try
+                    {
+                        BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                            delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                        {
+                            legacyAssetFetchCalls++;
+                            throw new BasaltReleaseManifestMissingException(
+                                "fixture " + tag + " Release 未提供签名清单 release.json / release.json.minisig（HTTP 404）");
+                        };
+                        BasaltUpdateChecker.LatestReleaseFetcherOverrideForTests =
+                            delegate(CancellationToken token)
+                        {
+                            legacyLatestCalls++;
+                            return new BasaltReleaseInfo
+                            {
+                                Tag = "v0.11.0"
+                            };
+                        };
+                        using (var legacyForm = new ControlForm())
+                        {
+                            BindingFlags legacyFlags = BindingFlags.Instance | BindingFlags.NonPublic;
+                            typeof(ControlForm).GetField("root", legacyFlags).SetValue(legacyForm, legacy073Root);
+                            typeof(ControlForm).GetField("localBasaltVersion", legacyFlags)
+                                .SetValue(legacyForm, "v0.7.3");
+                            MethodInfo checkMethod = typeof(ControlForm).GetMethod(
+                                "CheckForUpdatesAsync", legacyFlags);
+                            Assert(checkMethod != null, "CheckForUpdatesAsync must exist");
+                            Task legacyCheckTask = (Task)checkMethod.Invoke(legacyForm,
+                                new object[] { true, true });
+                            WaitWithPump(legacyCheckTask);
+                            bool legacyUpdateAvail = (bool)typeof(ControlForm)
+                                .GetField("basaltUpdateAvailable", legacyFlags).GetValue(legacyForm);
+                            string legacyLatestTag = (string)typeof(ControlForm)
+                                .GetField("latestReleaseTag", legacyFlags).GetValue(legacyForm);
+                            bool legacyRecoveryOffered = (bool)typeof(ControlForm)
+                                .GetField("engineRecoveryOffered", legacyFlags).GetValue(legacyForm);
+                            Label legacyFooter = (Label)typeof(ControlForm)
+                                .GetField("footerLabel", legacyFlags).GetValue(legacyForm);
+                            Assert(legacyAssetFetchCalls == 0 && legacyLatestCalls == 1 &&
+                                legacyUpdateAvail && legacyLatestTag == "v0.11.0" &&
+                                !legacyRecoveryOffered &&
+                                (legacyFooter == null || !legacyFooter.Text.Contains("官方签名清单")),
+                                "legacy v0.7.3 ZIP manual update check must bypass historical manifest verification and find latest release");
+                        }
+                    }
+                    finally
+                    {
+                        BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests = null;
+                        BasaltUpdateChecker.LatestReleaseFetcherOverrideForTests = null;
+                    }
+
+                    // Stale console credential paired with an official source record
+                    // must STILL run TryAutoVerifyOfficialFilesAsync on manual
+                    // check-for-updates before allowing latest release check.
+                    if (!string.IsNullOrWhiteSpace(r13Evidence) && File.Exists(r13Evidence))
+                        File.Delete(r13Evidence);
+                    string staleAutoRoot = makeOldOfficialRoot("stale-cred-manual-check", goodOfficialZip);
+                    EngineFileIdentity staleAutoId = EngineFileIdentity.Capture(
+                        RuntimeLayout.Engine(staleAutoRoot));
+                    EngineChannelDetector.WriteSourceRecord(staleAutoRoot,
+                        EngineChannelKind.OfficialBlackwell, staleAutoId, "0.8.0",
+                        BasaltUpdateChecker.RepositoryUrl, "v0.8.0", goodOfficialZipName, goodZipSha);
+                    OfficialInstallCredentialStore.Register(staleAutoRoot, WindowsArchitectureKind.X64,
+                        "0.7.3", "v0.7.3", new string('e', 64), new string('f', 64));
+                    var staleProbe = new TcpListener(IPAddress.Loopback, 0);
+                    staleProbe.Start();
+                    int stalePort = ((IPEndPoint)staleProbe.LocalEndpoint).Port;
+                    staleProbe.Stop();
+                    var staleListener = new HttpListener();
+                    staleListener.Prefixes.Add("http://127.0.0.1:" + stalePort + "/");
+                    staleListener.Start();
+                    bool staleStop = false;
+                    var staleWorker = new Thread(delegate()
+                    {
+                        while (!staleStop)
+                        {
+                            HttpListenerContext ctx;
+                            try { ctx = staleListener.GetContext(); }
+                            catch { return; }
+                            try
+                            {
+                                byte[] body = goodZipBytes;
+                                ctx.Response.StatusCode = 200;
+                                ctx.Response.ContentType = "application/zip";
+                                ctx.Response.ContentLength64 = body.Length;
+                                ctx.Response.OutputStream.Write(body, 0, body.Length);
+                                ctx.Response.Close();
+                            }
+                            catch { }
+                        }
+                    });
+                    staleWorker.IsBackground = true;
+                    staleWorker.Start();
+                    int staleAssetCalls = 0;
+                    int staleLatestCalls = 0;
+                    try
+                    {
+                        BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests =
+                            delegate(string tag, WindowsArchitectureKind arch, CancellationToken token)
+                        {
+                            staleAssetCalls++;
+                            Assert(tag == "v0.8.0" && arch == WindowsArchitectureKind.X64,
+                                "stale-credential manual check must verify detected v0.8.0 manifest");
+                            return new BasaltReleaseAsset
+                            {
+                                FileName = goodOfficialZipName,
+                                Url = "http://127.0.0.1:" + stalePort + "/" + goodOfficialZipName,
+                                Size = goodZipSize,
+                                Sha256 = goodZipSha,
+                                Architecture = WindowsArchitectureKind.X64,
+                                ManifestVerified = true
+                            };
+                        };
+                        BasaltUpdateChecker.LatestReleaseFetcherOverrideForTests =
+                            delegate(CancellationToken token)
+                        {
+                            staleLatestCalls++;
+                            return new BasaltReleaseInfo
+                            {
+                                Tag = "v0.11.0"
+                            };
+                        };
+                        using (var staleForm = new ControlForm())
+                        {
+                            BindingFlags staleFlags = BindingFlags.Instance | BindingFlags.NonPublic;
+                            typeof(ControlForm).GetField("root", staleFlags).SetValue(staleForm, staleAutoRoot);
+                            typeof(ControlForm).GetField("localBasaltVersion", staleFlags)
+                                .SetValue(staleForm, "v0.8.0");
+                            MethodInfo checkMethod = typeof(ControlForm).GetMethod(
+                                "CheckForUpdatesAsync", staleFlags);
+                            Task staleCheckTask = (Task)checkMethod.Invoke(staleForm,
+                                new object[] { true, true });
+                            WaitWithPump(staleCheckTask);
+                            EngineChannelSnapshot staleFormChannel = (EngineChannelSnapshot)typeof(ControlForm)
+                                .GetField("engineChannel", staleFlags).GetValue(staleForm);
+                            bool staleUpdateAvail = (bool)typeof(ControlForm)
+                                .GetField("basaltUpdateAvailable", staleFlags).GetValue(staleForm);
+                            string staleLatestTag = (string)typeof(ControlForm)
+                                .GetField("latestReleaseTag", staleFlags).GetValue(staleForm);
+                            Assert(staleAssetCalls == 1 && staleLatestCalls == 1 &&
+                                staleFormChannel != null && staleFormChannel.OfficialAuthenticated &&
+                                staleUpdateAvail && staleLatestTag == "v0.11.0",
+                                "stale-credential folder must auto-verify via signed manifest before checking latest release");
+                        }
+                    }
+                    finally
+                    {
+                        staleStop = true;
+                        try { staleListener.Stop(); } catch { }
+                        staleWorker.Join(2000);
+                        BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests = null;
+                        BasaltUpdateChecker.LatestReleaseFetcherOverrideForTests = null;
+                    }
+
+                    // J7c. Reused path where a previous official install left an
+                    //      orphaned console credential, then the folder was
+                    //      replaced with an older v0.7.3 ZIP (no source record).
+                    string reused073Root = makeOldOfficialRoot("reused-path-v073-orphaned-cred", legacy073Zip);
+                    OfficialInstallCredentialStore.Register(reused073Root, WindowsArchitectureKind.X64,
+                        "0.11.0", "v0.11.0", new string('a', 64), new string('b', 64));
+                    EngineChannelSnapshot reused073Snap = BasaltUpdateChecker.DetectChannel(reused073Root, true);
+                    Assert(OfficialEngineRecovery.IsLegacyOfficialUpdatable(reused073Snap) &&
+                        EngineChannelDetector.PolicyFor(reused073Snap).AllowOfficialCheck &&
+                        EngineChannelDetector.PolicyFor(reused073Snap).AllowOfficialOverwrite,
+                        "reused folder replaced with a fresh v0.7.3 ZIP (no source record) must ignore orphaned credential");
+
+                    // J7d. Manual overwrite of an active v0.11.0 folder with an
+                    //      older v0.7.3 ZIP leaving v0.11.0's .basalt-engine-source
+                    //      behind (matching the console credential), while same-
+                    //      version in-place exe tampering stays blocked.
+                    string overwrite073Root = makeOldOfficialRoot("overwrite-v011-with-v073", legacy073Zip);
+                    var prior011Id = new EngineFileIdentity { Exists = true, Sha256 = new string('b', 64), Length = 1234 };
+                    EngineChannelDetector.WriteSourceRecord(overwrite073Root,
+                        EngineChannelKind.OfficialBlackwell, prior011Id, "0.11.0",
+                        BasaltUpdateChecker.RepositoryUrl, "v0.11.0", "basalt-v0.11.0-windows-x64.zip", new string('a', 64));
+                    OfficialInstallCredentialStore.Register(overwrite073Root, WindowsArchitectureKind.X64,
+                        "0.11.0", "v0.11.0", new string('a', 64), new string('b', 64));
+                    EngineChannelSnapshot overwrite073Snap = BasaltUpdateChecker.DetectChannel(overwrite073Root, true);
+                    Assert(OfficialEngineRecovery.IsLegacyOfficialUpdatable(overwrite073Snap) &&
+                        EngineChannelDetector.PolicyFor(overwrite073Snap).AllowOfficialCheck &&
+                        EngineChannelDetector.PolicyFor(overwrite073Snap).AllowOfficialOverwrite,
+                        "overwriting an official v0.11.0 folder with legacy v0.7.3 ZIP must remain updatable");
+
+                    // Same-version in-place tampering (probed 0.8.0 == credential 0.8.0
+                    // with modified exe bytes) must remain blocked.
+                    string inPlaceTamperRoot = makeOldOfficialRoot("inplace-tamper-v080", goodOfficialZip);
+                    EngineFileIdentity orig080Id = EngineFileIdentity.Capture(RuntimeLayout.Engine(inPlaceTamperRoot));
+                    EngineChannelDetector.WriteSourceRecord(inPlaceTamperRoot,
+                        EngineChannelKind.OfficialBlackwell, orig080Id, "0.8.0",
+                        BasaltUpdateChecker.RepositoryUrl, "v0.8.0", goodOfficialZipName, goodZipSha);
+                    OfficialInstallCredentialStore.Register(inPlaceTamperRoot, WindowsArchitectureKind.X64,
+                        "0.8.0", "v0.8.0", goodZipSha, orig080Id.Sha256);
+                    File.AppendAllText(RuntimeLayout.Engine(inPlaceTamperRoot), "tamper");
+                    EngineChannelSnapshot inPlaceTamperSnap = BasaltUpdateChecker.DetectChannel(inPlaceTamperRoot, true);
+                    Assert(!inPlaceTamperSnap.OfficialAuthenticated &&
+                        !OfficialEngineRecovery.IsLegacyOfficialUpdatable(inPlaceTamperSnap) &&
+                        !EngineChannelDetector.PolicyFor(inPlaceTamperSnap).AllowOfficialOverwrite,
+                        "same-version in-place exe tampering must stay blocked");
+
+                    // J7e. SetupWizard local ZIP import into a path that previously
+                    //      held an official credential must clear that stale credential.
+                    string importDest = Path.Combine(recoveryRoot, "reimport-v073-dest");
+                    Directory.CreateDirectory(importDest);
+                    OfficialInstallCredentialStore.Register(importDest, WindowsArchitectureKind.X64,
+                        "0.11.0", "v0.11.0", new string('a', 64), new string('b', 64));
+                    LocalBasaltPackage legacy073Pkg = LocalBasaltPackage.Find(legacy073Zip);
+                    Assert(legacy073Pkg != null, "legacy v0.7.3 ZIP package fixture must be valid");
+                    using (var wizard = new SetupWizardForm("", 0))
+                    {
+                        string committedDest = WaitWithPump(
+                            wizard.ExtractLocalPackageCoreAsync(legacy073Pkg, importDest));
+                        OfficialInstallCredential residualCred;
+                        Assert(!OfficialInstallCredentialStore.TryGet(committedDest, out residualCred),
+                            "ExtractLocalPackageCoreAsync must remove prior official credential on the target path");
+                    }
                 }
                 finally
                 {
@@ -18927,6 +22411,7 @@ private static string[] BenchFixtureLines(string profile)
                     OfficialEngineRecovery.CoreScanTestHookForTests = null;
                     OfficialEngineRecovery.CommitTestHookForTests = null;
                     BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests = null;
+                    BasaltUpdateChecker.LatestReleaseFetcherOverrideForTests = null;
                     try
                     {
                         if (!string.IsNullOrWhiteSpace(r13Evidence) && File.Exists(r13Evidence))
@@ -18958,6 +22443,7 @@ private static string[] BenchFixtureLines(string profile)
             SetupWizardForm.EnvironmentPrepareOverride = null;
             SetupWizardForm.FailureReportOverride = null;
             BasaltUpdateChecker.WindowsAssetFetcherOverrideForTests = null;
+            BasaltUpdateChecker.LatestReleaseFetcherOverrideForTests = null;
             OfficialEngineRecovery.CommitTestHookForTests = null;
             OfficialEngineRecovery.RecoveryTestHookForTests = null;
             OfficialEngineRecovery.CoreScanTestHookForTests = null;
@@ -19008,6 +22494,12 @@ private static string[] BenchFixtureLines(string profile)
 
     static int Main(string[] args)
     {
+        string uiExceptionPath = Path.Combine(Path.GetTempPath(), "basalt-ui-exceptions.txt");
+        try { File.WriteAllText(uiExceptionPath, ""); } catch { }
+        Application.ThreadException += delegate(object sender, System.Threading.ThreadExceptionEventArgs e)
+        {
+            try { File.AppendAllText(uiExceptionPath, e.Exception.ToString() + "\n---\n"); } catch { }
+        };
         string suite = null;
         if (args.Length == 2 && args[0] == "--suite" &&
             (string.Equals(args[1], "Startup", StringComparison.OrdinalIgnoreCase) ||
@@ -19150,6 +22642,29 @@ private static string[] BenchFixtureLines(string profile)
                 Console.WriteLine("PASS second repair case " + secondRepairCase.Trim());
                 return 0;
             }
+            if (Environment.GetEnvironmentVariable("BASALT_TEST_WAKE_UI_ONLY") == "1")
+            {
+                B3IVWakeUiChecks(Path.Combine(root, "b3-iv-wake-ui"));
+                return 0;
+            }
+            if (Environment.GetEnvironmentVariable("BASALT_TEST_AUTOSLEEP_ONLY") == "1")
+            {
+                B3IVAutoStopSettingsChecks(Path.Combine(root, "b3-iv-auto-stop"));
+                B3IVCachedPageAutoSleepChecks(Path.Combine(root, "b3-iv-cached-page-sleep"));
+                Console.WriteLine("PASS targeted auto-sleep checks");
+                return 0;
+            }
+            if (Environment.GetEnvironmentVariable("BASALT_TEST_B3_ONLY") == "1")
+            {
+                B3Phase3VisualChecks();
+                B3UiAndSettingsChecks(Path.Combine(root, "b3-ui"));
+                B3IVAutoStopSettingsChecks(Path.Combine(root, "b3-iv-auto-stop"));
+                B3IVCachedPageAutoSleepChecks(Path.Combine(root, "b3-iv-cached-page-sleep"));
+                B3IVWakeUiChecks(Path.Combine(root, "b3-iv-wake-ui"));
+                OnDemandWakeProxyChecks(Path.Combine(root, "on-demand-wake"));
+                Console.WriteLine("PASS B3 only");
+                return 0;
+            }
             AuditChecks(Path.Combine(root, "audit"));
             ExportChecks(Path.Combine(root, "export"));
             StartupDiagnosisChecks(Path.Combine(root, "startup"));
@@ -19211,6 +22726,12 @@ private static string[] BenchFixtureLines(string profile)
             WizardAutoConfigChecks(Path.Combine(root, "wizard-auto-config"));
             PerformanceOverlayChecks();
             SettingsSafetyChecks(Path.Combine(root, "settings"));
+            B3UiAndSettingsChecks(Path.Combine(root, "b3-ui"));
+            B3IVAutoStopSettingsChecks(Path.Combine(root, "b3-iv-auto-stop"));
+            B3IVCachedPageAutoSleepChecks(Path.Combine(root, "b3-iv-cached-page-sleep"));
+            B3IVWakeUiChecks(Path.Combine(root, "b3-iv-wake-ui"));
+            OnDemandWakeProxyChecks(Path.Combine(root, "on-demand-wake"));
+            B3Phase3VisualChecks();
             LanShareChecks(Path.Combine(root, "lan"));
             RuntimeFallback(Path.Combine(root, "runtime"));
             RuntimeManifestChecks(Path.Combine(root, "manifest"));

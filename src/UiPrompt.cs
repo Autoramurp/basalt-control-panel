@@ -17,14 +17,28 @@ namespace BasaltLauncher
             return Show(Form.ActiveForm, message, title, buttons, icon, focus);
         }
 
+        internal static IWin32Window TopOwner(IWin32Window owner)
+        {
+            if (owner == null) return null;
+            if (owner is Form) return owner;
+            Control control = owner as Control;
+            if (control != null)
+            {
+                Form top = control.FindForm();
+                if (top != null) return top;
+            }
+            return owner;
+        }
+
         internal static DialogResult Show(IWin32Window owner, string message, string title,
             MessageBoxButtons buttons = MessageBoxButtons.OK, MessageBoxIcon icon = MessageBoxIcon.Information,
             MessageBoxDefaultButton focus = MessageBoxDefaultButton.Button1)
         {
             using (var prompt = new UiPrompt(message, title, buttons, icon, focus))
             {
-                if (owner == null) prompt.StartPosition = FormStartPosition.CenterScreen;
-                return prompt.ShowDialog(owner);
+                IWin32Window topOwner = TopOwner(owner);
+                if (topOwner == null) prompt.StartPosition = FormStartPosition.CenterScreen;
+                return prompt.ShowDialog(topOwner);
             }
         }
 
@@ -38,8 +52,8 @@ namespace BasaltLauncher
             MaximizeBox = MinimizeBox = ShowIcon = ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.None;
-            BackColor = Color.FromArgb(12, 16, 22);
-            Font = new Font("Microsoft YaHei UI", 9f);
+            BackColor = DashboardPalette.WorkspaceBack;
+            Font = B3Fonts.TextPx(12.5f, FontStyle.Regular);
             const int width = 360;
             body = new NoticeText(title, null, null, message, null) {
                 BackColor = Color.Transparent,
@@ -111,11 +125,10 @@ namespace BasaltLauncher
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float s = EffectiveScale;
             bool error = kind == MessageBoxIcon.Error;
-            Color ink = error ? (UiTheme.IsLight ? Color.Firebrick : Color.LightCoral)
-                : kind == MessageBoxIcon.Information ? (UiTheme.IsLight ? Color.SteelBlue : Color.LightSkyBlue)
-                : UiTheme.FocusRing;
-            using (var wash = new SolidBrush(Color.FromArgb(26, ink)))
-            using (var ring = new Pen(ink, 1.6f * s))
+            Color ink = error ? DashboardPalette.Red
+                : (kind == MessageBoxIcon.Information ? DashboardPalette.Accent : DashboardPalette.Warning);
+            using (var wash = new SolidBrush(Color.FromArgb(15, ink)))
+            using (var ring = new Pen(ink, 1.25f * s))
             using (var glyph = new Font("Segoe UI", 13 * s, FontStyle.Bold, GraphicsUnit.Pixel))
             {
                 g.FillEllipse(wash, 14*s, 13*s, 30*s, 30*s);

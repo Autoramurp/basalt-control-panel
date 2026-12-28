@@ -22,6 +22,8 @@ namespace BasaltLauncher
 
         internal event EventHandler ValueChanged;
 
+        internal bool UseB3Blue = true;
+
         internal OpacitySlider()
         {
             SetStyle(ControlStyles.UserPaint |
@@ -117,19 +119,26 @@ namespace BasaltLauncher
 
             RectangleF trackRect = new RectangleF(left, top, right - left, trackHeight);
             using (var trackPath = CardPanel.RoundRectF(trackRect, trackHeight / 2f))
-            using (var track = new SolidBrush(UiTheme.IsLight
-                ? Color.FromArgb(214, 222, 232)
-                : Color.FromArgb(40, 51, 63)))
+            using (var track = new SolidBrush(UseB3Blue
+                ? (Enabled ? DashboardPalette.Track : DashboardPalette.DisabledTrack)
+                : (UiTheme.IsLight ? Color.FromArgb(214, 222, 232) : Color.FromArgb(40, 51, 63))))
             {
                 graphics.FillPath(track, trackPath);
+                if (UseB3Blue && UiTheme.IsLight && Enabled)
+                {
+                    using (var trackBorder = new Pen(DashboardPalette.Stroke, 1f))
+                    {
+                        graphics.DrawPath(trackBorder, trackPath);
+                    }
+                }
             }
 
             float fillWidth = (right - left) * ratio;
             if (fillWidth > 0.5f)
             {
-                Color accent = UiTheme.IsLight
-                    ? (Focused ? Color.FromArgb(225, 146, 28) : Color.FromArgb(214, 136, 22))
-                    : (Focused ? Color.FromArgb(247, 183, 89) : Color.FromArgb(240, 166, 58));
+                Color accent = UseB3Blue
+                    ? (Enabled ? DashboardPalette.PrimaryFill : DashboardPalette.DisabledAccent)
+                    : (Focused ? DashboardPalette.PrimaryHoverBack : DashboardPalette.PrimaryFill);
                 RectangleF fillRect = new RectangleF(left, top, fillWidth, trackHeight);
                 using (var fillPath = CardPanel.RoundRectF(fillRect, trackHeight / 2f))
                 using (var fill = new SolidBrush(accent))
@@ -139,14 +148,15 @@ namespace BasaltLauncher
             }
 
             float thumbX = left + fillWidth;
-            float baseRadius = Math.Max(3f, 5f * scale);
+            float baseRadius = UseB3Blue ? Math.Max(4f, 6.5f * scale) : Math.Max(3f, 5f * scale);
             float radius = baseRadius * (1f + 0.08f * hoverT + 0.10f * pressT);
-            float haloStrength = Math.Max(hoverT * 0.45f, pressT);
+            float haloStrength = Enabled ? Math.Max(hoverT * 0.45f, pressT) : 0f;
             if (haloStrength > 0.01f)
             {
                 float haloRadius = radius + (3.2f * scale) * haloStrength;
                 int haloAlpha = (int)Math.Round((UiTheme.IsLight ? 44 : 58) * haloStrength);
-                using (var halo = new SolidBrush(Color.FromArgb(haloAlpha, 240, 166, 58)))
+                Color haloBase = DashboardPalette.PrimaryFill;
+                using (var halo = new SolidBrush(Color.FromArgb(haloAlpha, haloBase)))
                 {
                     graphics.FillEllipse(halo, thumbX - haloRadius, center - haloRadius,
                         haloRadius * 2f, haloRadius * 2f);
@@ -154,15 +164,22 @@ namespace BasaltLauncher
             }
 
             float diameter = radius * 2f;
-            using (var thumb = new SolidBrush(UiTheme.IsLight
-                ? Color.FromArgb(255, 255, 255)
-                : Color.FromArgb(235, 239, 244)))
-            using (var rim = new Pen(UiTheme.IsLight
-                ? Color.FromArgb(214, 136, 22)
-                : Color.FromArgb(240, 166, 58), Math.Max(1.5f, 2f * scale)))
+            if (UseB3Blue)
             {
-                graphics.FillEllipse(thumb, thumbX - radius, center - radius, diameter, diameter);
-                graphics.DrawEllipse(rim, thumbX - radius, center - radius, diameter, diameter);
+                Color b3Thumb = Enabled ? DashboardPalette.PrimaryFill : DashboardPalette.DisabledAccent;
+                using (var thumb = new SolidBrush(b3Thumb))
+                    graphics.FillEllipse(thumb, thumbX - radius, center - radius, diameter, diameter);
+            }
+            else
+            {
+                using (var thumb = new SolidBrush(UiTheme.IsLight
+                    ? Color.FromArgb(255, 255, 255)
+                    : Color.FromArgb(235, 239, 244)))
+                using (var rim = new Pen(DashboardPalette.Mix(DashboardPalette.Stroke, DashboardPalette.Ink, 0.40f), Math.Max(1.5f, 2f * scale)))
+                {
+                    graphics.FillEllipse(thumb, thumbX - radius, center - radius, diameter, diameter);
+                    graphics.DrawEllipse(rim, thumbX - radius, center - radius, diameter, diameter);
+                }
             }
         }
 

@@ -54,11 +54,9 @@ namespace BasaltLauncher
         }
 
         internal static bool IsCommunityCompatible(GpuReading gpu,
-            WindowsArchitectureKind architecture)
+            WindowsArchitectureKind architecture, EngineChannelKind kind = EngineChannelKind.BasaltAda)
         {
-            if (gpu == null || gpu.ComputeCapability < 0) return false;
-            if (architecture != WindowsArchitectureKind.X64 || gpu.UnifiedMemory) return false;
-            return Math.Abs(gpu.ComputeCapability - 8.9) < 0.01;
+            return GpuInfo.CommunityMainEligible(gpu, kind, architecture);
         }
 
         /// <summary>
@@ -104,6 +102,11 @@ namespace BasaltLauncher
                     result.Recommended = EngineChannelKind.BasaltAda;
                     result.Backup = EngineChannelKind.BasaltRtx40;
                 }
+                else if (IsCommunityCompatible(explicitPrimary, architecture, EngineChannelKind.BasaltAmpere))
+                {
+                    result.State = EngineGpuRecommendationState.Recommended;
+                    result.Recommended = EngineChannelKind.BasaltAmpere;
+                }
                 else
                 {
                     result.State = EngineGpuRecommendationState.NoCompatible;
@@ -121,6 +124,7 @@ namespace BasaltLauncher
             bool anyUnknown = false;
             GpuReading firstOfficial = null;
             GpuReading firstSm89 = null;
+            GpuReading firstSm86 = null;
             GpuReading firstUnknown = null;
             GpuReading firstKnown = null;
             for (int i = 0; i < valid.Count; i++)
@@ -143,6 +147,8 @@ namespace BasaltLauncher
                     anySm89 = true;
                     if (firstSm89 == null) firstSm89 = gpu;
                 }
+                else if (firstSm86 == null && IsCommunityCompatible(gpu, architecture, EngineChannelKind.BasaltAmpere))
+                    firstSm86 = gpu;
             }
             if (anyOfficial)
             {
@@ -157,6 +163,13 @@ namespace BasaltLauncher
                 result.Recommended = EngineChannelKind.BasaltAda;
                 result.Backup = EngineChannelKind.BasaltRtx40;
                 result.Primary = firstSm89;
+                return result;
+            }
+            if (firstSm86 != null)
+            {
+                result.State = EngineGpuRecommendationState.Recommended;
+                result.Recommended = EngineChannelKind.BasaltAmpere;
+                result.Primary = firstSm86;
                 return result;
             }
             if (anyUnknown)
@@ -191,7 +204,7 @@ namespace BasaltLauncher
         internal static bool HighlightsCommunity(IList<GpuReading> gpus,
             WindowsArchitectureKind architecture, string primaryUuid, EngineChannelKind kind)
         {
-            if (kind != EngineChannelKind.BasaltAda && kind != EngineChannelKind.BasaltRtx40)
+            if (!EngineChannelSnapshot.IsCommunityKind(kind))
             {
                 return false;
             }
@@ -230,13 +243,13 @@ namespace BasaltLauncher
                 }
                 return false;
             }
-            if (kind == EngineChannelKind.BasaltAda || kind == EngineChannelKind.BasaltRtx40)
+            if (EngineChannelSnapshot.IsCommunityKind(kind))
             {
                 if (explicitPrimary != null)
-                    return IsCommunityCompatible(explicitPrimary, architecture);
+                    return IsCommunityCompatible(explicitPrimary, architecture, kind);
                 for (int i = 0; i < valid.Count; i++)
                 {
-                    if (IsCommunityCompatible(valid[i], architecture)) return true;
+                    if (IsCommunityCompatible(valid[i], architecture, kind)) return true;
                 }
                 return false;
             }
@@ -259,7 +272,7 @@ namespace BasaltLauncher
     }
 
     /// <summary>
-    /// Empty-directory online provisioning source chooser. Three channels
+    /// Empty-directory online provisioning source chooser. Four channels
     /// share the same wizard; only the first install needs an explicit
     /// source decision. UI follows light/dark theme, bilingual labels and
     /// DPI scaling through ScaledForm.
@@ -267,6 +280,7 @@ namespace BasaltLauncher
     internal sealed class EngineChannelChoiceForm : ScaledForm
     {
         private readonly RadioButton officialRadio;
+        private readonly RadioButton ampereRadio;
         private readonly RadioButton adaRadio;
         private readonly RadioButton rtxRadio;
         private readonly Label detail;
@@ -292,7 +306,7 @@ namespace BasaltLauncher
             this.primaryUuid = primaryUuid ?? "";
             Choice = EngineChannelKind.Unknown;
             Text = UiLanguage.T("配置 Basalt · 选择引擎版本", "Basalt Setup · Choose an engine version");
-            ClientSize = new Size(540, 396);
+            ClientSize = new Size(540, 464);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -300,8 +314,8 @@ namespace BasaltLauncher
             ShowInTaskbar = false;
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
-            BackColor = UiTheme.WindowBack;
-            ForeColor = UiTheme.Ink(Color.FromArgb(235, 239, 244));
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
@@ -310,17 +324,17 @@ namespace BasaltLauncher
             title.Location = new Point(24, 16);
             title.Size = new Size(492, 30);
             title.Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Point);
-            title.ForeColor = UiTheme.Ink(Color.FromArgb(246, 248, 251));
+            title.ForeColor = DashboardPalette.Ink;
             title.BackColor = Color.Transparent;
             title.Text = UiLanguage.T("选择引擎版本", "Choose an engine version");
             Controls.Add(title);
 
             var subtitle = new Label();
             subtitle.AutoSize = false;
-            subtitle.Location = new Point(26, 331);
+            subtitle.Location = new Point(26, 399);
             subtitle.Size = new Size(270, 40);
             subtitle.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular, GraphicsUnit.Point);
-            subtitle.ForeColor = UiTheme.Ink(Color.FromArgb(126, 139, 153));
+            subtitle.ForeColor = DashboardPalette.Muted;
             subtitle.BackColor = Color.Transparent;
             subtitle.TextAlign = ContentAlignment.MiddleLeft;
             subtitle.UseMnemonic = false;
@@ -344,8 +358,8 @@ namespace BasaltLauncher
             recommendationLabel.Size = new Size(490, 26);
             recommendationLabel.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Bold, GraphicsUnit.Point);
             recommendationLabel.ForeColor = recommended == EngineChannelKind.Unknown
-                ? UiTheme.Ink(Color.FromArgb(148, 160, 174))
-                : Color.FromArgb(240, 180, 78);
+                ? DashboardPalette.Muted
+                : DashboardPalette.Accent;
             recommendationLabel.BackColor = Color.Transparent;
             recommendationLabel.AutoEllipsis = true;
             recommendationLabel.UseMnemonic = false;
@@ -362,6 +376,11 @@ namespace BasaltLauncher
                 CommunityNote(ada, arm64), adaRecommended, false);
             rtxRadio = AddOption(226, "Basalt-RTX40",
                 CommunityNote(rtx, arm64), false, rtxBackup);
+            var ampere = CommunityEngineCatalog.Find(EngineChannelKind.BasaltAmpere);
+            ampereRadio = AddOption(294, "Basalt-Ampere", CommunityNote(ampere, arm64),
+                recommended == EngineChannelKind.BasaltAmpere, false);
+            ampereRadio.Enabled = !arm64 && ampere != null;
+            ampereRadio.Checked = recommended == EngineChannelKind.BasaltAmpere;
             officialRadio.Checked = recommended == EngineChannelKind.OfficialBlackwell;
             adaRadio.Checked = recommended == EngineChannelKind.BasaltAda;
             rtxRadio.Checked = recommended == EngineChannelKind.BasaltRtx40;
@@ -375,7 +394,7 @@ namespace BasaltLauncher
 
             detail = new Label();
             detail.AutoSize = false;
-            detail.Location = new Point(26, 293);
+            detail.Location = new Point(26, 361);
             detail.Size = new Size(490, 25);
             detail.Font = new Font("Microsoft YaHei UI", 8.3F, FontStyle.Regular, GraphicsUnit.Point);
             detail.ForeColor = UiTheme.Ink(Color.FromArgb(168, 180, 194));
@@ -388,13 +407,9 @@ namespace BasaltLauncher
 
             var ok = new FlatButton();
             ok.Text = UiLanguage.T("下载并安装", "Download");
-            ok.Location = new Point(304, 334);
+            ok.Location = new Point(304, 402);
             ok.Size = new Size(120, 32);
-            ok.NormalBack = Color.FromArgb(240, 166, 58);
-            ok.HoverBack = Color.FromArgb(248, 182, 82);
-            ok.PressedBack = Color.FromArgb(214, 143, 42);
-            ok.ForeColor = Color.FromArgb(18, 22, 28);
-            ok.BorderColor = Color.FromArgb(240, 166, 58);
+            ok.B3Variant = B3ButtonVariant.Primary;
             ok.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Bold, GraphicsUnit.Point);
             ok.Enabled = recommended != EngineChannelKind.Unknown;
             ok.Click += delegate
@@ -412,18 +427,15 @@ namespace BasaltLauncher
                 ok.Enabled = selectedChoice() != EngineChannelKind.Unknown;
             };
             officialRadio.CheckedChanged += optionChanged;
+            ampereRadio.CheckedChanged += optionChanged;
             adaRadio.CheckedChanged += optionChanged;
             rtxRadio.CheckedChanged += optionChanged;
 
             var cancel = new FlatButton();
             cancel.Text = UiLanguage.T("取消", "Cancel");
-            cancel.Location = new Point(448, 334);
+            cancel.Location = new Point(448, 402);
             cancel.Size = new Size(68, 32);
-            cancel.NormalBack = UiTheme.Surface(Color.FromArgb(29, 37, 46));
-            cancel.HoverBack = UiTheme.Surface(Color.FromArgb(42, 53, 65));
-            cancel.PressedBack = UiTheme.Surface(Color.FromArgb(23, 30, 38));
-            cancel.ForeColor = UiTheme.Ink(Color.FromArgb(214, 224, 234));
-            cancel.BorderColor = UiTheme.Border(Color.FromArgb(44, 55, 68));
+            cancel.B3Variant = B3ButtonVariant.Secondary;
             cancel.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Regular, GraphicsUnit.Point);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(cancel);
@@ -473,25 +485,25 @@ namespace BasaltLauncher
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 float scale = Height / 60f;
                 Func<int,int> px = v => (int)Math.Round(v * scale);
-                bool light = UiTheme.IsLight;
-                Color accent = light ? Color.FromArgb(158,86,8) : Color.FromArgb(247,179,78);
-                Color muted = light ? Color.FromArgb(84,96,111) : Color.FromArgb(165,178,194);
-                Color ink = !Enabled ? muted : light ? Color.FromArgb(28,36,46) : Color.FromArgb(240,244,249);
-                Color fill = Checked ? (light ? Color.FromArgb(255,247,231) : Color.FromArgb(40,34,26))
-                    : UiTheme.Surface(hover ? Color.FromArgb(31,40,51) : Color.FromArgb(20,26,34));
-                Color edge = Checked || (Focused && ShowFocusCues) ? accent :
-                    hover ? muted : UiTheme.Border(Color.FromArgb(45,55,69));
-                using (var path = CardPanel.RoundRect(new Rectangle(px(1),px(1),Width-px(2),Height-px(2)),px(11)))
+                Color accent = DashboardPalette.Accent;
+                Color muted = DashboardPalette.Muted;
+                Color ink = !Enabled ? muted : DashboardPalette.Ink;
+                Color fill = Checked ? DashboardPalette.SelectionBack
+                    : (hover ? DashboardPalette.ButtonHoverBack : DashboardPalette.CardBack);
+                Color edge = Checked
+                    ? DashboardPalette.SelectionEdge
+                    : hover ? DashboardPalette.Stroke : DashboardPalette.Line;
+                using (var path = CardPanel.RoundRect(new Rectangle(px(1),px(1),Width-px(2),Height-px(2)),px(6)))
                 using (var brush = new SolidBrush(fill))
-                using (var pen = new Pen(edge, Math.Max(1f,scale * (Focused && ShowFocusCues ? 2 : 1))))
+                using (var pen = new Pen(edge, Math.Max(1f,scale)))
                 {
                     g.FillPath(brush,path);
                     g.DrawPath(pen,path);
                 }
-                using (var pen = new Pen(Checked ? accent : muted, 1.4f*scale))
+                using (var pen = new Pen(Checked ? ink : muted, 1.4f*scale))
                     g.DrawEllipse(pen,px(16),px(23),px(14),px(14));
                 if (Checked)
-                    using (var dot = new SolidBrush(accent))
+                    using (var dot = new SolidBrush(DashboardPalette.PrimaryFill))
                         g.FillEllipse(dot,px(19),px(26),px(8),px(8));
                 var flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
                     TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
@@ -504,7 +516,7 @@ namespace BasaltLauncher
                     var rect = new Rectangle(Width-px(16)-w,px(19),w,px(22));
                     Color tone = recommended ? accent : muted;
                     using (var pill = CardPanel.RoundRect(rect,px(11)))
-                    using (var tint = new SolidBrush(Color.FromArgb(30,tone)))
+                    using (var tint = new SolidBrush(recommended ? DashboardPalette.SelectionBack : DashboardPalette.Track))
                         g.FillPath(tint,pill);
                     TextRenderer.DrawText(g,badge,small,rect,tone,flags | TextFormatFlags.HorizontalCenter);
                 }
@@ -514,6 +526,7 @@ namespace BasaltLauncher
         private EngineChannelKind selectedChoice()
         {
             if (officialRadio != null && officialRadio.Checked) return EngineChannelKind.OfficialBlackwell;
+            if (ampereRadio != null && ampereRadio.Checked) return EngineChannelKind.BasaltAmpere;
             if (adaRadio != null && adaRadio.Checked) return EngineChannelKind.BasaltAda;
             if (rtxRadio != null && rtxRadio.Checked) return EngineChannelKind.BasaltRtx40;
             return EngineChannelKind.Unknown;
@@ -523,8 +536,9 @@ namespace BasaltLauncher
         {
             if (arm64) return UiLanguage.T("此版本仅支持 Windows x64。", "Windows x64 only.");
             if (release == null) return UiLanguage.T("暂无可下载的版本。", "No download available.");
-            return UiLanguage.T("社区版  ·  适合 RTX 40 系", "Community build  ·  RTX 40 series") +
-                "  ·  " + Math.Round(release.Size / 1048576.0, 1) + " MB";
+            if (release.Channel == EngineChannelKind.BasaltAmpere)
+                return UiLanguage.T("社区版  ·  适合 RTX 30 系（sm_86）", "Community build  ·  RTX 30 series (sm_86)");
+            return UiLanguage.T("社区版  ·  适合 RTX 40 系", "Community build  ·  RTX 40 series");
         }
 
         private string DetailFor(EngineChannelKind kind)
@@ -536,7 +550,8 @@ namespace BasaltLauncher
                     "This version won’t run on an incompatible GPU.");
             return kind == EngineChannelKind.OfficialBlackwell
                 ? UiLanguage.T("官方版支持自动更新和在线修复。", "The official version supports automatic updates and online repair.")
-                : UiLanguage.T("社区版由第三方提供，后续只检查该版本的更新。", "Updates come from this community project only.");
+                : UiLanguage.T("社区版由第三方提供，配置后支持自动检查并在线更新该版本。",
+                    "Provided by a third party; supports automatic update checks and online updates for this channel.");
         }
 
         internal static EngineChannelKind Ask(IWin32Window owner, string targetRoot,
@@ -550,7 +565,7 @@ namespace BasaltLauncher
         {
             using (var form = new EngineChannelChoiceForm(targetRoot, gpus, architecture, primaryUuid))
             {
-                return form.ShowDialog(owner) == DialogResult.OK
+                return form.ShowDialog(UiPrompt.TopOwner(owner)) == DialogResult.OK
                     ? form.Choice : EngineChannelKind.Unknown;
             }
         }
@@ -564,6 +579,7 @@ namespace BasaltLauncher
     internal sealed class EngineLocalChannelForm : ScaledForm
     {
         private readonly RadioButton officialRadio;
+        private readonly RadioButton ampereRadio;
         private readonly RadioButton adaRadio;
         private readonly RadioButton rtxRadio;
         internal EngineChannelKind Choice { get; private set; }
@@ -572,15 +588,15 @@ namespace BasaltLauncher
         {
             Choice = EngineChannelKind.Unknown;
             Text = UiLanguage.T("确认本地引擎渠道", "Confirm local engine channel");
-            ClientSize = new Size(560, 340);
+            ClientSize = new Size(560, 382);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
             AutoScaleMode = AutoScaleMode.None;
-            BackColor = UiTheme.WindowBack;
-            ForeColor = UiTheme.Ink(Color.FromArgb(235, 239, 244));
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
 
             var title = new Label();
@@ -588,7 +604,7 @@ namespace BasaltLauncher
             title.Location = new Point(22, 16);
             title.Size = new Size(516, 30);
             title.Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold, GraphicsUnit.Point);
-            title.ForeColor = UiTheme.Ink(Color.FromArgb(246, 248, 251));
+            title.ForeColor = DashboardPalette.Ink;
             title.BackColor = Color.Transparent;
             title.Text = UiLanguage.T("无法自动区分这个引擎目录的渠道", "Could not auto-distinguish this engine folder's channel");
             Controls.Add(title);
@@ -598,7 +614,7 @@ namespace BasaltLauncher
             note.Location = new Point(24, 50);
             note.Size = new Size(512, 66);
             note.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular, GraphicsUnit.Point);
-            note.ForeColor = UiTheme.Ink(Color.FromArgb(150, 162, 176));
+            note.ForeColor = DashboardPalette.Muted;
             note.BackColor = Color.Transparent;
             note.Text = (packageName ?? "") + "\n" + root +
                 "\n" + UiLanguage.T(
@@ -609,19 +625,17 @@ namespace BasaltLauncher
             officialRadio = AddRadio(128, UiLanguage.T("官方 Basalt（Blackwell）", "Official Basalt (Blackwell)"));
             adaRadio = AddRadio(170, "Basalt-Ada");
             rtxRadio = AddRadio(212, "Basalt-RTX40");
+            ampereRadio = AddRadio(254, "Basalt-Ampere (RTX 30)");
 
             var ok = new FlatButton();
             ok.Text = UiLanguage.T("确认渠道", "Confirm");
-            ok.Location = new Point(330, 286);
+            ok.Location = new Point(330, 328);
             ok.Size = new Size(110, 32);
-            ok.NormalBack = Color.FromArgb(240, 166, 58);
-            ok.HoverBack = Color.FromArgb(248, 182, 82);
-            ok.PressedBack = Color.FromArgb(214, 143, 42);
-            ok.ForeColor = Color.FromArgb(18, 22, 28);
-            ok.BorderColor = Color.FromArgb(240, 166, 58);
+            ok.B3Variant = B3ButtonVariant.Primary;
             ok.Click += delegate
             {
                 if (officialRadio.Checked) Choice = EngineChannelKind.OfficialBlackwell;
+                else if (ampereRadio.Checked) Choice = EngineChannelKind.BasaltAmpere;
                 else if (adaRadio.Checked) Choice = EngineChannelKind.BasaltAda;
                 else if (rtxRadio.Checked) Choice = EngineChannelKind.BasaltRtx40;
                 if (Choice == EngineChannelKind.Unknown) return;
@@ -632,13 +646,9 @@ namespace BasaltLauncher
 
             var cancel = new FlatButton();
             cancel.Text = UiLanguage.T("取消", "Cancel");
-            cancel.Location = new Point(452, 286);
+            cancel.Location = new Point(452, 328);
             cancel.Size = new Size(72, 32);
-            cancel.NormalBack = UiTheme.Surface(Color.FromArgb(29, 37, 46));
-            cancel.HoverBack = UiTheme.Surface(Color.FromArgb(42, 53, 65));
-            cancel.PressedBack = UiTheme.Surface(Color.FromArgb(23, 30, 38));
-            cancel.ForeColor = UiTheme.Ink(Color.FromArgb(214, 224, 234));
-            cancel.BorderColor = UiTheme.Border(Color.FromArgb(44, 55, 68));
+            cancel.B3Variant = B3ButtonVariant.Secondary;
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(cancel);
             AcceptButton = ok;
@@ -663,7 +673,7 @@ namespace BasaltLauncher
         {
             using (var form = new EngineLocalChannelForm(root, packageName))
             {
-                return form.ShowDialog(owner) == DialogResult.OK ? form.Choice : EngineChannelKind.Unknown;
+                return form.ShowDialog(UiPrompt.TopOwner(owner)) == DialogResult.OK ? form.Choice : EngineChannelKind.Unknown;
             }
         }
     }
@@ -691,8 +701,8 @@ namespace BasaltLauncher
             MinimizeBox = false;
             ShowInTaskbar = false;
             AutoScaleMode = AutoScaleMode.None;
-            BackColor = UiTheme.WindowBack;
-            ForeColor = UiTheme.Ink(Color.FromArgb(235, 239, 244));
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
 
             var title = new Label();
@@ -700,7 +710,7 @@ namespace BasaltLauncher
             title.Location = new Point(24, 16);
             title.Size = new Size(572, 30);
             title.Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold, GraphicsUnit.Point);
-            title.ForeColor = UiTheme.Ink(Color.FromArgb(246, 248, 251));
+            title.ForeColor = DashboardPalette.Ink;
             title.BackColor = Color.Transparent;
             title.Text = UiLanguage.T("恢复当前目录的官方更新资格", "Restore official updates for this folder");
             Controls.Add(title);
@@ -710,7 +720,7 @@ namespace BasaltLauncher
             info.Location = new Point(26, 52);
             info.Size = new Size(568, 58);
             info.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
-            info.ForeColor = UiTheme.Ink(Color.FromArgb(150, 162, 176));
+            info.ForeColor = DashboardPalette.Muted;
             info.BackColor = Color.Transparent;
             info.Text = (string.IsNullOrWhiteSpace(suggestedTag)
                     ? UiLanguage.T("当前版本：未探测到可用的官方版本号", "Detected version: no usable official version")
@@ -723,8 +733,8 @@ namespace BasaltLauncher
             note.Location = new Point(26, 116);
             note.Size = new Size(568, 184);
             note.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular, GraphicsUnit.Point);
-            note.ForeColor = UiTheme.Ink(Color.FromArgb(176, 188, 202));
-            note.BackColor = UiTheme.Surface(Color.FromArgb(18, 23, 31));
+            note.ForeColor = DashboardPalette.Text;
+            note.BackColor = DashboardPalette.CardBack;
             note.BorderStyle = BorderStyle.FixedSingle;
             note.Padding = new Padding(10);
             note.Text = (string.IsNullOrWhiteSpace(reason) ? "" : reason.Trim() + "\n\n") +
@@ -775,24 +785,9 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(width, 32);
-            if (primary)
-            {
-                button.NormalBack = Color.FromArgb(240, 166, 58);
-                button.HoverBack = Color.FromArgb(248, 182, 82);
-                button.PressedBack = Color.FromArgb(214, 143, 42);
-                button.ForeColor = Color.FromArgb(18, 22, 28);
-                button.BorderColor = Color.FromArgb(240, 166, 58);
-                button.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Bold, GraphicsUnit.Point);
-            }
-            else
-            {
-                button.NormalBack = UiTheme.Surface(Color.FromArgb(29, 37, 46));
-                button.HoverBack = UiTheme.Surface(Color.FromArgb(42, 53, 65));
-                button.PressedBack = UiTheme.Surface(Color.FromArgb(23, 30, 38));
-                button.ForeColor = UiTheme.Ink(Color.FromArgb(214, 224, 234));
-                button.BorderColor = UiTheme.Border(Color.FromArgb(44, 55, 68));
-                button.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Regular, GraphicsUnit.Point);
-            }
+            button.B3Variant = primary ? B3ButtonVariant.Primary : B3ButtonVariant.Secondary;
+            button.Font = new Font("Microsoft YaHei UI", 8.4F,
+                primary ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
             return button;
         }
 
@@ -801,7 +796,7 @@ namespace BasaltLauncher
         {
             using (var form = new OfficialRecoveryChoiceForm(root, suggestedTag, reason))
             {
-                return form.ShowDialog(owner) == DialogResult.OK
+                return form.ShowDialog(UiPrompt.TopOwner(owner)) == DialogResult.OK
                     ? form.Choice : OfficialRecoveryPromptChoice.None;
             }
         }
@@ -819,8 +814,8 @@ namespace BasaltLauncher
             MinimizeBox = false;
             ShowInTaskbar = false;
             AutoScaleMode = AutoScaleMode.None;
-            BackColor = UiTheme.WindowBack;
-            ForeColor = UiTheme.Ink(Color.FromArgb(235, 239, 244));
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
 
             var title = new Label();
@@ -828,7 +823,7 @@ namespace BasaltLauncher
             title.Location = new Point(22, 16);
             title.Size = new Size(516, 30);
             title.Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold, GraphicsUnit.Point);
-            title.ForeColor = UiTheme.Ink(Color.FromArgb(246, 248, 251));
+            title.ForeColor = DashboardPalette.Ink;
             title.BackColor = Color.Transparent;
             title.Text = UiLanguage.T("确认下载官方同版完整包？", "Download the matching official package?");
             Controls.Add(title);
@@ -840,8 +835,8 @@ namespace BasaltLauncher
             detail.Location = new Point(24, 54);
             detail.Size = new Size(512, 164);
             detail.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
-            detail.ForeColor = UiTheme.Ink(Color.FromArgb(176, 188, 202));
-            detail.BackColor = UiTheme.Surface(Color.FromArgb(18, 23, 31));
+            detail.ForeColor = DashboardPalette.Text;
+            detail.BackColor = DashboardPalette.CardBack;
             detail.BorderStyle = BorderStyle.FixedSingle;
             detail.Padding = new Padding(10);
             detail.Text = UiLanguage.T("版本：", "Version: ") + (tag ?? "") + "\n" +
@@ -858,11 +853,7 @@ namespace BasaltLauncher
             ok.Text = UiLanguage.T("确认下载并验证", "Download and verify");
             ok.Location = new Point(334, 262);
             ok.Size = new Size(136, 32);
-            ok.NormalBack = Color.FromArgb(240, 166, 58);
-            ok.HoverBack = Color.FromArgb(248, 182, 82);
-            ok.PressedBack = Color.FromArgb(214, 143, 42);
-            ok.ForeColor = Color.FromArgb(18, 22, 28);
-            ok.BorderColor = Color.FromArgb(240, 166, 58);
+            ok.B3Variant = B3ButtonVariant.Primary;
             ok.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Bold, GraphicsUnit.Point);
             ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
             Controls.Add(ok);
@@ -872,11 +863,7 @@ namespace BasaltLauncher
             cancel.Text = UiLanguage.T("取消", "Cancel");
             cancel.Location = new Point(480, 262);
             cancel.Size = new Size(60, 32);
-            cancel.NormalBack = UiTheme.Surface(Color.FromArgb(29, 37, 46));
-            cancel.HoverBack = UiTheme.Surface(Color.FromArgb(42, 53, 65));
-            cancel.PressedBack = UiTheme.Surface(Color.FromArgb(23, 30, 38));
-            cancel.ForeColor = UiTheme.Ink(Color.FromArgb(214, 224, 234));
-            cancel.BorderColor = UiTheme.Border(Color.FromArgb(44, 55, 68));
+            cancel.B3Variant = B3ButtonVariant.Secondary;
             cancel.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Regular, GraphicsUnit.Point);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(cancel);
@@ -887,7 +874,7 @@ namespace BasaltLauncher
         {
             using (var form = new OfficialRecoveryDownloadConfirmForm(tag, asset))
             {
-                return form.ShowDialog(owner) == DialogResult.OK;
+                return form.ShowDialog(UiPrompt.TopOwner(owner)) == DialogResult.OK;
             }
         }
     }

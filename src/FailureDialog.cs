@@ -23,10 +23,10 @@ namespace BasaltLauncher
         {
             if (failure == null) return;
             using (var dialog = new FailureDialog(failure, stepText, operationId, launcherLogPath))
-                dialog.ShowDialog(owner);
+                dialog.ShowDialog(UiPrompt.TopOwner(owner));
         }
 
-        internal static void ShowNotice(Form owner, string title, string subject, string cause,
+        internal static void ShowNotice(IWin32Window owner, string title, string subject, string cause,
             string logPath, params string[] advice)
         {
             var tips = new List<string>();
@@ -40,11 +40,11 @@ namespace BasaltLauncher
             using (var dialog = new NoticeDialog(470, 204, title, subject, null, DiagnosticsLog.Redact(cause ?? ""), tips))
             {
                 dialog.LogRequested += delegate { LogTableForm.Show(dialog, DiagnosticsLog.LastOperationId, logPath); };
-                dialog.ShowDialog(owner);
+                dialog.ShowDialog(UiPrompt.TopOwner(owner));
             }
         }
 
-        internal static void ShowError(Form owner, string title, string subject, Exception error,
+        internal static void ShowError(IWin32Window owner, string title, string subject, Exception error,
             string area, string logPath)
         {
             error = Unwrap(error);
@@ -77,7 +77,7 @@ namespace BasaltLauncher
             using (var dialog = new NoticeDialog(470, 204, title, subject, null, message, advice))
             {
                 dialog.LogRequested += delegate { LogTableForm.Show(dialog, op, logPath); };
-                dialog.ShowDialog(owner);
+                dialog.ShowDialog(UiPrompt.TopOwner(owner));
             }
         }
 

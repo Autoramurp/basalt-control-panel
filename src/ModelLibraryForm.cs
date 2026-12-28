@@ -9,7 +9,7 @@ using System.Windows.Forms;
 
 namespace BasaltLauncher
 {
-    internal sealed class ModelLibraryForm : ScaledForm
+    internal sealed class ModelLibraryForm : B3PageControl
     {
         private readonly string modelsFolder;
         private readonly List<ModelRow> officialRows = new List<ModelRow>();
@@ -28,6 +28,7 @@ namespace BasaltLauncher
         private readonly FlatButton officialTab;
         private readonly FlatButton communityTab;
         private readonly FlatButton checkButton;
+        private readonly FlatButton openFolderButton;
         private readonly FlatButton closeButton;
         private CancellationTokenSource download;
         private ModelRow activeRow;
@@ -50,6 +51,18 @@ namespace BasaltLauncher
             get { return current != null && !current.IsDisposed && !current.IsClosingFadeActive ? current : null; }
         }
 
+        internal static ModelLibraryForm CreateHosted(string modelsFolder, Action onClosed)
+        {
+            var library = new ModelLibraryForm(modelsFolder);
+            current = library;
+            library.FormClosed += delegate
+            {
+                if (current == library) current = null;
+                if (onClosed != null) onClosed();
+            };
+            return library;
+        }
+
         internal static void ShowLibrary(string modelsFolder, Action onClosed)
         {
             ModelLibraryForm existing = Current;
@@ -67,19 +80,28 @@ namespace BasaltLauncher
                 existing.Close();
             }
 
-            var library = new ModelLibraryForm(modelsFolder);
-            current = library;
-            library.FormClosed += delegate
+            ControlForm shell = ControlForm.ActiveInstance;
+            if (shell != null && !shell.IsDisposed && !shell.Disposing &&
+                shell.OpenLibraryPage(modelsFolder, onClosed))
             {
-                if (current == library) current = null;
-                if (onClosed != null) onClosed();
-            };
+                return;
+            }
+            var library = CreateHosted(modelsFolder, onClosed);
             library.Show();
-            library.Activate();
         }
 
         internal void BringForward()
         {
+            ControlForm shell = WindowHost;
+            if (shell != null && !shell.IsDisposed && shell.BringExistingPage(this))
+            {
+                EnsureEnabled();
+                return;
+            }
+            if (shell != null && !IsHostedInWindow)
+            {
+                // detached instance: fall through to standalone activation
+            }
             if (WindowState == FormWindowState.Minimized)
             {
                 WindowState = FormWindowState.Normal;
@@ -94,9 +116,12 @@ namespace BasaltLauncher
         // The library is a tool window and must stay clickable behind it.
         internal void EnsureEnabled()
         {
-            if (IsHandleCreated && !IsWindowEnabled(Handle))
+            IntPtr target = Handle;
+            Form standalone = StandaloneHostForm;
+            if (standalone != null && standalone.IsHandleCreated) target = standalone.Handle;
+            if (target != IntPtr.Zero && !IsWindowEnabled(target))
             {
-                EnableWindow(Handle, true);
+                EnableWindow(target, true);
             }
         }
 
@@ -141,8 +166,8 @@ namespace BasaltLauncher
             // A modeless window must own a taskbar button, otherwise a
             // minimized library would have no way back.
             ShowInTaskbar = true;
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
@@ -151,27 +176,28 @@ namespace BasaltLauncher
 
             officialTab = MakeFooterButton(UiLanguage.T("官方 Basalt 模型", "Official Basalt models"),
                 24, 12, 170);
+            officialTab.B3Variant = B3ButtonVariant.None;
             officialTab.Font = new Font("Microsoft YaHei UI", 7.8F,
                 FontStyle.Regular, GraphicsUnit.Point);
-            officialTab.BorderColor = Color.FromArgb(52, 64, 78);
             officialTab.Click += delegate { ShowPage(false); };
             Controls.Add(officialTab);
 
             communityTab = MakeFooterButton(UiLanguage.T("社区模型（非官方）", "Community (unofficial)"),
                 200, 12, 190);
+            communityTab.B3Variant = B3ButtonVariant.None;
             communityTab.Font = new Font("Microsoft YaHei UI", 7.8F,
                 FontStyle.Regular, GraphicsUnit.Point);
-            communityTab.BorderColor = Color.FromArgb(52, 64, 78);
             communityTab.Click += delegate { ShowPage(true); };
             Controls.Add(communityTab);
 
             subtitleLabel = AddLabel(this, "", 24, 48, 652, 18, 8.2F,
-                Color.FromArgb(142, 156, 171), false);
+                DashboardPalette.Muted, false);
+            subtitleLabel.Visible = false;
             runtimeStatusLabel = AddLabel(this,
                 DownloadMirrors.PreferOfficial
-                    ? UiLanguage.T("下载源 · Hugging Face", "Source · Hugging Face")
-                    : UiLanguage.T("下载源 · 国内镜像优先", "Source · CN mirror first"),
-                0, 15, 0, 20, 7.4F, Color.FromArgb(96, 198, 157), false);
+                    ? UiLanguage.T("Hugging Face", "Hugging Face")
+                    : UiLanguage.T("国内镜像优先", "CN mirror first"),
+                0, 15, 0, 20, 7.6F, DashboardPalette.Muted, false);
             runtimeStatusLabel.AutoSize = true;
             runtimeStatusLabel.TextAlign = ContentAlignment.MiddleRight;
             runtimeStatusLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
@@ -180,7 +206,7 @@ namespace BasaltLauncher
             rowsPanel = new UiBufferedPanel();
             rowsPanel.Location = new Point(24, 72);
             rowsPanel.Size = new Size(640, 314);
-            rowsPanel.BackColor = BackColor;
+            rowsPanel.BackColor = Color.Transparent;
             rowsPanel.AutoScroll = false;
             rowsPanel.Resize += delegate
             {
@@ -196,6 +222,7 @@ namespace BasaltLauncher
             rowsPanel.Controls.Add(communityPagePanel);
 
             scrollBar = new DarkScrollBar();
+            scrollBar.BackColor = Color.Transparent;
             scrollBar.Location = new Point(668, 72);
             scrollBar.Size = new Size(8, 314);
             scrollBar.ValueChanged += delegate
@@ -234,10 +261,17 @@ namespace BasaltLauncher
             progressBar.Location = new Point(24, 410);
             progressBar.Size = new Size(652, 8);
             progressBar.Visible = false;
+            progressBar.VisibleChanged += delegate
+            {
+                if (IsDisposed || rowsPanel == null) return;
+                LayoutForPageSize();
+                ResizeRows();
+            };
             Controls.Add(progressBar);
 
             var openFolder = MakeFooterButton(UiLanguage.T("打开模型文件夹", "Models folder"),
                 24, 432, 140);
+            openFolderButton = openFolder;
             openFolder.Icon = FlatIcon.Folder;
             openFolder.Click += delegate { OpenFolder(); };
             Controls.Add(openFolder);
@@ -275,11 +309,9 @@ namespace BasaltLauncher
                 {
                     return;
                 }
-                if (TrayHost.IsUserClose(e.CloseReason))
+                if (!IsHostedInWindow && TrayHost.IsUserClose(e.CloseReason))
                 {
-                    // Keep the download alive without hiding the entire app.
-                    // The library owns a taskbar button, so minimizing is a
-                    // recoverable, Windows-native action.
+                    // Standalone window: keep download alive by minimizing to its taskbar button.
                     e.Cancel = true;
                     WindowState = FormWindowState.Minimized;
                     footerStatus.Text = UiLanguage.T(
@@ -292,13 +324,30 @@ namespace BasaltLauncher
 
             catalogTimer.Interval = 15 * 60 * 1000;
             catalogTimer.Tick += async delegate { await CheckUpdatesAsync(false, true); };
-            Disposed += delegate { catalogTimer.Dispose(); };
+            Disposed += delegate
+            {
+                try
+                {
+                    if (download != null) download.Cancel();
+                }
+                catch { }
+                catalogTimer.Dispose();
+            };
         }
 
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            LayoutForPageSize();
             PositionRuntimeStatus();
+            ResizeRows();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (rowsPanel == null || scrollBar == null || footerStatus == null) return;
+            LayoutForPageSize();
             ResizeRows();
         }
 
@@ -312,7 +361,82 @@ namespace BasaltLauncher
         protected override void OnUiScaleApplied()
         {
             base.OnUiScaleApplied();
+            LayoutForPageSize();
             PositionRuntimeStatus();
+            ResizeRows();
+        }
+
+        private int ScalePx(float logical, float scale)
+        {
+            return (int)Math.Round(logical * Math.Max(0.5f, scale));
+        }
+
+        private float PageScale()
+        {
+            float scale = EffectiveScale;
+            if (scale <= 0.05f) scale = UiScale.For(this);
+            return scale > 0.05f ? scale : 1f;
+        }
+
+        private void LayoutForPageSize()
+        {
+            if (rowsPanel == null || scrollBar == null || footerStatus == null) return;
+            float s = PageScale();
+            int W = ClientSize.Width;
+            int H = ClientSize.Height;
+            if (W <= 0 || H <= 0) return;
+            bool showProgress = progressBar != null && progressBar.Visible;
+            int pad = ScalePx(IsHostedInWindow ? 1f : 16f, s);
+            int contentW = Math.Max(ScalePx(360f, s), W - pad * 2);
+            int rowsW = Math.Max(ScalePx(200f, s), contentW - ScalePx(16f, s));
+            bool hasSubtitle = subtitleLabel != null && !string.IsNullOrWhiteSpace(subtitleLabel.Text);
+            subtitleLabel.Visible = hasSubtitle;
+            int top = ScalePx(hasSubtitle ? 68f : 44f, s);
+            int bottomReserve = ScalePx(showProgress ? 84f : 56f, s);
+            int rowsH = Math.Max(ScalePx(120f, s), H - top - bottomReserve);
+            rowsPanel.SetBounds(pad, top, rowsW, rowsH);
+            scrollBar.SetBounds(rowsPanel.Right + ScalePx(5f, s), top, ScalePx(10f, s), rowsH);
+
+            subtitleLabel.SetBounds(pad, ScalePx(44f, s), contentW, ScalePx(18f, s));
+            int statusW = runtimeStatusLabel != null ? runtimeStatusLabel.PreferredWidth : 0;
+            int tabsAvail = Math.Max(ScalePx(160f, s), contentW - statusW - ScalePx(10f, s));
+            int tabGap = ScalePx(6f, s);
+            int tab1W = Math.Min(ScalePx(170f, s),
+                Math.Max(ScalePx(90f, s), (tabsAvail - tabGap) * 55 / 100));
+            int tab2W = Math.Max(ScalePx(90f, s),
+                Math.Min(ScalePx(190f, s), tabsAvail - tabGap - tab1W));
+            int tabH = ScalePx(26f, s);
+            officialTab.SetBounds(pad, ScalePx(8f, s), tab1W, tabH);
+            communityTab.SetBounds(officialTab.Right + tabGap, ScalePx(8f, s), tab2W, tabH);
+
+            int btnH = ScalePx(32f, s);
+            int btnY = H - ScalePx(4f, s) - btnH;
+            int footerY = showProgress ? (H - ScalePx(82f, s)) : (btnY - ScalePx(22f, s));
+            footerStatus.SetBounds(pad, footerY, contentW, ScalePx(18f, s));
+            int amountW = (int)(contentW * 0.55f);
+            downloadAmount.SetBounds(pad, footerY, amountW, ScalePx(18f, s));
+            downloadRate.SetBounds(pad + amountW, footerY, contentW - amountW, ScalePx(18f, s));
+            progressBar.SetBounds(pad, btnY - ScalePx(20f, s), contentW, ScalePx(8f, s));
+            int openW = ScalePx(140f, s);
+            int checkW = ScalePx(116f, s);
+            int closeW = ScalePx(110f, s);
+            if (openFolderButton != null)
+                openW = Math.Max(openW, ButtonTextWidth(openFolderButton) + ScalePx(28f, s));
+            checkW = Math.Max(checkW, ButtonTextWidth(checkButton) + ScalePx(28f, s));
+            closeW = Math.Max(closeW, ButtonTextWidth(closeButton) + ScalePx(28f, s));
+            if (openFolderButton != null)
+                openFolderButton.SetBounds(pad, btnY, openW, btnH);
+            checkButton.SetBounds(pad + openW + ScalePx(12f, s), btnY, checkW, btnH);
+            closeButton.SetBounds(pad + contentW - closeW, btnY, closeW, btnH);
+            PositionRuntimeStatus();
+        }
+
+        private static int ButtonTextWidth(FlatButton button)
+        {
+            if (button == null || button.IsDisposed) return 0;
+            return UiText.Measure(button.Text ?? "", button.Font,
+                new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Width;
         }
 
         private void PositionRuntimeStatus()
@@ -321,8 +445,11 @@ namespace BasaltLauncher
             {
                 return;
             }
+            float s = PageScale();
             runtimeStatusLabel.Location = new Point(
-                Math.Max(24, ClientSize.Width - 24 - runtimeStatusLabel.PreferredWidth), 15);
+                Math.Max(ScalePx(16f, s),
+                    ClientSize.Width - ScalePx(24f, s) - runtimeStatusLabel.PreferredWidth),
+                ScalePx(15f, s));
             runtimeStatusLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         }
 
@@ -330,7 +457,7 @@ namespace BasaltLauncher
         {
             var page = new UiBufferedPanel();
             page.Dock = DockStyle.Fill;
-            page.BackColor = BackColor;
+            page.BackColor = Color.Transparent;
             page.AutoScroll = false;
             page.Visible = false;
             page.MouseWheel += RowMouseWheel;
@@ -341,9 +468,8 @@ namespace BasaltLauncher
         {
             var card = new ModelLibraryRow(entry);
             card.Location = new Point(0, index * 78);
-            card.Size = new Size(650, 74);
+            card.Size = new Size(650, 82);
             card.Visible = false;
-            card.NotesClicked += delegate { OpenExternal(entry.NotesUrl); };
             card.SourceClicked += delegate { OpenExternal(entry.SourceUrl); };
             card.MouseWheel += RowMouseWheel;
             card.Action.MouseWheel += RowMouseWheel;
@@ -371,8 +497,6 @@ namespace BasaltLauncher
                 return;
             }
 
-            bool animate = !UiMotion.KeyboardTriggered &&
-                pageReady && IsHandleCreated && Visible && UiMotion.Enabled;
             Control outgoingPage = pageReady
                 ? (community ? officialPagePanel : communityPagePanel)
                 : null;
@@ -412,11 +536,10 @@ namespace BasaltLauncher
                 pageReady = true;
             };
 
-            // Snapshot only the page content host: tabs, caption and footer stay
-            // live and static, while the whole incoming list fades in as one
-            // complete surface (no partial loading, no whole-window shift).
-            UiPageTransition.TransitionSurface(this, rowsPanel, apply,
-                UiMotion.PageEntranceMs, animate);
+            // Swap the whole list atomically without an entrance offset: any vertical
+            // travel on the incoming page reads as a short jitter while clicking
+            // between the official and community tabs.
+            UiPageTransition.TransitionSurface(this, rowsPanel, apply, 0, false);
         }
 
         private void UpdateTabStyle()
@@ -432,29 +555,47 @@ namespace BasaltLauncher
         private static void ApplyTabStyle(FlatButton tab, bool selected)
         {
             tab.AnimatePalette(
-                selected ? Color.FromArgb(240, 166, 58) : Color.FromArgb(29, 37, 46),
-                selected ? Color.FromArgb(247, 183, 89) : Color.FromArgb(42, 53, 65),
-                selected ? Color.FromArgb(219, 148, 46) : Color.FromArgb(23, 30, 38),
-                selected ? Color.FromArgb(27, 20, 9) : Color.FromArgb(190, 200, 211),
-                selected ? Color.Transparent : Color.FromArgb(44, 55, 68),
+                selected ? DashboardPalette.SelectionBack : DashboardPalette.ButtonBack,
+                selected ? DashboardPalette.SelectionBack : DashboardPalette.ButtonHoverBack,
+                selected ? DashboardPalette.SelectionBack : DashboardPalette.ButtonPressedBack,
+                selected ? DashboardPalette.Accent : DashboardPalette.Text,
+                selected ? DashboardPalette.SelectionEdge : DashboardPalette.Stroke,
                 0);
         }
 
         private void ResizeRows()
         {
             if (rowsPanel == null) return;
-            int width = Math.Max(480, rowsPanel.ClientSize.Width - 2);
+            int width = Math.Max(200, rowsPanel.ClientSize.Width - 2);
             ResizePageRows(officialRows, width);
             ResizePageRows(communityRows, width);
             UpdateScrollBar();
         }
 
-        private static void ResizePageRows(List<ModelRow> pageRows, int width)
+        private void ResizePageRows(List<ModelRow> pageRows, int width)
         {
             for (int i = 0; i < pageRows.Count; i++)
             {
-                pageRows[i].Card.Width = width;
+                int height = pageRows[i].Card.PreferredHeightForWidth(width);
+                pageRows[i].Card.Size = new Size(width, height);
             }
+            PositionRows(pageRows);
+        }
+
+        private void PositionRows(List<ModelRow> pageRows)
+        {
+            int gap = RowGap();
+            int y = -scrollOffset;
+            for (int i = 0; i < pageRows.Count; i++)
+            {
+                pageRows[i].Card.Top = y;
+                y += pageRows[i].Card.Height + gap;
+            }
+        }
+
+        private void PositionRows()
+        {
+            if (rows != null) PositionRows(rows);
         }
 
         private void UpdateScrollBar()
@@ -469,6 +610,11 @@ namespace BasaltLauncher
             ApplyScroll(scrollOffset);
         }
 
+        private int RowGap()
+        {
+            return Math.Max(1, (int)Math.Round(4f * Math.Max(1f, UiScale.For(this))));
+        }
+
         private int RowPitch()
         {
             if (rows.Count > 1)
@@ -480,27 +626,30 @@ namespace BasaltLauncher
                 }
             }
 
-            int cardHeight = rows.Count > 0 ? rows[0].Card.Height : 74;
-            return cardHeight + Math.Max(1, (int)Math.Round(4f * Math.Max(1f, UiScale.For(this))));
+            int cardHeight = rows.Count > 0 ? rows[0].Card.Height : 82;
+            return cardHeight + RowGap();
         }
 
         private int ContentHeight()
         {
-            if (rows.Count == 0)
+            if (rows == null || rows.Count == 0)
             {
                 return 0;
             }
 
-            int pitch = RowPitch();
-            int bottomMargin = Math.Max(1,
-                (int)Math.Round(4f * Math.Max(1f, UiScale.For(this))));
-            return (rows.Count - 1) * pitch + rows[rows.Count - 1].Card.Height + bottomMargin;
+            int gap = RowGap();
+            int total = 0;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                total += rows[i].Card.Height + gap;
+            }
+            return Math.Max(0, total - gap);
         }
 
         private void ApplyScroll(int offset)
         {
             UiPageTransition.Finish(this);
-            if (rowsPanel == null || rows.Count == 0)
+            if (rowsPanel == null || rows == null || rows.Count == 0)
             {
                 return;
             }
@@ -508,11 +657,7 @@ namespace BasaltLauncher
             int maximum = Math.Max(0, ContentHeight() - rowsPanel.ClientSize.Height);
             int next = Math.Max(0, Math.Min(maximum, offset));
             scrollOffset = next;
-            int pitch = RowPitch();
-            for (int i = 0; i < rows.Count; i++)
-            {
-                rows[i].Card.Top = i * pitch - scrollOffset;
-            }
+            PositionRows(rows);
 
             if (scrollBar != null && scrollBar.Value != scrollOffset)
             {
@@ -552,7 +697,6 @@ namespace BasaltLauncher
             {
                 ModelRow row = pageRows[i];
                 bool installed = row.Entry.IsInstalled(modelsFolder);
-                row.Card.SetContextLimit(ResolveContextLimit(row.Entry, installed));
                 bool update = installed && row.Entry.HasUpdate(modelsFolder);
                 bool partial = !installed && row.Entry.HasPartial(modelsFolder);
                 string status;
@@ -562,7 +706,7 @@ namespace BasaltLauncher
                     status = UiLanguage.T(
                         "有新版本 · " + row.Entry.SizeText,
                         "Update available · " + row.Entry.SizeText);
-                    statusColor = Color.FromArgb(240, 188, 116);
+                    statusColor = DashboardPalette.Warning;
                 }
                 else
                 {
@@ -572,8 +716,8 @@ namespace BasaltLauncher
                             ? UiLanguage.T("已暂停", "Paused") + " · " + row.Entry.SizeText
                             : UiLanguage.T("未安装", "Not installed") + " · " + row.Entry.SizeText;
                     statusColor = installed
-                        ? Color.FromArgb(78, 211, 154)
-                        : partial ? Color.FromArgb(240, 188, 116) : Color.FromArgb(142, 156, 171);
+                        ? DashboardPalette.Green
+                        : partial ? DashboardPalette.Warning : DashboardPalette.Muted;
                 }
                 if (row.Entry.CheckFailed)
                     status += UiLanguage.T(" · 未核实", " · Unverified");
@@ -584,23 +728,27 @@ namespace BasaltLauncher
 
                 if (update)
                 {
+                    row.Action.B3Variant = B3ButtonVariant.Primary;
                     SetActionState(row, UiLanguage.T("更新", "Update"),
-                        Color.FromArgb(240, 188, 116), Color.FromArgb(92, 68, 35), !busy);
+                        DashboardPalette.Accent, DashboardPalette.Accent, !busy);
                 }
                 else if (installed)
                 {
+                    row.Action.B3Variant = B3ButtonVariant.Secondary;
                     SetActionState(row, UiLanguage.T("已安装", "Installed"),
-                        Color.FromArgb(136, 149, 164), Color.FromArgb(40, 51, 63), false);
+                        DashboardPalette.Muted, DashboardPalette.Line, false);
                 }
                 else if (partial)
                 {
+                    row.Action.B3Variant = B3ButtonVariant.Primary;
                     SetActionState(row, UiLanguage.T("继续下载", "Resume download"),
-                        Color.FromArgb(240, 166, 58), Color.FromArgb(92, 68, 35), !busy);
+                        DashboardPalette.Accent, DashboardPalette.Accent, !busy);
                 }
                 else
                 {
+                    row.Action.B3Variant = B3ButtonVariant.Tonal;
                     SetActionState(row, UiLanguage.T("下载", "Download"),
-                        Color.FromArgb(240, 166, 58), Color.FromArgb(92, 68, 35), !busy);
+                        DashboardPalette.Accent, DashboardPalette.Accent, !busy);
                 }
                 row.Card.Invalidate();
             }
@@ -627,38 +775,6 @@ namespace BasaltLauncher
             button.AnimatePalette(button.NormalBack, button.HoverBack,
                 button.PressedBack, fore, border,
                 enabled ? UiMotion.PaletteMs : 0);
-        }
-
-        /// <summary>
-        /// The verified catalog value is used before download. Once a local
-        /// file exists, its own metadata wins so an updated package is never
-        /// described with an older package's limit.
-        /// </summary>
-        private long ResolveContextLimit(ModelCatalogEntry entry, bool installed)
-        {
-            if (entry == null)
-            {
-                return 0;
-            }
-            if (installed)
-            {
-                try
-                {
-                    BasaltModelInfo info = ContextPresets.Inspect(entry.FullPath(modelsFolder));
-                    if (info != null && info.Valid)
-                    {
-                        // The local file wins even when its header does not
-                        // declare a limit: an unknown local value must not be
-                        // filled from a catalog note for another revision.
-                        return info.ContextLength > 0 ? info.ContextLength : 0;
-                    }
-                }
-                catch
-                {
-                }
-                return 0;
-            }
-            return entry.ContextLimit;
         }
 
         private async Task DownloadAsync(ModelCatalogEntry entry)
@@ -741,7 +857,7 @@ namespace BasaltLauncher
             if (activeRow != null)
             {
                 SetActionState(activeRow, UiLanguage.T("暂停", "Pause"),
-                    Color.FromArgb(240, 188, 116), Color.FromArgb(92, 68, 35), true);
+                    DashboardPalette.Warning, DashboardPalette.WarningBorder, true);
             }
             SetBusy(true);
             progressBar.ShowProgress(null);
@@ -765,7 +881,7 @@ namespace BasaltLauncher
                     if (activeRow != null)
                     {
                         activeRow.Card.SetStatus(UiLanguage.T("校验中…", "Verifying…"),
-                            Color.FromArgb(240, 188, 116));
+                            DashboardPalette.Warning);
                     }
                 }
                 else
@@ -781,7 +897,7 @@ namespace BasaltLauncher
                         : UiLanguage.T("正在测速…", "Measuring speed…");
                     if (info.Slow)
                     {
-                        footerStatus.ForeColor = Color.FromArgb(240, 188, 116);
+                        footerStatus.ForeColor = DashboardPalette.Warning;
                         footerStatus.Text = UiLanguage.T(
                             "当前下载速度较慢。可换个网络，或开启网络加速工具后重试。",
                             "The download is slow. Try another network or a network accelerator.");
@@ -800,7 +916,7 @@ namespace BasaltLauncher
                             (string.IsNullOrEmpty(info.Source) ? UiLanguage.T("下载中", "Downloading") :
                                 info.Source) + " · " +
                                 FormatPercent(info),
-                            Color.FromArgb(240, 188, 116));
+                            DashboardPalette.Warning);
                     }
                 }
             });
@@ -828,7 +944,7 @@ namespace BasaltLauncher
                 bool cancelled = download == null || download.IsCancellationRequested;
                 if (cancelled)
                 {
-                    footerStatus.ForeColor = Color.FromArgb(240, 188, 116);
+                    footerStatus.ForeColor = DashboardPalette.Warning;
                     if (discardOnCancel)
                     {
                         footerStatus.Text = ModelDownload.DiscardPartial(snapshot, modelsFolder)
@@ -894,7 +1010,7 @@ namespace BasaltLauncher
                         else if (entry.MirrorOnly) mirrors++;
                     }
                     footerStatus.ForeColor = failures + mirrors + updates > 0
-                        ? Color.FromArgb(240, 188, 116) : Color.FromArgb(78, 211, 154);
+                        ? DashboardPalette.Warning : DashboardPalette.Green;
                     footerStatus.Text = UiLanguage.T("已安装模型可更新 " + updates, "Installed updates " + updates) +
                         (failures > 0 ? UiLanguage.T(" · 未核实 ", " · Unverified ") + failures : "") +
                         (mirrors > 0 ? UiLanguage.T(" · 仅镜像 ", " · Mirror only ") + mirrors : "") +
@@ -922,14 +1038,14 @@ namespace BasaltLauncher
 
         private void CancelActiveDownload(bool discard)
         {
-            if (download == null)
+            if (download == null || download.IsCancellationRequested)
             {
                 return;
             }
 
             discardOnCancel = discard;
             ShowDownloadStats(false);
-            footerStatus.ForeColor = Color.FromArgb(240, 188, 116);
+            footerStatus.ForeColor = DashboardPalette.Warning;
             footerStatus.Text = discard
                 ? UiLanguage.T("正在取消下载…", "Cancelling download…")
                 : UiLanguage.T("正在暂停下载…", "Pausing download…");
@@ -1044,7 +1160,7 @@ namespace BasaltLauncher
             label.Font = new Font("Microsoft YaHei UI", size,
                 bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
             label.ForeColor = color;
-            label.BackColor = parent.BackColor;
+            label.BackColor = Color.Transparent;
             label.Text = text;
             parent.Controls.Add(label);
             return label;
@@ -1056,12 +1172,8 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(width, 28);
+            button.B3Variant = B3ButtonVariant.Secondary;
             button.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Regular, GraphicsUnit.Point);
-            button.NormalBack = Color.FromArgb(29, 37, 46);
-            button.HoverBack = Color.FromArgb(42, 53, 65);
-            button.PressedBack = Color.FromArgb(23, 30, 38);
-            button.BorderColor = Color.FromArgb(44, 55, 68);
-            button.ForeColor = Color.FromArgb(190, 200, 211);
             button.BackColor = Color.Transparent;
             button.Cursor = Cursors.Hand;
             return button;

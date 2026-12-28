@@ -189,35 +189,26 @@ namespace BasaltLauncher
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
             float scale = UiScale.For(this);
-            RectangleF track = new RectangleF(0.5f, 0.5f, Math.Max(1f, Width - 1f), Math.Max(1f, Height - 1f));
-            float radius = Math.Max(1f, track.Height / 2f);
-            Color baseBorder = UiTheme.IsLight
-                ? Color.FromArgb(196, 206, 219)
-                : Color.FromArgb(42, 55, 70);
-            Color hoverBorder = UiTheme.IsLight
-                ? Color.FromArgb(164, 178, 196)
-                : Color.FromArgb(63, 81, 101);
-            Color borderColor = UiMotion.Blend(baseBorder, hoverBorder, hoverT);
-            if (Focused)
-            {
-                borderColor = UiMotion.Blend(borderColor,
-                    Color.FromArgb(240, 166, 58), 0.55f);
-            }
+            float stroke = Math.Max(1f, scale * 0.95f);
+            float strokeInset = stroke * 0.5f;
+            RectangleF track = new RectangleF(strokeInset, strokeInset, Math.Max(1f, Width - stroke), Math.Max(1f, Height - stroke));
+            float radius = Math.Max(1f, 5f * scale);
+            Color borderColor = Focused
+                ? DashboardPalette.Mix(DashboardPalette.Stroke, DashboardPalette.Ink, 0.55f)
+                : UiMotion.Blend(DashboardPalette.Line, DashboardPalette.Stroke, hoverT);
 
-            Color trackFill = UiTheme.IsLight
-                ? Color.FromArgb(216, 224, 232)
-                : Color.FromArgb(13, 18, 25);
+            Color trackFill = DashboardPalette.Track;
             using (GraphicsPath path = CardPanel.RoundRectF(track, radius))
             using (var fill = new SolidBrush(trackFill))
-            using (var pen = new Pen(borderColor, 1f))
+            using (var pen = new Pen(borderColor, stroke))
             {
                 e.Graphics.FillPath(fill, path);
                 e.Graphics.DrawPath(pen, path);
             }
 
             int count = Math.Max(2, labels.Length);
-            float inset = Math.Max(2f, 2f * scale);
-            float pressInset = 0.7f * scale * pressT;
+            float inset = Math.Max(2f, 2.5f * scale);
+            float pressInset = 0.5f * scale * pressT;
             float thumbWidth = (Width - inset * 2f) / count;
             float clampedSlide = Math.Max(-0.08f, Math.Min(count - 1f + 0.08f, slideT));
             float thumbLeft = inset + clampedSlide * thumbWidth + pressInset;
@@ -228,13 +219,11 @@ namespace BasaltLauncher
             thumbRight = Math.Min(maxRight, thumbRight);
             RectangleF thumb = new RectangleF(
                 thumbLeft,
-                inset + pressInset * 0.6f,
+                inset + pressInset * 0.5f,
                 Math.Max(4f, thumbRight - thumbLeft),
-                Math.Max(4f, Height - (inset + pressInset * 0.6f) * 2f));
-            Color pillTop = UiMotion.Blend(UiTheme.IsLight ? Color.FromArgb(247, 249, 251) : Color.FromArgb(55, 67, 82), UiTheme.IsLight ? Color.FromArgb(244, 247, 250) : Color.FromArgb(41, 52, 65), pressT);
-            Color pillBottom = UiMotion.Blend(UiTheme.IsLight ? Color.FromArgb(235, 240, 245) : Color.FromArgb(46, 57, 71), UiTheme.IsLight ? Color.FromArgb(230, 235, 240) : Color.FromArgb(35, 45, 57), pressT);
-            using (GraphicsPath path = CardPanel.RoundRectF(thumb, Math.Max(1f, thumb.Height / 2f)))
-            using (var fill = new LinearGradientBrush(thumb, pillTop, pillBottom, 90f))
+                Math.Max(4f, Height - (inset + pressInset * 0.5f) * 2f));
+            using (GraphicsPath path = CardPanel.RoundRectF(thumb, Math.Max(2f, 3.5f * scale)))
+            using (var fill = new SolidBrush(DashboardPalette.ButtonBack))
             {
                 e.Graphics.FillPath(fill, path);
             }
@@ -246,10 +235,8 @@ namespace BasaltLauncher
                                         TextFormatFlags.VerticalCenter |
                                         TextFormatFlags.SingleLine |
                                         TextFormatFlags.NoPrefix;
-                Color unselectedInk = UiTheme.IsLight
-                    ? Color.FromArgb(74, 88, 106)
-                    : Color.FromArgb(155, 170, 186);
-                Color selectedInk = UiTheme.IsLight ? Color.FromArgb(36, 58, 80) : Color.FromArgb(255, 208, 137);
+                Color unselectedInk = DashboardPalette.Text;
+                Color selectedInk = DashboardPalette.Accent;
                 for (int i = 0; i < count; i++)
                 {
                     int segLeft = (int)Math.Round(inset + i * thumbWidth);

@@ -13,11 +13,12 @@ namespace BasaltLauncher
     {
         protected internal override bool AllowCloseToTray { get { return false; } }
 
-        internal static DialogResult Show(IWin32Window owner)
+        internal static DialogResult Ask(IWin32Window owner)
         {
             using (var prompt = new SettingsUnsavedPrompt())
             {
-                return owner == null ? prompt.ShowDialog() : prompt.ShowDialog(owner);
+                IWin32Window topOwner = UiPrompt.TopOwner(owner);
+                return topOwner == null ? prompt.ShowDialog() : prompt.ShowDialog(topOwner);
             }
         }
 
@@ -32,9 +33,9 @@ namespace BasaltLauncher
             MinimizeBox = false;
             ShowIcon = false;
             ShowInTaskbar = false;
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
+            Font = B3Fonts.TextPx(12.5f, FontStyle.Regular);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
             KeyPreview = true;
@@ -44,7 +45,7 @@ namespace BasaltLauncher
             title.Location = new Point(59, 16);
             title.Size = new Size(290, 22);
             title.Font = new Font("Microsoft YaHei UI", 11.5F, FontStyle.Bold, GraphicsUnit.Point);
-            title.ForeColor = Color.FromArgb(246, 248, 251);
+            title.ForeColor = DashboardPalette.Ink;
             title.BackColor = Color.Transparent;
             title.Text = UiLanguage.T("尚未保存的设置", "Unsaved settings");
             Controls.Add(title);
@@ -54,7 +55,7 @@ namespace BasaltLauncher
             body.Location = new Point(59, 44);
             body.Size = new Size(290, 20);
             body.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point);
-            body.ForeColor = Color.FromArgb(197, 208, 222);
+            body.ForeColor = DashboardPalette.Text;
             body.BackColor = Color.Transparent;
             body.Text = UiLanguage.T("要保存对设置的更改吗？", "Do you want to save your changes?");
             Controls.Add(body);
@@ -101,24 +102,7 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(w, h);
-            button.Font = new Font("Microsoft YaHei UI", 8.8F,
-                accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
-            if (accent)
-            {
-                button.NormalBack = Color.FromArgb(240, 166, 58);
-                button.HoverBack = Color.FromArgb(247, 183, 89);
-                button.PressedBack = Color.FromArgb(219, 148, 46);
-                button.BorderColor = Color.Transparent;
-                button.ForeColor = Color.FromArgb(27, 20, 9);
-            }
-            else
-            {
-                button.NormalBack = Color.FromArgb(29, 37, 46);
-                button.HoverBack = Color.FromArgb(42, 53, 65);
-                button.PressedBack = Color.FromArgb(23, 30, 38);
-                button.BorderColor = Color.FromArgb(44, 55, 68);
-                button.ForeColor = Color.FromArgb(190, 200, 211);
-            }
+            button.B3Variant = accent ? B3ButtonVariant.Primary : B3ButtonVariant.Secondary;
             button.BackColor = Color.Transparent;
             button.Cursor = Cursors.Hand;
             return button;
@@ -136,8 +120,8 @@ namespace BasaltLauncher
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             float scale = EffectiveScale;
             Color ink = UiTheme.FocusRing;
-            using (var wash = new SolidBrush(Color.FromArgb(26, ink)))
-            using (var ring = new Pen(ink, 1.5f * scale))
+            using (var wash = new SolidBrush(Color.FromArgb(15, ink)))
+            using (var ring = new Pen(ink, 1.25f * scale))
             using (var glyph = new Font("Segoe UI", 12.5f * scale, FontStyle.Bold, GraphicsUnit.Pixel))
             {
                 graphics.FillEllipse(wash, 17 * scale, 15 * scale, 32 * scale, 32 * scale);

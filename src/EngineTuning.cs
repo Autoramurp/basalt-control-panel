@@ -916,6 +916,9 @@ namespace BasaltLauncher
             return value >= 0 && value <= 128 && value % 16 == 0;
         }
 
+        public const int MaxAutoStopMinutes = 10080;
+        public const int MaxAutoStopSeconds = MaxAutoStopMinutes * 60;
+
         public static int LoadAutoStopMinutes()
         {
             string raw = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "auto_stop_minutes");
@@ -924,16 +927,109 @@ namespace BasaltLauncher
             {
                 return 0;
             }
-            return Math.Max(0, Math.Min(10080, minutes));
+            return Math.Max(0, Math.Min(MaxAutoStopMinutes, minutes));
+        }
+
+        public static int LoadAutoStopSeconds()
+        {
+            string rawSec = (LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "auto_stop_seconds") ?? "").Trim();
+            int seconds;
+            if (rawSec.Length > 0 &&
+                int.TryParse(rawSec, NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds))
+            {
+                return Math.Max(0, Math.Min(MaxAutoStopSeconds, seconds));
+            }
+            return LoadAutoStopMinutes() * 60;
+        }
+
+        public static bool TryParseAutoStopMinutes(string text, out int minutes)
+        {
+            minutes = 0;
+            string raw = (text ?? "").Trim();
+            if (raw.Length == 0) return false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                if (raw[i] < '0' || raw[i] > '9') return false;
+            }
+            if (!int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out minutes))
+                return false;
+            return minutes >= 1 && minutes <= MaxAutoStopMinutes;
+        }
+
+        public static bool TryParseAutoStopValue(string text, bool inSeconds, out int totalSeconds)
+        {
+            totalSeconds = 0;
+            string raw = (text ?? "").Trim();
+            if (raw.Length == 0) return false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                if (raw[i] < '0' || raw[i] > '9') return false;
+            }
+            int value;
+            if (!int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out value))
+                return false;
+            if (inSeconds)
+            {
+                if (value < 1 || value > MaxAutoStopSeconds) return false;
+                totalSeconds = value;
+                return true;
+            }
+            if (value < 1 || value > MaxAutoStopMinutes) return false;
+            totalSeconds = value * 60;
+            return true;
+        }
+
+        public static string FormatAutoStopDuration(int totalSeconds, bool english)
+        {
+            if (totalSeconds <= 0) return english ? "Off" : "关闭";
+            if (totalSeconds >= 60 && totalSeconds % 60 == 0)
+            {
+                int mins = totalSeconds / 60;
+                return english
+                    ? mins.ToString(CultureInfo.InvariantCulture) + " min"
+                    : mins.ToString(CultureInfo.InvariantCulture) + " 分钟";
+            }
+            return english
+                ? totalSeconds.ToString(CultureInfo.InvariantCulture) + " s"
+                : totalSeconds.ToString(CultureInfo.InvariantCulture) + " 秒";
+        }
+
+        public static string FormatAutoStopShort(int totalSeconds, bool english)
+        {
+            if (totalSeconds <= 0) return "";
+            if (totalSeconds >= 60 && totalSeconds % 60 == 0)
+            {
+                int mins = totalSeconds / 60;
+                return mins.ToString(CultureInfo.InvariantCulture) + (english ? "m" : " 分钟");
+            }
+            return totalSeconds.ToString(CultureInfo.InvariantCulture) + (english ? "s" : " 秒");
         }
 
         public static void SaveAutoStopMinutes(int minutes)
         {
-            int value = Math.Max(0, Math.Min(10080, minutes));
-            if (!LauncherStorage.WriteValue(LauncherStorage.PrefsWritePath,
-                    "auto_stop_minutes", value.ToString(CultureInfo.InvariantCulture)))
+            int value = Math.Max(0, Math.Min(MaxAutoStopMinutes, minutes));
+            if (!LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+            {
+                new KeyValuePair<string, string>("auto_stop_minutes", value.ToString(CultureInfo.InvariantCulture)),
+                new KeyValuePair<string, string>("auto_stop_seconds", (value * 60).ToString(CultureInfo.InvariantCulture))
+            }))
             {
                 throw new IOException("无法保存自动停止设置，请检查控制台目录写入权限。");
+            }
+        }
+
+        public static bool LoadOnDemandWake()
+        {
+            string raw = (LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "on_demand_wake") ?? "").Trim();
+            return raw == "1" || raw.Equals("true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static void SaveOnDemandWake(bool enabled)
+        {
+            if (!LauncherStorage.WriteValue(LauncherStorage.PrefsWritePath,
+                    "on_demand_wake", enabled ? "1" : "0"))
+            {
+                throw new IOException("无法保存请求自动唤醒设置，请检查控制台目录写入权限。");
             }
         }
 
@@ -1128,6 +1224,65 @@ namespace BasaltLauncher
                     new KeyValuePair<string, string>("auto_profile_sig_" + scope,
                         AutoProfileSignature(tuning))
                 });
+        }
+
+        internal static string ReadSavedAutoProfileLabel(string root, BasaltModelInfo info,
+            string alias)
+        {
+            if (info == null || !info.Valid)
+            {
+                return "";
+            }
+            string scope = KvResidentScope(root, info, alias);
+            string value = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath,
+                "auto_profile_" + scope).Trim().ToLowerInvariant();
+            if (value != "quality" && value != "balanced" && value != "speed")
+            {
+                return "";
+            }
+            return value;
+        }
+
+        internal static EngineTuning ApplyAutoPlan(EngineTuning baseline,
+            AutoTuningPlan plan, string root)
+        {
+            if (baseline == null || plan == null) return baseline;
+            BasaltModelInfo info = baseline.ModelInfo;
+            bool supportsPrefill = BasaltModelInspector.SupportsPrefill(info);
+            int maxRunningLimit = BasaltModelInspector.MaxRunning(info);
+            EngineTuning copy = baseline.Copy();
+            copy.Kv = plan.Kv;
+            copy.KvResidentAuto = plan.KvResidentAuto;
+            copy.KvResidentTokens = plan.KvResidentTokens;
+            copy.VramReserveMib = plan.VramReserveMib;
+            copy.RamReserveMib = plan.RamReserveMib;
+            copy.Spec = plan.Spec;
+            copy.SuffixDraft = plan.SuffixDraft;
+            copy.Prefill = supportsPrefill ? plan.Prefill : "auto";
+            copy.PrefillCpuSharePercent = baseline.SupportsPrefillCpuShare ? plan.PrefillCpuSharePercent : 0;
+            copy.MaxRunning = Math.Min(maxRunningLimit, plan.MaxRunning);
+            copy.ResidentExperts = baseline.SupportsExpertCache && plan.ResidentExperts;
+            copy.AdaptSwaps = baseline.SupportsExpertCache ? plan.AdaptSwaps : 0;
+            copy.ResidentBudgetGib = baseline.SupportsExpertCache ? plan.ResidentBudgetGib : 0;
+            copy.PleIo = baseline.SupportsPleIo ? plan.PleIo : "direct";
+            copy.PleInflight = baseline.SupportsPleInflight ? plan.PleInflight : 0;
+            copy.Drafter = baseline.SupportsDrafterChoice ? (plan.Drafter ?? "") : "";
+            copy.DraftExperts = baseline.SupportsDraftExperts ? plan.DraftExperts : 0;
+            copy.MtpMaxT = baseline.SupportsMtpMaxT ? plan.MtpMaxT : 0;
+            copy.MtpWindow = baseline.SupportsMtpWindow ? plan.MtpWindow : 32768;
+            copy.PoolWorkers = SupportsPoolWorkers(info, root)
+                ? plan.PoolWorkers : baseline.PoolWorkers;
+            // A previous manual parking limit must not override the new cache policy.
+            copy.ConversationSlots = -1;
+            copy.ConversationMinFreeMib = -1;
+            copy.ConversationCacheMib = baseline.SupportsConversationCache
+                ? plan.ConversationCacheMib : 0;
+            copy.ConversationCacheDiskMib = baseline.SupportsConversationCache
+                ? plan.ConversationCacheDiskMib : 0;
+            copy.RelaxedDrafting = baseline.SupportsRelaxedDrafting ? plan.RelaxedDrafting : 0;
+            copy.RoutePrior = baseline.SupportsLossyRouting ? (plan.RoutePrior ?? "") : "";
+            copy.RouteTailSkip = baseline.SupportsLossyRouting ? (plan.RouteTailSkip ?? "") : "";
+            return copy;
         }
 
         internal static string ReadSavedAutoProfile(string root, BasaltModelInfo info,
@@ -2742,7 +2897,7 @@ namespace BasaltLauncher
 
     }
 
-    internal sealed class EngineTuningForm : ScaledForm
+    internal sealed class EngineTuningForm : B3PageControl
     {
         private static readonly string[] KvOrder =
             { "int8", "fp16", "fp8", "nvfp4", "q4_0", "k8v4", "k8v5" };
@@ -2800,6 +2955,21 @@ namespace BasaltLauncher
         private readonly FlatButton autoButton;
         private readonly FlatButton advancedButton;
         private readonly CardPanel autoMenu;
+        private readonly Label tuningTitleLabel;
+        private readonly CardPanel memoryCard;
+        private readonly CardPanel speedCard;
+        private readonly Panel memoryHeaderDivider;
+        private readonly Panel speedHeaderDivider;
+        private readonly Label memoryHeaderTag;
+        private readonly Label speedHeaderTag;
+        private readonly FlatButton resetButton;
+        private readonly FlatButton importButton;
+        private readonly FlatButton exportButton;
+        private readonly FlatButton cancelButton;
+        private readonly FlatButton saveButton;
+        private readonly Dictionary<Control, Rectangle> tuningBaseBounds =
+            new Dictionary<Control, Rectangle>();
+        private bool tuningLayoutBusy;
         private readonly FlatButton[] autoProfileButtons;
         private AutoTuningProfile autoProfile = AutoTuningProfile.Balanced;
         private bool suppressProfileTracking;
@@ -2850,37 +3020,62 @@ namespace BasaltLauncher
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
+            AutoScroll = true;
 
             if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
-            AddLabel(this, UiLanguage.T("性能调优", "Performance tuning"),
-                18, 8, 400, 30, 15.5F, Color.FromArgb(246, 248, 251), true);
+            tuningTitleLabel = AddLabel(this, UiLanguage.T("性能调优", "Performance tuning"),
+                18, 8, 400, 30, 15.5F, Color.FromArgb(232, 237, 243), true);
 
-            var memoryCard = new CardPanel();
+            memoryCard = new CardPanel();
             memoryCard.Location = new Point(18, 44);
             memoryCard.Size = new Size(314, 282);
-            memoryCard.BackColor = Color.FromArgb(19, 25, 33);
-            memoryCard.BorderColor = Color.FromArgb(40, 51, 63);
-            memoryCard.Radius = 14;
+            memoryCard.BackColor = DashboardPalette.CardBack;
+            memoryCard.B3Style = true;
+            memoryCard.Radius = 9;
             Controls.Add(memoryCard);
 
-            var speedCard = new CardPanel();
+            speedCard = new CardPanel();
             speedCard.Location = new Point(344, 44);
             speedCard.Size = new Size(314, 282);
-            speedCard.BackColor = Color.FromArgb(19, 25, 33);
-            speedCard.BorderColor = Color.FromArgb(40, 51, 63);
-            speedCard.Radius = 14;
+            speedCard.BackColor = DashboardPalette.CardBack;
+            speedCard.B3Style = true;
+            speedCard.Radius = 9;
             Controls.Add(speedCard);
 
             AddLabel(memoryCard, UiLanguage.T("显存与精度", "Memory & precision"),
-                14, 6, 286, 20, 9.4F, Color.FromArgb(240, 166, 58), true);
+                14, 6, 286, 20, 9.4F, Color.FromArgb(232, 237, 243), true);
             AddLabel(speedCard, UiLanguage.T("速度与并发", "Speed & concurrency"),
-                14, 6, 286, 20, 9.4F, Color.FromArgb(240, 166, 58), true);
+                14, 6, 286, 20, 9.4F, Color.FromArgb(232, 237, 243), true);
+
+            memoryHeaderTag = AddLabel(memoryCard, "VRAM / RAM",
+                180, 6, 118, 20, 7.4F, Color.FromArgb(119, 132, 147), false);
+            memoryHeaderTag.Font = new Font("Consolas", 7.4F, FontStyle.Regular, GraphicsUnit.Point);
+            memoryHeaderTag.TextAlign = ContentAlignment.MiddleRight;
+            memoryHeaderTag.Visible = false;
+
+            speedHeaderTag = AddLabel(speedCard, "Decode / Prefill",
+                180, 6, 118, 20, 7.4F, Color.FromArgb(119, 132, 147), false);
+            speedHeaderTag.Font = new Font("Consolas", 7.4F, FontStyle.Regular, GraphicsUnit.Point);
+            speedHeaderTag.TextAlign = ContentAlignment.MiddleRight;
+            speedHeaderTag.Visible = false;
+
+            memoryHeaderDivider = new Panel();
+            memoryHeaderDivider.BackColor = DashboardPalette.InnerLine;
+            memoryHeaderDivider.Size = new Size(280, 1);
+            memoryHeaderDivider.Visible = false;
+            memoryCard.Controls.Add(memoryHeaderDivider);
+
+            speedHeaderDivider = new Panel();
+            speedHeaderDivider.BackColor = DashboardPalette.InnerLine;
+            speedHeaderDivider.Size = new Size(280, 1);
+            speedHeaderDivider.Visible = false;
+            speedCard.Controls.Add(speedHeaderDivider);
 
             var tuning = source = draft ?? EngineTuning.Load(root, modelPath, modelAlias);
             modelInfo = tuning.ModelInfo;
@@ -2971,8 +3166,8 @@ namespace BasaltLauncher
                 }
             };
             memoryCard.Controls.Add(kvSelect);
-            AddLabel(memoryCard, UiLanguage.T("质量 / 显存取舍", "Quality vs VRAM"),
-                154, 63, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
+            AddLabel(memoryCard, UiLanguage.T("精度与显存占用权衡", "Precision vs VRAM"),
+                154, 63, 146, 30, 6.8F, DashboardPalette.Muted, false);
 
             AddLabel(memoryCard, UiLanguage.T("KV 驻留", "KV resident"),
                 14, 100, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -2998,7 +3193,7 @@ namespace BasaltLauncher
             };
             memoryCard.Controls.Add(residentSelect);
             residentDetailLabel = AddLabel(memoryCard, "", 154, 123, 146, 30, 6.8F,
-                Color.FromArgb(136, 149, 164), false);
+                DashboardPalette.Muted, false);
 
             AddLabel(memoryCard, UiLanguage.T("显存预留 (MiB)", "VRAM reserve (MiB)"),
                 14, 160, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -3008,8 +3203,8 @@ namespace BasaltLauncher
             vramInput.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point);
             vramInput.Text = tuning.VramReserveMib.ToString(CultureInfo.InvariantCulture);
             memoryCard.Controls.Add(vramInput);
-            AddLabel(memoryCard, UiLanguage.T("越低越偏向专家缓存", "Lower favors expert cache"),
-                154, 183, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
+            AddLabel(memoryCard, UiLanguage.T("降低可留更多显存给专家", "Lower frees VRAM for experts"),
+                154, 183, 146, 30, 6.8F, DashboardPalette.Muted, false);
 
             AddLabel(memoryCard, UiLanguage.T("内存预留 (MiB)", "RAM reserve (MiB)"),
                 14, 220, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -3019,8 +3214,8 @@ namespace BasaltLauncher
             ramInput.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point);
             ramInput.Text = tuning.RamReserveMib.ToString(CultureInfo.InvariantCulture);
             memoryCard.Controls.Add(ramInput);
-            AddLabel(memoryCard, UiLanguage.T("给系统和浏览器留出", "RAM left for apps"),
-                154, 243, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
+            AddLabel(memoryCard, UiLanguage.T("为系统与前台应用留余量", "Reserve for OS & apps"),
+                154, 243, 146, 30, 6.8F, DashboardPalette.Muted, false);
 
             string cacheTitle = UiLanguage.T("专家缓存", "Expert cache");
             var cacheTitleLabel = AddLabel(memoryCard, cacheTitle, 14, 256, 214, 16, 9.2F,
@@ -3062,7 +3257,7 @@ namespace BasaltLauncher
             var cacheDetailLabel = AddLabel(memoryCard, supportsExpertCache
                     ? UiLanguage.T("常驻更快 / 映射更省内存", "Resident faster / mapping saves RAM")
                     : UiLanguage.T("当前模型不支持", "Unsupported by this model"),
-                154, 279, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
+                154, 279, 146, 30, 6.8F, DashboardPalette.Muted, false);
             cacheDetailLabel.Visible = false;
 
             AddLabel(speedCard, UiLanguage.T("投机解码", "Speculative decoding"),
@@ -3087,8 +3282,8 @@ namespace BasaltLauncher
                 }
             };
             speedCard.Controls.Add(specSelect);
-            AddLabel(speedCard, UiLanguage.T("解码吞吐 / 验证开销", "Decode / verification"),
-                154, 63, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
+            AddLabel(speedCard, UiLanguage.T("草稿步长；提升解码吞吐", "Draft depth; boosts decode"),
+                154, 63, 146, 30, 6.8F, DashboardPalette.Muted, false);
             autoButton = MakeButton("", 462, 10, 106, 26, true);
             autoButton.Font = new Font("Microsoft YaHei UI", 8.2F,
                 FontStyle.Bold, GraphicsUnit.Point);
@@ -3099,9 +3294,10 @@ namespace BasaltLauncher
             autoMenu = new CardPanel();
             autoMenu.Location = new Point(422, 38);
             autoMenu.Size = new Size(240, 164);
-            autoMenu.FillColor = Color.FromArgb(17, 23, 31);
-            autoMenu.BorderColor = Color.FromArgb(112, 240, 166, 58);
-            autoMenu.Radius = 12;
+            autoMenu.FillColor = DashboardPalette.CardBack;
+            autoMenu.BorderColor = DashboardPalette.Line;
+            autoMenu.B3Style = true;
+            autoMenu.Radius = 9;
             autoMenu.Visible = false;
             autoMenu.TabStop = false;
             Controls.Add(autoMenu);
@@ -3130,13 +3326,13 @@ namespace BasaltLauncher
                 row.Size = new Size(224, 34);
                 row.Font = new Font("Microsoft YaHei UI", 8.0F,
                     FontStyle.Regular, GraphicsUnit.Point);
-                row.NormalBack = Color.FromArgb(28, 35, 44);
-                row.HoverBack = Color.FromArgb(48, 57, 68);
-                row.PressedBack = Color.FromArgb(23, 29, 37);
-                row.ForeColor = Color.FromArgb(226, 233, 241);
-                row.SelectedBack = Color.FromArgb(240, 166, 58);
-                row.SelectedFore = Color.FromArgb(18, 22, 28);
-                row.BorderColor = Color.FromArgb(40, 50, 61);
+                row.NormalBack = DashboardPalette.ButtonBack;
+                row.HoverBack = DashboardPalette.ButtonHoverBack;
+                row.PressedBack = DashboardPalette.ButtonPressedBack;
+                row.ForeColor = DashboardPalette.Text;
+                row.SelectedBack = DashboardPalette.SelectionBack;
+                row.SelectedFore = DashboardPalette.Accent;
+                row.BorderColor = DashboardPalette.Stroke;
                 row.AccessibleName = profileText[i];
                 row.Click += delegate { ChooseAutoProfile(captured); };
                 autoMenu.Controls.Add(row);
@@ -3148,11 +3344,7 @@ namespace BasaltLauncher
                 576, 10, 84, 26, false);
             advancedButton.Font = new Font("Microsoft YaHei UI", 8.4F,
                 FontStyle.Regular, GraphicsUnit.Point);
-            advancedButton.ForeColor = Color.FromArgb(244, 178, 79);
-            advancedButton.NormalBack = Color.FromArgb(30, 36, 43);
-            advancedButton.HoverBack = Color.FromArgb(47, 48, 46);
-            advancedButton.PressedBack = Color.FromArgb(25, 31, 37);
-            advancedButton.BorderColor = Color.FromArgb(112, 240, 166, 58);
+            advancedButton.B3Variant = B3ButtonVariant.Secondary;
             advancedButton.Visible = modelInfo != null && modelInfo.Valid &&
                 tuning.SupportsAdvancedTuning;
             advancedButton.Cursor = Cursors.Hand;
@@ -3186,7 +3378,7 @@ namespace BasaltLauncher
             };
             speedCard.Controls.Add(prefillSelect);
             prefillDetailLabel = AddLabel(speedCard, "", 154, 123, 146, 30, 6.8F,
-                Color.FromArgb(136, 149, 164), false);
+                DashboardPalette.Muted, false);
             UpdatePrefillDetail();
 
             string shareTitle = UiLanguage.T("预填充 CPU 分担 (%)", "Prefill CPU share (%)");
@@ -3204,9 +3396,9 @@ namespace BasaltLauncher
             };
             speedCard.Controls.Add(prefillCpuShareInput);
             AddLabel(speedCard, supportsPrefillCpuShare
-                    ? UiLanguage.T("0–100；0 = 全 GPU", "0–100; 0 = all GPU")
+                    ? UiLanguage.T("0 = 全 GPU；范围 0–100", "0 = GPU only; 0–100")
                     : UiLanguage.T("当前模型不支持", "Unsupported by this model"),
-                154, 183, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
+                154, 183, 146, 30, 6.8F, DashboardPalette.Muted, false);
 
             AddLabel(speedCard, UiLanguage.T("最大并发", "Max running"),
                 14, 220, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -3218,9 +3410,9 @@ namespace BasaltLauncher
             maxRunningInput.Enabled = maxRunningLimit > 1;
             speedCard.Controls.Add(maxRunningInput);
             AddLabel(speedCard, maxRunningLimit <= 1
-                    ? UiLanguage.T("该模型仅支持单序列", "This model runs one slot")
-                    : UiLanguage.T("1–" + maxRunningLimit + "；同时请求", "1–" + maxRunningLimit + "; simultaneous"),
-                154, 243, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
+                    ? UiLanguage.T("仅支持单序列", "Single slot only")
+                    : UiLanguage.T("1–" + maxRunningLimit + " 并发请求槽位", "1–" + maxRunningLimit + " concurrent slots"),
+                154, 243, 146, 30, 6.8F, DashboardPalette.Muted, false);
 
             string swapTitle = UiLanguage.T("换入批量", "Swap batch");
             var swapTitleLabel = AddLabel(speedCard, swapTitle, 14, 256, 214, 16, 9.2F,
@@ -3255,7 +3447,7 @@ namespace BasaltLauncher
             var swapDetailLabel = AddLabel(speedCard, supportsExpertCache
                     ? UiLanguage.T("0 = 关闭；默认 96", "0 = off; default 96")
                     : UiLanguage.T("当前模型不支持", "Unsupported by this model"),
-                154, 279, 146, 30, 6.8F, Color.FromArgb(136, 149, 164), false);
+                154, 279, 146, 30, 6.8F, DashboardPalette.Muted, false);
             swapDetailLabel.Visible = false;
 
             UpdateKvResidentUi();
@@ -3265,39 +3457,362 @@ namespace BasaltLauncher
             statusLabel.AutoEllipsis = true;
             statusLabel.TextAlign = ContentAlignment.MiddleLeft;
 
-            var reset = MakeButton(UiLanguage.T("恢复默认", "Reset"), 18, 370, 88, 30, false);
-            reset.Click += delegate { ResetDefaults(); };
-            Controls.Add(reset);
+            resetButton = MakeButton(UiLanguage.T("恢复默认", "Reset"), 18, 370, 88, 30, false);
+            resetButton.Click += delegate { ResetDefaults(); };
+            Controls.Add(resetButton);
 
-            var importJson = MakeButton(UiLanguage.T("导入 JSON", "Import JSON"), 114, 370, 86, 30, false);
-            importJson.Click += delegate { ImportTuningJson(); };
-            Controls.Add(importJson);
+            importButton = MakeButton(UiLanguage.T("导入 JSON", "Import JSON"), 114, 370, 86, 30, false);
+            importButton.Click += delegate { ImportTuningJson(); };
+            Controls.Add(importButton);
 
-            var exportJson = MakeButton(UiLanguage.T("导出 JSON", "Export JSON"), 208, 370, 86, 30, false);
-            exportJson.Click += delegate { ExportTuningJson(); };
-            Controls.Add(exportJson);
+            exportButton = MakeButton(UiLanguage.T("导出 JSON", "Export JSON"), 208, 370, 86, 30, false);
+            exportButton.Click += delegate { ExportTuningJson(); };
+            Controls.Add(exportButton);
 
-            var cancel = MakeButton(UiLanguage.T("取消", "Cancel"), 492, 370, 80, 30, false);
-            cancel.Click += delegate
+            cancelButton = MakeButton(UiLanguage.T("取消", "Cancel"), 492, 370, 80, 30, false);
+            cancelButton.Click += delegate
             {
                 DialogResult = DialogResult.Cancel;
                 Close();
             };
-            Controls.Add(cancel);
+            Controls.Add(cancelButton);
 
-            var save = MakeButton(UiLanguage.T("应用并返回", "Apply & back"), 582, 370, 80, 30, true);
+            saveButton = MakeButton(UiLanguage.T("应用并返回", "Apply & back"), 582, 370, 80, 30, true);
             InitialValues = ReadValues(tuning.VramReserveMib, tuning.RamReserveMib,
                 tuning.MaxRunning, tuning.PrefillCpuSharePercent);
-            save.Click += delegate { SaveAndClose(); };
-            Controls.Add(save);
-            AcceptButton = save;
-            CancelButton = cancel;
+            saveButton.Click += delegate { SaveAndClose(); };
+            Controls.Add(saveButton);
+            AcceptButton = saveButton;
+            CancelButton = cancelButton;
 
             SetAutoProfile(LoadInitialAutoProfile(tuning));
             SyncButtonBackgrounds(this);
             UiLanguage.Apply(this);
             WireProfileTracking();
             WireAutoMenuDismiss(this);
+            Shown += delegate { ApplyResponsiveTuningLayout(); };
+            CaptureTuningBaseBounds();
+            ApplyResponsiveTuningLayout();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            ApplyResponsiveTuningLayout();
+        }
+
+        protected override void OnUiScaleApplied()
+        {
+            base.OnUiScaleApplied();
+            ApplyResponsiveTuningLayout();
+        }
+
+        private void CaptureTuningBaseBounds()
+        {
+            tuningBaseBounds.Clear();
+            CaptureTuningBaseBounds(this);
+        }
+
+        private void CaptureTuningBaseBounds(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                tuningBaseBounds[child] = child.Bounds;
+                if (child.HasChildren) CaptureTuningBaseBounds(child);
+            }
+        }
+
+        private static void PlaceTuningControl(Control control, int x, int y,
+            int width, int height, float scale)
+        {
+            control.Bounds = new Rectangle(
+                (int)Math.Round(x * scale),
+                (int)Math.Round(y * scale),
+                (int)Math.Round(width * scale),
+                (int)Math.Round(height * scale));
+        }
+
+        private static int TuningLogicalTextWidth(Control control, float scale)
+        {
+            if (control == null || control.Font == null) return 0;
+            int pixels = UiText.Measure(control.Text ?? "", control.Font,
+                new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPrefix).Width;
+            if (scale <= 0.01f) scale = 1f;
+            return (int)Math.Ceiling(pixels / scale);
+        }
+
+        private void SetTuningScrollHeight(int logicalBottom, float scale)
+        {
+            int needed = (int)Math.Ceiling(logicalBottom * scale);
+            AutoScrollMinSize = needed > ClientSize.Height
+                ? new Size(0, needed) : Size.Empty;
+        }
+
+        private void ApplyResponsiveTuningLayout()
+        {
+            if (tuningLayoutBusy || tuningBaseBounds.Count == 0 ||
+                memoryCard == null || speedCard == null || saveButton == null)
+            {
+                return;
+            }
+            tuningLayoutBusy = true;
+            try
+            {
+                float scale = EffectiveScale;
+                if (scale <= 0.01f) scale = 1f;
+                int hostClientW = IsHostedInWindow && Parent != null && Parent.ClientSize.Width > 0
+                    ? Parent.ClientSize.Width : ClientSize.Width;
+                int hostClientH = IsHostedInWindow && Parent != null && Parent.ClientSize.Height > 0
+                    ? Parent.ClientSize.Height : ClientSize.Height;
+                int rawLogicalWidth = Math.Max(280,
+                    (int)Math.Floor(hostClientW / scale));
+                int layoutWidth = hostClientW;
+                bool verticalScrollPending = rawLogicalWidth < 520 &&
+                    !VerticalScroll.Visible && hostClientH < (int)Math.Ceiling(712 * scale);
+                if (verticalScrollPending) layoutWidth -= SystemInformation.VerticalScrollBarWidth;
+                int logicalWidth = Math.Max(280, (int)Math.Floor(layoutWidth / scale));
+                if (!IsHostedInWindow && logicalWidth >= 676)
+                {
+                    memoryHeaderDivider.Visible = false;
+                    speedHeaderDivider.Visible = false;
+                    memoryHeaderTag.Visible = false;
+                    speedHeaderTag.Visible = false;
+                    tuningTitleLabel.Visible = true;
+                    foreach (KeyValuePair<Control, Rectangle> pair in tuningBaseBounds)
+                    {
+                        if (pair.Key == memoryHeaderDivider || pair.Key == speedHeaderDivider ||
+                            pair.Key == memoryHeaderTag || pair.Key == speedHeaderTag)
+                            continue;
+                        Rectangle b = pair.Value;
+                        PlaceTuningControl(pair.Key, b.X, b.Y, b.Width, b.Height, scale);
+                    }
+                    SetTuningScrollHeight(410, scale);
+                    PerformLayout();
+                    return;
+                }
+
+                int pad = IsHostedInWindow ? 1 : 18;
+                int contentWidth = Math.Max(260, logicalWidth - pad * 2);
+                int autoWidth = Math.Max(106,
+                    TuningLogicalTextWidth(autoButton, scale) + 24);
+                int advancedWidth = advancedButton.Visible
+                    ? Math.Max(84, TuningLogicalTextWidth(advancedButton, scale) + 22)
+                    : 0;
+                int logicalHeight = (int)Math.Floor(hostClientH / scale);
+
+                int advancedX = pad + contentWidth - advancedWidth;
+                int autoX = advancedWidth > 0
+                    ? advancedX - 8 - autoWidth : advancedX - autoWidth;
+                int topBtnH = IsHostedInWindow ? 30 : 26;
+                int topBtnY = IsHostedInWindow ? 4 : 10;
+                if (IsHostedInWindow)
+                {
+                    tuningTitleLabel.Visible = true;
+                    tuningTitleLabel.Text = UiLanguage.T("调优方案", "Tuning profile");
+                    if (!ReferenceEquals(tuningTitleLabel.Font, Font)) tuningTitleLabel.Font = Font;
+                    PlaceTuningControl(tuningTitleLabel, pad + 2, topBtnY, Math.Max(80, autoX - pad - 12), topBtnH, scale);
+                }
+                else
+                {
+                    tuningTitleLabel.Visible = true;
+                    PlaceTuningControl(tuningTitleLabel, pad, 8, Math.Max(120, autoX - pad - 8), 30, scale);
+                }
+                PlaceTuningControl(autoButton, autoX, topBtnY, autoWidth, topBtnH, scale);
+                if (advancedButton.Visible)
+                {
+                    PlaceTuningControl(advancedButton, advancedX, topBtnY, advancedWidth, topBtnH, scale);
+                }
+                int autoScreenRight = autoX + autoWidth;
+                int cardTop = IsHostedInWindow ? (topBtnY + topBtnH + 10) : 48;
+
+                bool columns = contentWidth >= 520;
+                int colGap = 14;
+                int columnWidth = columns ? (contentWidth - colGap) / 2 : contentWidth;
+                int btnH = IsHostedInWindow ? 32 : 30;
+                int statusH = IsHostedInWindow ? (logicalHeight >= 460 ? 22 : 18) : 26;
+                int statusGap = IsHostedInWindow ? (logicalHeight >= 460 ? 6 : 4) : 6;
+                int bottomMargin = 4;
+                int cardHeight;
+                int bottomY;
+                int statusY;
+                int scrollNeeded;
+                if (IsHostedInWindow)
+                {
+                    int minCardH = 276;
+                    int maxFitBottom = logicalHeight - btnH - bottomMargin;
+                    int fitCardH = maxFitBottom - statusH - 2 - statusGap - cardTop;
+                    cardHeight = columns
+                        ? Math.Min(326, Math.Max(minCardH, fitCardH))
+                        : minCardH;
+                    int secondTop = columns ? cardTop : cardTop + cardHeight + 10;
+                    int minStatus = secondTop + cardHeight + statusGap;
+                    int minBot = minStatus + statusH + 2;
+                    bottomY = Math.Max(minBot, maxFitBottom);
+                    statusY = Math.Max(minStatus, bottomY - statusH - 2);
+                    scrollNeeded = (!columns || bottomY + btnH + 2 > logicalHeight)
+                        ? (bottomY + btnH + 4)
+                        : 0;
+                }
+                else
+                {
+                    int rowSpace = columns ? Math.Min(32, Math.Max(0,
+                        (logicalHeight - 422) / 4)) : 0;
+                    cardHeight = 282 + 4 * rowSpace;
+                    int secondTop = columns ? cardTop : cardTop + cardHeight + 12;
+                    statusY = secondTop + cardHeight + 6;
+                    bottomY = statusY + 30;
+                    scrollNeeded = bottomY + btnH + 8;
+                }
+                int secondCardTop = columns ? cardTop : cardTop + cardHeight + 10;
+                PlaceTuningControl(memoryCard, pad, cardTop, columnWidth, cardHeight, scale);
+                PlaceTuningControl(speedCard, columns ? pad + columnWidth + colGap : pad, secondCardTop,
+                    columnWidth, cardHeight, scale);
+
+                memoryHeaderDivider.Visible = IsHostedInWindow;
+                speedHeaderDivider.Visible = IsHostedInWindow;
+                memoryHeaderTag.Visible = false;
+                speedHeaderTag.Visible = false;
+                if (IsHostedInWindow)
+                {
+                    int divY = cardHeight >= 306 ? 40 : 36;
+                    int hdrY = cardHeight >= 306 ? 12 : 10;
+                    PlaceTuningControl(memoryHeaderDivider, 18, divY, columnWidth - 36, 1, scale);
+                    PlaceTuningControl(speedHeaderDivider, 18, divY, columnWidth - 36, 1, scale);
+                    if (memoryHeaderTag.Visible)
+                        PlaceTuningControl(memoryHeaderTag, columnWidth - 134, hdrY + 1, 116, 20, scale);
+                    if (speedHeaderTag.Visible)
+                        PlaceTuningControl(speedHeaderTag, columnWidth - 134, hdrY + 1, 116, 20, scale);
+                    LayoutHostedTuningCard(memoryCard, columnWidth, cardHeight, scale);
+                    LayoutHostedTuningCard(speedCard, columnWidth, cardHeight, scale);
+                }
+                else
+                {
+                    int rowSpace = columns ? Math.Min(32, Math.Max(0,
+                        (logicalHeight - 422) / 4)) : 0;
+                    WidenTuningCard(memoryCard, columnWidth, rowSpace, scale);
+                    WidenTuningCard(speedCard, columnWidth, rowSpace, scale);
+                }
+
+                Rectangle menuBase;
+                if (tuningBaseBounds.TryGetValue(autoMenu, out menuBase))
+                {
+                    int menuWidth = menuBase.Width;
+                    int menuX = autoScreenRight - menuWidth;
+                    menuX = Math.Max(pad, Math.Min(menuX, pad + contentWidth - menuWidth));
+                    int menuY = IsHostedInWindow ? (cardTop - 4) : 38;
+                    PlaceTuningControl(autoMenu, menuX, menuY, menuWidth,
+                        menuBase.Height, scale);
+                }
+
+                PlaceTuningControl(statusLabel, pad, statusY, contentWidth, statusH, scale);
+                int resetWidth = Math.Max(88,
+                    TuningLogicalTextWidth(resetButton, scale) + 22);
+                int importWidth = Math.Max(86,
+                    TuningLogicalTextWidth(importButton, scale) + 22);
+                int exportWidth = Math.Max(86,
+                    TuningLogicalTextWidth(exportButton, scale) + 22);
+                PlaceTuningControl(resetButton, pad, bottomY, resetWidth, btnH, scale);
+                PlaceTuningControl(importButton, pad + resetWidth + 8, bottomY,
+                    importWidth, btnH, scale);
+                PlaceTuningControl(exportButton, pad + resetWidth + importWidth + 16,
+                    bottomY, exportWidth, btnH, scale);
+
+                int cancelWidth = Math.Max(80,
+                    TuningLogicalTextWidth(cancelButton, scale) + 22);
+                int saveWidth = Math.Max(UiLanguage.English ? 124 : 86,
+                    TuningLogicalTextWidth(saveButton, scale) + 24);
+                int saveX = pad + contentWidth - saveWidth;
+                int cancelX = saveX - 8 - cancelWidth;
+                PlaceTuningControl(cancelButton, cancelX, bottomY,
+                    cancelWidth, btnH, scale);
+                PlaceTuningControl(saveButton, saveX, bottomY,
+                    saveWidth, btnH, scale);
+                if (scrollNeeded <= 0)
+                {
+                    if (AutoScrollMinSize != Size.Empty) AutoScrollMinSize = Size.Empty;
+                    if (IsHostedInWindow && AutoScroll) AutoScroll = false;
+                }
+                else
+                {
+                    if (!AutoScroll) AutoScroll = true;
+                    SetTuningScrollHeight(scrollNeeded, scale);
+                }
+                PerformLayout();
+            }
+            finally
+            {
+                tuningLayoutBusy = false;
+            }
+        }
+
+        private void LayoutHostedTuningCard(CardPanel card, int cardW, int cardH, float scale)
+        {
+            int padX = 18;
+            int innerW = Math.Max(160, cardW - padX * 2);
+            int fieldW = Math.Max(112, Math.Min(166, (int)Math.Round(innerW * 0.44)));
+            int hintX = padX + fieldW + 10;
+            int hintW = Math.Max(56, cardW - hintX - padX);
+
+            bool compact = cardH < 306;
+            int hdrY = compact ? 10 : 12;
+            int innerTop = compact ? 44 : 52;
+            int innerBottom = cardH - (compact ? 10 : 14);
+            int labelH = compact ? 16 : 17;
+            int ctrlGap = compact ? 3 : 4;
+            int ctrlH = compact ? 28 : 29;
+            int rowBlockH = labelH + ctrlGap + ctrlH;
+            int pitch = Math.Max(rowBlockH + 8, Math.Min(64, (innerBottom - innerTop - rowBlockH) / 3));
+            int startY = innerTop;
+
+            foreach (Control child in card.Controls)
+            {
+                if (child == memoryHeaderDivider || child == speedHeaderDivider ||
+                    child == memoryHeaderTag || child == speedHeaderTag)
+                    continue;
+                Rectangle b;
+                if (!tuningBaseBounds.TryGetValue(child, out b)) continue;
+                if (b.Top < 20)
+                {
+                    PlaceTuningControl(child, padX, hdrY, Math.Max(100, cardW - 156), 22, scale);
+                    continue;
+                }
+                if (b.Top >= 255) continue; // hidden legacy rows
+
+                int rowIdx = b.Top < 95 ? 0 : b.Top < 155 ? 1 : b.Top < 215 ? 2 : 3;
+                int rowY = startY + rowIdx * pitch;
+                if (child is SetupInput || child is SetupSelect)
+                {
+                    PlaceTuningControl(child, padX, rowY + labelH + ctrlGap, fieldW, ctrlH, scale);
+                }
+                else if (b.Left >= 150)
+                {
+                    var lbl = child as Label;
+                    if (lbl != null) lbl.TextAlign = ContentAlignment.MiddleLeft;
+                    PlaceTuningControl(child, hintX, rowY + labelH + ctrlGap, hintW, ctrlH, scale);
+                }
+                else
+                {
+                    PlaceTuningControl(child, padX, rowY, innerW, labelH, scale);
+                }
+            }
+        }
+
+        private void WidenTuningCard(CardPanel card, int cardLogicalWidth, int rowSpace, float scale)
+        {
+            foreach (Control child in card.Controls)
+            {
+                Rectangle b;
+                if (!tuningBaseBounds.TryGetValue(child, out b)) continue;
+                int fieldWidth = Math.Max(120, Math.Min(226, (cardLogicalWidth - 40) / 2));
+                int y = b.Top;
+                if (b.Top >= 40) y += rowSpace / 2 + (b.Top - 40) / 60 * rowSpace;
+                if (b.Left >= 150)
+                    PlaceTuningControl(child, fieldWidth + 26, y, cardLogicalWidth - fieldWidth - 40, b.Height, scale);
+                else if (child is SetupInput || child is SetupSelect)
+                    PlaceTuningControl(child, 14, y, fieldWidth, b.Height, scale);
+                else if (child is Label)
+                    PlaceTuningControl(child, 14, y, cardLogicalWidth - 28, b.Height, scale);
+            }
         }
 
         private AutoTuningProfile LoadInitialAutoProfile(EngineTuning tuning)
@@ -3337,45 +3852,22 @@ namespace BasaltLauncher
                 {
                     return candidate;
                 }
+                if (tuning.PoolWorkers < 0 && probe.PoolWorkers > 0)
+                {
+                    EngineTuning withoutEvidence = probe.Copy();
+                    withoutEvidence.PoolWorkers = -1;
+                    if (tuning.SameAutoTunedSettings(withoutEvidence))
+                    {
+                        return candidate;
+                    }
+                }
             }
             return AutoTuningProfile.Custom;
         }
 
         private EngineTuning ApplyPlanToCopy(EngineTuning baseline, AutoTuningPlan plan)
         {
-            EngineTuning copy = baseline.Copy();
-            copy.Kv = plan.Kv;
-            copy.KvResidentAuto = plan.KvResidentAuto;
-            copy.KvResidentTokens = plan.KvResidentTokens;
-            copy.VramReserveMib = plan.VramReserveMib;
-            copy.RamReserveMib = plan.RamReserveMib;
-            copy.Spec = plan.Spec;
-            copy.SuffixDraft = plan.SuffixDraft;
-            copy.Prefill = supportsPrefill ? plan.Prefill : "auto";
-            copy.PrefillCpuSharePercent = supportsPrefillCpuShare ? plan.PrefillCpuSharePercent : 0;
-            copy.MaxRunning = Math.Min(maxRunningLimit, plan.MaxRunning);
-            copy.ResidentExperts = supportsExpertCache && plan.ResidentExperts;
-            copy.AdaptSwaps = supportsExpertCache ? plan.AdaptSwaps : 0;
-            copy.ResidentBudgetGib = supportsExpertCache ? plan.ResidentBudgetGib : 0;
-            copy.PleIo = supportsPleIo ? plan.PleIo : "direct";
-            copy.PleInflight = supportsPleInflight ? plan.PleInflight : 0;
-            copy.Drafter = baseline.SupportsDrafterChoice ? (plan.Drafter ?? "") : "";
-            copy.DraftExperts = baseline.SupportsDraftExperts ? plan.DraftExperts : 0;
-            copy.MtpMaxT = baseline.SupportsMtpMaxT ? plan.MtpMaxT : 0;
-            copy.MtpWindow = baseline.SupportsMtpWindow ? plan.MtpWindow : 32768;
-            copy.PoolWorkers = EngineTuning.SupportsPoolWorkers(baseline.ModelInfo, root)
-                ? plan.PoolWorkers : baseline.PoolWorkers;
-            // A previous manual parking limit must not override the new cache policy.
-            copy.ConversationSlots = -1;
-            copy.ConversationMinFreeMib = -1;
-            copy.ConversationCacheMib = baseline.SupportsConversationCache
-                ? plan.ConversationCacheMib : 0;
-            copy.ConversationCacheDiskMib = baseline.SupportsConversationCache
-                ? plan.ConversationCacheDiskMib : 0;
-            copy.RelaxedDrafting = baseline.SupportsRelaxedDrafting ? plan.RelaxedDrafting : 0;
-            copy.RoutePrior = baseline.SupportsLossyRouting ? (plan.RoutePrior ?? "") : "";
-            copy.RouteTailSkip = baseline.SupportsLossyRouting ? (plan.RouteTailSkip ?? "") : "";
-            return copy;
+            return EngineTuning.ApplyAutoPlan(baseline, plan, root);
         }
 
         private void WireAutoMenuDismiss(Control rootControl)
@@ -3433,9 +3925,7 @@ namespace BasaltLauncher
             {
                 SetAutoProfile(AutoTuningProfile.Custom);
                 HideAutoMenu();
-                ShowStatus(UiLanguage.T(
-                    "当前为自定义参数；选择质量、平衡或速度可重新自动适配。",
-                    "Custom values are kept. Pick Quality, Balanced or Speed to auto-fit again."), false);
+                statusLabel.Text = "";
                 return;
             }
             AutoTune(profile);
@@ -3512,7 +4002,7 @@ namespace BasaltLauncher
             ApplyTuningToControls(planned, plan.KvResidentTokens);
             SetAutoProfile(profile);
             HideAutoMenu();
-            ShowAutoStatus(plan);
+            statusLabel.Text = "";
         }
 
         private void ApplyTuningToControls(EngineTuning target, int autoResTokens = 0)
@@ -3684,20 +4174,20 @@ namespace BasaltLauncher
                 ShowStatus(UiLanguage.T("自动调优失败。", "Auto tuning failed."), true);
                 return;
             }
-            statusLabel.Text = string.IsNullOrEmpty(plan.Warning)
-                ? plan.Summary
-                : plan.Summary + Environment.NewLine + plan.Warning;
+            statusLabel.Text = !string.IsNullOrEmpty(plan.Warning)
+                ? plan.Warning
+                : (plan.Summary ?? "");
             if (plan.Severity == AutoTuningSeverity.Error)
             {
-                statusLabel.ForeColor = Color.FromArgb(219, 132, 132);
+                statusLabel.ForeColor = DashboardPalette.Red;
             }
             else if (plan.Severity == AutoTuningSeverity.Notice)
             {
-                statusLabel.ForeColor = Color.FromArgb(235, 184, 96);
+                statusLabel.ForeColor = DashboardPalette.Warning;
             }
             else
             {
-                statusLabel.ForeColor = Color.FromArgb(126, 204, 150);
+                statusLabel.ForeColor = DashboardPalette.Green;
             }
         }
 
@@ -3715,7 +4205,7 @@ namespace BasaltLauncher
         {
             statusLabel.Text = text;
             statusLabel.ForeColor = error
-                ? Color.FromArgb(219, 132, 132)
+                ? DashboardPalette.Red
                 : Color.FromArgb(126, 139, 153);
         }
 
@@ -3779,14 +4269,14 @@ namespace BasaltLauncher
                 dialog.DefaultExt = "json";
                 dialog.AddExtension = true;
                 dialog.FileName = "basalt-tuning-" + baseName + ".json";
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                if (dialog.ShowDialog(UiPrompt.TopOwner(this)) != DialogResult.OK) return;
                 try
                 {
                     File.WriteAllText(dialog.FileName, current.ExportJson(), new UTF8Encoding(false));
                     statusLabel.Text = UiLanguage.T(
                         "已导出全部性能参数至：" + Path.GetFileName(dialog.FileName),
                         "Exported tuning parameters to: " + Path.GetFileName(dialog.FileName));
-                    statusLabel.ForeColor = Color.FromArgb(126, 204, 150);
+                    statusLabel.ForeColor = DashboardPalette.Green;
                 }
                 catch (Exception ex)
                 {
@@ -3803,7 +4293,7 @@ namespace BasaltLauncher
                 dialog.Filter = UiLanguage.T("JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
                     "JSON files (*.json)|*.json|All files (*.*)|*.*");
                 dialog.CheckFileExists = true;
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                if (dialog.ShowDialog(UiPrompt.TopOwner(this)) != DialogResult.OK) return;
                 try
                 {
                     string json = File.ReadAllText(dialog.FileName, Encoding.UTF8);
@@ -3828,14 +4318,14 @@ namespace BasaltLauncher
                             UiLanguage.T("已导入参数（{0} 项按当前模型边界自动适配），点击“应用并返回”生效。",
                                 "Imported ({0} items adapted to this model); click Apply & back."),
                             adaptedCount.ToString(CultureInfo.InvariantCulture));
-                        statusLabel.ForeColor = Color.FromArgb(235, 184, 96);
+                        statusLabel.ForeColor = DashboardPalette.Warning;
                     }
                     else
                     {
                         statusLabel.Text = UiLanguage.T(
                             "已导入全部性能参数，点击“应用并返回”暂存修改。",
                             "Imported all tuning parameters; click Apply & back to stage.");
-                        statusLabel.ForeColor = Color.FromArgb(126, 204, 150);
+                        statusLabel.ForeColor = DashboardPalette.Green;
                     }
                 }
                 catch (Exception ex)
@@ -4116,7 +4606,7 @@ namespace BasaltLauncher
             }
         }
 
-        private void OpenAdvanced()
+        private async void OpenAdvanced()
         {
             if (advancedButton == null || !advancedButton.Enabled)
             {
@@ -4131,7 +4621,14 @@ namespace BasaltLauncher
                 specValues[Math.Max(0, Math.Min(specValues.Length - 1, specIndex))],
                 relaxedDrafting, routePrior, routeTailSkip))
             {
-                if (dialog.ShowDialog(this) == DialogResult.OK)
+                DialogResult advancedResult;
+                ControlForm host = WindowHost;
+                if (host != null && !host.IsDisposed)
+                    advancedResult = await host.ShowTransientPageForResultAsync(dialog,
+                        UiLanguage.T("高级参数", "Advanced tuning"));
+                else
+                    advancedResult = dialog.ShowDialog(UiPrompt.TopOwner(this));
+                if (advancedResult == DialogResult.OK)
                 {
                     int nextAdaptSwaps = supportsExpertCache ? dialog.AdaptSwapsValue : 0;
                     bool changed =
@@ -4309,14 +4806,14 @@ namespace BasaltLauncher
                 residentDetailLabel.Text = BasaltModelInspector.IsPackedKv(precision)
                     ? UiLanguage.T("该模型此精度不支持 KV 驻留", "This model cannot pin this KV layout")
                     : UiLanguage.T("该模型不支持 KV 驻留", "KV resident not supported");
-                residentDetailLabel.ForeColor = Color.FromArgb(136, 149, 164);
+                residentDetailLabel.ForeColor = DashboardPalette.Muted;
                 return;
             }
             int tokens = EffectiveResidentTokens();
             if (tokens <= 0)
             {
                 residentDetailLabel.Text = UiLanguage.T("不预留 KV 驻留", "No resident KV");
-                residentDetailLabel.ForeColor = Color.FromArgb(136, 149, 164);
+                residentDetailLabel.ForeColor = DashboardPalette.Muted;
                 return;
             }
             int normalized = Math.Max(0, Math.Min(residentLabels.Length - 1, residentIndex));
@@ -4375,8 +4872,8 @@ namespace BasaltLauncher
             }
             residentDetailLabel.Text = text;
             residentDetailLabel.ForeColor = aboveRecommended
-                ? Color.FromArgb(219, 132, 132)
-                : Color.FromArgb(136, 149, 164);
+                ? DashboardPalette.Red
+                : DashboardPalette.Muted;
         }
 
         /// <summary>
@@ -4602,7 +5099,9 @@ namespace BasaltLauncher
             {
                 specs.Add(0);
                 suffixes.Add(0);
-                labels.Add(UiLanguage.T("关闭（无 drafter）", "Off (no drafter)"));
+                // Matches the sibling "Prefill 分块" placeholder when a model has no
+                // drafter, and fits the narrow select without ellipsis.
+                labels.Add(UiLanguage.T("不可用", "Unavailable"));
                 return;
             }
             specs.Add(0);
@@ -4718,9 +5217,11 @@ namespace BasaltLauncher
         {
             if (activePopup != null && !activePopup.IsDisposed)
             {
-                activePopup.Close();
+                OptionPopup open = activePopup;
+                bool sameAnchor = ReferenceEquals(open.AnchorControl, anchor);
                 activePopup = null;
-                return;
+                try { open.Close(); } catch { }
+                if (sameAnchor) return;
             }
 
             int selected = anchor == kvSelect
@@ -4858,24 +5359,9 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(w, h);
+            button.B3Variant = accent ? B3ButtonVariant.Primary : B3ButtonVariant.Secondary;
             button.Font = new Font("Microsoft YaHei UI", 8.1F,
                 accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
-            if (accent)
-            {
-                button.NormalBack = Color.FromArgb(240, 166, 58);
-                button.HoverBack = Color.FromArgb(247, 183, 89);
-                button.PressedBack = Color.FromArgb(219, 148, 46);
-                button.BorderColor = Color.Transparent;
-                button.ForeColor = Color.FromArgb(27, 20, 9);
-            }
-            else
-            {
-                button.NormalBack = Color.FromArgb(29, 37, 46);
-                button.HoverBack = Color.FromArgb(42, 53, 65);
-                button.PressedBack = Color.FromArgb(23, 30, 38);
-                button.BorderColor = Color.FromArgb(44, 55, 68);
-                button.ForeColor = Color.FromArgb(190, 200, 211);
-            }
             button.BackColor = Color.Transparent;
             button.Cursor = Cursors.Hand;
             return button;
@@ -4896,12 +5382,12 @@ namespace BasaltLauncher
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            using (var brush = new System.Drawing.Drawing2D.LinearGradientBrush(
-                ClientRectangle, UiTheme.WindowBack,
-                UiTheme.IsLight ? Color.FromArgb(236, 241, 248) : Color.FromArgb(16, 22, 30), 90f))
-            {
-                e.Graphics.FillRectangle(brush, ClientRectangle);
-            }
+            // Hosted pages must continue the window-anchored glow; a flat
+            // fill plus dialog-centered glow leaves a visible rectangular
+            // page block cutting into the backdrop. PaintSurface keeps the
+            // glow aligned to the root window and falls back to dialog glow
+            // when this page is shown standalone.
+            B3Backdrop.PaintSurface(e.Graphics, this, DashboardPalette.WorkspaceBack);
         }
     }
 
@@ -5323,10 +5809,15 @@ internal static class GpuMemory
         private readonly int selected;
         private readonly Action<int> chosen;
         private readonly Control anchorControl;
+
+        internal Control AnchorControl
+        {
+            get { return anchorControl; }
+        }
         private readonly float scale;
         private readonly Font itemFont;
         private readonly Font detailFont;
-        private readonly int rowHeight;
+        private int rowHeight;
         private int hover = -1;
         private int keyboardIndex;
         private bool readyToClose;
@@ -5334,6 +5825,10 @@ internal static class GpuMemory
         private bool windowShown;
         private bool layeredEntrance;
         private Point targetLocation;
+        private int topRow;
+        private int visibleRows;
+        private bool canScroll;
+        private int minAnimationY;
 
         public OptionPopup(Control anchor, string[] labels, string[] details,
             int selected, Action<int> chosen)
@@ -5365,6 +5860,13 @@ internal static class GpuMemory
             // Size the popup to its longest label/detail so hints like the
             // one-card KV conflict or the fixed-window note are not cut off
             // by the single-line ellipsis.
+            Rectangle work = Screen.FromControl(anchor).WorkingArea;
+            // Popups may extend past the app window border; only the monitor
+            // working area limits them.
+            Rectangle bounds = work;
+            int margin = S(4);
+            bounds.Inflate(-margin, -margin);
+
             int contentWidth = Math.Max(S(190), anchor.Width);
             bool hasDetails = false;
             using (Graphics measure = anchor.CreateGraphics())
@@ -5384,22 +5886,89 @@ internal static class GpuMemory
             // Long single-line lists (finer-grained advanced options) use
             // tighter rows so the popup stays on a 1080p screen at 200% DPI.
             rowHeight = S(this.labels.Length > 7 && !hasDetails ? 32 : 44);
-            ClientSize = new Size(
-                Math.Min(contentWidth, S(420)),
-                S(8) + rowHeight * Math.Max(1, this.labels.Length) + S(8));
-            UpdateRegion();
+            int popupWidth = Math.Max(1, Math.Min(Math.Min(contentWidth, S(420)), bounds.Width));
+            int rowCount = Math.Max(1, this.labels.Length);
+            int paddingY = S(8);
+            int gap = S(4);
+            Point below = anchor.PointToScreen(new Point(0, anchor.Height + gap));
+            int anchorTop = anchor.PointToScreen(Point.Empty).Y;
+            int belowAvailable = bounds.Bottom - below.Y;
+            int aboveAvailable = anchorTop - gap - bounds.Top;
 
-            Point below = anchor.PointToScreen(new Point(0, anchor.Height + S(4)));
-            Point above = anchor.PointToScreen(new Point(0, -Height - S(4)));
-            Rectangle work = Screen.FromControl(anchor).WorkingArea;
-            int x = Math.Max(work.Left + S(4),
-                Math.Min(below.X, work.Right - Width - S(4)));
-            int y = below.Y;
-            if (y + Height > work.Bottom - S(4))
+            // Prefer a natural drop-down below the trigger even if that passes
+            // the app window border (only the monitor working area matters).
+            // Tighten rows slightly before dropping any option into a scroll
+            // area; never remove list content.
+            int minRowHeight = S(hasDetails ? 38 : 30);
+            int chromeHeight = paddingY * 2;
+            int bestSide = Math.Max(belowAvailable, aboveAvailable);
+            int desiredHeight = chromeHeight + rowHeight * rowCount;
+            if (desiredHeight > bestSide && bestSide > chromeHeight)
             {
-                y = above.Y;
+                int fitted = (bestSide - chromeHeight) / Math.Max(1, rowCount);
+                if (fitted >= minRowHeight) rowHeight = fitted;
             }
-            Location = new Point(x, Math.Max(work.Top + S(4), y));
+            if (rowCount * rowHeight + chromeHeight > bounds.Height)
+            {
+                int fitted = (bounds.Height - chromeHeight) / Math.Max(1, rowCount);
+                if (fitted >= minRowHeight) rowHeight = fitted;
+            }
+            int fullHeight = chromeHeight + rowHeight * rowCount;
+            bool showAllRows = fullHeight <= bounds.Height;
+            if (showAllRows)
+            {
+                visibleRows = rowCount;
+                canScroll = false;
+                topRow = 0;
+                ClientSize = new Size(popupWidth, fullHeight);
+                UpdateRegion();
+
+                int allX = Math.Max(bounds.Left,
+                    Math.Min(below.X, bounds.Right - Width));
+                int allY;
+                if (belowAvailable >= fullHeight)
+                    allY = below.Y;
+                else if (aboveAvailable >= fullHeight)
+                    allY = anchorTop - gap - Height;
+                else
+                    allY = Math.Max(bounds.Top, Math.Min(bounds.Bottom - Height, below.Y));
+                minAnimationY = bounds.Top;
+                Location = new Point(allX, allY);
+            }
+            else
+            {
+                int capacityRows = Math.Max(1, (bounds.Height - paddingY * 2) / rowHeight);
+                int rowsBelow = Math.Min(rowCount, Math.Max(0,
+                    (belowAvailable - paddingY * 2) / rowHeight));
+                int rowsAbove = Math.Min(rowCount, Math.Max(0,
+                    (aboveAvailable - paddingY * 2) / rowHeight));
+                bool placeBelow;
+                if (rowsBelow >= rowCount) placeBelow = true;
+                else if (rowsAbove >= rowCount) placeBelow = false;
+                else placeBelow = rowsBelow >= rowsAbove;
+                int chosenRows = placeBelow ? rowsBelow : rowsAbove;
+                if (chosenRows <= 0)
+                {
+                    placeBelow = true;
+                    chosenRows = Math.Max(1, Math.Min(capacityRows, rowCount));
+                }
+                visibleRows = Math.Max(1, Math.Min(capacityRows, Math.Min(rowCount, chosenRows)));
+                canScroll = visibleRows < rowCount;
+                if (canScroll)
+                {
+                    int centered = selected - visibleRows / 2;
+                    topRow = Math.Max(0, Math.Min(rowCount - visibleRows, centered));
+                }
+                ClientSize = new Size(popupWidth, paddingY * 2 + rowHeight * visibleRows);
+                UpdateRegion();
+
+                int x = Math.Max(bounds.Left,
+                    Math.Min(below.X, bounds.Right - Width));
+                int y = placeBelow ? below.Y : anchorTop - gap - Height;
+                y = Math.Max(bounds.Top, Math.Min(bounds.Bottom - Height, y));
+                minAnimationY = bounds.Top;
+                Location = new Point(x, y);
+            }
 
             Shown += delegate
             {
@@ -5477,7 +6046,8 @@ internal static class GpuMemory
                 targetLocation = Location;
                 int dropOffset = Math.Max(2, (int)Math.Round(4f * scale));
                 Rectangle work = Screen.FromControl(this).WorkingArea;
-                int startY = Math.Max(work.Top, targetLocation.Y - dropOffset);
+                int startY = Math.Max(Math.Max(work.Top, minAnimationY),
+                    targetLocation.Y - dropOffset);
                 Location = new Point(targetLocation.X, startY);
                 UiMotion.PaintWindowSynchronously(this);
                 UiMotion.Animate(this, "popup-entrance", 0f, 1f, UiMotion.PopupEntranceMs,
@@ -5536,12 +6106,28 @@ internal static class GpuMemory
             if (labels.Length > 0 && keyData == Keys.Up)
             {
                 keyboardIndex = (keyboardIndex - 1 + labels.Length) % labels.Length;
+                EnsureIndexVisible(keyboardIndex);
                 Invalidate();
                 return true;
             }
             if (labels.Length > 0 && keyData == Keys.Down)
             {
                 keyboardIndex = (keyboardIndex + 1) % labels.Length;
+                EnsureIndexVisible(keyboardIndex);
+                Invalidate();
+                return true;
+            }
+            if (labels.Length > 0 && keyData == Keys.Home)
+            {
+                keyboardIndex = 0;
+                EnsureIndexVisible(keyboardIndex);
+                Invalidate();
+                return true;
+            }
+            if (labels.Length > 0 && keyData == Keys.End)
+            {
+                keyboardIndex = labels.Length - 1;
+                EnsureIndexVisible(keyboardIndex);
                 Invalidate();
                 return true;
             }
@@ -5560,7 +6146,7 @@ internal static class GpuMemory
                 return;
             }
             using (GraphicsPath path = CardPanel.RoundRect(
-                       new Rectangle(0, 0, Width, Height), S(13)))
+                       new Rectangle(0, 0, Width, Height), S(8)))
             {
                 Region old = Region;
                 Region = new Region(path);
@@ -5571,14 +6157,44 @@ internal static class GpuMemory
             }
         }
 
+        private void EnsureIndexVisible(int index)
+        {
+            if (!canScroll || index < 0) return;
+            if (index < topRow) topRow = index;
+            else if (index >= topRow + visibleRows) topRow = index - visibleRows + 1;
+            topRow = Math.Max(0, Math.Min(labels.Length - visibleRows, topRow));
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (!canScroll || labels.Length <= visibleRows) return;
+            int step = Math.Max(1, Math.Abs(e.Delta) / 120);
+            int next = topRow + (e.Delta > 0 ? -step : step);
+            next = Math.Max(0, Math.Min(labels.Length - visibleRows, next));
+            if (next != topRow)
+            {
+                topRow = next;
+                hover = -1;
+                Invalidate();
+            }
+        }
+
         private int RowAt(Point point)
         {
             int top = S(8);
-            if (point.Y < top || point.Y >= top + rowHeight * labels.Length)
+            int bottom = Height - S(8);
+            if (point.Y < top || point.Y >= bottom) return -1;
+            if (point.X < S(5) || point.X > Width - S(5) - (canScroll ? S(10) : 0))
             {
                 return -1;
             }
-            return (point.Y - top) / rowHeight;
+            int index = topRow + (point.Y - top) / rowHeight;
+            if (index < topRow || index >= topRow + visibleRows || index >= labels.Length)
+            {
+                return -1;
+            }
+            return index;
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -5635,84 +6251,120 @@ internal static class GpuMemory
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            e.Graphics.Clear(UiTheme.Surface(BackColor));
+            e.Graphics.Clear(DashboardPalette.CardBack);
 
-            UiTheme.PaintMenu(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), S(13));
-            bool light = UiTheme.IsLight;
+            UiTheme.PaintMenu(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), S(6));
             int top = S(8);
-            for (int i = 0; i < labels.Length; i++)
+            int bottomPadding = S(8);
+            Rectangle viewport = new Rectangle(0, top, Width, Math.Max(1, Height - top - bottomPadding));
+            int scrollGutter = canScroll ? S(10) : 0;
+            int rowWidth = Math.Max(1, Width - S(10) - scrollGutter);
+            int first = Math.Max(0, topRow);
+            int last = Math.Min(labels.Length, first + visibleRows);
+
+            GraphicsState saved = e.Graphics.Save();
+            e.Graphics.SetClip(viewport);
+            try
             {
-                Rectangle row = new Rectangle(S(5), top + rowHeight * i,
-                    Width - S(10), rowHeight - S(2));
-                bool active = i == hover || i == keyboardIndex;
-                bool isSelected = i == selected;
-
-                if (active || isSelected)
+                for (int i = first; i < last; i++)
                 {
-                    UiTheme.PaintMenuSelection(e.Graphics, row, S(8), active);
-                    Color accentColor = isSelected
-                        ? (light ? Color.FromArgb(217, 138, 22) : Color.FromArgb(240, 166, 58))
-                        : (light ? Color.FromArgb(204, 152, 72) : Color.FromArgb(132, 103, 60));
-                    using (var accent = new SolidBrush(accentColor))
+                    int rowY = top + (i - first) * rowHeight;
+                    Rectangle row = new Rectangle(S(5), rowY, rowWidth, rowHeight - S(2));
+                    bool active = i == hover || i == keyboardIndex;
+                    bool isSelected = i == selected;
+
+                    if (active || isSelected)
                     {
-                        e.Graphics.FillRectangle(accent, row.X + S(1), row.Y + S(9),
-                            S(2), row.Height - S(18));
+                        // Only the actual selection uses the strong amber fill
+                        // and left accent bar. Hovering another row stays a
+                        // quiet tint so two rows never read as selected.
+                        UiTheme.PaintMenuSelection(e.Graphics, row, S(7), isSelected);
+                        if (isSelected)
+                        {
+                            using (var accent = new SolidBrush(DashboardPalette.PrimaryFill))
+                            {
+                                e.Graphics.FillRectangle(accent, row.X + S(1), row.Y + S(9),
+                                    Math.Max(2, S(2)), Math.Max(4, row.Height - S(18)));
+                            }
+                        }
+                    }
+
+                    int textX = row.X + S(14);
+                    int textWidth = row.Width - S(46);
+                    string detail = i < details.Length ? details[i] : null;
+                    Color primaryColor = isSelected
+                        ? DashboardPalette.Accent
+                        : (active ? DashboardPalette.Ink : DashboardPalette.Text);
+                    Color detailColor = active || isSelected
+                        ? DashboardPalette.Text
+                        : DashboardPalette.Muted;
+                    if (!string.IsNullOrEmpty(detail))
+                    {
+                        TextRenderer.DrawText(e.Graphics, labels[i], itemFont,
+                            new Rectangle(textX, row.Y + S(5), textWidth, S(20)),
+                            primaryColor,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                            TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                        TextRenderer.DrawText(e.Graphics, detail, detailFont,
+                            new Rectangle(textX, row.Y + S(23), textWidth, S(15)),
+                            detailColor,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                            TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    }
+                    else
+                    {
+                        TextRenderer.DrawText(e.Graphics, labels[i], itemFont,
+                            new Rectangle(textX, row.Y, textWidth, row.Height),
+                            primaryColor,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                            TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    }
+
+                    if (isSelected)
+                    {
+                        int cx = row.Right - S(16);
+                        int cy = row.Top + row.Height / 2;
+                        using (var check = new Pen(DashboardPalette.Accent, Math.Max(1.6f, scale * 1.4f)))
+                        {
+                            check.StartCap = System.Drawing.Drawing2D.LineCap.Round;
+                            check.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                            e.Graphics.DrawLine(check, cx - S(5), cy, cx - S(1), cy + S(4));
+                            e.Graphics.DrawLine(check, cx - S(1), cy + S(4), cx + S(5), cy - S(4));
+                        }
+                    }
+
+                    if (i < labels.Length - 1 && !(canScroll && i == last - 1))
+                    {
+                        using (var sep = new Pen(DashboardPalette.InnerLine, Math.Max(1f, scale)))
+                        {
+                            e.Graphics.DrawLine(sep, row.X + S(12), row.Bottom + S(1),
+                                row.Right - S(12), row.Bottom + S(1));
+                        }
                     }
                 }
+            }
+            finally
+            {
+                e.Graphics.Restore(saved);
+            }
 
-                int textX = row.X + S(16);
-                int textWidth = row.Width - S(54);
-                string detail = i < details.Length ? details[i] : null;
-                Color primaryColor = active || isSelected
-                    ? (light ? Color.FromArgb(118, 66, 8) : Color.FromArgb(255, 244, 225))
-                    : UiTheme.Ink(Color.FromArgb(229, 235, 242));
-                Color detailColor = active || isSelected
-                    ? (light ? Color.FromArgb(148, 98, 42) : Color.FromArgb(191, 172, 141))
-                    : UiTheme.Ink(Color.FromArgb(126, 141, 156));
-                if (!string.IsNullOrEmpty(detail))
+            if (canScroll)
+            {
+                float thumbW = Math.Max(2f, 3.2f * scale);
+                float trackX = Width - thumbW - 3.5f * scale;
+                float trackY = top + 3f * scale;
+                float trackHeight = Math.Max(1f, viewport.Height - 6f * scale);
+                float thumbHeight = Math.Max(18f * scale,
+                    trackHeight * (visibleRows / (float)labels.Length));
+                thumbHeight = Math.Min(trackHeight, thumbHeight);
+                int maxTop = Math.Max(1, labels.Length - visibleRows);
+                float thumbTravel = Math.Max(0f, trackHeight - thumbHeight);
+                float thumbY = trackY + thumbTravel * (topRow / (float)maxTop);
+                RectangleF thumbRect = new RectangleF(trackX, thumbY, thumbW, thumbHeight);
+                using (var thumbBrush = new SolidBrush(DashboardPalette.ScrollThumbIdle))
+                using (GraphicsPath thumbPath = CardPanel.RoundRectF(thumbRect, thumbW * 0.5f))
                 {
-                    TextRenderer.DrawText(e.Graphics, labels[i], itemFont,
-                        new Rectangle(textX, row.Y + S(5), textWidth, S(20)),
-                        primaryColor,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                        TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                    TextRenderer.DrawText(e.Graphics, detail, detailFont,
-                        new Rectangle(textX, row.Y + S(23), textWidth, S(15)),
-                        detailColor,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                        TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                }
-                else
-                {
-                    TextRenderer.DrawText(e.Graphics, labels[i], itemFont,
-                        new Rectangle(textX, row.Y, textWidth, row.Height),
-                        primaryColor,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                        TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                }
-
-                if (isSelected)
-                {
-                    int cx = row.Right - S(17);
-                    int cy = row.Top + row.Height / 2;
-                    using (var check = new Pen(
-                               light ? Color.FromArgb(217, 138, 22) : Color.FromArgb(240, 166, 58),
-                               Math.Max(1.6f, scale * 1.4f)))
-                    {
-                        check.StartCap = System.Drawing.Drawing2D.LineCap.Round;
-                        check.EndCap = System.Drawing.Drawing2D.LineCap.Round;
-                        e.Graphics.DrawLine(check, cx - S(5), cy, cx - S(1), cy + S(4));
-                        e.Graphics.DrawLine(check, cx - S(1), cy + S(4), cx + S(5), cy - S(4));
-                    }
-                }
-
-                if (i < labels.Length - 1)
-                {
-                    using (var sep = new Pen(UiTheme.Border(Color.FromArgb(36, 45, 56)), Math.Max(1f, scale * 0.7f)))
-                    {
-                        e.Graphics.DrawLine(sep, row.X + S(14), row.Bottom + S(1),
-                            row.Right - S(14), row.Bottom + S(1));
-                    }
+                    e.Graphics.FillPath(thumbBrush, thumbPath);
                 }
             }
         }

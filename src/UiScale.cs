@@ -196,6 +196,35 @@ namespace BasaltLauncher
             ApplyWindowTheme(windowShown && Visible);
         }
 
+        protected virtual bool EnableDarkAmberGlow { get { return true; } }
+        protected virtual Size MinimumDesignSize { get { return designSize; } }
+        protected Size CurrentLogicalDesignSize { get { return designSize; } }
+
+        protected void UpdateDesignHeight(int logicalHeight)
+        {
+            if (logicalHeight <= 0) return;
+            if (designFont == null)
+            {
+                ClientSize = new Size(ClientSize.Width, logicalHeight);
+                return;
+            }
+            designSize = new Size(designSize.Width, logicalHeight);
+            ClientSize = new Size(ClientSize.Width, Pixels(logicalHeight, EffectiveScale));
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            base.OnPaintBackground(e);
+            if (EnableDarkAmberGlow && B3Backdrop.ShouldPaintDarkGlow)
+            {
+                B3Backdrop.PaintDialogGlow(e.Graphics, ClientRectangle, EffectiveScale);
+            }
+        }
+
+        protected virtual Color WindowCaptionBackColor { get { return DashboardPalette.WorkspaceBack; } }
+        protected virtual Color WindowCaptionTextColor { get { return DashboardPalette.Ink; } }
+        protected virtual Color WindowCaptionBorderColor { get { return DashboardPalette.Line; } }
+
         internal void ApplyWindowTheme(bool flush)
         {
             if (!IsHandleCreated) return;
@@ -212,11 +241,11 @@ namespace BasaltLauncher
 
                 // Windows 11: match the non-client caption and text to the
                 // active app surface so sub-windows never flash the opposite bar.
-                int caption = ColorTranslator.ToWin32(UiTheme.WindowBack);
+                int caption = ColorTranslator.ToWin32(WindowCaptionBackColor);
                 DwmSetWindowAttribute(Handle, 35, ref caption, sizeof(int));
-                int captionText = ColorTranslator.ToWin32(UiTheme.TitleBarText);
+                int captionText = ColorTranslator.ToWin32(WindowCaptionTextColor);
                 DwmSetWindowAttribute(Handle, 36, ref captionText, sizeof(int));
-                int border = ColorTranslator.ToWin32(UiTheme.TitleBarBorder);
+                int border = ColorTranslator.ToWin32(WindowCaptionBorderColor);
                 DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int));
                 appliedWindowThemeLight = isLight;
                 // Make sure live theme changes commit before the next frame.
@@ -333,8 +362,11 @@ namespace BasaltLauncher
         {
             foreach (Control child in parent.Controls)
             {
-                layouts.Add(new ControlLayout(child, child.Font.Equals(parent.Font) ? null : child.Font));
-                if (!(child is SetupInput))
+                // B3 pages own their font cache; the host must never retain and
+                // later re-apply a page font that ApplyHostScale may dispose.
+                Font ownFont = child is B3PageControl || child.Font.Equals(parent.Font) ? null : child.Font;
+                layouts.Add(new ControlLayout(child, ownFont));
+                if (!(child is SetupInput) && !(child is B3PageControl))
                 {
                     CaptureLayout(child);
                 }
@@ -373,10 +405,38 @@ namespace BasaltLauncher
 
         private float ComputeTargetScale(Control monitorSource, int? newDpi, out Rectangle work)
         {
+            Size targetClient;
+            return ComputeTargetScale(monitorSource, newDpi, out work, out targetClient);
+        }
+
+        private float ComputeTargetScale(Control monitorSource, int? newDpi, out Rectangle work, out Size targetLogicalClient)
+        {
             work = Screen.FromControl(monitorSource).WorkingArea;
             Size chrome = SizeFromClientSize(Size.Empty);
             var available = new Size(work.Width - chrome.Width - 12, work.Height - chrome.Height - 12);
             float requested = (newDpi ?? UiScale.Dpi(monitorSource)) / 96f * UiZoomFactor;
+            Size minDesign = MinimumDesignSize;
+            if (minDesign.Width > 0 && minDesign.Height > 0 &&
+                (minDesign.Width < designSize.Width || minDesign.Height < designSize.Height))
+            {
+                if (designSize.Width * requested <= available.Width &&
+                    designSize.Height * requested <= available.Height)
+                {
+                    targetLogicalClient = designSize;
+                    return requested;
+                }
+                if (minDesign.Width * requested <= available.Width &&
+                    minDesign.Height * requested <= available.Height)
+                {
+                    int w = Math.Max(minDesign.Width, Math.Min(designSize.Width, (int)Math.Floor(available.Width / requested)));
+                    int h = Math.Max(minDesign.Height, Math.Min(designSize.Height, (int)Math.Floor(available.Height / requested)));
+                    targetLogicalClient = new Size(w, h);
+                    return requested;
+                }
+                targetLogicalClient = minDesign;
+                return UiScale.Fit(requested, minDesign, available);
+            }
+            targetLogicalClient = designSize;
             return UiScale.Fit(requested, designSize, available);
         }
 
@@ -384,7 +444,8 @@ namespace BasaltLauncher
             Point? suggestedLocation, bool fitPosition = false, bool animate = false)
         {
             Rectangle work;
-            float scale = ComputeTargetScale(monitorSource, newDpi, out work);
+            Size targetLogical;
+            float scale = ComputeTargetScale(monitorSource, newDpi, out work, out targetLogical);
             bool sizeChanged = initial || Math.Abs(scale - EffectiveScale) > 0.0001f;
             if (!sizeChanged && !suggestedLocation.HasValue && !fitPosition)
             {
@@ -419,7 +480,7 @@ namespace BasaltLauncher
             {
                 if (sizeChanged)
                 {
-                    RescaleControls(scale);
+                    RescaleControls(scale, targetLogical);
                 }
 
                 if (initial)
@@ -624,7 +685,7 @@ namespace BasaltLauncher
             zoomAnimating = false;
         }
 
-        private void RescaleControls(float scale)
+        private void RescaleControls(float scale, Size targetLogical)
         {
             var previousFonts = fonts;
             fonts = new Dictionary<Font, Font>();
@@ -641,10 +702,31 @@ namespace BasaltLauncher
                 // larger window. Clear it so a lower zoom can actually shrink
                 // the form; the owner restores its own minimum afterwards.
                 MinimumSize = Size.Empty;
-                ClientSize = new Size(Pixels(designSize.Width, scale), Pixels(designSize.Height, scale));
+                ClientSize = new Size(Pixels(targetLogical.Width, scale), Pixels(targetLogical.Height, scale));
                 foreach (ControlLayout layout in layouts)
                 {
                     layout.Apply(this, scale);
+                }
+                // An embedded B3 page owns its own captured design layout and
+                // scales its children once through its host hook. Scaling the
+                // page's inner controls here as well would double-apply both
+                // size and WinForms anchor deltas, pushing anchored buttons
+                // outside the page.
+                foreach (ControlLayout layout in layouts)
+                {
+                    var page = layout.Control as B3PageControl;
+                    if (page != null && !page.IsDisposed)
+                    {
+                        // A docked page must reach its final host size before its
+                        // inner controls are scaled. Otherwise WinForms applies
+                        // its Anchor delta after the manual 125% bounds are set
+                        // and right/bottom controls move outside the page.
+                        if (page.Dock == DockStyle.Fill && page.Parent != null)
+                        {
+                            page.Bounds = page.Parent.ClientRectangle;
+                        }
+                        page.ApplyHostScale(scale);
+                    }
                 }
             }
             finally

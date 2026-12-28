@@ -465,11 +465,11 @@ namespace BasaltLauncher
                 if (!hasEligible)
                 {
                     plan.Summary = UiLanguage.T(
-                        "未检测到已确认的 sm_89 显卡，" + channel.LabelZh + " 渠道无法自动调优。",
-                        "No confirmed sm_89 GPU was detected; " + channel.LabelEn + " cannot auto tune.");
+                        "未检测到已确认的 " + channel.RequiredSm + " 显卡，" + channel.LabelZh + " 渠道无法自动调优。",
+                        "No confirmed " + channel.RequiredSm + " GPU was detected; " + channel.LabelEn + " cannot auto tune.");
                     plan.Warning = UiLanguage.T(
-                        "社区渠道只对已确认的 sm_89 主卡生成建议，未知算力不会猜测；请改用官方渠道或确认显卡后重试。",
-                        "Community channels only tune for a confirmed sm_89 main card; unknown capabilities are not guessed. Use the official channel or confirm the GPU.");
+                        "社区渠道只对已确认的 " + channel.RequiredSm + " 主卡生成建议，未知算力不会猜测；请改用官方渠道或确认显卡后重试。",
+                        "Community channels only tune for a confirmed " + channel.RequiredSm + " main card; unknown capabilities are not guessed. Use the official channel or confirm the GPU.");
                     plan.Severity = AutoTuningSeverity.Error;
                     plan.CanApply = false;
                     return plan;

@@ -14,7 +14,7 @@ namespace BasaltLauncher
     /// engine's launcher_run.log are read into one table, grouped by day in
     /// the date filter, and can be exported as text or CSV.
     /// </summary>
-    internal sealed class LogTableForm : ScaledForm
+    internal sealed class LogTableForm : B3PageControl
     {
         private readonly string operationId;
         private readonly string launcherLogPath;
@@ -36,7 +36,13 @@ namespace BasaltLauncher
         private readonly FlatButton exportButton;
         private readonly FlatButton folderButton;
         private readonly FlatButton refreshButton;
+        private readonly Label titleLabel;
+        private readonly Label subtitleLabel;
+        private readonly Label searchLabel;
+        private readonly CardPanel tableCard;
+        private readonly CardPanel detailCard;
         private readonly Timer autoTimer;
+        private bool logLayoutBusy;
         private List<LogRow> allRows = new List<LogRow>();
         private string levelFilter = "ALL";
         private string dateFilter = "";
@@ -59,8 +65,8 @@ namespace BasaltLauncher
             {
                 if (e.KeyCode == Keys.Escape) Close();
             };
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Regular,
                 GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
@@ -68,14 +74,14 @@ namespace BasaltLauncher
 
             if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
-            AddLabel(this, "运行日志", 24, 16, 360, 34, 18F, true,
-                Color.FromArgb(246, 248, 251));
-            AddLabel(this,
-                "安装、下载、更新、模型、服务与界面操作的记录；按日期保存，最多保留 7 天。长日志可左右滑动查看。",
-                24, 52, 900, 20, 8.0F, false, Color.FromArgb(126, 139, 153));
+            titleLabel = AddLabel(this, UiLanguage.T("运行日志", "Run log"), 24, 16, 360, 34, 18F, true,
+                DashboardPalette.Ink);
+            subtitleLabel = AddLabel(this,
+                UiLanguage.T("安装、下载、更新、模型、服务与界面操作的记录；按日期保存，最多保留 7 天。长日志可左右滑动查看。", "Logs are kept for seven days. Scroll horizontally for long entries."),
+                24, 52, 900, 20, 8.0F, false, DashboardPalette.Muted);
 
-            AddLabel(this, "搜索", 24, 92, 34, 18, 7.6F, false,
-                Color.FromArgb(126, 139, 153));
+            searchLabel = AddLabel(this, UiLanguage.T("搜索", "Find"), 24, 92, 34, 18, 7.6F, false,
+                DashboardPalette.Muted);
             searchBox = new SetupInput();
             searchBox.Location = new Point(60, 86);
             searchBox.Size = new Size(242, 30);
@@ -89,13 +95,13 @@ namespace BasaltLauncher
             dateSelect.Size = new Size(116, 30);
             dateSelect.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular,
                 GraphicsUnit.Point);
-            dateSelect.Text = "全部日期";
+            dateSelect.Text = UiLanguage.T("全部日期", "All dates");
             dateSelect.Click += delegate { ShowDateMenu(); };
             Controls.Add(dateSelect);
 
             dateMenu = new ContextMenuStrip();
-            dateMenu.BackColor = Color.FromArgb(22, 30, 39);
-            dateMenu.ForeColor = Color.FromArgb(226, 233, 240);
+            dateMenu.BackColor = DashboardPalette.CardBack;
+            dateMenu.ForeColor = DashboardPalette.Ink;
             dateMenu.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular,
                 GraphicsUnit.Point);
             dateMenu.ShowCheckMargin = true;
@@ -104,52 +110,60 @@ namespace BasaltLauncher
             dateMenu.Renderer = new ToolStripProfessionalRenderer(new DarkMenuColors());
             dateMenu.Opening += delegate
             {
-                dateMenu.BackColor = UiTheme.Surface(Color.FromArgb(22, 30, 39));
-                dateMenu.ForeColor = UiTheme.Ink(Color.FromArgb(226, 233, 240));
+                dateMenu.BackColor = DashboardPalette.CardBack;
+                dateMenu.ForeColor = DashboardPalette.Ink;
+                // B3-III: date items are rebuilt dynamically; always sync their
+                // foreground/surface to the live palette so light mode stays legible.
+                foreach (ToolStripItem entry in dateMenu.Items)
+                {
+                    entry.ForeColor = DashboardPalette.Ink;
+                    entry.BackColor = DashboardPalette.CardBack;
+                }
             };
 
-            allButton = MakeButton("全部", 434, 86, 58, 30, false);
-            allButton.SelectedBack = Color.FromArgb(62, 48, 27);
-            allButton.SelectedFore = Color.FromArgb(244, 192, 110);
+            allButton = MakeButton(UiLanguage.T("全部", "All"), 434, 86, 58, 30, false);
+            allButton.SelectedBack = DashboardPalette.SelectionBack;
+            allButton.SelectedFore = DashboardPalette.Accent;
             allButton.Click += delegate { SetLevelFilter("ALL"); };
             Controls.Add(allButton);
 
-            infoButton = MakeButton("信息", 498, 86, 58, 30, false);
-            infoButton.SelectedBack = Color.FromArgb(32, 58, 48);
-            infoButton.SelectedFore = Color.FromArgb(132, 220, 177);
+            infoButton = MakeButton(UiLanguage.T("信息", "Info"), 498, 86, 58, 30, false);
+            infoButton.SelectedBack = DashboardPalette.SuccessTint;
+            infoButton.SelectedFore = DashboardPalette.Green;
             infoButton.Click += delegate { SetLevelFilter("INFO"); };
             Controls.Add(infoButton);
 
-            warnButton = MakeButton("警告", 562, 86, 58, 30, false);
-            warnButton.SelectedBack = Color.FromArgb(62, 48, 27);
-            warnButton.SelectedFore = Color.FromArgb(244, 192, 110);
+            warnButton = MakeButton(UiLanguage.T("警告", "Warn"), 562, 86, 58, 30, false);
+            warnButton.SelectedBack = DashboardPalette.WarningTint;
+            warnButton.SelectedFore = DashboardPalette.Warning;
             warnButton.Click += delegate { SetLevelFilter("WARN"); };
             Controls.Add(warnButton);
 
-            errorButton = MakeButton("错误", 626, 86, 58, 30, false);
-            errorButton.SelectedBack = Color.FromArgb(65, 35, 38);
-            errorButton.SelectedFore = Color.FromArgb(244, 158, 158);
+            errorButton = MakeButton(UiLanguage.T("错误", "Error"), 626, 86, 58, 30, false);
+            errorButton.SelectedBack = DashboardPalette.DangerTint;
+            errorButton.SelectedFore = DashboardPalette.Red;
             errorButton.Click += delegate { SetLevelFilter("ERROR"); };
             Controls.Add(errorButton);
 
-            exportButton = MakeButton("导出日志", 692, 86, 86, 30, true);
+            exportButton = MakeButton(UiLanguage.T("导出日志", "Export"), 692, 86, 86, 30, true);
             exportButton.Click += delegate { ExportLog(); };
             Controls.Add(exportButton);
 
-            folderButton = MakeButton("打开目录", 786, 86, 104, 30, false);
+            folderButton = MakeButton(UiLanguage.T("打开目录", "Open folder"), 786, 86, 104, 30, false);
             folderButton.Click += delegate { DiagnosticsLog.OpenLogFolder(); };
             Controls.Add(folderButton);
 
-            refreshButton = MakeButton("刷新", 898, 86, 78, 30, false);
+            refreshButton = MakeButton(UiLanguage.T("刷新", "Refresh"), 898, 86, 78, 30, false);
             refreshButton.Click += delegate { Reload(true); };
             Controls.Add(refreshButton);
 
-            var tableCard = new CardPanel();
+            tableCard = new CardPanel();
             tableCard.Location = new Point(24, 126);
             tableCard.Size = new Size(952, 386);
-            tableCard.FillColor = Color.FromArgb(17, 23, 30);
-            tableCard.BorderColor = Color.FromArgb(40, 51, 63);
-            tableCard.Radius = 12;
+            tableCard.FillColor = DashboardPalette.CardBack;
+            tableCard.BorderColor = DashboardPalette.Line;
+            tableCard.B3Style = true;
+            tableCard.Radius = 9;
             Controls.Add(tableCard);
 
             grid = new BufferedGrid();
@@ -188,12 +202,12 @@ namespace BasaltLauncher
             grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = Color.FromArgb(154, 168, 182);
             grid.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
             grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(4, 0, 4, 0);
-            grid.Columns.Add(MakeColumn("time", "时间", 132));
-            grid.Columns.Add(MakeColumn("level", "级别", 58));
-            grid.Columns.Add(MakeColumn("area", "类别", 68));
-            grid.Columns.Add(MakeColumn("operation", "操作", 140));
-            grid.Columns.Add(MakeColumn("stage", "步骤", 110));
-            DataGridViewTextBoxColumn message = MakeColumn("message", "消息", 300);
+            grid.Columns.Add(MakeColumn("time", UiLanguage.T("时间", "Time"), 132));
+            grid.Columns.Add(MakeColumn("level", UiLanguage.T("级别", "Level"), 58));
+            grid.Columns.Add(MakeColumn("area", UiLanguage.T("类别", "Area"), 68));
+            grid.Columns.Add(MakeColumn("operation", UiLanguage.T("操作", "Operation"), 140));
+            grid.Columns.Add(MakeColumn("stage", UiLanguage.T("步骤", "Step"), 110));
+            DataGridViewTextBoxColumn message = MakeColumn("message", UiLanguage.T("消息", "Message"), 300);
             message.AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
             message.MinimumWidth = 300;
             grid.Columns.Add(message);
@@ -210,12 +224,12 @@ namespace BasaltLauncher
 
             vScroll = new DarkScrollBar(false);
             vScroll.LineMode = true;
-            vScroll.BackColor = Color.FromArgb(17, 23, 30);
+            vScroll.BackColor = Color.Transparent;
             vScroll.ValueChanged += delegate { ScrollGridVertical(); };
             tableCard.Controls.Add(vScroll);
 
             hScroll = new DarkScrollBar(true);
-            hScroll.BackColor = Color.FromArgb(17, 23, 30);
+            hScroll.BackColor = Color.Transparent;
             hScroll.ValueChanged += delegate { ScrollGridHorizontal(); };
             tableCard.Controls.Add(hScroll);
 
@@ -229,23 +243,24 @@ namespace BasaltLauncher
             emptyLabel.Font = new Font("Microsoft YaHei UI", 9.0F, FontStyle.Regular,
                 GraphicsUnit.Point);
             emptyLabel.TextAlign = ContentAlignment.MiddleCenter;
-            emptyLabel.Text = "暂无日志\r\n安装、下载或启动服务后，这里会出现记录。";
+            emptyLabel.Text = UiLanguage.T("暂无日志\r\n安装、下载或启动服务后，这里会出现记录。", "No log entries yet. Start the service to see activity.");
             emptyLabel.Visible = true;
             tableCard.Controls.Add(emptyLabel);
             emptyLabel.BringToFront();
 
-            var detailCard = new CardPanel();
+            detailCard = new CardPanel();
             detailCard.Location = new Point(24, 520);
             detailCard.Size = new Size(952, 96);
-            detailCard.FillColor = Color.FromArgb(17, 23, 30);
-            detailCard.BorderColor = Color.FromArgb(40, 51, 63);
-            detailCard.Radius = 12;
+            detailCard.FillColor = DashboardPalette.CardBack;
+            detailCard.BorderColor = DashboardPalette.Line;
+            detailCard.B3Style = true;
+            detailCard.Radius = 9;
             Controls.Add(detailCard);
 
-            detailTitle = AddLabel(detailCard, "选择一条日志查看完整内容", 12, 8, 700, 18,
-                7.6F, true, Color.FromArgb(201, 161, 96));
+            detailTitle = AddLabel(detailCard, UiLanguage.T("选择一条日志查看完整内容", "Select an entry to see details"), 12, 8, 700, 18,
+                7.6F, true, DashboardPalette.Ink);
             countLabel = AddLabel(detailCard, "", 736, 8, 204, 18, 7.2F, false,
-                Color.FromArgb(126, 139, 153));
+                DashboardPalette.Muted);
             countLabel.TextAlign = ContentAlignment.MiddleRight;
 
             detailBox = new TextBox();
@@ -264,7 +279,7 @@ namespace BasaltLauncher
 
             detailScroll = new DarkScrollBar(false);
             detailScroll.LineMode = true;
-            detailScroll.BackColor = Color.FromArgb(17, 23, 30);
+            detailScroll.BackColor = Color.Transparent;
             detailScroll.ValueChanged += delegate { ScrollDetailTo(detailScroll.Value); };
             detailCard.Controls.Add(detailScroll);
             detailScroll.BringToFront();
@@ -286,13 +301,48 @@ namespace BasaltLauncher
             // Load the first page before the window becomes visible so the
             // table never first paints empty and then fills in afterwards.
             Reload(true);
+            ApplyResponsiveLogLayout();
         }
 
         internal static void Show(IWin32Window owner, string operationId, string launcherLogPath)
         {
+            ControlForm host = null;
+            var pageOwner = owner as B3PageControl;
+            if (pageOwner != null)
+            {
+                host = pageOwner.WindowHost;
+                if (host == null) host = pageOwner.Owner as ControlForm;
+            }
+            if (host == null) host = owner as ControlForm;
+            if (host == null)
+            {
+                Form f = owner as Form;
+                if (f == null)
+                {
+                    Control c = owner as Control;
+                    if (c != null) f = c.FindForm();
+                }
+                int guard = 0;
+                while (host == null && f != null && guard++ < 16)
+                {
+                    host = f as ControlForm;
+                    if (host == null) host = f.Owner as ControlForm;
+                    f = f.Owner;
+                }
+            }
+            if (host != null && !host.IsDisposed && host.IsHandleCreated && host.CanHostPages)
+            {
+                string op = operationId;
+                string logPath = launcherLogPath;
+                host.BeginInvoke(new Action(delegate
+                {
+                    if (!host.IsDisposed && !host.Disposing) host.OpenLogsPage(op, logPath);
+                }));
+                return;
+            }
             using (var form = new LogTableForm(operationId, launcherLogPath))
             {
-                form.ShowDialog(owner);
+                form.ShowDialog(UiPrompt.TopOwner(owner));
             }
         }
 
@@ -302,10 +352,150 @@ namespace BasaltLauncher
             autoTimer.Start();
         }
 
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            ApplyResponsiveLogLayout();
+        }
+
         protected override void OnUiScaleApplied()
         {
             base.OnUiScaleApplied();
+            ApplyResponsiveLogLayout();
             ApplyGridMetrics();
+        }
+
+        private static void PlaceLogControl(Control control, int x, int y,
+            int width, int height, float scale)
+        {
+            control.Bounds = new Rectangle(
+                (int)Math.Round(x * scale),
+                (int)Math.Round(y * scale),
+                (int)Math.Round(width * scale),
+                (int)Math.Round(height * scale));
+        }
+
+        private void ApplyResponsiveLogLayout()
+        {
+            if (logLayoutBusy || titleLabel == null || subtitleLabel == null ||
+                searchLabel == null || searchBox == null || dateSelect == null ||
+                allButton == null || infoButton == null || warnButton == null ||
+                errorButton == null || exportButton == null || folderButton == null ||
+                refreshButton == null || tableCard == null || detailCard == null ||
+                grid == null || emptyLabel == null || detailTitle == null ||
+                countLabel == null || detailBox == null)
+            {
+                return;
+            }
+            logLayoutBusy = true;
+            try
+            {
+                float scale = EffectiveScale;
+                if (scale <= 0.01f) scale = 1f;
+                int logicalWidth = Math.Max(520,
+                    (int)Math.Floor(ClientSize.Width / scale));
+                int logicalHeight = Math.Max(320,
+                    (int)Math.Floor(ClientSize.Height / scale));
+                int left = 1;
+                int contentWidth = Math.Max(300, logicalWidth - 2);
+                int right = left + contentWidth;
+                bool compact = logicalWidth < 1000;
+
+                titleLabel.Visible = false;
+                PlaceLogControl(subtitleLabel, left, 0, contentWidth, 20, scale);
+                int tableTop = 72;
+                if (!compact)
+                {
+                    PlaceLogControl(searchLabel, left, 38, 34, 18, scale);
+                    PlaceLogControl(searchBox, 37, 32, right - 711, 30, scale);
+                    PlaceLogControl(dateSelect, right - 666, 32, 116, 30, scale);
+                    PlaceLogControl(allButton, right - 542, 32, 58, 30, scale);
+                    PlaceLogControl(infoButton, right - 478, 32, 58, 30, scale);
+                    PlaceLogControl(warnButton, right - 414, 32, 58, 30, scale);
+                    PlaceLogControl(errorButton, right - 350, 32, 58, 30, scale);
+                    PlaceLogControl(exportButton, right - 284, 32, 86, 30, scale);
+                    PlaceLogControl(folderButton, right - 190, 32, 104, 30, scale);
+                    PlaceLogControl(refreshButton, right - 78, 32, 78, 30, scale);
+                }
+                else
+                {
+                    PlaceLogControl(searchLabel, left, 38, 34, 18, scale);
+                    int dateWidth = 116;
+                    int dateX = right - dateWidth;
+                    int searchX = left + 36;
+                    int searchWidth = Math.Max(90, dateX - 8 - searchX);
+                    PlaceLogControl(searchBox, searchX, 32, searchWidth, 30, scale);
+                    PlaceLogControl(dateSelect, dateX, 32, dateWidth, 30, scale);
+
+                    int filterRowWidth = 58 * 4 + 4 * 3;
+                    int actionRowWidth = 86 + 104 + 78 + 6 * 2;
+                    int totalRowWidth = filterRowWidth + 6 + actionRowWidth;
+                    if (totalRowWidth <= contentWidth)
+                    {
+                        int x = left;
+                        int y = 68;
+                        PlaceLogControl(allButton, x, y, 58, 30, scale); x += 62;
+                        PlaceLogControl(infoButton, x, y, 58, 30, scale); x += 62;
+                        PlaceLogControl(warnButton, x, y, 58, 30, scale); x += 62;
+                        PlaceLogControl(errorButton, x, y, 58, 30, scale); x += 58 + 6;
+                        PlaceLogControl(exportButton, x, y, 86, 30, scale); x += 86 + 4;
+                        PlaceLogControl(folderButton, x, y, 104, 30, scale); x += 104 + 4;
+                        PlaceLogControl(refreshButton, x, y, 78, 30, scale);
+                        tableTop = 106;
+                    }
+                    else
+                    {
+                        int x = left;
+                        int y = 68;
+                        PlaceLogControl(allButton, x, y, 58, 30, scale); x += 62;
+                        PlaceLogControl(infoButton, x, y, 58, 30, scale); x += 62;
+                        PlaceLogControl(warnButton, x, y, 58, 30, scale); x += 62;
+                        PlaceLogControl(errorButton, x, y, 58, 30, scale);
+                        x = left;
+                        y = 104;
+                        PlaceLogControl(exportButton, x, y, 86, 30, scale); x += 90;
+                        PlaceLogControl(folderButton, x, y, 104, 30, scale); x += 108;
+                        PlaceLogControl(refreshButton, x, y, 78, 30, scale);
+                        tableTop = 142;
+                    }
+                }
+
+                int detailHeight = logicalHeight < 520 ? 84 : 96;
+                int bottomMargin = 2;
+                int detailY = logicalHeight - detailHeight - bottomMargin;
+                int tableHeight = Math.Max(80, detailY - 8 - tableTop);
+                if (detailY < tableTop + tableHeight + 8)
+                {
+                    detailY = tableTop + tableHeight + 8;
+                }
+                PlaceLogControl(tableCard, left, tableTop, contentWidth, tableHeight, scale);
+                PlaceLogControl(detailCard, left, detailY, contentWidth, detailHeight, scale);
+
+                int scrollBarLogical = 10;
+                int gridWidth = Math.Max(120, contentWidth - 20 - scrollBarLogical);
+                int gridHeight = Math.Max(50, tableHeight - 20 - scrollBarLogical);
+                PlaceLogControl(grid, 10, 10, gridWidth, gridHeight, scale);
+                PlaceLogControl(emptyLabel, 10, 10, gridWidth, gridHeight, scale);
+
+                int innerWidth = Math.Max(160, contentWidth - 24);
+                int countWidth = compact ? 110 : 204;
+                int detailTitleWidth = Math.Max(120, innerWidth - countWidth - 24);
+                int countX = 12 + detailTitleWidth + 24;
+                if (countX + countWidth > contentWidth - 12)
+                {
+                    countWidth = Math.Max(60, contentWidth - 12 - countX);
+                }
+                PlaceLogControl(detailTitle, 12, 8, detailTitleWidth, 18, scale);
+                PlaceLogControl(countLabel, countX, 8, countWidth, 18, scale);
+                int detailBoxHeight = Math.Max(24, detailHeight - 40);
+                PlaceLogControl(detailBox, 12, 30, Math.Max(120, innerWidth - scrollBarLogical), detailBoxHeight, scale);
+                LayoutScrollBars();
+                SyncScrollBars();
+            }
+            finally
+            {
+                logLayoutBusy = false;
+            }
         }
 
         protected override void Dispose(bool disposing)
@@ -350,18 +540,18 @@ namespace BasaltLauncher
         private void LayoutScrollBars()
         {
             if (grid == null || vScroll == null || hScroll == null) return;
-            int bar = Math.Max(14, SystemInformation.VerticalScrollBarWidth);
-            vScroll.Location = new Point(grid.Left + grid.Width - bar, grid.Top);
+            float scale = EffectiveScale <= 0f ? 1f : EffectiveScale;
+            int bar = Scale(10, scale);
+            vScroll.Location = new Point(grid.Right, grid.Top);
             vScroll.Size = new Size(bar, grid.Height);
-            hScroll.Location = new Point(grid.Left, grid.Top + grid.Height - bar);
-            hScroll.Size = new Size(Math.Max(1, grid.Width - bar), bar);
+            hScroll.Location = new Point(grid.Left, grid.Bottom);
+            hScroll.Size = new Size(grid.Width, bar);
             vScroll.BringToFront();
             hScroll.BringToFront();
             if (detailBox != null && detailScroll != null)
             {
-                int detailBar = Math.Max(14, SystemInformation.VerticalScrollBarWidth);
-                detailScroll.Location = new Point(detailBox.Right - detailBar, detailBox.Top);
-                detailScroll.Size = new Size(detailBar, detailBox.Height);
+                detailScroll.Location = new Point(detailBox.Right, detailBox.Top);
+                detailScroll.Size = new Size(bar, detailBox.Height);
                 detailScroll.BringToFront();
             }
         }
@@ -530,7 +720,7 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
-                detailTitle.Text = "日志读取失败";
+                detailTitle.Text = UiLanguage.T("日志读取失败", "Unable to read logs");
                 detailBox.Text = ex.Message;
             }
             finally
@@ -557,7 +747,7 @@ namespace BasaltLauncher
             }
 
             dateMenu.Items.Clear();
-            ToolStripMenuItem all = MakeDateItem("全部日期", "");
+            ToolStripMenuItem all = MakeDateItem(UiLanguage.T("全部日期", "All dates"), "");
             all.Checked = dateFilter.Length == 0;
             dateMenu.Items.Add(all);
             for (int i = 0; i < dates.Count; i++)
@@ -566,15 +756,15 @@ namespace BasaltLauncher
                 item.Checked = dates[i] == dateFilter;
                 dateMenu.Items.Add(item);
             }
-            dateSelect.Text = dateFilter.Length == 0 ? "全部日期" : dateFilter;
+            dateSelect.Text = dateFilter.Length == 0 ? UiLanguage.T("全部日期", "All dates") : dateFilter;
         }
 
         private ToolStripMenuItem MakeDateItem(string text, string value)
         {
             var item = new ToolStripMenuItem(text);
             item.Tag = value;
-            item.ForeColor = Color.FromArgb(220, 228, 236);
-            item.BackColor = Color.FromArgb(22, 30, 39);
+            item.ForeColor = DashboardPalette.Ink;
+            item.BackColor = DashboardPalette.CardBack;
             item.Click += delegate
             {
                 dateFilter = value;
@@ -638,11 +828,11 @@ namespace BasaltLauncher
                 }
                 else if (shown == allRows.Count)
                 {
-                    countLabel.Text = "共 " + shown + " 条";
+                    countLabel.Text = UiLanguage.T("共 " + shown + " 条", shown + " entries");
                 }
                 else
                 {
-                    countLabel.Text = "显示 " + shown + " / 共 " + allRows.Count + " 条";
+                    countLabel.Text = UiLanguage.T("显示 " + shown + " / 共 " + allRows.Count + " 条", shown + " / " + allRows.Count + " entries");
                 }
                 if (grid.Rows.Count > 0)
                 {
@@ -762,7 +952,7 @@ namespace BasaltLauncher
             }
             if (row == null)
             {
-                detailTitle.Text = "选择一条日志查看完整内容";
+                detailTitle.Text = UiLanguage.T("选择一条日志查看完整内容", "Select an entry to see details");
                 detailBox.Text = "";
                 SyncDetailScroll();
                 return;
@@ -786,24 +976,27 @@ namespace BasaltLauncher
             DataGridViewRow row = grid.Rows[e.RowIndex];
             if (row.Selected)
             {
-                e.CellStyle.ForeColor = UiTheme.IsLight
-                    ? Color.FromArgb(18, 25, 34)
-                    : Color.FromArgb(246, 249, 252);
+                e.CellStyle.ForeColor = DashboardPalette.Ink;
+                return;
+            }
+            if (e.ColumnIndex != 1)
+            {
+                e.CellStyle.ForeColor = e.ColumnIndex == 0 ? DashboardPalette.Muted : DashboardPalette.Text;
                 return;
             }
             string level = Convert.ToString(row.Cells[1].Value,
                 CultureInfo.InvariantCulture);
             if (level == "错误")
             {
-                e.CellStyle.ForeColor = UiTheme.Ink(Color.FromArgb(238, 150, 150));
+                e.CellStyle.ForeColor = DashboardPalette.Red;
             }
             else if (level == "警告")
             {
-                e.CellStyle.ForeColor = UiTheme.Ink(Color.FromArgb(240, 190, 110));
+                e.CellStyle.ForeColor = DashboardPalette.Warning;
             }
             else
             {
-                e.CellStyle.ForeColor = UiTheme.Ink(Color.FromArgb(190, 201, 212));
+                e.CellStyle.ForeColor = DashboardPalette.Text;
             }
         }
 
@@ -824,7 +1017,7 @@ namespace BasaltLauncher
                     ".txt";
                 dialog.AddExtension = true;
                 dialog.OverwritePrompt = true;
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                if (dialog.ShowDialog(UiPrompt.TopOwner(this)) != DialogResult.OK) return;
                 try
                 {
                     if (string.Equals(Path.GetExtension(dialog.FileName), ".csv",
@@ -1021,24 +1214,9 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(width, height);
+            button.B3Variant = accent ? B3ButtonVariant.Primary : B3ButtonVariant.Secondary;
             button.Font = new Font("Microsoft YaHei UI", 7.8F,
                 accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
-            if (accent)
-            {
-                button.NormalBack = Color.FromArgb(240, 166, 58);
-                button.HoverBack = Color.FromArgb(247, 183, 89);
-                button.PressedBack = Color.FromArgb(219, 148, 46);
-                button.BorderColor = Color.Transparent;
-                button.ForeColor = Color.FromArgb(27, 20, 9);
-            }
-            else
-            {
-                button.NormalBack = Color.FromArgb(26, 33, 42);
-                button.HoverBack = Color.FromArgb(36, 45, 56);
-                button.PressedBack = Color.FromArgb(21, 27, 34);
-                button.BorderColor = Color.FromArgb(40, 51, 63);
-                button.ForeColor = Color.FromArgb(184, 196, 208);
-            }
             button.BackColor = Color.Transparent;
             button.Cursor = Cursors.Hand;
             return button;
@@ -1058,67 +1236,67 @@ namespace BasaltLauncher
         {
             public override Color ToolStripDropDownBackground
             {
-                get { return UiTheme.Surface(Color.FromArgb(22, 30, 39)); }
+                get { return DashboardPalette.CardBack; }
             }
 
             public override Color MenuItemSelected
             {
-                get { return UiTheme.IsLight ? Color.FromArgb(232, 239, 248) : Color.FromArgb(48, 60, 73); }
+                get { return DashboardPalette.SelectionBack; }
             }
 
             public override Color MenuItemSelectedGradientBegin
             {
-                get { return UiTheme.IsLight ? Color.FromArgb(232, 239, 248) : Color.FromArgb(48, 60, 73); }
+                get { return DashboardPalette.SelectionBack; }
             }
 
             public override Color MenuItemSelectedGradientEnd
             {
-                get { return UiTheme.IsLight ? Color.FromArgb(232, 239, 248) : Color.FromArgb(48, 60, 73); }
+                get { return DashboardPalette.SelectionBack; }
             }
 
             public override Color MenuItemBorder
             {
-                get { return UiTheme.IsLight ? Color.FromArgb(217, 138, 22) : Color.FromArgb(201, 161, 96); }
+                get { return DashboardPalette.Accent; }
             }
 
             public override Color MenuBorder
             {
-                get { return UiTheme.Border(Color.FromArgb(52, 64, 78)); }
+                get { return DashboardPalette.Line; }
             }
 
             public override Color ToolStripBorder
             {
-                get { return UiTheme.Border(Color.FromArgb(52, 64, 78)); }
+                get { return DashboardPalette.Line; }
             }
 
             public override Color ImageMarginGradientBegin
             {
-                get { return Color.FromArgb(22, 30, 39); }
+                get { return DashboardPalette.CardBack; }
             }
 
             public override Color ImageMarginGradientMiddle
             {
-                get { return Color.FromArgb(22, 30, 39); }
+                get { return DashboardPalette.CardBack; }
             }
 
             public override Color ImageMarginGradientEnd
             {
-                get { return Color.FromArgb(22, 30, 39); }
+                get { return DashboardPalette.CardBack; }
             }
 
             public override Color CheckBackground
             {
-                get { return Color.FromArgb(22, 30, 39); }
+                get { return DashboardPalette.CardBack; }
             }
 
             public override Color CheckSelectedBackground
             {
-                get { return Color.FromArgb(48, 60, 73); }
+                get { return DashboardPalette.SelectionBack; }
             }
 
             public override Color CheckPressedBackground
             {
-                get { return Color.FromArgb(48, 60, 73); }
+                get { return DashboardPalette.SelectionBack; }
             }
         }
 

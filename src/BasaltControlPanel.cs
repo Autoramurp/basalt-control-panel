@@ -24,11 +24,42 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.28.0")]
-[assembly: AssemblyFileVersion("3.1.28.0")]
+[assembly: AssemblyVersion("3.1.30.0")]
+[assembly: AssemblyFileVersion("3.1.30.0")]
 
 namespace BasaltLauncher
 {
+    // WinForms normally installs WindowsFormsSynchronizationContext itself, but
+    // after some window/dialog transitions SynchronizationContext.Current can
+    // be null or a plain base context. Async button handlers that await
+    // Task.Yield()/Task.Run then resume on a worker thread and crash while
+    // creating/adding pages. Restore the WinForms context before message
+    // dispatch and at async UI entry points so continuations always return to
+    // the UI thread.
+    internal static class UiSyncContext
+    {
+        internal static void Ensure()
+        {
+            if (SynchronizationContext.Current is WindowsFormsSynchronizationContext) return;
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    internal sealed class UiSyncContextFilter : IMessageFilter
+    {
+        public bool PreFilterMessage(ref Message m)
+        {
+            UiSyncContext.Ensure();
+            return false;
+        }
+    }
+
     internal static class Program
     {
         [STAThread]
@@ -93,7 +124,11 @@ namespace BasaltLauncher
                 using (var main = new ControlForm())
                 using (var pointer = new CardPointer())
                 using (var tray = new TrayHost(main))
+                {
+                    UiSyncContext.Ensure();
+                    Application.AddMessageFilter(new UiSyncContextFilter());
                     Application.Run(main);
+                }
             }
             return 0;
         }
@@ -230,11 +265,30 @@ namespace BasaltLauncher
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
+        internal static Action OpenBrowserOverride;
+        // Lets the main window hand the browser its keyless loopback entry (a
+        // local relay that adds the LAN API key) while LAN sharing is on.
+        internal static Func<string> OpenBrowserUrlProvider;
+
         internal static void OpenBrowser()
         {
+            Action overrideAction = OpenBrowserOverride;
+            if (overrideAction != null)
+            {
+                overrideAction();
+                return;
+            }
             try
             {
-                var psi = new ProcessStartInfo(ServerEndpoint.BaseUrl + "/");
+                string url = null;
+                Func<string> provider = OpenBrowserUrlProvider;
+                if (provider != null)
+                {
+                    try { url = provider(); }
+                    catch { url = null; }
+                }
+                if (string.IsNullOrEmpty(url)) url = ServerEndpoint.BaseUrl + "/";
+                var psi = new ProcessStartInfo(url);
                 psi.UseShellExecute = true;
                 Process.Start(psi);
             }
@@ -283,8 +337,10 @@ namespace BasaltLauncher
         private static extern bool SetForegroundWindow(IntPtr hWnd);
     }
 
-    internal sealed class ControlForm : ScaledForm
+    internal sealed class ControlForm : ScaledForm, IB3ThemedForm
     {
+        internal static ControlForm ActiveInstance;
+
         private readonly List<ContextOption> Contexts = BuildContextOptions();
 
         private static List<ContextOption> BuildContextOptions()
@@ -307,42 +363,38 @@ namespace BasaltLauncher
         private readonly Label detailLabel;
         private readonly Label prefillNoteLabel;
         private readonly StartupProgressBar startupProgress;
-        private readonly Label startupStage, startupPercent;
+        private readonly Label startupStage, startupPercent, startupElapsed, startupFeedback;
+        private readonly StartupMilestoneBar startupMilestones;
+        private readonly LinkLabel startupLogLink;
         private bool showingStartup;
+        private StartupPhase startupPhase = StartupPhase.None;
+        private bool startupTerminal;
+        private bool startupTerminalFailed;
+        private int startupViewAttemptId;
+        private double startupLastPercent;
+        private TimeSpan startupLastElapsed;
         private readonly PhaseReadout phaseReadout;
         private readonly SpeedTrendPanel speedTrend;
         private readonly StatusDot statusDot;
+        private readonly Label statusLabel;
+        private readonly Label modeLabel;
+        private readonly Label startupSubtitle;
+        private readonly Label resourcesTitleLabel;
+        private readonly Label deviceSummaryLabel;
+        private readonly PictureBox logoBox;
         private readonly Label titleLabel;
-        private readonly HistoryIconButton historyButton;
+        private readonly B3SidebarToggle sidebarToggle;
+        private bool sidebarCollapsed;
+        private bool sidebarLayoutInitialized;
+        private readonly B3NavButton overviewButton;
+        private readonly B3NavButton historyButton;
+        private readonly B3NavButton modelLibraryButton;
+        private readonly B3NavButton settingsButton;
         private readonly ToolTip historyTip;
-        private readonly Panel headerDivider;
-        private readonly RunHistoryStore runHistoryStore = new RunHistoryStore(LauncherStorage.HistoryPath);
-        private readonly object runHistoryGate = new object();
-        private RunHistoryRecorder runHistoryRecorder;
-        private RunSystemSampler runHistorySampler;
-        private int runHistorySampling;
-        private long runHistoryPollSequence;
-        private long runHistoryLastCompleted = -1;
-        private long runHistoryServerStarted = -1;
-        private string runHistoryModelId = "";
-        private string lastPrefillLiveRequestKey = "";
-        private double lastPrefillLiveRate;
-        private bool runHistoryOwned;
-        private DateTime pendingRunStartedUtc;
-        private string pendingRunLaunchId = "";
-        private int pendingRunPid;
-        private RunHardwareSnapshot pendingRunMeta;
-        private PoolWorkerEvidenceRecord pendingPoolWorkerEvidence;
-        private string poolModelId;
-        private double poolLastStart;
-        private int poolCandidate, poolStored;
-        private long pendingPoolWorkerServerStarted;
-        private long pendingPoolWorkerCompletedBaseline = -1;
-        private string stopReasonHint = "manual_stop";
         private readonly CardPanel mainCard;
-        private readonly Panel mainCardDivider;
+        private readonly CardPanel resourcesCard;
         private readonly Rectangle[] metricDividers = new Rectangle[7];
-        private readonly Label addressLabel;
+        private readonly B3AddressButton addressLabel;
         private readonly MetricTile ramMetric;
         private readonly MetricTile expertMetric;
         private readonly MetricTile backgroundMetric;
@@ -353,20 +405,38 @@ namespace BasaltLauncher
         private readonly MetricTile gpuTempMetric;
         private readonly GpuMonitorTile gpuMonitor;
         private bool dualGpuView;
-        private readonly MiniToggle openWebToggle;
-        private readonly FlatButton lanShareButton;
+        private readonly B3NavButton lanShareButton;
+        private readonly B3NavButton tuningButton;
+        private bool engineTuningOpening;
         private readonly Label footerLabel;
         private readonly ToolTip footerTip;
-        private readonly Label modelSubtitle;
         private readonly FlatButton startButton;
-        private readonly FlatButton gpuButton;
-        private readonly FlatButton agentButton;
+        private readonly B3NavButton gpuButton;
+        private readonly B3NavButton agentButton;
         private readonly FlatButton openButton;
-        private readonly FlatButton launcherUpdateButton;
-        private readonly FlatButton updateButton;
-        private readonly LinkLabel launcherUpdateNotice;
-        private readonly FlatButton autoStopButton;
-        private readonly FlatButton setupButton;
+        private readonly B3VersionButton launcherUpdateButton;
+        private readonly B3VersionButton updateButton;
+        private readonly B3UpdatePill launcherUpdateNotice;
+        private readonly B3NavButton autoStopButton;
+        private readonly B3NavButton setupButton;
+        private bool settingsOpen;
+        private SettingsForm settingsPage;
+        private MaintenancePage maintenancePage;
+        private bool engineRecoveryOffered;
+        private string engineRecoveryReason = "";
+        private string engineRecoveryTag = "";
+        private readonly HashSet<B3PageControl> deferredDisposePages = new HashSet<B3PageControl>();
+        private string cachedModelQuant = "";
+        private string cachedModelBaseName = "";
+        private string lastDeviceSummary = "";
+        private Rectangle headerDivider1;
+        private Rectangle headerDivider2;
+        private int sidebarDividerTopY;
+        private int sidebarDividerBottomY;
+        private int currentSideW = 165;
+        private int currentSideDivX = 21;
+        protected override bool EnableDarkAmberGlow { get { return false; } }
+        protected override Size MinimumDesignSize { get { return new Size(800, 500); } }
         private StartupAttempt activeStartupAttempt;
         private bool lastStartupCleanupFailed;
         internal Func<StartupAttempt, Task<StartupPreflightResult>> StartupPreflightOverride;
@@ -376,8 +446,10 @@ namespace BasaltLauncher
         internal Func<StartupAttempt, bool> StartupProcessCleanupOverride;
         internal Action<StartupFailure> StartupFailureHook;
         internal Func<string, bool> SwitchConfirmOverride;
+        internal static Func<CancellationToken, LauncherReleaseInfo> LauncherUpdateFetchOverride;
         private readonly ContextChip contextChip;
-        private readonly FlatButton modelButton;
+        private readonly B3ModelButton modelButton;
+        private readonly B3QuantBadge quantChip;
         private ContextSelectorPopup contextPopup;
         private readonly System.Windows.Forms.Timer pollTimer;
         private string localBasaltVersion;
@@ -448,8 +520,22 @@ namespace BasaltLauncher
         private string gpuPreferenceWarning = "";
         private string lanKeyFilePath;
         private bool lanDialogOpening;
+        private WebUiLocalProxy webUiProxy;
+        private readonly object webUiProxyGate = new object();
+        private OnDemandProxy onDemandProxy;
+        private readonly object onDemandProxyGate = new object();
+        private EngineProcessJob proxyEngineJob;
+        private bool onDemandWakeEnabled;
+        private int engineInternalPort;
+        private bool autoWakeInProgress;
+        private string lastWakeFailureMessage;
+        private LanCompanionService lanCompanion;
+        private readonly object lanCompanionGate = new object();
+        private bool lanPairPromptOpen;
+        private Func<string> openBrowserUrlHandler;
         private string selectedModelAlias;
         private int autoStopMinutes;
+        private int autoStopSeconds;
         private DateTime lastServiceActivityUtc;
         private DateTime nextModelCheckUtc;
         private bool checkingModels;
@@ -479,8 +565,55 @@ namespace BasaltLauncher
         private Task initialRefreshTask;
         private bool initialRefreshComplete;
         private bool startupPrefetchApplied;
+        // B3-IV single-window page host and navigation stack.
+        private readonly List<Control> overviewControls = new List<Control>();
+        private readonly HashSet<Control> overviewHiddenForPage = new HashSet<Control>();
+        private readonly Dictionary<string, PageBranch> pageBranches = new Dictionary<string, PageBranch>();
+        private Panel pageHost;
+        private Panel pageHeaderPanel;
+        private FlatButton pageBackButton;
+        private FlatButton pageStatusButton;
+        private Label pageTitleLabel;
+        private string activeBranchKey = "";
+        private PageEntry activePageEntry;
+        private int transientPageSerial;
+        private int navigationRevision;
+        private int pageShellLeft;
+        private int pageShellWidth;
+        private int pageShellHeight;
+        private bool pageShellBoundsValid;
+        private bool pageBackArrowVisible = true;
+        private bool pageShellReady;
+        private bool startMaximized;
+        private int lastNormalClientWidth = 1000;
+        private int lastNormalClientHeight = 640;
+        private bool windowSizeDirty;
+        private bool lastWindowMaximized;
+        private System.Windows.Forms.Timer windowSizeSaveTimer;
+
+        private sealed class PageEntry
+        {
+            internal B3PageControl Page;
+            internal string Title;
+            internal string Route;
+            internal bool Modal;
+            internal bool Closed;
+            internal bool Loaded;
+            internal bool Shown;
+            internal Control LastFocused;
+            internal B3NavButton HighlightButton;
+        }
+
+        private sealed class PageBranch
+        {
+            internal string Key;
+            internal readonly List<PageEntry> Stack = new List<PageEntry>();
+            internal B3NavButton HighlightButton;
+            internal bool Transient;
+        }
         protected override bool UseNativeOpenTransition { get { return false; } }
         internal static Func<Task> StartupRefreshOverride;
+        internal static Func<Task> AutoStopActionOverride;
         private static Task<StartupPrefetchResult> startupPrefetchTask;
 
         private sealed class StartupPrefetchResult
@@ -622,34 +755,67 @@ namespace BasaltLauncher
             });
         }
 
+        protected override Color WindowCaptionBackColor { get { return DashboardPalette.WorkspaceBack; } }
+        protected override Color WindowCaptionTextColor { get { return DashboardPalette.Ink; } }
+        protected override Color WindowCaptionBorderColor { get { return DashboardPalette.Line; } }
+
+        private readonly RunHistoryStore runHistoryStore = new RunHistoryStore(LauncherStorage.HistoryPath);
+        private readonly object runHistoryGate = new object();
+        private RunHistoryRecorder runHistoryRecorder;
+        private RunSystemSampler runHistorySampler;
+        private int runHistorySampling;
+        private long runHistoryPollSequence;
+        private long runHistoryLastCompleted = -1;
+        private long runHistoryServerStarted = -1;
+        private string runHistoryModelId = "";
+        private string lastPrefillLiveRequestKey = "";
+        private double lastPrefillLiveRate;
+        private bool runHistoryOwned;
+        private DateTime pendingRunStartedUtc;
+        private string pendingRunLaunchId = "";
+        private int pendingRunPid;
+        private RunHardwareSnapshot pendingRunMeta;
+        private PoolWorkerEvidenceRecord pendingPoolWorkerEvidence;
+        private string poolModelId;
+        private double poolLastStart;
+        private int poolCandidate, poolStored;
+        private long pendingPoolWorkerServerStarted;
+        private long pendingPoolWorkerCompletedBaseline = -1;
+        private string stopReasonHint = "manual_stop";
+
         public ControlForm()
         {
+            UiSyncContext.Ensure();
             launcherDir = LauncherStorage.LauncherDirectory;
             prefsPath = LauncherStorage.PrefsWritePath;
             pathsPath = LauncherStorage.PathsWritePath;
             root = ResolveBasaltRoot();
             LoadPreferences();
             LoadAutoStopPreference();
+            openBrowserUrlHandler = BuildWebUiUrl;
+            Program.OpenBrowserUrlProvider = openBrowserUrlHandler;
             Text = "Basalt 控制台";
 #if BASALT_GPU_SIMULATION
             Text = "Basalt 控制台 · GPU 模拟测试";
 #endif
-            ClientSize = new Size(800, 500);
+            ClientSize = new Size(1000, 640);
+            ApplySavedWindowSize();
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
             MinimizeBox = true;
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
+            Font = B3Fonts.TextPx(12.5f, FontStyle.Regular);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
             if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
-            var logoBox = new PictureBox();
-            logoBox.Location = new Point(25, 9);
-            logoBox.Size = new Size(66, 66);
+            logoBox = new PictureBox();
+            logoBox.Name = "logoBox";
+            logoBox.Location = new Point(20, 22);
+            logoBox.Size = new Size(29, 29);
             logoBox.SizeMode = PictureBoxSizeMode.Zoom;
             logoBox.BackColor = Color.Transparent;
             Controls.Add(logoBox);
@@ -670,371 +836,531 @@ namespace BasaltLauncher
             }
 
             titleLabel = new Label();
+            titleLabel.Name = "titleLabel";
             titleLabel.AutoSize = false;
-            titleLabel.Location = new Point(104, 7);
-            titleLabel.Size = new Size(470, 36);
-            titleLabel.Font = new Font("Microsoft YaHei UI", 18.5F, FontStyle.Bold, GraphicsUnit.Point);
-            titleLabel.ForeColor = Color.FromArgb(246, 248, 251);
+            titleLabel.Location = new Point(58, 20);
+            titleLabel.Size = new Size(92, 32);
+            titleLabel.Font = B3Fonts.NumericPx(21f, FontStyle.Bold);
+            titleLabel.ForeColor = DashboardPalette.Ink;
             titleLabel.BackColor = Color.Transparent;
-            titleLabel.Text = "Basalt 控制台";
-#if BASALT_GPU_SIMULATION
-            titleLabel.Text = "Basalt 控制台 · GPU 模拟";
-#endif
+            titleLabel.TextAlign = ContentAlignment.MiddleLeft;
+            titleLabel.Text = "Basalt";
             Controls.Add(titleLabel);
 
-            historyTip = new ToolTip();
-            historyButton = new HistoryIconButton();
-            historyButton.Location = new Point(180, 11);
-            historyButton.Size = new Size(28, 28);
-            historyButton.AccessibleName = UiLanguage.T("运行记录", "Run history");
-            historyButton.TabStop = true;
-            historyButton.Click += delegate { ShowRunHistory(); };
-            historyTip.SetToolTip(historyButton, UiLanguage.T("运行记录", "Run history"));
+            // B3-III sidebar collapse toggle: independent 32x32 hit target at
+            // the top-left corner, reachable by Tab, Enter/Space toggles once.
+            sidebarToggle = new B3SidebarToggle();
+            sidebarToggle.Name = "sidebarToggle";
+            sidebarToggle.Location = new Point(12, 20);
+            sidebarToggle.Size = new Size(32, 32);
+            sidebarToggle.Expanded = true;
+            sidebarToggle.AccessibleName = UiLanguage.T("收起侧栏", "Collapse sidebar");
+            sidebarToggle.AccessibleDescription = sidebarToggle.AccessibleName;
+            sidebarToggle.Click += delegate { SetSidebarCollapsed(!sidebarCollapsed); };
+            Controls.Add(sidebarToggle);
+
+            historyTip = B3Visuals.CreateToolTip();
+
+            overviewButton = new B3NavButton();
+            overviewButton.Name = "overviewButton";
+            overviewButton.Icon = B3Icon.Grid;
+            overviewButton.Selected = true;
+            overviewButton.Location = new Point(11, 71);
+            overviewButton.Size = new Size(128, 34);
+            overviewButton.Text = UiLanguage.T("服务概览", "Overview");
+            overviewButton.AccessibleName = overviewButton.Text;
+            overviewButton.Click += delegate { NavigateToOverview(); };
+            Controls.Add(overviewButton);
+
+            historyButton = new B3NavButton();
+            historyButton.Name = "historyButton";
+            historyButton.Icon = B3Icon.Clock;
+            historyButton.Location = new Point(11, 109);
+            historyButton.Size = new Size(128, 34);
+            historyButton.Text = UiLanguage.T("运行记录", "Run history");
+            historyButton.AccessibleName = historyButton.Text;
+            historyButton.Click += delegate { OpenRunHistoryPage(); };
+            historyTip.SetToolTip(historyButton, UiLanguage.T("查看最近运行记录", "View recent run history"));
             Controls.Add(historyButton);
-            historyButton.BringToFront();
 
-            modelSubtitle = new Label();
-            modelSubtitle.AutoSize = false;
-            modelSubtitle.Location = new Point(104, 43);
-            modelSubtitle.Size = new Size(470, 20);
-            modelSubtitle.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular, GraphicsUnit.Point);
-            modelSubtitle.ForeColor = Color.FromArgb(136, 148, 162);
-            modelSubtitle.BackColor = Color.Transparent;
-            modelSubtitle.AutoEllipsis = true;
-            modelSubtitle.Text = "Qwen4-35B-A3B   ·   NVFP4   ·   本地推理";
-            if (!string.IsNullOrWhiteSpace(selectedModelPath))
-            {
-                modelSubtitle.Text = ModelSubtitleText();
-            }
-            Controls.Add(modelSubtitle);
+            modelLibraryButton = new B3NavButton();
+            modelLibraryButton.Name = "modelLibraryButton";
+            modelLibraryButton.Icon = B3Icon.Layers;
+            modelLibraryButton.Location = new Point(11, 147);
+            modelLibraryButton.Size = new Size(128, 34);
+            modelLibraryButton.Text = UiLanguage.T("模型库", "Models");
+            modelLibraryButton.AccessibleName = modelLibraryButton.Text;
+            modelLibraryButton.Click += delegate { OpenModelLibraryPage(); };
+            historyTip.SetToolTip(modelLibraryButton, UiLanguage.T("已安装与可下载模型", "Installed and downloadable models"));
+            Controls.Add(modelLibraryButton);
 
-            launcherUpdateNotice = new LinkLabel();
-            launcherUpdateNotice.AutoSize = false;
-            launcherUpdateNotice.AutoEllipsis = true;
-            launcherUpdateNotice.Location = new Point(104, 63);
-            launcherUpdateNotice.Size = new Size(470, 16);
-            launcherUpdateNotice.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular, GraphicsUnit.Point);
-            launcherUpdateNotice.ForeColor = Color.FromArgb(201, 161, 96);
-            launcherUpdateNotice.LinkColor = Color.FromArgb(240, 166, 58);
-            launcherUpdateNotice.ActiveLinkColor = Color.FromArgb(247, 183, 89);
-            launcherUpdateNotice.VisitedLinkColor = Color.FromArgb(240, 166, 58);
-            launcherUpdateNotice.DisabledLinkColor = Color.FromArgb(146, 158, 172);
-            launcherUpdateNotice.LinkBehavior = LinkBehavior.AlwaysUnderline;
-            launcherUpdateNotice.BackColor = Color.Transparent;
-            launcherUpdateNotice.TextAlign = ContentAlignment.MiddleLeft;
+            gpuButton = new B3NavButton();
+            gpuButton.Name = "gpuButton";
+            gpuButton.Icon = B3Icon.Gpu;
+            gpuButton.Location = new Point(11, 189);
+            gpuButton.Size = new Size(128, 34);
+            gpuButton.Text = UiLanguage.T("多卡配置", "Multi-GPU");
+            gpuButton.AccessibleName = gpuButton.Text;
+            gpuButton.Click += async delegate { await ShowGpuConfigAsync(); };
+            Controls.Add(gpuButton);
+
+            agentButton = new B3NavButton();
+            agentButton.Name = "agentButton";
+            agentButton.Icon = B3Icon.Bot;
+            agentButton.Location = new Point(11, 227);
+            agentButton.Size = new Size(128, 34);
+            agentButton.Text = UiLanguage.T("Agent 配置", "Agents");
+            agentButton.AccessibleName = agentButton.Text;
+            agentButton.Click += async delegate { await ShowAgentConfigAsync(); };
+            Controls.Add(agentButton);
+
+            lanShareButton = new B3NavButton();
+            lanShareButton.Name = "lanShareButton";
+            lanShareButton.Icon = B3Icon.Lan;
+            lanShareButton.Location = new Point(11, 265);
+            lanShareButton.Size = new Size(128, 34);
+            lanShareButton.Text = UiLanguage.T("局域网共享", "LAN sharing");
+            lanShareButton.AccessibleName = lanShareButton.Text;
+            lanShareButton.Click += async delegate { await ShowLanShareDialogAsync(); };
+            Controls.Add(lanShareButton);
+
+            tuningButton = new B3NavButton();
+            tuningButton.Name = "tuningButton";
+            tuningButton.Icon = B3Icon.Cpu;
+            tuningButton.Location = new Point(11, 303);
+            tuningButton.Size = new Size(128, 34);
+            tuningButton.Text = UiLanguage.T("性能调优", "Tuning");
+            tuningButton.AccessibleName = tuningButton.Text;
+            tuningButton.Click += async delegate { await ShowEngineTuningPageAsync(); };
+            historyTip.SetToolTip(tuningButton, UiLanguage.T("调整模型显存与推理性能参数", "Tune VRAM and inference performance"));
+            Controls.Add(tuningButton);
+
+            // B3-IV: auto-stop moved into Settings; keep the control detached
+            // so legacy diagnostic helpers do not need a second sidebar row.
+            autoStopButton = new B3NavButton();
+            autoStopButton.Name = "autoStopButton";
+            autoStopButton.Icon = B3Icon.Timer;
+            autoStopButton.Text = UiLanguage.T("自动停止", "Auto-stop");
+            autoStopButton.Visible = false;
+            autoStopButton.Enabled = false;
+            autoStopButton.TabStop = false;
+
+            setupButton = new B3NavButton();
+            setupButton.Name = "setupButton";
+            setupButton.Icon = B3Icon.Setting;
+            setupButton.Location = new Point(11, 345);
+            setupButton.Size = new Size(128, 34);
+            setupButton.Text = UiLanguage.T("配置向导", "Setup wizard");
+            setupButton.AccessibleName = setupButton.Text;
+            setupButton.Click += async delegate { await ShowSetupWizardAsync(); };
+            Controls.Add(setupButton);
+
+            settingsButton = new B3NavButton();
+            settingsButton.Name = "settingsButton";
+            settingsButton.Icon = B3Icon.Gear;
+            settingsButton.Location = new Point(11, 383);
+            settingsButton.Size = new Size(128, 34);
+            settingsButton.Text = UiLanguage.T("设置", "Settings");
+            settingsButton.AccessibleName = settingsButton.Text;
+            settingsButton.Click += delegate { ShowSettingsDialog(); };
+            Controls.Add(settingsButton);
+
+            launcherUpdateButton = new B3VersionButton();
+            launcherUpdateButton.Name = "launcherUpdateButton";
+            launcherUpdateButton.LeftLabel = UiLanguage.T("控制台", "Console");
+            launcherUpdateButton.Location = new Point(11, 442);
+            launcherUpdateButton.Size = new Size(128, 21);
+            launcherUpdateButton.Text = LauncherUpdateLabel();
+            launcherUpdateButton.Click += async delegate { await OnLauncherUpdateButtonClickAsync(); };
+            launcherUpdateButton.Visible = true;
+            launcherUpdateButton.TabStop = true;
+            Controls.Add(launcherUpdateButton);
+
+            updateButton = new B3VersionButton();
+            updateButton.Name = "updateButton";
+            updateButton.LeftLabel = UiLanguage.T("引擎", "Engine");
+            updateButton.Location = new Point(11, 467);
+            updateButton.Size = new Size(128, 21);
+            updateButton.Text = BasaltVersionLabel();
+            updateButton.Click += async delegate { await OnUpdateButtonClickAsync(); };
+            updateButton.Visible = true;
+            updateButton.TabStop = true;
+            Controls.Add(updateButton);
+
+            modelButton = new B3ModelButton();
+            modelButton.Name = "modelButton";
+            modelButton.Location = new Point(172, 16);
+            modelButton.Size = new Size(182, 28);
+            modelButton.Text = "";
+            modelButton.Click += delegate { ShowModelSwitchMenu(modelButton); };
+            Controls.Add(modelButton);
+
+            quantChip = new B3QuantBadge();
+            quantChip.Name = "quantChip";
+            quantChip.Location = new Point(362, 20);
+            quantChip.Size = new Size(46, 19);
+            quantChip.Visible = false;
+            Controls.Add(quantChip);
+
+            launcherUpdateNotice = new B3UpdatePill();
+            launcherUpdateNotice.Name = "launcherUpdateNotice";
+            launcherUpdateNotice.Location = new Point(420, 20);
+            launcherUpdateNotice.Size = new Size(112, 26);
             launcherUpdateNotice.Visible = false;
-            launcherUpdateNotice.LinkClicked += OnUpdateNoticeLinkClicked;
+            launcherUpdateNotice.Click += OnUpdateNoticeClicked;
             Controls.Add(launcherUpdateNotice);
 
-            headerDivider = new Panel();
-            headerDivider.Location = new Point(28, 81);
-            headerDivider.Size = new Size(744, 1);
-            headerDivider.BackColor = Color.FromArgb(36, 45, 56);
-            Controls.Add(headerDivider);
+            statusDot = new StatusDot();
+            statusDot.Name = "statusDot";
+            statusDot.B3Style = true;
+            statusDot.Location = new Point(172, 54);
+            statusDot.Size = new Size(10, 10);
+            statusDot.DotColor = DashboardPalette.Muted;
+            Controls.Add(statusDot);
+
+            statusLabel = new Label();
+            statusLabel.Name = "statusLabel";
+            statusLabel.AutoSize = false;
+            statusLabel.Location = new Point(188, 49);
+            statusLabel.Size = new Size(76, 20);
+            statusLabel.Font = B3Fonts.TextPx(12f, FontStyle.Bold);
+            statusLabel.ForeColor = DashboardPalette.Muted;
+            statusLabel.BackColor = Color.Transparent;
+            statusLabel.TextAlign = ContentAlignment.MiddleLeft;
+            statusLabel.UseMnemonic = false;
+            statusLabel.Text = UiLanguage.T("正在检查", "Checking");
+            Controls.Add(statusLabel);
+
+            modeLabel = new Label();
+            modeLabel.Name = "modeLabel";
+            modeLabel.AutoSize = false;
+            modeLabel.Location = new Point(280, 49);
+            modeLabel.Size = new Size(64, 20);
+            modeLabel.Font = B3Fonts.TextPx(11.5f, FontStyle.Regular);
+            modeLabel.ForeColor = DashboardPalette.Muted;
+            modeLabel.BackColor = Color.Transparent;
+            modeLabel.TextAlign = ContentAlignment.MiddleLeft;
+            modeLabel.UseMnemonic = false;
+            modeLabel.Text = UiLanguage.T("本地推理", "Local inference");
+            modeLabel.Visible = false;
+            Controls.Add(modeLabel);
 
             contextChip = new ContextChip();
-            contextChip.Location = new Point(596, 9);
-            contextChip.Size = new Size(136, 42);
+            contextChip.Name = "contextChip";
+            contextChip.B3Style = true;
+            contextChip.Location = new Point(360, 49);
+            contextChip.Size = new Size(132, 20);
             contextChip.Text = Contexts[selectedContext].Label;
             contextChip.Cursor = Cursors.Hand;
             contextChip.Click += delegate { ShowContextMenu(); };
             Controls.Add(contextChip);
 
-
-
-            modelButton = new FlatButton();
-            modelButton.Location = new Point(596, 55);
-            modelButton.Size = new Size(136, 21);
-            modelButton.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Regular, GraphicsUnit.Point);
-            modelButton.NormalBack = Color.FromArgb(12, 16, 22);
-            modelButton.HoverBack = Color.FromArgb(23, 30, 38);
-            modelButton.PressedBack = Color.FromArgb(17, 23, 30);
-            modelButton.BorderColor = Color.Transparent;
-            modelButton.ForeColor = Color.FromArgb(201, 161, 96);
-            modelButton.Text = "切换模型   ›";
-            modelButton.Cursor = Cursors.Hand;
-            modelButton.Click += delegate { ShowModelSwitchMenu(modelButton); };
-            Controls.Add(modelButton);
+            startButton = MakeButton(UiLanguage.T("启动服务", "Start service"), 657, 24, 122, Color.Empty, Color.Empty);
+            startButton.Name = "startButton";
+            startButton.Height = 34;
+            startButton.B3Variant = B3ButtonVariant.Primary;
+            startButton.B3VectorIcon = B3Icon.Play;
+            startButton.Click += async delegate { await ToggleServiceAsync(); };
+            Controls.Add(startButton);
 
             mainCard = new CardPanel();
-            mainCard.Paint += PaintMetricDividers;
-            mainCard.Location = new Point(28, 88);
-            mainCard.Size = new Size(744, 320);
-            mainCard.BackColor = Color.FromArgb(19, 25, 33);
-            mainCard.BorderColor = Color.FromArgb(40, 51, 63);
-            mainCard.Radius = 16;
+            mainCard.Name = "mainCard";
+            mainCard.B3Style = true;
+            mainCard.Radius = 9;
+            mainCard.Paint += PaintSpeedDivider;
+            mainCard.Location = new Point(172, 82);
+            mainCard.Size = new Size(607, 167);
             Controls.Add(mainCard);
 
-            statusDot = new StatusDot();
-            statusDot.Location = new Point(21, 18);
-            statusDot.Size = new Size(20, 20);
-            statusDot.DotColor = Color.FromArgb(142, 154, 168);
-            mainCard.Controls.Add(statusDot);
-
             phaseReadout = new PhaseReadout();
-            phaseReadout.Location = new Point(48, 5);
-            phaseReadout.Size = new Size(688, 46);
+            phaseReadout.Name = "phaseReadout";
+            phaseReadout.B3Style = true;
+            phaseReadout.Location = new Point(0, 16);
+            phaseReadout.Size = new Size(607, 62);
             mainCard.Controls.Add(phaseReadout);
 
             speedTrend = new SpeedTrendPanel();
-            speedTrend.Location = new Point(48, 52);
-            speedTrend.Size = new Size(688, 52);
+            speedTrend.Name = "speedTrend";
+            speedTrend.B3Style = true;
+            speedTrend.Location = new Point(0, 82);
+            speedTrend.Size = new Size(607, 56);
             mainCard.Controls.Add(speedTrend);
 
             detailLabel = new Label();
+            detailLabel.Name = "detailLabel";
             detailLabel.AutoSize = false;
             detailLabel.AutoEllipsis = true;
-            detailLabel.Location = new Point(48, 106);
-            detailLabel.Size = new Size(299, 16);
-            detailLabel.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
-            detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
+            detailLabel.Location = new Point(18, 143);
+            detailLabel.Size = new Size(268, 16);
+            detailLabel.Font = B3Fonts.TextPx(11f, FontStyle.Regular);
+            detailLabel.ForeColor = DashboardPalette.Muted;
             detailLabel.BackColor = Color.Transparent;
+            detailLabel.UseMnemonic = false;
             detailLabel.Text = "正在读取 " + ServerEndpoint.Port + " 状态…";
             mainCard.Controls.Add(detailLabel);
 
-            int prefillLeft = 48 + (int)Math.Round(688 * 280f / 590f) + 16;
             prefillNoteLabel = new Label();
+            prefillNoteLabel.Name = "prefillNoteLabel";
             prefillNoteLabel.AutoSize = false;
-            prefillNoteLabel.Location = new Point(prefillLeft, 106);
-            prefillNoteLabel.Size = new Size(48 + 688 - prefillLeft, 16);
-            prefillNoteLabel.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
-            prefillNoteLabel.ForeColor = Color.FromArgb(128, 140, 153);
+            prefillNoteLabel.AutoEllipsis = true;
+            prefillNoteLabel.Location = new Point(321, 143);
+            prefillNoteLabel.Size = new Size(268, 16);
+            prefillNoteLabel.Font = B3Fonts.TextPx(11f, FontStyle.Regular);
+            prefillNoteLabel.ForeColor = DashboardPalette.Muted;
             prefillNoteLabel.BackColor = Color.Transparent;
             prefillNoteLabel.TextAlign = ContentAlignment.MiddleLeft;
+            prefillNoteLabel.UseMnemonic = false;
             prefillNoteLabel.Text = "";
             mainCard.Controls.Add(prefillNoteLabel);
-            prefillNoteLabel.BringToFront();
 
             startupStage = new Label {
-                Bounds = new Rectangle(32, 23, 556, 42), Visible = false, AutoEllipsis = true,
+                Name = "startupStage",
+                Bounds = new Rectangle(24, 38, 440, 30), Visible = false, AutoEllipsis = true,
                 TextAlign = ContentAlignment.MiddleLeft, BackColor = Color.Transparent,
-                ForeColor = Color.FromArgb(232, 237, 243), UseMnemonic = false,
-                Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold)
+                ForeColor = DashboardPalette.Ink, UseMnemonic = false,
+                Font = B3Fonts.TextPx(17f, FontStyle.Bold)
             };
             startupPercent = new Label {
-                Bounds = new Rectangle(588, 23, 124, 42), Visible = false,
+                Name = "startupPercent",
+                Bounds = new Rectangle(495, 38, 88, 30), Visible = false,
                 TextAlign = ContentAlignment.MiddleRight, BackColor = Color.Transparent,
-                ForeColor = Color.FromArgb(240, 188, 113),
-                Font = new Font("Segoe UI", 19F, FontStyle.Bold)
+                ForeColor = DashboardPalette.Accent,
+                Font = B3Fonts.TextPx(14f, FontStyle.Bold)
+            };
+            startupElapsed = new Label {
+                Name = "startupElapsed",
+                Bounds = new Rectangle(470, 14, 116, 24), Visible = false,
+                TextAlign = ContentAlignment.MiddleRight, BackColor = Color.Transparent,
+                ForeColor = DashboardPalette.Muted, UseMnemonic = false,
+                Font = B3Fonts.NumericPx(12f, FontStyle.Regular),
+                Text = ""
+            };
+            startupFeedback = new Label {
+                Name = "startupFeedback",
+                Bounds = new Rectangle(24, 148, 480, 22), Visible = false,
+                AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft,
+                BackColor = Color.Transparent, ForeColor = DashboardPalette.Muted,
+                UseMnemonic = false,
+                Font = B3Fonts.TextPx(11.5f, FontStyle.Regular),
+                Text = ""
+            };
+            startupMilestones = new StartupMilestoneBar();
+            startupMilestones.Name = "startupMilestones";
+            startupMilestones.Bounds = new Rectangle(24, 106, 559, 24);
+            startupMilestones.Visible = false;
+            startupLogLink = new LinkLabel();
+            startupLogLink.Name = "startupLogLink";
+            startupLogLink.AutoSize = false;
+            startupLogLink.TextAlign = ContentAlignment.MiddleRight;
+            startupLogLink.BackColor = Color.Transparent;
+            startupLogLink.LinkBehavior = LinkBehavior.HoverUnderline;
+            startupLogLink.UseMnemonic = false;
+            startupLogLink.Visible = false;
+            startupLogLink.TabStop = false;
+            startupLogLink.Font = B3Fonts.TextPx(11.5f, FontStyle.Regular);
+            startupLogLink.Text = UiLanguage.T("查看日志", "View log");
+            startupLogLink.Click += delegate { OpenRunLog(this); };
+            startupProgress = new StartupProgressBar();
+            startupProgress.Name = "startupProgress";
+            startupProgress.B3Style = true;
+            startupProgress.Location = new Point(24, 84);
+            startupProgress.Size = new Size(470, 16);
+            startupProgress.Visible = false;
+            startupSubtitle = new Label {
+                Name = "startupSubtitle",
+                Bounds = new Rectangle(24, 102, 559, 20), Visible = false, AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft, BackColor = Color.Transparent,
+                ForeColor = DashboardPalette.Muted, UseMnemonic = false,
+                Font = B3Fonts.TextPx(11.5f, FontStyle.Regular),
+                Text = ""
             };
             mainCard.Controls.Add(startupStage);
             mainCard.Controls.Add(startupPercent);
-            startupProgress = new StartupProgressBar();
-            startupProgress.Location = new Point(32, 78);
-            startupProgress.Size = new Size(680, 10);
-            startupProgress.Visible = false;
+            mainCard.Controls.Add(startupElapsed);
             mainCard.Controls.Add(startupProgress);
+            mainCard.Controls.Add(startupSubtitle);
+            mainCard.Controls.Add(startupMilestones);
+            mainCard.Controls.Add(startupFeedback);
 
-            mainCardDivider = new Panel();
-            mainCardDivider.Location = new Point(24, 124);
-            mainCardDivider.Size = new Size(696, 1);
-            mainCardDivider.BackColor = Color.FromArgb(34, 44, 55);
-            mainCard.Controls.Add(mainCardDivider);
+            resourcesTitleLabel = new Label();
+            resourcesTitleLabel.Name = "resourcesTitleLabel";
+            resourcesTitleLabel.AutoSize = false;
+            resourcesTitleLabel.Location = new Point(172, 249);
+            resourcesTitleLabel.Size = new Size(180, 40);
+            resourcesTitleLabel.Font = B3Fonts.TextPx(14f, FontStyle.Bold);
+            resourcesTitleLabel.ForeColor = DashboardPalette.Ink;
+            resourcesTitleLabel.BackColor = Color.Transparent;
+            resourcesTitleLabel.TextAlign = ContentAlignment.MiddleLeft;
+            resourcesTitleLabel.Text = UiLanguage.T("资源监控", "Resources");
+            Controls.Add(resourcesTitleLabel);
 
-            cpuMetric = new MetricTile("CPU 占用", "CPU");
+            deviceSummaryLabel = new Label();
+            deviceSummaryLabel.Name = "deviceSummaryLabel";
+            deviceSummaryLabel.AutoSize = false;
+            deviceSummaryLabel.AutoEllipsis = true;
+            deviceSummaryLabel.Location = new Point(360, 249);
+            deviceSummaryLabel.Size = new Size(419, 40);
+            deviceSummaryLabel.Font = B3Fonts.NumericPx(11.5f, FontStyle.Regular);
+            deviceSummaryLabel.ForeColor = DashboardPalette.Muted;
+            deviceSummaryLabel.BackColor = Color.Transparent;
+            deviceSummaryLabel.TextAlign = ContentAlignment.MiddleRight;
+            deviceSummaryLabel.UseMnemonic = false;
+            deviceSummaryLabel.Text = "";
+            deviceSummaryLabel.Click += delegate
+            {
+                if (dualGpuView && gpuMonitor != null && gpuMonitor.CardCount > 2)
+                {
+                    gpuMonitor.SelectNextCard();
+                    UpdateDeviceSummary();
+                }
+            };
+            Controls.Add(deviceSummaryLabel);
+
+            resourcesCard = new CardPanel();
+            resourcesCard.Name = "resourcesCard";
+            resourcesCard.B3Style = true;
+            resourcesCard.Radius = 9;
+            resourcesCard.Paint += PaintMetricDividers;
+            resourcesCard.Location = new Point(172, 289);
+            resourcesCard.Size = new Size(607, 158);
+            Controls.Add(resourcesCard);
+
+            cpuMetric = new MetricTile(UiLanguage.T("CPU 占用", "CPU"), "CPU");
+            cpuMetric.B3Style = true;
+            cpuMetric.Icon = B3Icon.Cpu;
             cpuMetric.ShowRatio = false;
             cpuMetric.ShowSparkline = true;
             cpuMetric.SparkMax = 100;
-            cpuMetric.Location = new Point(24, 117);
-            cpuMetric.Size = new Size(155, 72);
-            mainCard.Controls.Add(cpuMetric);
+            cpuMetric.SparkFixedScale = true;
+            resourcesCard.Controls.Add(cpuMetric);
 
-            ramMetric = new MetricTile("内存", "RAM");
-            ramMetric.Location = new Point(191, 117);
-            ramMetric.Size = new Size(155, 72);
-            mainCard.Controls.Add(ramMetric);
-
-            gpuTempMetric = new MetricTile("GPU 温度", "GPU TEMP");
-            gpuTempMetric.ShowRatio = false;
-            gpuTempMetric.ShowSparkline = true;
-            gpuTempMetric.SparkMax = 100;
-            gpuTempMetric.Location = new Point(358, 117);
-            gpuTempMetric.Size = new Size(155, 72);
-            mainCard.Controls.Add(gpuTempMetric);
-
-            backgroundMetric = new MetricTile("上下文占用", "CONTEXT USED");
-            backgroundMetric.Location = new Point(525, 117);
-            backgroundMetric.Size = new Size(155, 72);
-            mainCard.Controls.Add(backgroundMetric);
-
-            gpuMetric = new MetricTile("GPU 占用", "GPU");
+            gpuMetric = new MetricTile(UiLanguage.T("GPU 占用", "GPU"), "GPU");
+            gpuMetric.B3Style = true;
+            gpuMetric.Icon = B3Icon.Gpu;
             gpuMetric.ShowRatio = false;
             gpuMetric.ShowSparkline = true;
             gpuMetric.SparkMax = 100;
-            gpuMetric.Location = new Point(24, 193);
-            gpuMetric.Size = new Size(155, 72);
-            mainCard.Controls.Add(gpuMetric);
+            gpuMetric.SparkFixedScale = true;
+            resourcesCard.Controls.Add(gpuMetric);
 
-            vramMetric = new MetricTile("显存", "VRAM");
-            vramMetric.Location = new Point(191, 193);
-            vramMetric.Size = new Size(155, 72);
-            mainCard.Controls.Add(vramMetric);
+            gpuTempMetric = new MetricTile(UiLanguage.T("GPU 温度", "GPU Temp"), "GPU TEMP");
+            gpuTempMetric.B3Style = true;
+            gpuTempMetric.Icon = B3Icon.Temp;
+            gpuTempMetric.ShowRatio = false;
+            gpuTempMetric.ShowSparkline = true;
+            gpuTempMetric.SparkMax = 100;
+            resourcesCard.Controls.Add(gpuTempMetric);
 
-            gpuPowerMetric = new MetricTile("GPU 功耗", "GPU POWER");
+            gpuPowerMetric = new MetricTile(UiLanguage.T("GPU 功耗", "GPU Power"), "GPU POWER");
+            gpuPowerMetric.B3Style = true;
+            gpuPowerMetric.Icon = B3Icon.Power;
             gpuPowerMetric.ShowRatio = false;
             gpuPowerMetric.ShowSparkline = true;
             gpuPowerMetric.SparkMax = 300;
-            gpuPowerMetric.Location = new Point(358, 193);
-            gpuPowerMetric.Size = new Size(155, 72);
-            mainCard.Controls.Add(gpuPowerMetric);
+            resourcesCard.Controls.Add(gpuPowerMetric);
 
-            expertMetric = new MetricTile("专家", "EXPERTS");
-            expertMetric.Location = new Point(525, 193);
-            expertMetric.Size = new Size(155, 72);
-            mainCard.Controls.Add(expertMetric);
+            ramMetric = new MetricTile(UiLanguage.T("内存", "RAM"), "RAM");
+            ramMetric.B3Style = true;
+            ramMetric.Icon = B3Icon.Ram;
+            resourcesCard.Controls.Add(ramMetric);
+
+            vramMetric = new MetricTile(UiLanguage.T("显存", "VRAM"), "VRAM");
+            vramMetric.B3Style = true;
+            vramMetric.Icon = B3Icon.Layers;
+            resourcesCard.Controls.Add(vramMetric);
+
+            backgroundMetric = new MetricTile(UiLanguage.T("上下文占用", "Context used"), "CONTEXT USED");
+            backgroundMetric.B3Style = true;
+            backgroundMetric.Icon = B3Icon.Context;
+            resourcesCard.Controls.Add(backgroundMetric);
+
+            expertMetric = new MetricTile(UiLanguage.T("专家", "Experts"), "EXPERTS");
+            expertMetric.B3Style = true;
+            expertMetric.Icon = B3Icon.Grid;
+            resourcesCard.Controls.Add(expertMetric);
 
             gpuMonitor = new GpuMonitorTile();
-            gpuMonitor.Location = new Point(358, 117);
-            gpuMonitor.Size = new Size(310, 148);
+            gpuMonitor.Name = "gpuMonitor";
             gpuMonitor.Visible = false;
-            mainCard.Controls.Add(gpuMonitor);
+            gpuMonitor.SelectionChanged += delegate { UpdateDeviceSummary(); };
+            resourcesCard.Controls.Add(gpuMonitor);
 
-            addressLabel = new Label();
-            addressLabel.AutoSize = false;
-            addressLabel.Location = new Point(24, 272);
-            addressLabel.Size = new Size(440, 16);
-            addressLabel.Font = new Font("Microsoft YaHei UI", 7.4F, FontStyle.Regular, GraphicsUnit.Point);
-            addressLabel.ForeColor = Color.FromArgb(116, 129, 144);
-            addressLabel.BackColor = Color.Transparent;
-            addressLabel.Cursor = Cursors.Hand;
-            addressLabel.AccessibleRole = AccessibleRole.Link;
-            addressLabel.Text = UiLanguage.T(
-                ServerEndpoint.ApiBaseUrl + "    ·    关闭窗口不会卸载模型",
-                ServerEndpoint.ApiBaseUrl + "    ·    Model stays loaded on close");
+            addressLabel = new B3AddressButton();
+            addressLabel.Name = "addressLabel";
+            addressLabel.Location = new Point(172, 460);
+            addressLabel.Size = new Size(182, 26);
+            addressLabel.Text = ServerEndpoint.ApiBaseUrl;
             addressLabel.Click += delegate
             {
                 try
                 {
                     Clipboard.SetText(ServerEndpoint.ApiBaseUrl);
+                    footerLabel.ForeColor = DashboardPalette.Muted;
                     footerLabel.Text = UiLanguage.T("已复制 API 地址", "API URL copied");
                 }
                 catch (System.Runtime.InteropServices.ExternalException)
                 {
+                    footerLabel.ForeColor = DashboardPalette.Red;
                     footerLabel.Text = UiLanguage.T("无法复制 API 地址", "Could not copy the API URL");
                 }
             };
-            mainCard.Controls.Add(addressLabel);
+            Controls.Add(addressLabel);
 
-            openWebToggle = new MiniToggle("启动时打开 Web UI");
-            openWebToggle.AlignContentRight = true;
-            openWebToggle.Location = new Point(480, 262);
-            openWebToggle.Size = new Size(136, 24);
-            openWebToggle.Checked = openWebOnStart;
-            openWebToggle.CheckedChanged += delegate
-            {
-                if (openWebOnStart == openWebToggle.Checked) return;
-                bool previous = openWebOnStart;
-                openWebOnStart = openWebToggle.Checked;
-                if (busy || !SavePreferences())
-                {
-                    openWebOnStart = previous;
-                    openWebToggle.Checked = previous;
-                    if (!busy) UiPrompt.Show(this, UiLanguage.T("无法保存启动偏好，已恢复原设置。",
-                        "Could not save startup preferences. The change was reverted."), Text,
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-            };
-            mainCard.Controls.Add(openWebToggle);
+            footerLabel = new Label();
+            footerLabel.Name = "footerLabel";
+            footerLabel.AutoSize = false;
+            footerLabel.AutoEllipsis = false;
+            footerLabel.Location = new Point(364, 455);
+            footerLabel.Size = new Size(277, 36);
+            footerLabel.Font = B3Fonts.TextPx(11f, FontStyle.Regular);
+            footerLabel.ForeColor = DashboardPalette.Muted;
+            footerLabel.BackColor = Color.Transparent;
+            footerLabel.TextAlign = ContentAlignment.MiddleLeft;
+            footerLabel.UseMnemonic = false;
+            footerLabel.Text = "";
+            Controls.Add(footerLabel);
 
-            lanShareButton = new FlatButton();
-            lanShareButton.Location = new Point(356, 262);
-            lanShareButton.Size = new Size(104, 24);
-            lanShareButton.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
-            lanShareButton.NormalBack = Color.FromArgb(25, 33, 42);
-            lanShareButton.HoverBack = Color.FromArgb(35, 45, 57);
-            lanShareButton.PressedBack = Color.FromArgb(20, 27, 35);
-            lanShareButton.BorderColor = Color.FromArgb(45, 57, 71);
-            lanShareButton.ForeColor = Color.FromArgb(166, 178, 191);
-            lanShareButton.Cursor = Cursors.Hand;
-            lanShareButton.Click += async delegate { await ShowLanShareDialogAsync(); };
-            mainCard.Controls.Add(lanShareButton);
-            UpdateLanShareButton();
-
-            startButton = MakeButton(UiLanguage.T("启动服务", "Start service"), 28, 396, 168, Color.FromArgb(240, 166, 58), Color.FromArgb(27, 20, 9));
-            startButton.BorderColor = Color.Transparent;
-            startButton.Icon = FlatIcon.Play;
-            startButton.Click += async delegate { await ToggleServiceAsync(); };
-            Controls.Add(startButton);
-
-            gpuButton = MakeButton("多卡配置", 206, 396, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
-            gpuButton.BorderColor = Color.FromArgb(46, 58, 71);
-            gpuButton.Icon = FlatIcon.Sliders;
-            gpuButton.Click += async delegate { await ShowGpuConfigAsync(); };
-            Controls.Add(gpuButton);
-
-            agentButton = MakeButton("Agent 配置", 384, 396, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
-            agentButton.BorderColor = Color.FromArgb(46, 58, 71);
-            agentButton.Icon = FlatIcon.Sliders;
-            agentButton.Click += async delegate { await ShowAgentConfigAsync(); };
-            Controls.Add(agentButton);
-
-            openButton = MakeButton("打开 Web UI", 562, 396, 168, Color.FromArgb(33, 41, 51), Color.FromArgb(229, 235, 241));
-            openButton.BorderColor = Color.FromArgb(46, 58, 71);
-            openButton.Icon = FlatIcon.Globe;
+            openButton = MakeButton(UiLanguage.T("打开 Web UI", "Open Web UI"), 651, 456, 128, Color.Empty, Color.Empty);
+            openButton.Name = "openButton";
+            openButton.Height = 34;
+            openButton.B3Variant = B3ButtonVariant.Primary;
+            openButton.B3VectorIcon = B3Icon.Globe;
             openButton.Click += delegate { Program.OpenBrowser(); };
             Controls.Add(openButton);
 
-            launcherUpdateButton = MakeButton(LauncherUpdateLabel(), 28, 444, 160, Color.FromArgb(12, 16, 22), Color.FromArgb(146, 158, 172));
-            launcherUpdateButton.BorderColor = Color.Transparent;
-            launcherUpdateButton.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
-            launcherUpdateButton.Height = 26;
-            launcherUpdateButton.Click += async delegate { await OnLauncherUpdateButtonClickAsync(); };
-            Controls.Add(launcherUpdateButton);
-
-            updateButton = MakeButton(BasaltVersionLabel(), 196, 444, 160, Color.FromArgb(12, 16, 22), Color.FromArgb(146, 158, 172));
-            updateButton.BorderColor = Color.Transparent;
-            updateButton.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
-            updateButton.Height = 26;
-            updateButton.Click += async delegate { await OnUpdateButtonClickAsync(); };
-            Controls.Add(updateButton);
-
-            autoStopButton = MakeButton("自动停止服务", 364, 444, 112, Color.FromArgb(12, 16, 22), Color.FromArgb(146, 158, 172));
-            autoStopButton.BorderColor = Color.Transparent;
-            autoStopButton.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
-            autoStopButton.Height = 26;
-            autoStopButton.Click += delegate { ShowAutoStopDialog(); };
-            Controls.Add(autoStopButton);
-            UpdateAutoStopButton();
-
-            footerLabel = new Label();
-            footerLabel.AutoSize = false;
-            // Long status lines wrap to a second line instead of being clipped
-            // with an ellipsis; the footer row is tall enough for two lines.
-            footerLabel.AutoEllipsis = false;
-            footerLabel.Location = new Point(484, 440);
-            footerLabel.Size = new Size(130, 34);
-            footerLabel.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
-            footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
-            footerLabel.BackColor = Color.Transparent;
-            footerLabel.TextAlign = ContentAlignment.MiddleRight;
-            footerLabel.Text = "";
-            Controls.Add(footerLabel);
-            footerTip = new ToolTip();
-            footerTip.SetToolTip(addressLabel, UiLanguage.T(
-                "点击复制 API 地址", "Click to copy the API URL"));
-            footerTip.SetToolTip(autoStopButton, UiLanguage.T(
-                "设置自动停止服务", "Set automatic service stop"));
-            footerTip.SetToolTip(launcherUpdateButton, UiLanguage.T(
-                "检查控制台更新", "Check for console updates"));
-            footerTip.SetToolTip(updateButton, UiLanguage.T(
-                "点击手动检查或更新 Basalt 引擎",
-                "Click to manually check for or install Basalt updates"));
-            footerTip.SetToolTip(launcherUpdateNotice, UiLanguage.T(
-                "点击 Basalt 版本号手动检查并更新引擎",
-                "Click the Basalt version to check for and install engine updates"));
+            footerTip = B3Visuals.CreateToolTip();
+            UpdateStaticToolTips();
             footerLabel.TextChanged += delegate
             {
                 footerExpiresUtc = DateTime.UtcNow.AddSeconds(8);
                 footerTip.SetToolTip(footerLabel, footerLabel.Text);
             };
 
-            setupButton = MakeButton("配置向导", 622, 444, 110, Color.FromArgb(12, 16, 22), Color.FromArgb(201, 161, 96));
-            setupButton.BorderColor = Color.Transparent;
-            setupButton.Font = new Font("Microsoft YaHei UI", 7.5F, FontStyle.Regular, GraphicsUnit.Point);
-            setupButton.Height = 26;
-            setupButton.Icon = FlatIcon.Sliders;
-            setupButton.Click += async delegate { await ShowSetupWizardAsync(); };
-            Controls.Add(setupButton);
+            UpdateLanShareButton();
+            UpdateAutoStopButton();
+            RefreshModelHeaderText();
+
+            // §9.1 Tab order: sidebar collapse toggle -> model -> context -> start -> gpuMonitor -> address -> openWeb -> sidebar top-to-bottom.
+            // Hidden sidebar rows drop out of the tab order automatically (Visible/TabStop false).
+            sidebarToggle.TabIndex = 0;
+            modelButton.TabIndex = 1;
+            contextChip.TabIndex = 2;
+            startButton.TabIndex = 3;
+            gpuMonitor.TabIndex = 4;
+            addressLabel.TabIndex = 5;
+            openButton.TabIndex = 6;
+            overviewButton.TabIndex = 7;
+            historyButton.TabIndex = 8;
+            modelLibraryButton.TabIndex = 9;
+            gpuButton.TabIndex = 10;
+            agentButton.TabIndex = 11;
+            lanShareButton.TabIndex = 12;
+            tuningButton.TabIndex = 13;
+            autoStopButton.TabIndex = 18;
+            setupButton.TabIndex = 14;
+            settingsButton.TabIndex = 15;
+            launcherUpdateButton.TabIndex = 16;
+            updateButton.TabIndex = 17;
 
             pollTimer = new System.Windows.Forms.Timer();
             // Match the web UI's cadence: about one refreshed frame a second.
@@ -1042,7 +1368,8 @@ namespace BasaltLauncher
             pollTimer.Interval = 1000;
             pollTimer.Tick += async delegate
             {
-                if (initialRefreshComplete && !checkingModels && !setupOpen && !busy &&
+                PollLanPairingPrompt();
+                if (initialRefreshComplete && !checkingModels && !IsSetupBlocking && !busy &&
                     DateTime.UtcNow >= nextModelCheckUtc)
                     CheckCatalogOnTimer();
                 if (!busy && !refreshing)
@@ -1051,6 +1378,7 @@ namespace BasaltLauncher
                         footerLabel.Text = "";
                     await RefreshAsync(false);
                     await CheckAutoStopAsync();
+                    UpdatePageHeaderStatus();
                 }
             };
             pollTimer.Start();
@@ -1058,6 +1386,10 @@ namespace BasaltLauncher
             {
                 if (allowImmediateClose)
                 {
+                    TrackWindowStateForSave();
+                    CaptureNormalWindowSize();
+                    SaveWindowSizePreference();
+                    DisposeAllPages();
                     InvalidateEngineRecoveryContext();
                     return;
                 }
@@ -1083,33 +1415,68 @@ namespace BasaltLauncher
                     InvalidateEngineRecoveryContext();
                     closeAfterUpdateCancel = true;
                     footerLabel.Text = "正在停止更新…";
-                    footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                    footerLabel.ForeColor = DashboardPalette.Warning;
                     return;
                 }
                 // Do not dispose the form while an async start/stop or update
                 // is still using its controls and child process handle.
-                if (busy || setupOpen)
+                if (busy)
                 {
                     e.Cancel = true;
                     return;
+                }
+                if (activePageEntry != null && activePageEntry.Page != null &&
+                    !activePageEntry.Page.CanLeavePage())
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                // In on-demand proxy mode, the engine runs on an internal
+                // loopback port behind this console's public listener. Closing
+                // the console stops the proxy, so confirm and clean up the
+                // internal engine instead of leaving an unreachable process
+                // holding VRAM.
+                if (IsOnDemandProxyActive() && running && engineInternalPort > 0)
+                {
+                    DialogResult confirmExit = UiPrompt.Show(this,
+                        UiLanguage.T(
+                            "当前处于“请求自动唤醒”模式，关闭控制台将同时停止端口代理和后台模型进程以释放显存。\n\n如需保持后台休眠待命，请在设置中选择“关闭主窗口时：最小化到托盘”。确定退出吗？",
+                            "Wake-on-request is active. Closing the console will stop both the port proxy and the background engine to free VRAM.\n\nTo stay on standby in the background, choose \"Minimize to tray\" in Settings. Exit now?"),
+                        UiLanguage.T("关闭控制台", "Close console"),
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning,
+                        MessageBoxDefaultButton.Button2);
+                    if (confirmExit != DialogResult.Yes)
+                    {
+                        e.Cancel = true;
+                        return;
+                    }
+                    StopOnDemandProxy();
+                    StopInternalEngineOnExit();
+                }
+                else if (IsOnDemandProxyActive())
+                {
+                    StopOnDemandProxy();
                 }
                 InvalidateEngineRecoveryContext();
             };
 
             TrayHost.CanPromptCloseChoice = delegate
             {
-                return !busy && !setupOpen && !gpuDialogOpen &&
-                    !updateInProgress && !launcherUpdateInProgress;
+                return !busy && !updateInProgress && !launcherUpdateInProgress;
             };
-            SyncButtonBackgrounds(this);
+            TrayHost.ServiceActionProvider = BuildTrayServiceAction;
             UpdateContextSelection();
+            ApplyB3Theme();
             ApplyLanguage();
             SetInitializingState();
+            InitializePageShell();
             // Prime GetSystemTimes baseline so the very first telemetry poll
             // populates CPU % together with RAM and GPU instead of lagging one poll.
             if (startupPrefetchTask == null) ReadLocalCpuPercent();
             Shown += async delegate
             {
+                lastWindowMaximized = WindowState == FormWindowState.Maximized;
                 string storageNotice = LauncherStorage.ConsumeStartupNotice();
                 if (!string.IsNullOrWhiteSpace(storageNotice))
                 {
@@ -1192,10 +1559,1271 @@ namespace BasaltLauncher
             };
         }
 
+        private void ApplySavedWindowSize()
+        {
+            int width = 0, height = 0;
+            string rawW = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "window_client_width");
+            string rawH = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "window_client_height");
+            int.TryParse(rawW, out width);
+            int.TryParse(rawH, out height);
+            if (width >= 800 && width <= 4096 && height >= 500 && height <= 3000)
+            {
+                ClientSize = new Size(width, height);
+                lastNormalClientWidth = width;
+                lastNormalClientHeight = height;
+            }
+            else
+            {
+                lastNormalClientWidth = 1000;
+                lastNormalClientHeight = 640;
+            }
+            string rawMax = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "window_start_maximized");
+            startMaximized = rawMax == "1" || rawMax.Equals("true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void CaptureNormalWindowSize()
+        {
+            if (WindowState != FormWindowState.Normal || !IsHandleCreated) return;
+            if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+            float scale = Math.Max(0.5f, EffectiveScale);
+            int logicalW = (int)Math.Round(ClientSize.Width / scale);
+            int logicalH = (int)Math.Round(ClientSize.Height / scale);
+            if (logicalW < 800 || logicalH < 500) return;
+            logicalW = Math.Min(logicalW, 4096);
+            logicalH = Math.Min(logicalH, 3000);
+            if (logicalW == lastNormalClientWidth && logicalH == lastNormalClientHeight) return;
+            lastNormalClientWidth = logicalW;
+            lastNormalClientHeight = logicalH;
+            windowSizeDirty = true;
+        }
+
+        private void TrackWindowStateForSave()
+        {
+            if (!HasBeenShown || IsDisposed || WindowState == FormWindowState.Minimized) return;
+            bool maximized = WindowState == FormWindowState.Maximized;
+            if (maximized != lastWindowMaximized)
+            {
+                lastWindowMaximized = maximized;
+                windowSizeDirty = true;
+            }
+            if (!maximized) CaptureNormalWindowSize();
+        }
+
+        private void ScheduleWindowSizeSave()
+        {
+            if (!HasBeenShown || IsDisposed || windowSizeSaveTimer == null) return;
+            windowSizeSaveTimer.Stop();
+            windowSizeSaveTimer.Start();
+        }
+
+        private void SaveWindowSizePreference()
+        {
+            if (windowSizeSaveTimer != null) windowSizeSaveTimer.Stop();
+            if (!windowSizeDirty) return;
+            windowSizeDirty = false;
+            try
+            {
+                var values = new List<KeyValuePair<string, string>>
+                {
+                    new KeyValuePair<string, string>("window_client_width",
+                        lastNormalClientWidth.ToString(CultureInfo.InvariantCulture)),
+                    new KeyValuePair<string, string>("window_client_height",
+                        lastNormalClientHeight.ToString(CultureInfo.InvariantCulture)),
+                    new KeyValuePair<string, string>("window_start_maximized",
+                        lastWindowMaximized ? "1" : "0")
+                };
+                LauncherStorage.UpdateValues(prefsPath, values);
+            }
+            catch
+            {
+            }
+        }
+
+        private void ConstrainWindowToWorkingArea()
+        {
+            if (!IsHandleCreated) return;
+            Rectangle working = Screen.FromPoint(new Point(Cursor.Position.X, Cursor.Position.Y)).WorkingArea;
+            Size outer = Size;
+            Size border = Size - ClientSize;
+            int maxClientW = Math.Max(1, working.Width - border.Width);
+            int maxClientH = Math.Max(1, working.Height - border.Height);
+            if (ClientSize.Width > maxClientW || ClientSize.Height > maxClientH)
+            {
+                ClientSize = new Size(Math.Min(ClientSize.Width, maxClientW),
+                    Math.Min(ClientSize.Height, maxClientH));
+                if (WindowState == FormWindowState.Normal)
+                {
+                    lastNormalClientWidth = (int)Math.Round(ClientSize.Width / Math.Max(0.5f, EffectiveScale));
+                    lastNormalClientHeight = (int)Math.Round(ClientSize.Height / Math.Max(0.5f, EffectiveScale));
+                }
+            }
+            if (WindowState == FormWindowState.Normal)
+            {
+                Rectangle bounds = Bounds;
+                int x = Math.Max(working.Left, Math.Min(bounds.Left, working.Right - bounds.Width));
+                int y = Math.Max(working.Top, Math.Min(bounds.Top, working.Bottom - bounds.Height));
+                if (x != bounds.Left || y != bounds.Top) Location = new Point(x, y);
+            }
+        }
+
+        internal bool CanHostPages { get { return pageShellReady && !IsDisposed && !Disposing; } }
+
+        internal int BackdropSidebarWidth
+        {
+            get { return sidebarLayoutInitialized ? currentSideW : Px(165); }
+        }
+
+        internal float BackdropScale
+        {
+            get { return EffectiveScale; }
+        }
+
+        private void InitializePageShell()
+        {
+            ActiveInstance = this;
+            pageHeaderPanel = new B3BackdropPanel();
+            pageHeaderPanel.Name = "pageHeaderPanel";
+            pageHeaderPanel.BackColor = DashboardPalette.WorkspaceBack;
+            pageHeaderPanel.Visible = false;
+
+            pageBackButton = new FlatButton();
+            pageBackButton.Name = "pageBackButton";
+            pageBackButton.Text = "";
+            pageBackButton.B3VectorIcon = B3Icon.Back;
+            pageBackButton.B3Variant = B3ButtonVariant.Ghost;
+            pageBackButton.Font = B3Fonts.TextPx(15f, FontStyle.Bold);
+            pageBackButton.AccessibleName = UiLanguage.T("返回", "Back");
+            pageBackButton.Click += delegate { RequestActivePageBack(); };
+            pageHeaderPanel.Controls.Add(pageBackButton);
+
+            pageTitleLabel = new Label();
+            pageTitleLabel.Name = "pageTitleLabel";
+            pageTitleLabel.AutoSize = false;
+            pageTitleLabel.BackColor = Color.Transparent;
+            pageTitleLabel.ForeColor = DashboardPalette.Ink;
+            pageTitleLabel.Font = B3Fonts.TextPx(19f, FontStyle.Bold);
+            pageTitleLabel.TextAlign = ContentAlignment.MiddleLeft;
+            pageTitleLabel.UseMnemonic = false;
+            pageTitleLabel.AutoEllipsis = true;
+            pageHeaderPanel.Controls.Add(pageTitleLabel);
+
+            pageStatusButton = new FlatButton();
+            pageStatusButton.Name = "pageStatusButton";
+            pageStatusButton.B3Variant = B3ButtonVariant.Ghost;
+            pageStatusButton.B3VectorIcon = B3Icon.Monitor;
+            pageStatusButton.Font = B3Fonts.TextPx(12.5f, FontStyle.Regular);
+            pageStatusButton.Text = UiLanguage.T("服务已停止", "Service stopped");
+            pageStatusButton.AccessibleName = UiLanguage.T("返回服务概览", "Back to overview");
+            pageStatusButton.Click += delegate { NavigateToOverview(); };
+            pageHeaderPanel.Controls.Add(pageStatusButton);
+
+            pageHost = new B3BackdropPanel();
+            pageHost.Name = "pageHost";
+            pageHost.BackColor = DashboardPalette.WorkspaceBack;
+            pageHost.Visible = false;
+
+            Controls.Add(pageHost);
+            Controls.Add(pageHeaderPanel);
+            pageHeaderPanel.BringToFront();
+
+            foreach (Control child in Controls)
+            {
+                if (child == null || IsSidebarControl(child) || child == pageHost || child == pageHeaderPanel)
+                    continue;
+                overviewControls.Add(child);
+            }
+            pageShellReady = true;
+
+            windowSizeSaveTimer = new System.Windows.Forms.Timer();
+            windowSizeSaveTimer.Interval = 450;
+            windowSizeSaveTimer.Tick += delegate
+            {
+                windowSizeSaveTimer.Stop();
+                CaptureNormalWindowSize();
+                SaveWindowSizePreference();
+            };
+            ResizeEnd += delegate
+            {
+                TrackWindowStateForSave();
+                if (WindowState == FormWindowState.Normal) CaptureNormalWindowSize();
+                ScheduleWindowSizeSave();
+            };
+            Resize += delegate
+            {
+                TrackWindowStateForSave();
+                if (WindowState == FormWindowState.Maximized || WindowState == FormWindowState.Normal)
+                    ScheduleWindowSizeSave();
+            };
+            Disposed += delegate
+            {
+                if (windowSizeSaveTimer != null)
+                {
+                    try { windowSizeSaveTimer.Stop(); windowSizeSaveTimer.Dispose(); } catch { }
+                    windowSizeSaveTimer = null;
+                }
+                if (ActiveInstance == this) ActiveInstance = null;
+            };
+        }
+
+        private void LayoutPageShell(int left, int contentWidth, int clientHeight)
+        {
+            if (pageHost == null || pageHeaderPanel == null) return;
+            pageShellLeft = left;
+            pageShellWidth = contentWidth;
+            pageShellHeight = clientHeight;
+            pageShellBoundsValid = true;
+            int padTop = Px(10);
+            int headerH = Px(52);
+            pageHeaderPanel.SetBounds(left, padTop, Math.Max(1, contentWidth), headerH);
+            pageBackButton.SetBounds(0, Px(8), Px(34), Px(32));
+            int statusW = Math.Min(Px(172), Math.Max(Px(96), contentWidth / 3));
+            pageStatusButton.SetBounds(Math.Max(0, contentWidth - statusW), Px(8), statusW, Px(32));
+            int titleLeft = pageBackArrowVisible ? pageBackButton.Right + Px(8) : 0;
+            int titleW = Math.Max(Px(40), pageStatusButton.Left - titleLeft - Px(8));
+            pageTitleLabel.SetBounds(titleLeft, Px(6), titleW, Px(36));
+            int top = padTop + headerH + Px(2);
+            pageHost.SetBounds(left, top, Math.Max(1, contentWidth), Math.Max(Px(80), clientHeight - top - Px(12)));
+        }
+
+        private void HideOverviewControls()
+        {
+            for (int i = 0; i < overviewControls.Count; i++)
+            {
+                Control c = overviewControls[i];
+                if (c == null || c.IsDisposed) continue;
+                if (c.Visible)
+                {
+                    overviewHiddenForPage.Add(c);
+                    c.Visible = false;
+                }
+            }
+        }
+
+        private void RestoreOverviewControls()
+        {
+            foreach (Control c in overviewHiddenForPage)
+            {
+                if (c == null || c.IsDisposed) continue;
+                c.Visible = true;
+            }
+            overviewHiddenForPage.Clear();
+            // Background checks may have completed while the dashboard was hidden.
+            RefreshUpdateNotice();
+        }
+
+        private void SetSidebarSelected(B3NavButton active)
+        {
+            B3NavButton[] navs = { overviewButton, historyButton, modelLibraryButton,
+                gpuButton, agentButton, lanShareButton, tuningButton, setupButton, settingsButton };
+            for (int i = 0; i < navs.Length; i++)
+            {
+                if (navs[i] == null) continue;
+                navs[i].Selected = navs[i] == active;
+            }
+        }
+
+        private PageBranch ActiveBranch
+        {
+            get
+            {
+                PageBranch branch;
+                if (!string.IsNullOrEmpty(activeBranchKey) &&
+                    pageBranches.TryGetValue(activeBranchKey, out branch)) return branch;
+                return null;
+            }
+        }
+
+        private bool HasActiveModalPage()
+        {
+            PageBranch branch = ActiveBranch;
+            if (branch == null) return false;
+            for (int i = branch.Stack.Count - 1; i >= 0; i--)
+            {
+                PageEntry entry = branch.Stack[i];
+                if (entry == null || entry.Closed || entry.Page == null || entry.Page.IsDisposed)
+                {
+                    branch.Stack.RemoveAt(i);
+                    continue;
+                }
+                // Only a modal page that is actually on screen blocks navigation.
+                // A hidden modal entry left over from an interrupted transition
+                // must never lock the sidebar.
+                if (entry.Modal && entry.Page.Visible &&
+                    ReferenceEquals(activePageEntry, entry))
+                    return true;
+            }
+            return false;
+        }
+
+        private PageEntry PreparePageEntry(B3PageControl page, string title, string route, bool modal, B3NavButton highlight)
+        {
+            page.AttachToHost(this, modal);
+            page.Dock = DockStyle.Fill;
+            page.Visible = false;
+            pageHost.Controls.Add(page);
+            return new PageEntry
+            {
+                Page = page,
+                Title = string.IsNullOrWhiteSpace(title) ? DescribePageTitle(page) : title,
+                Route = route ?? "",
+                Modal = modal,
+                HighlightButton = highlight
+            };
+        }
+
+        private static Control FindFocusedDescendant(Control parent)
+        {
+            if (parent == null) return null;
+            if (parent.Focused) return parent;
+            for (int i = 0; i < parent.Controls.Count; i++)
+            {
+                Control found = FindFocusedDescendant(parent.Controls[i]);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private void RememberFocus(PageEntry entry)
+        {
+            if (entry == null || entry.Page == null || entry.Page.IsDisposed) return;
+            if (!entry.Page.ContainsFocus) return;
+            Control focused = FindFocusedDescendant(entry.Page);
+            if (focused != null) entry.LastFocused = focused;
+        }
+
+        private void ShowEntry(PageBranch branch, PageEntry entry)
+        {
+            if (branch == null || entry == null || entry.Closed ||
+                entry.Page == null || entry.Page.IsDisposed) return;
+            // Freeze the whole shell while the old page hides, the new page is
+            // laid out and its lifecycle runs, then reveal one final frame.
+            // Without the batch, intermediate visibility/z-order/layout states
+            // can reach the compositor as a short jitter on every page switch.
+            UiPaint.Batch(this, delegate
+            {
+                if (activePageEntry != null && !ReferenceEquals(activePageEntry, entry))
+                    RememberFocus(activePageEntry);
+                for (int i = branch.Stack.Count - 1; i >= 0; i--)
+                {
+                    PageEntry stale = branch.Stack[i];
+                    if (stale == null || stale.Closed || stale.Page == null || stale.Page.IsDisposed)
+                        branch.Stack.RemoveAt(i);
+                }
+                activeBranchKey = branch.Key;
+                activePageEntry = entry;
+                // Every page hosted in pageHost obeys one visibility rule: only the
+                // active entry may be visible, even if another branch left its pages
+                // marked Visible=true earlier.
+                for (int i = 0; i < pageHost.Controls.Count; i++)
+                {
+                    Control c = pageHost.Controls[i];
+                    if (c is B3PageControl && !c.IsDisposed)
+                        c.Visible = ReferenceEquals(c, entry.Page);
+                }
+                bool showBack = ShouldShowPageBack(branch, entry);
+                pageBackArrowVisible = showBack;
+                pageHeaderPanel.Visible = true;
+                pageHost.Visible = true;
+                pageBackButton.Visible = showBack;
+                if (pageShellBoundsValid)
+                    LayoutPageShell(pageShellLeft, pageShellWidth, pageShellHeight);
+                HideOverviewControls();
+                pageTitleLabel.Text = entry.Page is MaintenancePage
+                    ? DescribePageTitle(entry.Page) : BuildBreadcrumb(branch, entry);
+                UpdatePageHeaderStatus();
+                SetSidebarSelected(branch.HighlightButton);
+
+                // Make the page visible before layout so WinForms positions
+                // its children for the real host size, not a hidden default.
+                entry.Page.Visible = true;
+                pageHost.BringToFront();
+                pageHeaderPanel.BringToFront();
+                entry.Page.BringToFront();
+                pageHost.PerformLayout();
+                entry.Page.PerformLayout();
+                try
+                {
+                    if (!entry.Loaded)
+                    {
+                        entry.Loaded = true;
+                        entry.Page.RaiseLoad();
+                    }
+                    if (!entry.Shown)
+                    {
+                        entry.Shown = true;
+                        entry.Page.RaiseShown();
+                    }
+                    else
+                    {
+                        entry.Page.RaisePageActivated();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine("Page lifecycle error: " + ex);
+                }
+                entry.Page.PerformLayout();
+                SetSidebarSelected(branch.HighlightButton);
+                Control restore = entry.LastFocused;
+                if (restore != null && !restore.IsDisposed && restore.IsHandleCreated &&
+                    restore.Visible && restore.Enabled && restore.CanFocus)
+                {
+                    try { restore.Focus(); } catch { }
+                }
+                else if (entry.Page.Visible && entry.Page.CanSelect)
+                {
+                    try { entry.Page.Focus(); } catch { }
+                }
+                entry.Page.PerformLayout();
+                Invalidate(false);
+            });
+        }
+
+        private string BuildBreadcrumb(PageBranch branch, PageEntry entry)
+        {
+            if (branch == null || entry == null) return "";
+            int endIndex = branch.Stack.IndexOf(entry);
+            if (endIndex < 0) endIndex = branch.Stack.Count - 1;
+            var parts = new List<string>();
+            for (int i = 0; i <= endIndex && i < branch.Stack.Count; i++)
+            {
+                PageEntry item = branch.Stack[i];
+                if (item == null || item.Closed) continue;
+                if (!string.IsNullOrWhiteSpace(item.Title) &&
+                    (parts.Count == 0 || !string.Equals(parts[parts.Count - 1], item.Title, StringComparison.Ordinal)))
+                    parts.Add(item.Title);
+            }
+            return string.Join(" / ", parts.ToArray());
+        }
+
+        internal string DescribePageTitle(B3PageControl page)
+        {
+            if (page == null) return "";
+            if (page is MaintenancePage) return UiLanguage.T("版本与维护", "Versions & maintenance");
+            if (page is RunHistoryDialog) return UiLanguage.T("运行记录", "Run history");
+            if (page is LogTableForm) return UiLanguage.T("运行日志", "Run log");
+            if (page is ModelLibraryForm) return UiLanguage.T("模型库", "Model library");
+            if (page is ModelPickerForm) return UiLanguage.T("选择已安装模型", "Choose installed model");
+            if (page is EngineTuningForm) return UiLanguage.T("性能调优", "Performance tuning");
+            if (page is AdvancedTuningForm) return UiLanguage.T("高级参数", "Advanced tuning");
+            if (page is SetupWizardForm) return UiLanguage.T("配置向导", "Setup wizard");
+            if (page is GpuConfigForm) return UiLanguage.T("多卡配置", "Multi-GPU");
+            if (page is AgentConfigForm) return UiLanguage.T("Agent 配置", "Agent settings");
+            if (page is LanShareForm) return UiLanguage.T("局域网共享", "LAN sharing");
+            if (page is SettingsForm) return UiLanguage.T("设置", "Settings");
+            string text = (page.Text ?? "").Trim();
+            return text;
+        }
+
+        private bool HasOpenPrimaryPage(string key)
+        {
+            PageBranch branch;
+            if (string.IsNullOrEmpty(key) || !pageBranches.TryGetValue(key, out branch))
+                return false;
+            if (branch == null || branch.Stack.Count == 0) return false;
+            PageEntry root = branch.Stack[0];
+            return root != null && !root.Closed && root.Page != null && !root.Page.IsDisposed;
+        }
+
+        // Cached pages remain in pageBranches while hidden; setupOpen stays true
+        // for that whole lifetime, including the visible wizard page. It only
+        // blocks other work after the wizard closed while ApplyWizardAsync is
+        // still saving (HasOpenPrimaryPage("setup") is already false then).
+        private bool IsSetupBlocking
+        {
+            get { return setupOpen && !HasOpenPrimaryPage("setup"); }
+        }
+
+        private bool ShouldShowPageBack(PageBranch branch, PageEntry entry)
+        {
+            if (branch == null || entry == null) return false;
+            if (entry.Modal) return true;
+            if (branch.Transient || branch.HighlightButton == null) return true;
+            int index = branch.Stack.IndexOf(entry);
+            if (index > 0) return true;
+            return false;
+        }
+
+        private bool CanLeaveSubpages(PageBranch branch)
+        {
+            if (branch == null) return true;
+            for (int i = branch.Stack.Count - 1; i >= 1; i--)
+            {
+                PageEntry entry = branch.Stack[i];
+                if (entry == null || entry.Closed || entry.Modal) continue;
+                if (entry.Page != null && !entry.Page.IsDisposed && !entry.Page.CanLeavePage())
+                    return false;
+            }
+            return true;
+        }
+
+        private void CloseBranchEntriesFrom(PageBranch branch, int startIndex, bool removeBranchIfEmpty)
+        {
+            if (branch == null) return;
+            var closing = new List<PageEntry>();
+            for (int i = branch.Stack.Count - 1; i >= startIndex && i >= 0; i--)
+            {
+                PageEntry entry = branch.Stack[i];
+                if (entry == null)
+                {
+                    branch.Stack.RemoveAt(i);
+                    continue;
+                }
+                // Close hidden/leftover modal entries too when tearing down a
+                // slice so no unclosed modal zombie stays behind in Stack.
+                branch.Stack.RemoveAt(i);
+                if (entry.Modal && entry.Page != null && !entry.Page.IsDisposed)
+                {
+                    try { entry.Page.DialogResult = DialogResult.Cancel; } catch { }
+                }
+                if (!entry.Closed) closing.Add(entry);
+                entry.Closed = true;
+            }
+            for (int i = 0; i < closing.Count; i++)
+            {
+                PageEntry entry = closing[i];
+                B3PageControl page = entry.Page;
+                if (page == null) continue;
+                if (ReferenceEquals(activePageEntry, entry)) activePageEntry = null;
+                try
+                {
+                    page.Visible = false;
+                    if (page.Parent != null) page.Parent.Controls.Remove(page);
+                    // Keep windowHost until CloseRequestedFromShell has run so
+                    // FormClosed handlers fire normally; DetachFromHost happens
+                    // right after or when CloseHostedPageFromPage sees it.
+                    page.CloseRequestedFromShell();
+                }
+                catch { }
+                if (!page.IsDisposed)
+                {
+                    try { page.DetachFromHost(); } catch { }
+                }
+                deferredDisposePages.Remove(page);
+                if (!page.IsDisposed)
+                {
+                    try { page.Dispose(); } catch { }
+                }
+            }
+            if (activePageEntry != null && (activePageEntry.Closed ||
+                activePageEntry.Page == null || activePageEntry.Page.IsDisposed))
+            {
+                activePageEntry = null;
+            }
+            if (removeBranchIfEmpty && branch.Stack.Count == 0)
+                pageBranches.Remove(branch.Key);
+        }
+
+        private void NavigateToOverview()
+        {
+            if (!pageShellReady || HasActiveModalPage()) return;
+            PageBranch current = ActiveBranch;
+            if (current != null)
+            {
+                RememberFocus(activePageEntry);
+                for (int i = 0; i < current.Stack.Count; i++)
+                {
+                    PageEntry entry = current.Stack[i];
+                    if (!entry.Closed && entry.Page != null && !entry.Page.IsDisposed)
+                    {
+                        if (!entry.Page.CanLeavePage()) return;
+                    }
+                }
+            }
+            UiPaint.Batch(this, delegate
+            {
+                if (current != null)
+                {
+                    HideAllBranchPages(current);
+                    bool transientRoot = current.Transient && current.Stack.Count > 0 &&
+                        !current.Stack[0].Modal;
+                    CloseBranchEntriesFrom(current, transientRoot ? 0 : 1, transientRoot);
+                }
+                navigationRevision++;
+                activeBranchKey = "";
+                activePageEntry = null;
+                pageHeaderPanel.Visible = false;
+                pageHost.Visible = false;
+                RestoreOverviewControls();
+                SetSidebarSelected(overviewButton);
+                if (mainLayoutReady) ApplyResponsiveLayout();
+                if (startButton != null && startButton.Visible && startButton.Enabled && startButton.CanFocus)
+                    startButton.Focus();
+                Invalidate(false);
+            });
+        }
+
+        private bool NavigateToPrimary(string key, Func<B3PageControl> factory, string title, B3NavButton highlight, bool transient = false)
+        {
+            if (!pageShellReady || HasActiveModalPage()) return false;
+            PageBranch previous = ActiveBranch;
+            PageBranch target;
+            pageBranches.TryGetValue(key, out target);
+            if (target != null && target.Stack.Count == 0)
+            {
+                pageBranches.Remove(key);
+                target = null;
+            }
+            if (activeBranchKey == key && target != null)
+            {
+                // Clicking a sidebar entry always returns to the branch root.
+                // Subpages stacked above it (tuning, maintenance, logs, ...)
+                // must be closed rather than shown in its place.
+                if (!CanLeaveSubpages(target)) return false;
+                PageEntry sameRoot = null;
+                UiPaint.Batch(this, delegate
+                {
+                    CloseBranchEntriesFrom(target, 1, false);
+                    sameRoot = target.Stack.Count > 0 && !target.Stack[0].Closed
+                        ? target.Stack[0] : null;
+                    if (sameRoot == null) return;
+                    navigationRevision++;
+                    ShowEntry(target, sameRoot);
+                });
+                return sameRoot != null;
+            }
+            if (previous != null)
+            {
+                for (int i = previous.Stack.Count - 1; i >= 0; i--)
+                {
+                    PageEntry entry = previous.Stack[i];
+                    if (entry.Closed || entry.Page == null) continue;
+                    if (!entry.Page.CanLeavePage()) return false;
+                }
+            }
+            if (target != null && !CanLeaveSubpages(target)) return false;
+            B3PageControl created = null;
+            if (target == null)
+            {
+                created = factory == null ? null : factory();
+                if (created == null) return false;
+            }
+            if (previous != null)
+            {
+                UiPaint.Batch(this, delegate
+                {
+                    HideAllBranchPages(previous);
+                    bool transientRoot = previous.Transient && previous.Stack.Count > 0 &&
+                        !previous.Stack[0].Modal;
+                    CloseBranchEntriesFrom(previous, transientRoot ? 0 : 1, transientRoot);
+                });
+            }
+            PageBranch activated = target;
+            if (activated == null)
+            {
+                activated = new PageBranch { Key = key, HighlightButton = highlight, Transient = transient };
+                PageEntry entry = PreparePageEntry(created, title, key, false, highlight);
+                activated.Stack.Add(entry);
+                pageBranches[key] = activated;
+            }
+            else
+            {
+                CloseBranchEntriesFrom(activated, 1, false);
+            }
+            navigationRevision++;
+            activeBranchKey = key;
+            ShowEntry(activated, activated.Stack[0]);
+            return true;
+        }
+
+        private void CloseHiddenModalEntries(PageBranch branch)
+        {
+            if (branch == null) return;
+            for (int i = branch.Stack.Count - 1; i >= 0; i--)
+            {
+                PageEntry entry = branch.Stack[i];
+                if (entry == null || entry.Modal && !entry.Closed &&
+                    (entry.Page == null || entry.Page.IsDisposed || !entry.Page.Visible))
+                {
+                    CloseBranchEntriesFrom(branch, i, false);
+                }
+            }
+        }
+
+        private bool OpenTransientPage(B3PageControl page, string title, bool modal, B3NavButton highlight = null)
+        {
+            if (!pageShellReady || page == null || page.IsDisposed || IsDisposed) return false;
+            if (!modal && HasActiveModalPage()) return false;
+            PageBranch branch = ActiveBranch;
+            if (branch == null || string.IsNullOrEmpty(activeBranchKey))
+            {
+                string key = "__transient_" + (++transientPageSerial).ToString(CultureInfo.InvariantCulture);
+                branch = new PageBranch
+                {
+                    Key = key,
+                    Transient = true,
+                    HighlightButton = highlight
+                };
+                PageEntry entry = PreparePageEntry(page, title, key, modal, highlight);
+                branch.Stack.Add(entry);
+                pageBranches[key] = branch;
+                activeBranchKey = key;
+                navigationRevision++;
+                ShowEntry(branch, entry);
+                return true;
+            }
+            CloseHiddenModalEntries(branch);
+            PageEntry sub = PreparePageEntry(page, title, branch.Key, modal,
+                highlight ?? branch.HighlightButton);
+            branch.Stack.Add(sub);
+            navigationRevision++;
+            ShowEntry(branch, sub);
+            return true;
+        }
+
+        private TaskCompletionSource<DialogResult> CreatePageResultSource(
+            B3PageControl page, out Action release)
+        {
+            var tcs = new TaskCompletionSource<DialogResult>();
+            bool cleaned = false;
+            EventHandler onDisposed = null;
+            FormClosedEventHandler onClosed = null;
+            Action cleanup = null;
+            Action postComplete = null;
+            cleanup = delegate
+            {
+                if (cleaned) return;
+                cleaned = true;
+                page.FormClosed -= onClosed;
+                page.Disposed -= onDisposed;
+                deferredDisposePages.Remove(page);
+            };
+            // Complete the awaited task on a later message loop turn. If the
+            // continuation runs inline inside FormClosed, its "using (dialog)"
+            // Dispose would tear the page down before CloseRequestedFromShell
+            // has told the shell to drop the entry, leaving activePageEntry
+            // pointing at a disposed page and the host blank.
+            Action<DialogResult> complete = delegate(DialogResult result)
+            {
+                Action finish = delegate
+                {
+                    try { tcs.TrySetResult(result); }
+                    catch { }
+                };
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    try { BeginInvoke(finish); return; }
+                    catch { }
+                }
+                finish();
+            };
+            postComplete = delegate { };
+            onClosed = delegate
+            {
+                DialogResult result = DialogResult.Cancel;
+                try { result = page.DialogResult; } catch { }
+                cleanup();
+                complete(result);
+            };
+            onDisposed = delegate
+            {
+                DialogResult result = DialogResult.Cancel;
+                try { result = page.DialogResult; } catch { }
+                cleanup();
+                complete(result);
+            };
+            page.FormClosed += onClosed;
+            page.Disposed += onDisposed;
+            deferredDisposePages.Add(page);
+            release = cleanup;
+            return tcs;
+        }
+
+        internal async Task<DialogResult> ShowPageForResultAsync(B3PageControl page, string key, string title, B3NavButton highlight)
+        {
+            if (page == null || page.IsDisposed) return DialogResult.Cancel;
+            Action release;
+            TaskCompletionSource<DialogResult> tcs = CreatePageResultSource(page, out release);
+
+            // A fresh page supplied by the caller must become the branch root
+            // itself. Never show a different cached root while awaiting an
+            // orphan page that was never attached to the window.
+            PageBranch existing;
+            if (!string.IsNullOrEmpty(key) && pageBranches.TryGetValue(key, out existing) &&
+                existing != null && existing.Stack.Count > 0 &&
+                !ReferenceEquals(existing.Stack[0].Page, page))
+            {
+                bool canCloseRoot = CanLeaveSubpages(existing) &&
+                    (existing.Stack[0].Page == null || existing.Stack[0].Closed ||
+                     existing.Stack[0].Page.CanLeavePage());
+                if (!canCloseRoot || HasActiveModalPage())
+                {
+                    release();
+                    tcs.TrySetResult(DialogResult.Cancel);
+                    if (!page.IsDisposed && !page.IsHostedInWindow) { try { page.Dispose(); } catch { } }
+                    return DialogResult.Cancel;
+                }
+                HideAllBranchPages(existing);
+                if (ReferenceEquals(activeBranchKey, key)) activePageEntry = null;
+                CloseBranchEntriesFrom(existing, 0, true);
+            }
+
+            bool opened = NavigateToPrimary(key, delegate { return page; }, title, highlight);
+            if (!opened || page.IsDisposed || !page.IsHostedInWindow)
+            {
+                release();
+                tcs.TrySetResult(DialogResult.Cancel);
+                if (!page.IsDisposed && !page.IsHostedInWindow) { try { page.Dispose(); } catch { } }
+                return DialogResult.Cancel;
+            }
+            return await tcs.Task;
+        }
+
+        internal async Task<DialogResult> ShowTransientPageForResultAsync(B3PageControl page, string title, B3NavButton highlight = null)
+        {
+            if (page == null || page.IsDisposed) return DialogResult.Cancel;
+            Action release;
+            TaskCompletionSource<DialogResult> tcs = CreatePageResultSource(page, out release);
+            bool opened = OpenTransientPage(page, title, false,
+                highlight ?? (ActiveBranch != null ? ActiveBranch.HighlightButton : null));
+            if (!opened || page.IsDisposed || !page.IsHostedInWindow)
+            {
+                release();
+                tcs.TrySetResult(DialogResult.Cancel);
+                if (!page.IsDisposed && !page.IsHostedInWindow) { try { page.Dispose(); } catch { } }
+                return DialogResult.Cancel;
+            }
+            return await tcs.Task;
+        }
+
+        internal DialogResult RunModalPage(B3PageControl page)
+        {
+            if (page == null || page.IsDisposed) return DialogResult.Cancel;
+            if (!pageShellReady) return page.ShowDialog(null);
+            bool createdBranch = false;
+            PageBranch branch = ActiveBranch;
+            if (branch == null || string.IsNullOrEmpty(activeBranchKey))
+            {
+                string key = "__modal_" + (++transientPageSerial).ToString(CultureInfo.InvariantCulture);
+                branch = new PageBranch { Key = key, Transient = true, HighlightButton = null };
+                pageBranches[key] = branch;
+                activeBranchKey = key;
+                createdBranch = true;
+            }
+            string title = DescribePageTitle(page);
+            PageEntry entry = PreparePageEntry(page, title, branch.Key, true, branch.HighlightButton);
+            branch.Stack.Add(entry);
+            ShowEntry(branch, entry);
+            try
+            {
+                while (!entry.Closed && !page.IsDisposed && !IsDisposed && !Disposing)
+                {
+                    Application.DoEvents();
+                    if (entry.Closed || page.IsDisposed || IsDisposed || Disposing) break;
+                    System.Threading.Thread.Sleep(2);
+                }
+            }
+            finally
+            {
+                if (!entry.Closed)
+                {
+                    entry.Closed = true;
+                    branch.Stack.Remove(entry);
+                }
+                if (createdBranch && branch.Stack.Count == 0 && activeBranchKey == branch.Key)
+                {
+                    pageBranches.Remove(branch.Key);
+                    ReturnToOverviewInternal();
+                }
+                if (!page.IsDisposed) { try { page.Dispose(); } catch { } }
+            }
+            return page.DialogResult;
+        }
+
+        internal void OpenModallessPageFromPage(B3PageControl page)
+        {
+            if (page == null || page.IsDisposed) return;
+            if (!OpenTransientPage(page, DescribePageTitle(page), false, null) &&
+                !page.IsDisposed && !page.IsHostedInWindow)
+            {
+                try { page.Dispose(); } catch { }
+            }
+        }
+
+        internal void CloseHostedPageFromPage(B3PageControl page)
+        {
+            if (page == null || pageHost == null) return;
+            PageBranch foundBranch = null;
+            PageEntry found = null;
+            foreach (PageBranch branch in pageBranches.Values)
+            {
+                for (int i = branch.Stack.Count - 1; i >= 0; i--)
+                {
+                    PageEntry candidate = branch.Stack[i];
+                    if (candidate == null)
+                    {
+                        branch.Stack.RemoveAt(i);
+                        continue;
+                    }
+                    if (ReferenceEquals(candidate.Page, page))
+                    {
+                        foundBranch = branch;
+                        found = candidate;
+                        break;
+                    }
+                    if (candidate.Closed || candidate.Page == null || candidate.Page.IsDisposed)
+                    {
+                        branch.Stack.RemoveAt(i);
+                        continue;
+                    }
+                }
+                if (found != null) break;
+            }
+            if (found == null || found.Closed) return;
+            found.Closed = true;
+            bool wasModal = found.Modal;
+            foundBranch.Stack.Remove(found);
+            if (!page.IsDisposed)
+            {
+                page.Visible = false;
+                if (page.Parent != null) page.Parent.Controls.Remove(page);
+                page.DetachFromHost();
+            }
+            bool wasActive = ReferenceEquals(activePageEntry, found);
+            if (ReferenceEquals(activePageEntry, found)) activePageEntry = null;
+            navigationRevision++;
+            if (foundBranch.Stack.Count == 0)
+            {
+                pageBranches.Remove(foundBranch.Key);
+                if (activeBranchKey == foundBranch.Key || wasActive)
+                {
+                    activeBranchKey = "";
+                    activePageEntry = null;
+                    if (!HasAnyOtherOpenModalBranch())
+                    {
+                        ReturnToOverviewInternal();
+                    }
+                }
+            }
+            else if (wasActive)
+            {
+                PageEntry top = null;
+                for (int i = foundBranch.Stack.Count - 1; i >= 0; i--)
+                {
+                    PageEntry item = foundBranch.Stack[i];
+                    if (item != null && !item.Closed && item.Page != null && !item.Page.IsDisposed)
+                    {
+                        top = item;
+                        break;
+                    }
+                }
+                if (top != null)
+                {
+                    activeBranchKey = foundBranch.Key;
+                    ShowEntry(foundBranch, top);
+                }
+            }
+            if (!wasModal || page.Parent == null)
+            {
+                if (!page.IsDisposed) { try { page.Dispose(); } catch { } }
+            }
+        }
+
+        private bool HasAnyOtherOpenModalBranch()
+        {
+            foreach (PageBranch branch in pageBranches.Values)
+            {
+                for (int i = 0; i < branch.Stack.Count; i++)
+                {
+                    PageEntry e = branch.Stack[i];
+                    if (e != null && e.Modal && !e.Closed && e.Page != null &&
+                        !e.Page.IsDisposed && e.Page.Visible) return true;
+                }
+            }
+            return false;
+        }
+
+        private void ReturnToOverviewInternal()
+        {
+            UiPaint.Batch(this, delegate
+            {
+                navigationRevision++;
+                activeBranchKey = "";
+                activePageEntry = null;
+                if (pageHost != null)
+                {
+                    for (int i = 0; i < pageHost.Controls.Count; i++)
+                        if (pageHost.Controls[i] is B3PageControl && !pageHost.Controls[i].IsDisposed)
+                            pageHost.Controls[i].Visible = false;
+                    pageHost.Visible = false;
+                }
+                if (pageHeaderPanel != null) pageHeaderPanel.Visible = false;
+                RestoreOverviewControls();
+                SetSidebarSelected(overviewButton);
+                if (mainLayoutReady) ApplyResponsiveLayout();
+                Invalidate(false);
+            });
+        }
+
+        internal bool RequestPageBack(B3PageControl page)
+        {
+            if (page == null || activePageEntry == null || !ReferenceEquals(activePageEntry.Page, page))
+                return false;
+            if (page.CloseRequestedFromShell()) return true;
+            return false;
+        }
+
+        private void RequestActivePageBack()
+        {
+            PageEntry entry = activePageEntry;
+            if (entry == null || entry.Closed || entry.Page == null) return;
+            if (entry.Modal)
+            {
+                if (entry.Page.CloseFromShellBack()) return;
+                return;
+            }
+            entry.Page.RequestBackFromShell();
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if ((keyData == (Keys.Alt | Keys.Left) || keyData == Keys.BrowserBack) &&
+                activePageEntry != null && !HasActiveModalPage())
+            {
+                RequestActivePageBack();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void HideAllBranchPages(PageBranch branch)
+        {
+            if (branch == null) return;
+            for (int i = 0; i < branch.Stack.Count; i++)
+            {
+                PageEntry entry = branch.Stack[i];
+                if (entry.Page != null && !entry.Page.IsDisposed) entry.Page.Visible = false;
+            }
+        }
+
+        internal void OpenRunHistoryPage()
+        {
+            if (HasActiveModalPage()) return;
+            NavigateToPrimary("history", delegate
+            {
+                var dialog = new RunHistoryDialog(
+                    runHistoryStore,
+                    delegate { return ActiveEngineBaseUrl(); },
+                    delegate { return PollingApiKey(); },
+                    FlushLiveHistoryAfterBenchAsync);
+                return dialog;
+            }, UiLanguage.T("运行记录", "Run history"), historyButton);
+        }
+
+        internal void OpenModelLibraryPage()
+        {
+            if (HasActiveModalPage()) return;
+            NavigateToPrimary("modelLibrary", delegate
+            {
+                string folder = SetupWizardForm.FindModelsFolder(root, false);
+                var library = ModelLibraryForm.CreateHosted(folder, null);
+                library.FormClosed += delegate
+                {
+                    RefreshUpdateNotice();
+                    nextModelCheckUtc = DateTime.MinValue;
+                };
+                return library;
+            }, UiLanguage.T("模型库", "Model library"), modelLibraryButton);
+        }
+
+        internal bool BringExistingPage(B3PageControl page)
+        {
+            if (page == null || page.IsDisposed || HasActiveModalPage()) return false;
+            foreach (KeyValuePair<string, PageBranch> pair in pageBranches)
+            {
+                PageBranch branch = pair.Value;
+                for (int i = branch.Stack.Count - 1; i >= 0; i--)
+                {
+                    if (ReferenceEquals(branch.Stack[i].Page, page))
+                    {
+                        if (branch.Stack.Count - 1 > i && !CanLeaveSubpages(branch))
+                            return false;
+                        CloseBranchEntriesFrom(branch, i + 1, false);
+                        CloseHiddenModalEntries(branch);
+                        PageEntry targetEntry = FindEntryInBranch(branch, page);
+                        if (targetEntry == null) return false;
+                        pageBranches[pair.Key] = branch;
+                        activeBranchKey = pair.Key;
+                        ShowEntry(branch, targetEntry);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static PageEntry FindEntryInBranch(PageBranch branch, B3PageControl page)
+        {
+            for (int i = branch.Stack.Count - 1; i >= 0; i--)
+                if (ReferenceEquals(branch.Stack[i].Page, page)) return branch.Stack[i];
+            return branch.Stack[branch.Stack.Count - 1];
+        }
+
+        private System.Windows.Forms.Timer logsDeferTimer;
+        private int logsDeferAttempts;
+
+        internal void OpenLogsPage(string operationId, string logPath)
+        {
+            if (!pageShellReady || IsDisposed || Disposing) return;
+            if (HasActiveModalPage())
+            {
+                // Retry on a paced timer instead of re-posting into the message
+                // loop every tick (which floods BeginInvoke while a modal page
+                // stays open and then opens dozens of log pages at once).
+                if (logsDeferTimer == null)
+                {
+                    logsDeferTimer = new System.Windows.Forms.Timer { Interval = 150 };
+                    Disposed += delegate { try { logsDeferTimer.Dispose(); } catch { } };
+                    logsDeferTimer.Tick += delegate
+                    {
+                        logsDeferAttempts++;
+                        if (logsDeferAttempts > 100 || IsDisposed || Disposing || !HasActiveModalPage())
+                        {
+                            logsDeferTimer.Stop();
+                            if (logsDeferAttempts <= 100 && !IsDisposed && !Disposing)
+                            {
+                                string op = (string)logsDeferTimer.Tag;
+                                OpenLogsPage(op, null);
+                            }
+                            return;
+                        }
+                    };
+                }
+                logsDeferTimer.Tag = operationId;
+                logsDeferAttempts = 0;
+                logsDeferTimer.Start();
+                return;
+            }
+            var page = new LogTableForm(operationId, logPath);
+            page.FormClosed += delegate
+            {
+                if (mainLayoutReady) ApplyResponsiveLayout();
+                UpdatePageHeaderStatus();
+            };
+            if (!OpenTransientPage(page, UiLanguage.T("运行日志", "Run log"), false, null) &&
+                !page.IsDisposed)
+            {
+                try { page.Dispose(); } catch { }
+            }
+        }
+
+        internal bool OpenLibraryPage(string folder, Action onClosed)
+        {
+            if (!pageShellReady || IsDisposed || HasActiveModalPage()) return false;
+            if (HasOpenPrimaryPage("modelLibrary"))
+            {
+                NavigateToPrimary("modelLibrary", null,
+                    UiLanguage.T("模型库", "Model library"), modelLibraryButton);
+                if (onClosed != null)
+                {
+                    PageBranch branch;
+                    if (pageBranches.TryGetValue("modelLibrary", out branch) &&
+                        branch != null && branch.Stack.Count > 0)
+                        branch.Stack[0].Page.FormClosed += delegate { onClosed(); };
+                }
+                return true;
+            }
+            var library = ModelLibraryForm.CreateHosted(folder, onClosed);
+            library.FormClosed += delegate { RefreshUpdateNotice(); };
+            bool opened = NavigateToPrimary("modelLibrary", delegate { return library; },
+                UiLanguage.T("模型库", "Model library"), modelLibraryButton);
+            if (!opened && !library.IsDisposed)
+            {
+                try { library.Dispose(); } catch { }
+            }
+            return opened;
+        }
+
+        private void UpdatePageHeaderStatus()
+        {
+            if (pageStatusButton == null || pageStatusButton.IsDisposed) return;
+            string text;
+            if (showingStartup || (busy && !running))
+            {
+                string stage = startupStage != null ? (startupStage.Text ?? "").Trim() : "";
+                text = !string.IsNullOrEmpty(stage)
+                    ? stage
+                    : UiLanguage.T("正在启动…", "Starting…");
+            }
+            else if (running && loaded)
+                text = UiLanguage.T("服务运行中", "Service running");
+            else if (running)
+                text = UiLanguage.T("服务加载中", "Service loading");
+            else if (IsStandbySleeping())
+                text = UiLanguage.T("服务休眠待命", "Service standby");
+            else
+                text = UiLanguage.T("服务已停止", "Service stopped");
+            if (!string.Equals(pageStatusButton.Text, text, StringComparison.Ordinal))
+            {
+                pageStatusButton.Text = text;
+                pageStatusButton.AccessibleName = text + " · " + UiLanguage.T("返回服务概览", "Back to overview");
+            }
+        }
+
+        private void ApplyThemeToCachedPages()
+        {
+            foreach (PageBranch branch in pageBranches.Values)
+            {
+                for (int i = 0; i < branch.Stack.Count; i++)
+                {
+                    B3PageControl page = branch.Stack[i].Page;
+                    if (page != null && !page.IsDisposed) page.ApplyPageTheme();
+                }
+            }
+            if (pageHeaderPanel != null)
+            {
+                pageHeaderPanel.BackColor = DashboardPalette.WorkspaceBack;
+                pageHost.BackColor = DashboardPalette.WorkspaceBack;
+                pageTitleLabel.ForeColor = DashboardPalette.Ink;
+                pageBackButton.BackColor = DashboardPalette.WorkspaceBack;
+                pageStatusButton.BackColor = DashboardPalette.WorkspaceBack;
+                pageHeaderPanel.Invalidate(true);
+            }
+        }
+
+        private void ApplyScaleToCachedPages()
+        {
+            float scale = EffectiveScale;
+            foreach (PageBranch branch in pageBranches.Values)
+            {
+                for (int i = 0; i < branch.Stack.Count; i++)
+                {
+                    B3PageControl page = branch.Stack[i].Page;
+                    if (page != null && !page.IsDisposed) page.ApplyHostScale(scale);
+                }
+            }
+        }
+
+        private void DisposeAllPages()
+        {
+            var branches = new List<PageBranch>(pageBranches.Values);
+            pageBranches.Clear();
+            activeBranchKey = "";
+            activePageEntry = null;
+            foreach (PageBranch branch in branches)
+            {
+                for (int i = 0; i < branch.Stack.Count; i++)
+                {
+                    B3PageControl page = branch.Stack[i].Page;
+                    if (page == null || page.IsDisposed) continue;
+                    try
+                    {
+                        page.Visible = false;
+                        page.DetachFromHost();
+                        page.Dispose();
+                    }
+                    catch { }
+                }
+            }
+        }
+
         protected override void WndProc(ref Message message)
         {
             const int WmSysCommand = 0x0112;
             const int ScMinimize = 0xF020;
+            const int WmAppCommand = 0x0319;
+            const int WmXButtonUp = 0x020C;
+            const int AppCommandBrowserBack = 1;
             if (message.Msg == WmSysCommand &&
                 (message.WParam.ToInt64() & 0xFFF0) == ScMinimize &&
                 WindowState != FormWindowState.Minimized)
@@ -1205,29 +2833,55 @@ namespace BasaltLauncher
                 // so Windows can play its native collapse-to-taskbar motion.
                 UiMotion.EnableWindowTransitions(Handle);
             }
+            if (activePageEntry != null && !HasActiveModalPage() && !IsPageDropdownOpen())
+            {
+                long lParam = message.LParam.ToInt64();
+                long wParam = message.WParam.ToInt64();
+                bool browserBack = message.Msg == WmAppCommand &&
+                    (((lParam >> 16) & 0x0FFF) == AppCommandBrowserBack);
+                bool mouseBack = message.Msg == WmXButtonUp && ((wParam >> 16) & 0xFFFF) == 1;
+                if (browserBack || mouseBack)
+                {
+                    RequestActivePageBack();
+                    message.Result = (IntPtr)1;
+                    return;
+                }
+            }
             base.WndProc(ref message);
+        }
+
+        private bool IsPageDropdownOpen()
+        {
+            Control active = ActiveControl;
+            if (active == null && activePageEntry != null && activePageEntry.Page != null)
+                active = FindFocusedDescendant(activePageEntry.Page);
+            ComboBox combo = active as ComboBox;
+            return combo != null && combo.DroppedDown;
         }
 
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
             mainLayoutReady = true;
+            MinimumSize = SizeFromClientSize(new Size(Px(800), Px(500)));
+            ConstrainWindowToWorkingArea();
             ApplyResponsiveLayout();
             TryApplyStartupPrefetch();
+            if (startMaximized) WindowState = FormWindowState.Maximized;
             if (startButton != null) ActiveControl = startButton;
-            // The size the window opens at is the user's minimum size. It can
-            // grow freely, but cannot be dragged smaller than this snapshot.
-            if (MinimumSize != Size) MinimumSize = Size;
+            // Allow shrinking down to the compact 800x500 baseline even though
+            // the default window opens at 900x560.
+            MinimumSize = SizeFromClientSize(new Size(Px(800), Px(500)));
         }
 
         protected override void OnUiScaleApplied()
         {
             base.OnUiScaleApplied();
-            // Zoom changes rebuild the window at a new scale; re-pin the
-            // minimum to that size instead of the previous (larger) one.
             if (mainLayoutReady)
             {
-                MinimumSize = Size;
+                ApplyScaleToCachedPages();
+                ApplyResponsiveLayout();
+                MinimumSize = SizeFromClientSize(new Size(Px(800), Px(500)));
             }
         }
 
@@ -1245,178 +2899,397 @@ namespace BasaltLauncher
             return (int)Math.Round(value * EffectiveScale);
         }
 
+        private static float Lerp(float a, float b, float t)
+        {
+            return a + (b - a) * t;
+        }
+
         private void ApplyResponsiveLayout()
         {
-            if (mainCard == null || titleLabel == null || headerDivider == null ||
+            if (mainCard == null || resourcesCard == null || titleLabel == null ||
                 WindowState == FormWindowState.Minimized)
             {
                 return;
             }
 
             int clientWidth = ClientSize.Width;
-            int extraHeight = Math.Max(0, ClientSize.Height - Px(500));
-            int left = Px(28);
-            int contentWidth = clientWidth - left - Px(28);
+            int clientHeight = ClientSize.Height;
+            float scale = Math.Max(0.5f, EffectiveScale);
+            float logicalW = clientWidth / scale;
+            float logicalH = clientHeight / scale;
+            float u = UiMotion.Clamp01((logicalW - 800f) / 100f);
+            float v = UiMotion.Clamp01((logicalH - 500f) / 60f);
+            float f = Math.Min(u, v);
+
+            float sideLog = Lerp(151f, 165f, u);
+            float padXLog = Lerp(21f, 24f, u);
+            float headerHLog = Lerp(82f, 90f, v);
+            float navTopLog = Lerp(68f, 78f, v);
+            float navHLog = Lerp(34f, 36f, v);
+            float navStepLog = navHLog + Lerp(2.5f, 4f, v);
+            float div1Log = Lerp(185f, 204f, v);
+            float grp2Log = Lerp(195f, 215f, v);
+            float speedBaseHLog = Lerp(167f, 194f, v);
+            float resTitleHLog = Lerp(40f, 44f, v);
+            float endHLog = Lerp(53f, 58f, v);
+            float btnHLog = Lerp(34f, 36f, v);
+            float openWLog = Lerp(128f, 134f, u);
+            float modelYLog = Lerp(16f, 19f, v);
+            float modelHLog = Lerp(28f, 31f, v);
+            float subYLog = Lerp(49f, 54f, v);
+
+            float extraHLog = Math.Max(0f, logicalH - 560f);
+            if (logicalH < 560f) extraHLog = 0f;
+
+            int expandedSideW = Px(sideLog);
+            // Collapsed sidebar becomes a narrow icon rail: the toggle, nav icons
+            // and compact version cards stay visible and clickable.
+            int collapsedSideW = Px(56f);
+            int sideW = sidebarCollapsed ? collapsedSideW : expandedSideW;
+            currentSideW = sideW;
+            sidebarLayoutInitialized = true;
+            int padX = Px(padXLog);
+            int left = sideW + padX;
+            int headerLeft = left;
+            int rightEdge = clientWidth - padX;
+            int contentWidth = Math.Max(Px(320), rightEdge - left);
+            int navX = sidebarCollapsed ? Px(8f) : Px(11);
+            int navW = sidebarCollapsed ? Px(40f) : Math.Max(Px(90), expandedSideW - Px(23));
+            int navH = Px(navHLog);
+            int sideBottom = clientHeight;
+            currentSideDivX = sidebarCollapsed ? Px(12f) : Px(21);
+
+            float bottomSpanSetup = Lerp(500f - 345f, 560f - 399f, v);
+            float bottomSpanSettings = Lerp(500f - 383f, 560f - 440f, v);
+            float bottomSpanDiv = Lerp(500f - 429f, 560f - 489f, v);
+            float bottomSpanLu = Lerp(500f - 436f, 560f - 496f, v);
+            float bottomSpanBu = Lerp(500f - 466f, 560f - 526f, v);
 
             SuspendLayout();
             mainCard.SuspendLayout();
+            resourcesCard.SuspendLayout();
             try
             {
+                // Top-left collapse toggle + brand lockup. The 32x32 toggle sits at x=12
+            // and keeps its hit target in both states; logo/title start at x>=48
+            // so they never overlap it. Title width is measured against the real
+            // expanded sidebar width so 151px mode never truncates "Basalt".
+            int titleY = Px(Lerp(17f, 20f, v));
+            int toggleSize = Px(32);
+            sidebarToggle.SetBounds(Px(12), titleY + Px(16) - toggleSize / 2, toggleSize, toggleSize);
+            float brandU = UiMotion.Clamp01((expandedSideW / scale - 151f) / 14f);
+            int logoX = Px(Lerp(48f, 50f, brandU));
+            int logoSize = Px(Lerp(20f, 22f, brandU));
+            logoBox.SetBounds(logoX, titleY + Px(16) - logoSize / 2, logoSize, logoSize);
+            int titleX = logoBox.Right + Px(Lerp(5f, 6f, brandU));
+            // Compact 151px rail gives the 70px "Basalt" wordmark two spare pixels.
+            int titleRightPad = Px(Lerp(7f, 8f, brandU));
+            titleLabel.SetBounds(titleX, titleY + Px(1), Math.Max(Px(50), expandedSideW - titleX - titleRightPad), Px(30));
 
-            // Header: the context chip stays pinned to the right while the
-            // title column absorbs the extra width.
-            int contextX = clientWidth - Px(28) - Px(136);
-            contextChip.SetBounds(contextX, Px(9), Px(136), Px(42));
-            modelButton.SetBounds(contextX, Px(55), Px(136), Px(21));
-            int titleWidth = Math.Max(Px(180), contextX - Px(104) - Px(16));
-            titleLabel.SetBounds(Px(104), Px(7), titleWidth, Px(36));
-            // C-D layout: the history icon follows the actual rendered title
-            // width instead of a fixed offset, and never collides with the
-            // context chip on the right at 125/150/200% DPI.
-            int titleTextWidth = 0;
-            try
-            {
-                titleTextWidth = TextRenderer.MeasureText(titleLabel.Text, titleLabel.Font).Width;
-            }
-            catch
-            {
-                titleTextWidth = Px(160);
-            }
-            int historySize = Math.Max(Px(28), 28);
-            int historyX = Math.Min(contextX - historySize - Px(8),
-                Px(104) + titleTextWidth + Px(8));
-            historyX = Math.Max(Px(104), historyX);
-            historyButton.SetBounds(historyX, Px(11), historySize, historySize);
-            historyButton.BringToFront();
-            modelSubtitle.SetBounds(Px(104), Px(43), titleWidth, Px(20));
-            launcherUpdateNotice.SetBounds(Px(104), Px(63), titleWidth, Px(16));
-            headerDivider.SetBounds(left, Px(81), contentWidth, Px(1));
-
-            // Main card grows in both directions. The extra baseline height
-            // enriches the speed trend plot while window resize height goes to
-            // the metric rows.
-            int cardWidth = contentWidth;
-            int cardHeight = Px(320) + extraHeight;
-            mainCard.SetBounds(left, Px(88), cardWidth, cardHeight);
-            int innerLeft = Px(24);
-            int innerWidth = cardWidth - Px(48);
-            mainCardDivider.SetBounds(innerLeft, Px(124), innerWidth, Px(1));
-
-            statusDot.SetBounds(Px(21), Px(18), Px(20), Px(20));
-            int readoutWidth = Math.Max(Px(200), cardWidth - Px(56));
-            phaseReadout.SetBounds(Px(48), Px(5), readoutWidth, Px(46));
-            speedTrend.SetBounds(Px(48), Px(52), readoutWidth, Px(52));
-            int prefillLeft = Px(48) +
-                (int)Math.Round(readoutWidth * 280f / 590f) + Px(16);
-            detailLabel.SetBounds(Px(48), Px(106),
-                Math.Max(Px(80), prefillLeft - Px(48) - Px(8)), Px(16));
-            startupStage.SetBounds(Px(32), Px(23), cardWidth - Px(188), Px(42));
-            startupPercent.SetBounds(cardWidth - Px(156), Px(23), Px(124), Px(42));
-            startupProgress.SetBounds(Px(32), Px(78), cardWidth - Px(64), Px(10));
-            prefillNoteLabel.SetBounds(prefillLeft, Px(106),
-                Math.Max(Px(40), Px(48) + readoutWidth - prefillLeft), Px(16));
-
-            int metricGap = Px(12);
-            int metricWidth = Math.Max(Px(80), (innerWidth - metricGap * 3) / 4);
-            int metricHeight = Px(76) + extraHeight / 2;
-            int rowOne = Px(127);
-            int rowTwo = rowOne + metricHeight + Px(7);
-            SetMetricBounds(cpuMetric, innerLeft, rowOne, metricWidth, metricHeight);
-            SetMetricBounds(ramMetric, innerLeft + metricWidth + metricGap, rowOne, metricWidth, metricHeight);
-            if (dualGpuView)
-            {
-                SetMetricBounds(backgroundMetric, innerLeft, rowTwo, metricWidth, metricHeight);
-                SetMetricBounds(expertMetric, innerLeft + metricWidth + metricGap, rowTwo, metricWidth, metricHeight);
-                SetMetricBounds(gpuMonitor, innerLeft + (metricWidth + metricGap) * 2, rowOne,
-                    metricWidth * 2 + metricGap, metricHeight * 2 + Px(7));
-            }
-            else
-            {
-                SetMetricBounds(gpuTempMetric, innerLeft + (metricWidth + metricGap) * 2, rowOne,
-                    metricWidth, metricHeight);
-                SetMetricBounds(backgroundMetric, innerLeft + (metricWidth + metricGap) * 3, rowOne,
-                    metricWidth, metricHeight);
-                SetMetricBounds(gpuMetric, innerLeft, rowTwo, metricWidth, metricHeight);
-                SetMetricBounds(vramMetric, innerLeft + metricWidth + metricGap, rowTwo,
-                    metricWidth, metricHeight);
-                SetMetricBounds(gpuPowerMetric, innerLeft + (metricWidth + metricGap) * 2, rowTwo,
-                    metricWidth, metricHeight);
-                SetMetricBounds(expertMetric, innerLeft + (metricWidth + metricGap) * 3, rowTwo,
-                    metricWidth, metricHeight);
-            }
-            // Leave the combined GPU monitor intact on the right in multi-GPU mode.
-            int rule = Math.Max(1, Px(1));
-            int stride = metricWidth + metricGap;
-            int split = innerLeft + 2 * stride - metricGap / 2;
-            int right = dualGpuView ? split - metricGap / 2 : innerLeft + 4 * stride - metricGap;
-            metricDividers[0] = new Rectangle(innerLeft, (rowOne + metricHeight + rowTwo - rule) / 2,
-                right - innerLeft, rule);
-            for (int col = 1; col <= 3; col++)
-            {
-                int x = innerLeft + col * stride - (metricGap + rule) / 2;
-                for (int row = 0; row < 2; row++)
+                B3NavButton[] navButtons = { overviewButton, historyButton, modelLibraryButton, gpuButton, agentButton, lanShareButton, tuningButton, setupButton, settingsButton };
+                for (int i = 0; i < navButtons.Length; i++)
                 {
-                    int y = (row == 0 ? rowOne : rowTwo) + Px(7);
-                    metricDividers[2 * col - 1 + row] = dualGpuView && col >= 2
-                        ? Rectangle.Empty : new Rectangle(x, y, rule, metricHeight - Px(14));
+                    if (navButtons[i] != null) navButtons[i].LayoutInterpolation = f;
                 }
-            }
-            mainCard.Invalidate();
-            gpuMonitor.Visible = dualGpuView;
-            gpuTempMetric.Visible = !dualGpuView;
-            gpuMetric.Visible = !dualGpuView;
-            gpuPowerMetric.Visible = !dualGpuView;
-            vramMetric.Visible = !dualGpuView;
+                if (modelButton != null) modelButton.LayoutInterpolation = f;
+                if (phaseReadout != null) phaseReadout.LayoutInterpolation = f;
+                MetricTile[] allMetrics = { cpuMetric, gpuMetric, gpuTempMetric, gpuPowerMetric, ramMetric, vramMetric, backgroundMetric, expertMetric };
+                for (int i = 0; i < allMetrics.Length; i++)
+                {
+                    if (allMetrics[i] != null) allMetrics[i].LayoutInterpolation = f;
+                }
 
-            int lanWidth = Px(104);
-            int webWidth = Px(136);
-            int footerRightInset = Px(24);
-            int webX = cardWidth - footerRightInset - webWidth;
-            // Align the LAN card's right edge with the third card in the
-            // second metric row (GPU power in the normal single-GPU view).
-            int thirdMetricRight = innerLeft + (metricWidth + metricGap) * 2 + metricWidth;
-            int lanX = thirdMetricRight - lanWidth;
+                overviewButton.SetBounds(navX, Px(navTopLog), navW, navH);
+                historyButton.SetBounds(navX, Px(navTopLog + navStepLog), navW, navH);
+                modelLibraryButton.SetBounds(navX, Px(navTopLog + navStepLog * 2f), navW, navH);
+                sidebarDividerTopY = Px(div1Log);
+                gpuButton.SetBounds(navX, Px(grp2Log), navW, navH);
+                agentButton.SetBounds(navX, Px(grp2Log + navStepLog), navW, navH);
+                lanShareButton.SetBounds(navX, Px(grp2Log + navStepLog * 2f), navW, navH);
+                tuningButton.SetBounds(navX, Px(grp2Log + navStepLog * 3f), navW, navH);
 
-            addressLabel.SetBounds(innerLeft, cardHeight - Px(23),
-                Math.Max(Px(140), lanX - Px(8) - innerLeft),
-                Px(15));
-            lanShareButton.SetBounds(lanX, cardHeight - Px(27),
-                lanWidth, Px(22));
-            openWebToggle.SetBounds(webX, cardHeight - Px(27),
-                webWidth, Px(22));
+                setupButton.SetBounds(navX, sideBottom - Px(bottomSpanSetup), navW, navH);
+                settingsButton.SetBounds(navX, sideBottom - Px(bottomSpanSettings), navW, navH);
+                sidebarDividerBottomY = sideBottom - Px(bottomSpanDiv);
+                launcherUpdateButton.SetBounds(navX, sideBottom - Px(bottomSpanLu), navW, Px(26));
+                updateButton.SetBounds(navX, sideBottom - Px(bottomSpanBu), navW, Px(26));
+                int footerValueX = B3VersionButton.MeasureValueColumnX(launcherUpdateButton, updateButton, scale);
+                launcherUpdateButton.ValueColumnX = footerValueX;
+                updateButton.ValueColumnX = footerValueX;
 
-            // Action row and footer stay anchored to the bottom edge.
-            int actionY = Px(418) + extraHeight;
-            int actionGap = Px(10);
-            int actionWidth = Math.Max(Px(100), (contentWidth - actionGap * 3) / 4);
-            startButton.SetBounds(left, actionY, actionWidth, Px(36));
-            gpuButton.SetBounds(left + actionWidth + actionGap, actionY, actionWidth, Px(36));
-            agentButton.SetBounds(left + (actionWidth + actionGap) * 2, actionY, actionWidth, Px(36));
-            openButton.SetBounds(left + (actionWidth + actionGap) * 3, actionY, actionWidth, Px(36));
+                // Header
+                int headerH = Px(headerHLog);
+                int startW = Px(122);
+                int startH = Px(btnHLog);
+                startButton.SetBounds(rightEdge - startW, (headerH - startH) / 2, startW, startH);
 
-            int footerY = Px(462) + extraHeight;
-            launcherUpdateButton.SetBounds(left, footerY, Px(160), Px(26));
-            updateButton.SetBounds(Px(196), footerY, Px(160), Px(26));
-            autoStopButton.SetBounds(Px(364), footerY, Px(112), Px(26));
-            int setupX = clientWidth - Px(28) - Px(110);
-            setupButton.SetBounds(setupX, footerY, Px(110), Px(26));
-            footerLabel.SetBounds(Px(484), footerY - Px(4),
-                Math.Max(Px(20), setupX - Px(8) - Px(484)), Px(34));
+                bool showUpdatePill = launcherUpdateNotice != null &&
+                    activePageEntry == null &&
+                    !string.IsNullOrEmpty(launcherUpdateNotice.Text);
+                int pillGap = showUpdatePill ? Px(10) : 0;
+                int pillH = Px(26);
+                int pillMaxW = Math.Max(Px(84), Math.Min(Px(190), contentWidth / 3));
+                int pillW = showUpdatePill
+                    ? Math.Min(pillMaxW, Math.Max(Px(76), launcherUpdateNotice.MeasureIdealWidth(scale)))
+                    : 0;
+                if (launcherUpdateNotice != null)
+                {
+                    if (showUpdatePill)
+                    {
+                        launcherUpdateNotice.SetBounds(
+                            startButton.Left - pillGap - pillW,
+                            (headerH - pillH) / 2,
+                            pillW,
+                            pillH);
+                    }
+                    else
+                    {
+                        launcherUpdateNotice.SetBounds(startButton.Left, (headerH - pillH) / 2, 0, pillH);
+                    }
+                }
+
+                int maxHeaderRight = (showUpdatePill ? launcherUpdateNotice.Left : startButton.Left) - Px(12);
+                bool hasQuant = !string.IsNullOrEmpty(quantChip.Text);
+                int quantW = hasQuant ? quantChip.MeasureIdealWidth(scale) : 0;
+                int quantGap = hasQuant ? Px(8) : 0;
+                int maxModelW = Math.Max(Px(80), maxHeaderRight - headerLeft - quantW - quantGap);
+                int modelW = modelButton.MeasureIdealWidth(scale, maxModelW);
+                int modelY = Px(modelYLog);
+                int modelH = Px(modelHLog);
+                modelButton.SetBounds(headerLeft, modelY, modelW, modelH);
+                quantChip.Visible = hasQuant;
+                if (hasQuant)
+                {
+                    quantChip.SetBounds(modelButton.Right + quantGap, modelY + (modelH - Px(19)) / 2, quantW, Px(19));
+                }
+
+                int subY = Px(subYLog);
+                int subH = Px(20);
+                int dotSize = Px(10);
+                statusDot.SetBounds(headerLeft, subY + (subH - dotSize) / 2, dotSize, dotSize);
+
+                int statusW = MeasureLabelWidth(statusLabel, Px(120));
+                statusLabel.SetBounds(statusDot.Right + Px(6), subY, statusW, subH);
+                // B3-III: vertical hairlines between status/mode/context were
+                // removed; grouping now relies on a consistent 14px gap.
+                headerDivider1 = Rectangle.Empty;
+                headerDivider2 = Rectangle.Empty;
+                int groupGap = Px(14);
+
+                int ctxX = statusLabel.Right + groupGap;
+                if (modeLabel != null && modeLabel.Visible)
+                {
+                    int modeW = MeasureLabelWidth(modeLabel, Px(120));
+                    modeLabel.SetBounds(statusLabel.Right + groupGap, subY, modeW, subH);
+                    ctxX = modeLabel.Right + groupGap;
+                }
+                int ctxMaxW = Math.Max(Px(60), maxHeaderRight - ctxX);
+                int ctxW = Math.Min(ctxMaxW, contextChip.MeasureB3Width(scale));
+                contextChip.SetBounds(ctxX, subY, ctxW, subH);
+
+                // Speed card
+                int speedTop = headerH;
+                int speedH = Math.Max(Px(140), Px(speedBaseHLog + 0.55f * extraHLog));
+                int speedBottom = speedTop + speedH;
+                mainCard.SetBounds(left, speedTop, contentWidth, speedH);
+
+                int halfW = contentWidth / 2;
+                int speedPadX = Px(20);
+                int winLabelW = Px(38);
+                int readoutH = Px(Lerp(62f, 68f, v));
+                phaseReadout.SetBounds(0, Px(15), contentWidth, readoutH);
+                int trendTop = phaseReadout.Bottom + Px(2);
+                speedTrend.SetBounds(0, trendTop, contentWidth, Math.Max(Px(44), speedH - trendTop - Px(32)));
+                detailLabel.SetBounds(speedPadX, speedH - Px(28), Math.Max(Px(60), halfW - speedPadX * 2 - winLabelW), Px(16));
+                prefillNoteLabel.SetBounds(halfW + speedPadX, speedH - Px(28), Math.Max(Px(60), contentWidth - halfW - speedPadX * 2 - winLabelW), Px(16));
+
+                int stTop = speedH >= Px(183) ? Px(16) : Px(8);
+                int stTitleH = Px(28);
+                int stSubY = stTop + Px(30);
+                int stSubH = Px(18);
+                int stProgressY = stSubY + stSubH + (speedH >= Px(183) ? Px(20) : Px(10));
+                int stProgressH = Math.Max(8, Px(16));
+                int stMileY = stProgressY + stProgressH + (speedH >= Px(183) ? Px(10) : Px(7));
+                int stMileH = Px(24);
+                int stFootH = Px(20);
+                int stFootY = Math.Max(stMileY + stMileH + Px(4), speedH - Px(speedH >= Px(183) ? 32 : 28));
+                int stLeft = Px(24);
+                int stRight = Px(24);
+                int stElapsedW = 0;
+                startupStage.SetBounds(stLeft, stTop, Math.Max(Px(120), contentWidth - stLeft - stRight), stTitleH);
+                startupElapsed.SetBounds(contentWidth - stRight - stElapsedW, stTop, stElapsedW, stTitleH);
+                startupSubtitle.SetBounds(stLeft, stSubY, Math.Max(Px(120), contentWidth - stLeft - stRight), stSubH);
+                int stPercentW = Math.Max(Px(68), Px(82));
+                int stBarW = Math.Max(Px(100), contentWidth - stLeft - stRight - stPercentW - Px(8));
+                startupProgress.SetBounds(stLeft, stProgressY, stBarW, stProgressH);
+                startupPercent.SetBounds(startupProgress.Right + Px(8), stProgressY - Px(6), stPercentW, stProgressH + Px(12));
+                startupMilestones.SetBounds(stLeft, stMileY, stBarW, stMileH);
+                startupMilestones.SetUiScale(scale);
+                startupFeedback.SetBounds(stLeft, stFootY, Math.Max(Px(100), contentWidth - stLeft - stRight), stFootH);
+
+                // Group title row (top-heavy breathing gap so the title visually anchors to the card below)
+                int resTitleH = Px(resTitleHLog);
+                int resTitleTopPad = Px(Lerp(11f, 13f, v));
+                int resTitleInnerH = Math.Max(Px(18), resTitleH - resTitleTopPad - Px(4));
+                resourcesTitleLabel.SetBounds(left, speedBottom + resTitleTopPad, Px(180), resTitleInnerH);
+                deviceSummaryLabel.SetBounds(left + Px(184), speedBottom + resTitleTopPad, Math.Max(Px(80), contentWidth - Px(184)), resTitleInnerH);
+
+                // Resource card
+                int endBarH = Px(endHLog);
+                int metricsTop = speedBottom + resTitleH;
+                int metricsBottom = clientHeight - endBarH;
+                int resH = Math.Max(Px(120), metricsBottom - metricsTop);
+                resourcesCard.SetBounds(left, metricsTop, contentWidth, resH);
+
+                int padIn = Px(5);
+                int[] colX = new int[5];
+                for (int i = 0; i < 5; i++)
+                {
+                    colX[i] = padIn + (int)Math.Round(i * (contentWidth - padIn * 2) / 4.0);
+                }
+                int row1Y = Px(4);
+                int rowH = Math.Max(Px(50), (resH - Px(8)) / 2);
+                int row2Y = row1Y + rowH;
+                int row2H = Math.Max(Px(50), resH - Px(4) - row2Y);
+
+                SetMetricBounds(cpuMetric, colX[0], row1Y, colX[1] - colX[0], rowH);
+                if (dualGpuView)
+                {
+                    SetMetricBounds(ramMetric, colX[1], row1Y, colX[2] - colX[1], rowH);
+                    SetMetricBounds(backgroundMetric, colX[0], row2Y, colX[1] - colX[0], row2H);
+                    SetMetricBounds(expertMetric, colX[1], row2Y, colX[2] - colX[1], row2H);
+                    SetMetricBounds(gpuMonitor, colX[2], row1Y, colX[4] - colX[2], rowH + row2H);
+                }
+                else
+                {
+                    SetMetricBounds(gpuMetric, colX[1], row1Y, colX[2] - colX[1], rowH);
+                    SetMetricBounds(gpuTempMetric, colX[2], row1Y, colX[3] - colX[2], rowH);
+                    SetMetricBounds(gpuPowerMetric, colX[3], row1Y, colX[4] - colX[3], rowH);
+                    SetMetricBounds(ramMetric, colX[0], row2Y, colX[1] - colX[0], row2H);
+                    SetMetricBounds(vramMetric, colX[1], row2Y, colX[2] - colX[1], row2H);
+                    SetMetricBounds(backgroundMetric, colX[2], row2Y, colX[3] - colX[2], row2H);
+                    SetMetricBounds(expertMetric, colX[3], row2Y, colX[4] - colX[3], row2H);
+                }
+
+                // Shared dividers inside resourcesCard
+                int rule = 1;
+                int hInset = Px(14);
+                int divLeft = colX[0] + hInset - padIn;
+                int divRight = (dualGpuView ? colX[2] : colX[4]) - (dualGpuView ? 0 : (hInset - padIn));
+                int vInset = Px(12);
+                int vHeight = Math.Max(Px(12), rowH + row2H - vInset * 2);
+                metricDividers[0] = new Rectangle(divLeft, row2Y, Math.Max(1, divRight - divLeft), rule);
+                for (int col = 1; col <= 3; col++)
+                {
+                    if (dualGpuView && col == 3)
+                    {
+                        metricDividers[2 * col - 1] = Rectangle.Empty;
+                        metricDividers[2 * col] = Rectangle.Empty;
+                    }
+                    else
+                    {
+                        metricDividers[2 * col - 1] = new Rectangle(colX[col], row1Y + vInset, rule, vHeight);
+                        metricDividers[2 * col] = Rectangle.Empty;
+                    }
+                }
+                gpuMonitor.Visible = dualGpuView;
+                gpuTempMetric.Visible = !dualGpuView;
+                gpuMetric.Visible = !dualGpuView;
+                gpuPowerMetric.Visible = !dualGpuView;
+                vramMetric.Visible = !dualGpuView;
+
+                // Bottom bar
+                int openW = Px(openWLog);
+                int openH = Px(btnHLog);
+                openButton.SetBounds(rightEdge - openW, metricsBottom + (endBarH - openH) / 2, openW, openH);
+
+                int addrMaxW = Math.Max(Px(100), openButton.Left - left - Px(12));
+                int addrW = Math.Min(addrMaxW, addressLabel.MeasureIdealWidth(scale));
+                addressLabel.SetBounds(left, metricsBottom + (endBarH - Px(26)) / 2, addrW, Px(26));
+
+                int footX = addressLabel.Right + Px(16);
+                int footW = Math.Max(Px(20), openButton.Left - Px(12) - footX);
+                footerLabel.SetBounds(footX, metricsBottom + (endBarH - Px(36)) / 2, footW, Px(36));
+
+                LayoutPageShell(left, contentWidth, clientHeight);
+                if (!string.IsNullOrEmpty(activeBranchKey)) HideOverviewControls();
+                mainCard.Invalidate();
+                resourcesCard.Invalidate();
+                Invalidate(false);
             }
             finally
             {
+                resourcesCard.ResumeLayout(false);
                 mainCard.ResumeLayout(false);
                 ResumeLayout(false);
             }
         }
 
+        private static int MeasureLabelWidth(Label label, int maxWidth)
+        {
+            if (label == null) return 20;
+            try
+            {
+                Size sz = UiText.Measure(label.Text ?? "", label.Font,
+                    new Size(1000, Math.Max(1, label.Height)),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                // Label reserves DPI-scaled internal padding when it paints; without
+                // that slack the caption wraps once the layout narrows it. Use the
+                // label's own preferred width (which includes the padding) when larger.
+                int width = sz.Width + 6;
+                try
+                {
+                    int preferred = label.GetPreferredSize(new Size(10000, Math.Max(1, label.Height))).Width;
+                    if (preferred > width) width = preferred;
+                }
+                catch { }
+                return Math.Max(16, Math.Min(maxWidth, width));
+            }
+            catch
+            {
+                return 60;
+            }
+        }
+
+        private void PaintSpeedDivider(object sender, PaintEventArgs e)
+        {
+            if (showingStartup || mainCard == null) return;
+            int midX = mainCard.Width / 2;
+            int y1 = Px(16);
+            int y2 = Math.Max(y1 + 1, mainCard.Height - Px(16));
+            using (var pen = new Pen(DashboardPalette.InnerLine, Math.Max(1f, EffectiveScale)))
+            {
+                e.Graphics.DrawLine(pen, midX, y1, midX, y2);
+            }
+            string windowText = UiLanguage.T("60 秒", "60 s");
+            float scale = EffectiveScale;
+            Font f = B3Fonts.ScaledTextPx(11f, FontStyle.Regular, scale);
+            try
+            {
+                int noteY = mainCard.Height - Px(28);
+                int padX = Px(20);
+                int labelW = Px(42);
+                TextFormatFlags tf = TextFormatFlags.Right | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+                TextRenderer.DrawText(e.Graphics, windowText, f,
+                    new Rectangle(midX - padX - labelW, noteY, labelW, Px(16)),
+                    DashboardPalette.Muted, tf);
+                TextRenderer.DrawText(e.Graphics, windowText, f,
+                    new Rectangle(mainCard.Width - padX - labelW, noteY, labelW, Px(16)),
+                    DashboardPalette.Muted, tf);
+            }
+            finally
+            {
+                f.Dispose();
+            }
+        }
+
         private void PaintMetricDividers(object sender, PaintEventArgs e)
         {
-            using (var ink = new SolidBrush(UiTheme.IsLight
-                ? Color.FromArgb(203, 212, 223) : Color.FromArgb(56, 66, 79)))
+            using (var ink = new SolidBrush(DashboardPalette.Line))
             {
                 foreach (Rectangle line in metricDividers)
-                    if (line.IntersectsWith(e.ClipRectangle)) e.Graphics.FillRectangle(ink, line);
+                    if (!line.IsEmpty && line.IntersectsWith(e.ClipRectangle)) e.Graphics.FillRectangle(ink, line);
             }
         }
 
@@ -1428,27 +3301,652 @@ namespace BasaltLauncher
             }
         }
 
+        private bool IsOnDemandProxyActive()
+        {
+            lock (onDemandProxyGate)
+            {
+                return onDemandProxy != null && onDemandProxy.IsRunning;
+            }
+        }
+
+        private bool IsStandbySleeping()
+        {
+            return onDemandWakeEnabled && IsOnDemandProxyActive() && !running && !busy;
+        }
+
+        // True only while StopServiceAsync(true) is tearing down the engine into
+        // proxy standby. busy/running are still mid-transition there, so
+        // IsStandbySleeping() is false until the finally block completes.
+        private bool stoppingToStandby;
+
+        private int ActiveEnginePort()
+        {
+            return engineInternalPort > 0 ? engineInternalPort : ServerEndpoint.Port;
+        }
+
+        private string ActiveEngineBaseUrl()
+        {
+            return ServerEndpoint.BaseUrlFor(ActiveEnginePort());
+        }
+
+        private bool EnginePortOpen(int timeoutMs = 700)
+        {
+            if (IsOnDemandProxyActive())
+            {
+                if (engineInternalPort <= 0) return false;
+                return PortOpen(engineInternalPort, timeoutMs);
+            }
+            return PortOpen(ServerEndpoint.Port, timeoutMs);
+        }
+
+        private int GetProxyUpstreamPort()
+        {
+            if (!running || busy) return 0;
+            int port = engineInternalPort;
+            if (port <= 0 || port == ServerEndpoint.Port) return 0;
+            return port;
+        }
+
+        private string GetProxyLanApiKey()
+        {
+            if (!lanShareEnabled) return "";
+            string key = (lanServiceApiKey ?? lanApiKey ?? "").Trim();
+            return key;
+        }
+
+        private void OnProxyActivity()
+        {
+            lastServiceActivityUtc = DateTime.UtcNow;
+        }
+
+        private OnDemandWakeStatus BuildProxyWakeStatus()
+        {
+            bool ready = running && loaded && engineInternalPort > 0 && !busy;
+            string state;
+            int progress = 0;
+            string stage = "";
+            string error = "";
+            if (ready)
+            {
+                state = "ready";
+                progress = 100;
+                stage = UiLanguage.T("服务已就绪", "Service ready");
+            }
+            else if (busy || showingStartup || (running && !loaded))
+            {
+                state = "waking";
+                int pct = (int)Math.Round(startupLastPercent);
+                progress = Math.Max(8, Math.Min(99, pct > 0 ? pct : 15));
+                stage = startupStage != null && !string.IsNullOrWhiteSpace(startupStage.Text)
+                    ? startupStage.Text
+                    : UiLanguage.T("正在唤醒模型…", "Waking model…");
+            }
+            else if (!string.IsNullOrWhiteSpace(lastWakeFailureMessage))
+            {
+                state = "failed";
+                progress = 0;
+                error = lastWakeFailureMessage;
+                stage = UiLanguage.T("唤醒失败", "Wake failed");
+            }
+            else
+            {
+                state = "sleeping";
+                progress = 0;
+                stage = UiLanguage.T("休眠待命", "Standby");
+            }
+            return new OnDemandWakeStatus
+            {
+                State = state,
+                Progress = progress,
+                Stage = stage,
+                Model = !string.IsNullOrWhiteSpace(modelDisplayName) ? modelDisplayName : (modelId ?? "Basalt"),
+                Error = error,
+                English = UiLanguage.English
+            };
+        }
+
+        private bool EnsureOnDemandProxyRunning(bool forceRebind = false)
+        {
+            if (!onDemandWakeEnabled || IsDisposed || Disposing) return false;
+            OnDemandProxy oldToDispose = null;
+            lock (onDemandProxyGate)
+            {
+                if (!forceRebind && onDemandProxy != null && onDemandProxy.IsRunning &&
+                    onDemandProxy.ListenPort == ServerEndpoint.Port &&
+                    onDemandProxy.ListenAnyAddress == lanShareEnabled)
+                {
+                    return true;
+                }
+                oldToDispose = onDemandProxy;
+                onDemandProxy = null;
+            }
+            if (oldToDispose != null)
+            {
+                try { oldToDispose.Dispose(); } catch { }
+            }
+
+            if (lanShareEnabled && string.IsNullOrWhiteSpace(lanApiKey))
+            {
+                try { EnsureLanApiKey(true); } catch { }
+            }
+
+            if (!running && !ServerEndpoint.IsFree(ServerEndpoint.Port))
+            {
+                int free = ServerEndpoint.FirstFree(ServerEndpoint.Port);
+                if (free > 0 && free != ServerEndpoint.Port)
+                {
+                    int prev = ServerEndpoint.Port;
+                    ServerEndpoint.Use(free);
+                    UpdateEndpointText();
+                    try { AgentPresets.Retarget(prev, free); } catch { }
+                    SavePreferences();
+                }
+            }
+
+            try
+            {
+                var created = new OnDemandProxy(
+                    ServerEndpoint.Port,
+                    lanShareEnabled,
+                    GetProxyUpstreamPort,
+                    HandleProxyWakeRequestAsync,
+                    BuildProxyWakeStatus,
+                    GetProxyLanApiKey,
+                    OnProxyActivity);
+                lock (onDemandProxyGate)
+                {
+                    if (IsDisposed || Disposing || !onDemandWakeEnabled)
+                    {
+                        try { created.Dispose(); } catch { }
+                        return false;
+                    }
+                    onDemandProxy = created;
+                }
+                lastWakeFailureMessage = null;
+                if (lanShareEnabled)
+                {
+                    lanServiceStateKnown = true;
+                    lanServiceShareEnabled = created.ListenAnyAddress;
+                    lanServiceApiKey = created.ListenAnyAddress ? lanApiKey : null;
+                }
+                else if (!running)
+                {
+                    lanServiceStateKnown = true;
+                    lanServiceShareEnabled = false;
+                    lanServiceApiKey = null;
+                }
+                UpdateLanShareButton();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                DiagnosticsLog.Warn(DiagnosticsArea.Service, "按需唤醒代理", "启动失败",
+                    "无法监听端口 " + ServerEndpoint.Port + "：" + ex.Message, ex.ToString());
+                return false;
+            }
+        }
+
+        private void StopOnDemandProxy()
+        {
+            OnDemandProxy toDispose;
+            lock (onDemandProxyGate)
+            {
+                toDispose = onDemandProxy;
+                onDemandProxy = null;
+            }
+            if (toDispose != null)
+            {
+                try { toDispose.Dispose(); } catch { }
+            }
+            if (!running)
+            {
+                ClearActualLanState();
+                UpdateLanShareButton();
+            }
+        }
+
+        private void ApplyOnDemandWakePreferenceChange()
+        {
+            if (busy || IsDisposed || Disposing) return;
+            if (onDemandWakeEnabled)
+            {
+                if (!running && !IsStandbySleeping())
+                {
+                    footerLabel.Text = UiLanguage.T(
+                        "已开启请求自动唤醒 · 点击“启动服务”后生效",
+                        "Wake-on-request enabled · takes effect after you start the service");
+                    footerLabel.ForeColor = DashboardPalette.Muted;
+                }
+                else if (running && engineInternalPort <= 0)
+                {
+                    footerLabel.Text = UiLanguage.T(
+                        "已开启请求自动唤醒 · 下次启动服务或空闲休眠后切换为按需代理模式",
+                        "Wake-on-request enabled · will switch to on-demand proxy after next start or idle sleep");
+                    footerLabel.ForeColor = DashboardPalette.Muted;
+                }
+            }
+            else
+            {
+                if (!running)
+                {
+                    if (IsOnDemandProxyActive())
+                    {
+                        StopOnDemandProxy();
+                        SetStopped();
+                    }
+                    footerLabel.Text = UiLanguage.T(
+                        "已关闭请求自动唤醒",
+                        "Wake-on-request disabled");
+                    footerLabel.ForeColor = DashboardPalette.Muted;
+                }
+                else if (engineInternalPort > 0)
+                {
+                    footerLabel.Text = UiLanguage.T(
+                        "已关闭请求自动唤醒 · 当前会话将在停止服务后切回直连模式",
+                        "Wake-on-request disabled · current session will return to direct mode after stop");
+                    footerLabel.ForeColor = DashboardPalette.Muted;
+                }
+            }
+            UpdatePageHeaderStatus();
+        }
+
+        private void StopInternalEngineOnExit()
+        {
+            int port = engineInternalPort;
+            engineInternalPort = 0;
+            running = false;
+            loaded = false;
+            requestBusy = false;
+            DeleteLanKeyFile();
+            try
+            {
+                if (port > 0 && PortOpen(port, 150))
+                {
+                    int pid = FindPidByPort(port);
+                    if (pid > 0)
+                    {
+                        using (var listener = Process.GetProcessById(pid))
+                        {
+                            if (ServiceIdentity.Matches(listener, root))
+                            {
+                                var psi = new ProcessStartInfo(
+                                    Path.Combine(Environment.SystemDirectory, "taskkill.exe"),
+                                    "/F /T /PID " + pid)
+                                {
+                                    UseShellExecute = false,
+                                    CreateNoWindow = true
+                                };
+                                using (var stop = Process.Start(psi))
+                                {
+                                    if (stop != null) stop.WaitForExit(3500);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            KillServerProcess();
+            CompleteRunHistory("manual_stop", -1);
+        }
+
+        private Task<OnDemandWakeResult> HandleProxyWakeRequestAsync()
+        {
+            var tcs = new TaskCompletionSource<OnDemandWakeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (IsDisposed || Disposing || !IsHandleCreated)
+            {
+                tcs.TrySetResult(new OnDemandWakeResult
+                {
+                    Ready = false,
+                    ErrorMessage = "Basalt Console is closing."
+                });
+                return tcs.Task;
+            }
+            try
+            {
+                BeginInvoke(new Action(async delegate
+                {
+                    try
+                    {
+                        if (running && engineInternalPort > 0 && !busy)
+                        {
+                            tcs.TrySetResult(new OnDemandWakeResult
+                            {
+                                Ready = true,
+                                UpstreamPort = engineInternalPort
+                            });
+                            return;
+                        }
+                        int spin = 0;
+                        while (busy && spin < 600 && !IsDisposed)
+                        {
+                            await Task.Delay(150);
+                            spin++;
+                        }
+                        if (running && engineInternalPort > 0)
+                        {
+                            tcs.TrySetResult(new OnDemandWakeResult
+                            {
+                                Ready = true,
+                                UpstreamPort = engineInternalPort
+                            });
+                            return;
+                        }
+                        if (!onDemandWakeEnabled || !IsOnDemandProxyActive())
+                        {
+                            tcs.TrySetResult(new OnDemandWakeResult
+                            {
+                                Ready = false,
+                                ErrorMessage = UiLanguage.T("按需唤醒已关闭。", "Wake-on-request is disabled.")
+                            });
+                            return;
+                        }
+                        await StartServiceAsync(true);
+                        if (running && engineInternalPort > 0)
+                        {
+                            tcs.TrySetResult(new OnDemandWakeResult
+                            {
+                                Ready = true,
+                                UpstreamPort = engineInternalPort
+                            });
+                        }
+                        else
+                        {
+                            string err = !string.IsNullOrWhiteSpace(lastWakeFailureMessage)
+                                ? lastWakeFailureMessage
+                                : (lastStartupFailure != null && !string.IsNullOrWhiteSpace(lastStartupFailure.Cause)
+                                    ? lastStartupFailure.Cause
+                                    : UiLanguage.T("自动唤醒引擎失败，请查看控制台运行日志。",
+                                        "Failed to wake the engine; check the console run log."));
+                            tcs.TrySetResult(new OnDemandWakeResult
+                            {
+                                Ready = false,
+                                ErrorMessage = err
+                            });
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        tcs.TrySetResult(new OnDemandWakeResult
+                        {
+                            Ready = false,
+                            ErrorMessage = ex.Message
+                        });
+                    }
+                }));
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetResult(new OnDemandWakeResult
+                {
+                    Ready = false,
+                    ErrorMessage = ex.Message
+                });
+            }
+            return tcs.Task;
+        }
+
+        private void AssignProxyEngineJob(Process process)
+        {
+            if (process == null) return;
+            try
+            {
+                if (proxyEngineJob == null || !proxyEngineJob.IsValid)
+                {
+                    if (proxyEngineJob != null) proxyEngineJob.Dispose();
+                    proxyEngineJob = new EngineProcessJob();
+                }
+                proxyEngineJob.Assign(process);
+            }
+            catch
+            {
+            }
+        }
+
+        private int EffectiveAutoStopSeconds()
+        {
+            if (autoStopSeconds > 0) return autoStopSeconds;
+            return autoStopMinutes > 0 ? autoStopMinutes * 60 : 0;
+        }
+
+        private string FormatIdleCountdownSuffix()
+        {
+            int limitSec = EffectiveAutoStopSeconds();
+            if (limitSec <= 0 || busy || requestBusy || lastServiceActivityUtc == default(DateTime))
+            {
+                return "";
+            }
+            double remainingSec = limitSec - (DateTime.UtcNow - lastServiceActivityUtc).TotalSeconds;
+            if (remainingSec <= 0)
+            {
+                return onDemandWakeEnabled
+                    ? UiLanguage.T(" · 即将休眠", " · sleeping soon")
+                    : UiLanguage.T(" · 即将停止", " · stopping soon");
+            }
+            if (remainingSec < 60.0)
+            {
+                int secs = Math.Max(1, (int)Math.Ceiling(remainingSec));
+                return onDemandWakeEnabled
+                    ? UiLanguage.T(" · " + secs + " 秒后休眠", " · sleeps in " + secs + "s")
+                    : UiLanguage.T(" · " + secs + " 秒后停止", " · stops in " + secs + "s");
+            }
+            int mins = (int)Math.Ceiling(remainingSec / 60.0);
+            return onDemandWakeEnabled
+                ? UiLanguage.T(" · 约 " + mins + " 分钟后休眠", " · sleeps in ~" + mins + "m")
+                : UiLanguage.T(" · 约 " + mins + " 分钟后停止", " · stops in ~" + mins + "m");
+        }
+
+        private string FormatRunningDetailText()
+        {
+            string baseText = UiLanguage.T(
+                (requestBusy ? "运行中 · 正在生成" : "运行中 · 空闲") + " · 端口 " + ServerEndpoint.Port,
+                (requestBusy ? "Running · generating" : "Running · idle") + " · Port " + ServerEndpoint.Port);
+            return baseText + FormatIdleCountdownSuffix();
+        }
+
+        private TrayServiceAction BuildTrayServiceAction()
+        {
+            if (IsDisposed || Disposing || !onDemandWakeEnabled) return null;
+            if (running)
+            {
+                return new TrayServiceAction
+                {
+                    Label = UiLanguage.T("立即休眠释放显存", "Sleep now (free VRAM)"),
+                    Enabled = !busy,
+                    Invoke = delegate
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke(new Action(async delegate { await StopServiceAsync(true); }));
+                        }
+                    }
+                };
+            }
+            if (IsStandbySleeping())
+            {
+                return new TrayServiceAction
+                {
+                    Label = UiLanguage.T("立即唤醒模型", "Wake model now"),
+                    Enabled = !busy,
+                    Invoke = delegate
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke(new Action(async delegate { await StartServiceAsync(false); }));
+                        }
+                    },
+                    SecondaryLabel = UiLanguage.T("停止服务（释放端口）", "Stop service (release port)"),
+                    SecondaryInvoke = delegate
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke(new Action(async delegate { await StopServiceAsync(false); }));
+                        }
+                    }
+                };
+            }
+            return null;
+        }
+
         private void UpdateLanShareButton()
         {
             if (lanShareButton == null)
             {
                 return;
             }
-            bool known = running && lanServiceStateKnown;
+            bool standbyProxy = IsStandbySleeping() || stoppingToStandby;
+            bool known = (running || standbyProxy) && lanServiceStateKnown;
             bool effective = known && lanServiceShareEnabled;
-            bool pending = lanShareEnabled &&
-                (!known || lanServiceShareEnabled != lanShareEnabled);
-            lanShareButton.Text = effective
-                ? (pending
-                    ? UiLanguage.T("局域网共享 · 开（待应用）", "LAN share · on (pending)")
-                    : UiLanguage.T("局域网共享 · 开", "LAN share · on"))
-                : (pending
-                    ? UiLanguage.T("局域网共享 · 待生效", "LAN share · pending")
-                    : UiLanguage.T("局域网共享", "LAN share"));
-            lanShareButton.ForeColor = effective || pending
-                ? Color.FromArgb(240, 166, 58)
-                : Color.FromArgb(166, 178, 191);
+            bool pending = known ? lanServiceShareEnabled != lanShareEnabled : lanShareEnabled;
+            bool lanClosing = effective && pending;
+            bool lanWaiting = pending && !effective;
+
+            lanShareButton.Text = UiLanguage.T("局域网共享", "LAN sharing");
+
+            string lanText;
+            if (effective && !pending) lanText = UiLanguage.T("局域网已开启", "LAN on");
+            else if (lanClosing) lanText = UiLanguage.T("局域网仍开启（待关闭）", "LAN still on (closing)");
+            else if (lanWaiting) lanText = UiLanguage.T("局域网待应用", "LAN pending");
+            else lanText = UiLanguage.T("局域网已关闭", "LAN off");
+
+            lanShareButton.AccessibleName = lanText;
+
+            if (effective && !pending)
+            {
+                lanShareButton.BadgeText = UiLanguage.T("开", "ON");
+                lanShareButton.BadgeColor = DashboardPalette.Green;
+            }
+            else if (lanClosing)
+            {
+                lanShareButton.BadgeText = UiLanguage.T("待关闭", "Off");
+                lanShareButton.BadgeColor = DashboardPalette.Warning;
+            }
+            else if (lanWaiting)
+            {
+                lanShareButton.BadgeText = UiLanguage.T("待", "···");
+                lanShareButton.BadgeColor = DashboardPalette.Warning;
+            }
+            else
+            {
+                lanShareButton.BadgeText = "";
+            }
+            if (footerTip != null) footerTip.SetToolTip(lanShareButton, lanShareButton.AccessibleName);
             lanShareButton.Invalidate();
+            SyncLanCompanionService(effective);
+            PageBranch lanBranch;
+            if (pageBranches != null && pageBranches.TryGetValue("lanShare", out lanBranch) &&
+                lanBranch != null && lanBranch.Stack.Count > 0)
+            {
+                var lanPage = lanBranch.Stack[0].Page as LanShareForm;
+                if (lanPage != null && !lanPage.IsDisposed)
+                {
+                    lanPage.SyncServiceStatus(running || standbyProxy, effective, known, ServerEndpoint.Port, modelId);
+                }
+            }
+        }
+
+        private LanCompanionService GetLanCompanionService()
+        {
+            lock (lanCompanionGate)
+            {
+                return lanCompanion;
+            }
+        }
+
+        private LanCompanionState BuildLanCompanionState()
+        {
+            bool standbyProxy = IsStandbySleeping() || stoppingToStandby;
+            bool known = (running || standbyProxy) && lanServiceStateKnown;
+            bool active = known && lanServiceShareEnabled;
+            string key = active ? ((lanServiceApiKey ?? lanApiKey ?? "").Trim()) : "";
+            string model = !string.IsNullOrWhiteSpace(modelId)
+                ? modelId.Trim()
+                : (selectedModelAlias ?? "").Trim();
+            string hostName = "";
+            try { hostName = Environment.MachineName; } catch { }
+            return new LanCompanionState
+            {
+                ApiPort = ServerEndpoint.Port,
+                ApiKey = key,
+                ModelName = model,
+                Running = running || standbyProxy,
+                LanActive = active,
+                HostName = hostName
+            };
+        }
+
+        private void PollLanPairingPrompt()
+        {
+            if (lanPairPromptOpen || IsDisposed || Disposing) return;
+            Form activeForm = Form.ActiveForm;
+            if (activeForm != null && activeForm != this) return;
+            LanCompanionService companion = GetLanCompanionService();
+            if (companion == null) return;
+            LanPairRequest request = companion.NextPendingPairingPrompt();
+            if (request == null) return;
+            lanPairPromptOpen = true;
+            bool allow = false;
+            try
+            {
+                if (TrayHost.Background)
+                {
+                    TrayHost.RestoreIfBackground();
+                }
+                if (!Visible) Show();
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                Activate();
+                string currentModel = !string.IsNullOrWhiteSpace(modelId)
+                    ? modelId.Trim()
+                    : (selectedModelAlias ?? "").Trim();
+                using (var dialog = new LanPairDialog(request, currentModel))
+                {
+                    allow = dialog.ShowDialog(this) == DialogResult.OK;
+                }
+            }
+            catch
+            {
+                allow = false;
+            }
+            finally
+            {
+                lanPairPromptOpen = false;
+            }
+            try { companion.ResolvePairing(request.RequestId, allow); } catch { }
+        }
+
+        private void SyncLanCompanionService(bool lanActive)
+        {
+            string activeKey = (lanServiceApiKey ?? lanApiKey ?? "").Trim();
+            bool shouldRun = lanActive && activeKey.Length > 0 && !IsDisposed && !Disposing;
+            LanCompanionService toDispose = null;
+            lock (lanCompanionGate)
+            {
+                if (shouldRun)
+                {
+                    if (lanCompanion == null || !lanCompanion.IsRunning)
+                    {
+                        toDispose = lanCompanion;
+                        lanCompanion = null;
+                        try
+                        {
+                            lanCompanion = new LanCompanionService(BuildLanCompanionState);
+                        }
+                        catch
+                        {
+                            lanCompanion = null;
+                        }
+                    }
+                }
+                else if (lanCompanion != null)
+                {
+                    toDispose = lanCompanion;
+                    lanCompanion = null;
+                }
+            }
+            if (toDispose != null)
+            {
+                try { toDispose.Dispose(); } catch { }
+            }
         }
 
         private bool NeedsSetup()
@@ -1475,9 +3973,9 @@ namespace BasaltLauncher
         private bool HasBasaltListener()
         {
             bool wasRunning = false;
-            if (PortOpen())
+            if (EnginePortOpen())
             {
-                int pid = FindPidByPort();
+                int pid = FindPidByPort(ActiveEnginePort());
                 if (pid != 0)
                 {
                     try
@@ -1505,7 +4003,7 @@ namespace BasaltLauncher
                 : UiLanguage.T("服务重启中 · ", "Restarting · ");
             footerLabel.Text = restartFooter = restoring ? UiLanguage.T("正在恢复原配置", "Restoring settings")
                 : UiLanguage.T("正在应用新配置", "Applying settings");
-            footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+            footerLabel.ForeColor = DashboardPalette.Warning;
         }
 
         private async Task ApplyWizardAsync(SetupWizardForm wizard, string newRoot, bool restart)
@@ -1592,7 +4090,7 @@ namespace BasaltLauncher
                         }
                         footerLabel.Text = UiLanguage.T("已取消应用新配置，已恢复原配置。",
                             "New setup cancelled; previous settings restored.");
-                        footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                        footerLabel.ForeColor = DashboardPalette.Warning;
                         return;
                     }
                     failure = "新配置启动失败";
@@ -1652,6 +4150,8 @@ namespace BasaltLauncher
             if (!sameRoot)
             {
                 InvalidateEngineRecoveryContext();
+                lastEngineCheckKey = "";
+                lastBasaltUpdateCheckUtc = DateTime.MinValue;
                 localBasaltVersion = null;
                 engineChannel = null;
                 latestReleaseTag = null;
@@ -1662,6 +4162,8 @@ namespace BasaltLauncher
             else if (wizard.WizardReidentifiedEngine)
             {
                 InvalidateEngineRecoveryContext();
+                lastEngineCheckKey = "";
+                lastBasaltUpdateCheckUtc = DateTime.MinValue;
                 localBasaltVersion = null;
                 InvalidateEngineCaches();
                 engineChannel = EngineChannelDetector.Detect(root, false);
@@ -1722,7 +4224,7 @@ namespace BasaltLauncher
             else if (!wizard.HasModel)
             {
                 footerLabel.Text = "已保存目录 · 请放入模型后重开向导";
-                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                footerLabel.ForeColor = DashboardPalette.Warning;
             }
             else
             {
@@ -1732,14 +4234,136 @@ namespace BasaltLauncher
             }
         }
 
+        private async Task ShowEngineTuningPageAsync()
+        {
+            UiSyncContext.Ensure();
+            if (engineTuningOpening)
+            {
+                if (HasOpenPrimaryPage("tuning"))
+                    NavigateToPrimary("tuning", null,
+                        UiLanguage.T("性能调优", "Performance tuning"), tuningButton);
+                return;
+            }
+            if (busy || IsSetupBlocking || updateInProgress || launcherUpdateInProgress || HasActiveModalPage())
+                return;
+            if (string.IsNullOrWhiteSpace(root) || !RuntimeLayout.IsRoot(root))
+            {
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                footerLabel.Text = UiLanguage.T("请先配置 Basalt 运行目录。", "Configure a Basalt runtime folder first.");
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(selectedModelPath) || !File.Exists(selectedModelPath))
+            {
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                footerLabel.Text = UiLanguage.T("请先在配置向导中选择模型。", "Choose a model in the setup wizard first.");
+                return;
+            }
+            string target = Path.GetFullPath(root);
+            string path = selectedModelPath;
+            string alias = selectedModelAlias;
+            engineTuningOpening = true;
+            try
+            {
+                EngineTuning tuning = EngineTuning.Load(target, path, alias);
+                if (tuning == null)
+                    throw new InvalidOperationException(UiLanguage.T("没有找到可用的性能配置。", "No usable performance profile was found."));
+                tuning.TuningContext = SetupWizardForm.ContextTokens[ContextPresets.Correct(tuning.ModelInfo, selectedContext)];
+                EngineTuning capturedInitial = null, capturedEdited = null;
+                string capturedProfile = "";
+                EngineTuning capturedProfileTuning = null;
+                using (var dialog = new EngineTuningForm(target, path, tuning, alias))
+                {
+                    dialog.FormClosed += delegate
+                    {
+                        capturedInitial = dialog.InitialValues;
+                        capturedEdited = dialog.EditedValues;
+                        capturedProfile = dialog.StagedAutoProfile;
+                        capturedProfileTuning = dialog.StagedAutoProfileTuning;
+                    };
+                    DialogResult result = await ShowPageForResultAsync(dialog, "tuning",
+                        UiLanguage.T("性能调优", "Performance tuning"), tuningButton);
+                    if (result != DialogResult.OK) return;
+                }
+                bool tuningChanged = capturedEdited != null && capturedInitial != null &&
+                    !capturedInitial.SameSettings(capturedEdited);
+                bool profileChanged = !string.IsNullOrEmpty(capturedProfile) && capturedProfileTuning != null;
+                if (!tuningChanged && !profileChanged)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Muted;
+                    footerLabel.Text = UiLanguage.T("性能调优未修改", "Tuning unchanged");
+                    return;
+                }
+                var snapshots = CapturePresetSnapshots(target);
+                snapshots.Add(CaptureFile(LauncherStorage.PrefsWritePath));
+                await ApplyServiceSettingsAsync(UiLanguage.T("性能调优", "Performance tuning"),
+                    delegate
+                    {
+                        if (tuningChanged)
+                        {
+                            if (capturedEdited.Save(target, path, alias) == 0)
+                                throw new IOException(UiLanguage.T("没有找到可写入的性能配置。",
+                                    "No matching performance configuration."));
+                        }
+                        if (profileChanged)
+                        {
+                            try
+                            {
+                                BasaltModelInfo info = ContextPresets.Inspect(path);
+                                if (info != null && info.Valid)
+                                {
+                                    EngineTuning persistedTuning = tuningChanged
+                                        ? (EngineTuning.Load(target, path, alias) ?? capturedProfileTuning)
+                                        : capturedProfileTuning;
+                                    EngineTuning.SaveAutoProfileSelection(target, info, alias,
+                                        capturedProfile, persistedTuning);
+                                }
+                            }
+                            catch
+                            {
+                                // The profile label is cosmetic; the saved values are authoritative.
+                            }
+                        }
+                    },
+                    delegate
+                    {
+                        string restoreError;
+                        RestorePresetSnapshots(snapshots, out restoreError);
+                    });
+            }
+            catch (Exception ex)
+            {
+                FailureDialog.ShowError(this, UiLanguage.T("性能调优失败", "Performance tuning failed"), "",
+                    ex, DiagnosticsArea.Config, null);
+            }
+            finally
+            {
+                engineTuningOpening = false;
+            }
+        }
+
         private async Task ShowSetupWizardAsync()
         {
-            if (busy || setupOpen || gpuDialogOpen)
+            UiSyncContext.Ensure();
+            if (setupOpen)
+            {
+                if (HasOpenPrimaryPage("setup"))
+                {
+                    NavigateToPrimary("setup", null, UiLanguage.T("配置向导", "Setup wizard"), setupButton);
+                }
+                else
+                {
+                    footerLabel.ForeColor = DashboardPalette.Muted;
+                    footerLabel.Text = UiLanguage.T("正在应用配置，请稍候…", "Applying configuration…");
+                }
+                return;
+            }
+            if (busy)
             {
                 return;
             }
 
             setupOpen = true;
+            bool wizardSaved = false;
             try
             {
                 bool langBefore = UiLanguage.English;
@@ -1747,7 +4371,8 @@ namespace BasaltLauncher
                 using (var wizard = new SetupWizardForm(root, selectedContext,
                     selectedModelPath, selectedModelAlias))
                 {
-                    DialogResult wizardResult = wizard.ShowDialog(this);
+                    DialogResult wizardResult = await ShowPageForResultAsync(wizard, "setup",
+                        UiLanguage.T("配置向导", "Setup wizard"), setupButton);
                     // The wizard's settings can change the language, the zoom
                     // level and the close button behavior; apply them only when
                     // they actually changed so closing the wizard stays instant.
@@ -1774,7 +4399,7 @@ namespace BasaltLauncher
                         !string.Equals(selectedModelAlias ?? "", wizard.SelectedModelAlias ?? "",
                             StringComparison.OrdinalIgnoreCase);
                     // A timed-out metrics poll can clear running while Basalt still owns the port.
-                    bool needsRestart = change || wizard.TuningChanged;
+                    bool needsRestart = change;
                     bool listenerFound = needsRestart && !running && await Task.Run(() => HasBasaltListener());
                     bool restart = needsRestart && (running || listenerFound);
                     if (restart) TrayHost.RestoreIfBackground();
@@ -1793,6 +4418,7 @@ namespace BasaltLauncher
                         MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
                     await ApplyWizardAsync(wizard, newRoot, restart);
+                    wizardSaved = true;
                 }
             }
             catch (Exception ex)
@@ -1826,9 +4452,740 @@ namespace BasaltLauncher
             if (!RuntimeLayout.IsRoot(root))
             {
                 footerLabel.Text = "默认目录已设置 · 点“配置向导”";
-                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                footerLabel.ForeColor = DashboardPalette.Warning;
+            }
+            else if (wizardSaved)
+            {
+                Task _ = CheckForUpdatesAsync(false);
             }
             ApplyLanguage();
+        }
+
+        public void ApplyB3Theme()
+        {
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
+            if (logoBox != null) logoBox.BackColor = Color.Transparent;
+            if (titleLabel != null)
+            {
+                titleLabel.BackColor = Color.Transparent;
+                titleLabel.ForeColor = DashboardPalette.Ink;
+            }
+            if (statusLabel != null) statusLabel.BackColor = Color.Transparent;
+            if (modeLabel != null)
+            {
+                modeLabel.BackColor = Color.Transparent;
+                modeLabel.ForeColor = DashboardPalette.Muted;
+            }
+            if (resourcesTitleLabel != null)
+            {
+                resourcesTitleLabel.BackColor = Color.Transparent;
+                resourcesTitleLabel.ForeColor = DashboardPalette.Ink;
+            }
+            if (deviceSummaryLabel != null)
+            {
+                deviceSummaryLabel.BackColor = Color.Transparent;
+                deviceSummaryLabel.ForeColor = DashboardPalette.Muted;
+            }
+            if (footerLabel != null) footerLabel.BackColor = Color.Transparent;
+            if (detailLabel != null) detailLabel.ForeColor = DashboardPalette.Muted;
+            if (prefillNoteLabel != null) prefillNoteLabel.ForeColor = DashboardPalette.Muted;
+            if (startupStage != null) startupStage.ForeColor = DashboardPalette.Ink;
+            if (startupPercent != null) startupPercent.ForeColor = DashboardPalette.Accent;
+            if (startupSubtitle != null) startupSubtitle.ForeColor = DashboardPalette.Muted;
+            if (startupElapsed != null) startupElapsed.ForeColor = DashboardPalette.Muted;
+            if (startupFeedback != null) startupFeedback.ForeColor = DashboardPalette.Muted;
+            if (startupLogLink != null)
+            {
+                startupLogLink.BackColor = Color.Transparent;
+                startupLogLink.LinkColor = DashboardPalette.Accent;
+                startupLogLink.ActiveLinkColor = DashboardPalette.Accent;
+                startupLogLink.VisitedLinkColor = DashboardPalette.Accent;
+                startupLogLink.DisabledLinkColor = DashboardPalette.Muted;
+            }
+            if (startupMilestones != null) startupMilestones.ApplyPalette();
+            if (launcherUpdateNotice != null)
+            {
+                launcherUpdateNotice.Invalidate();
+            }
+            if (statusDot != null && statusLabel != null)
+            {
+                bool standby = IsStandbySleeping();
+                Color dotCol = lastState != null && running
+                    ? (loaded ? DashboardPalette.Green : DashboardPalette.Warning)
+                    : (showingStartup || busy ? DashboardPalette.Warning
+                        : (standby ? DashboardPalette.Accent : DashboardPalette.Muted));
+                statusDot.DotColor = dotCol;
+                statusLabel.ForeColor = showingStartup || busy
+                    ? DashboardPalette.Warning
+                    : (running ? (loaded ? DashboardPalette.Green : DashboardPalette.Warning)
+                        : (standby ? DashboardPalette.Accent : DashboardPalette.Muted));
+            }
+            UpdateLanShareButton();
+            UpdateAutoStopButton();
+            if (pageHeaderPanel != null)
+            {
+                pageHeaderPanel.BackColor = DashboardPalette.WorkspaceBack;
+                pageHost.BackColor = DashboardPalette.WorkspaceBack;
+                pageTitleLabel.ForeColor = DashboardPalette.Ink;
+                pageBackButton.BackColor = DashboardPalette.WorkspaceBack;
+                pageStatusButton.BackColor = DashboardPalette.WorkspaceBack;
+                pageHeaderPanel.Invalidate(true);
+            }
+            ApplyThemeToCachedPages();
+            ApplyWindowTheme(true);
+            Invalidate(true);
+        }
+
+        private void ShowSettingsDialog()
+        {
+            if (settingsOpen)
+            {
+                NavigateToPrimary("settings", null, UiLanguage.T("设置", "Settings"), settingsButton);
+                return;
+            }
+            if (busy || updateInProgress || launcherUpdateInProgress)
+            {
+                return;
+            }
+            if (HasActiveModalPage()) return;
+            settingsOpen = true;
+            bool opened = false;
+            try
+            {
+                opened = NavigateToPrimary("settings", delegate
+                {
+                    var dialog = new SettingsForm(
+                        UiLanguage.English,
+                        TrayHost.CloseToTray,
+                        UiZoom.Percent,
+                        PerformanceOverlayPreference.Enabled,
+                        openWebOnStart);
+                    settingsPage = dialog;
+                    dialog.AutoStopPolicyLocked = busy;
+                    dialog.SettingsSaved += delegate(SettingsForm saved)
+                    {
+                        int previousAutoStopSec = EffectiveAutoStopSeconds();
+                        bool previousWake = onDemandWakeEnabled;
+                        openWebOnStart = saved.SelectedOpenWebOnStart;
+                        onDemandWakeEnabled = saved.SelectedOnDemandWake;
+                        if (saved.SelectedAutoStopSeconds != previousAutoStopSec)
+                        {
+                            LoadAutoStopPreference();
+                            lastServiceActivityUtc = DateTime.UtcNow;
+                        }
+                        if (onDemandWakeEnabled != previousWake)
+                        {
+                            ApplyOnDemandWakePreferenceChange();
+                        }
+                    };
+                    dialog.FormClosed += delegate
+                    {
+                        if (ReferenceEquals(settingsPage, dialog)) settingsPage = null;
+                        settingsOpen = false;
+                        InvalidateEngineRecoveryContext();
+                        UpdatePageHeaderStatus();
+                    };
+                    return dialog;
+                }, UiLanguage.T("设置", "Settings"), settingsButton);
+            }
+            finally
+            {
+                if (!opened)
+                {
+                    settingsOpen = false;
+                    settingsPage = null;
+                }
+            }
+        }
+
+        private void OpenMaintenancePage()
+        {
+            if (!pageShellReady || IsDisposed) return;
+            if (maintenancePage != null && !maintenancePage.IsDisposed)
+            {
+                // A logs page may be above maintenance. Pop it through the ordinary
+                // close path so Back cannot reopen a stale child above its parent.
+                if (activePageEntry != null && activePageEntry.Page is LogTableForm &&
+                    ActiveBranch != null && ActiveBranch.Stack.Count > 1 &&
+                    ActiveBranch.Stack[ActiveBranch.Stack.Count - 2].Page == maintenancePage)
+                    activePageEntry.Page.Close();
+                BringExistingPage(maintenancePage);
+                maintenancePage.RefreshData();
+                return;
+            }
+            var page = new MaintenancePage();
+            page.ConsoleVersionProvider = delegate { return "v" + LauncherUpdateChecker.CurrentVersion; };
+            page.EngineVersionProvider = delegate { return BasaltVersionLabel(); };
+            page.ChannelProvider = MaintenanceChannelText;
+            page.ConsoleUpdateReady = delegate { return pendingLauncherUpdate != null; };
+            page.CheckConsoleUpdate = CheckLauncherUpdateFromMaintenanceAsync;
+            page.CheckEngineUpdate = CheckEngineUpdateFromMaintenanceAsync;
+            page.RecoveryAvailableProvider = delegate { return engineRecoveryOffered; };
+            page.RecoveryReasonProvider = delegate
+            {
+                string tag = GetRecoveryTagForCurrentRoot();
+                string reason = string.IsNullOrWhiteSpace(engineRecoveryReason)
+                    ? UiLanguage.T("需要核对此版本的原始文件。本地使用不受影响。",
+                        "Verify the original files for this version. Local use is unaffected.")
+                    : engineRecoveryReason;
+                if (!string.IsNullOrWhiteSpace(tag))
+                    reason += UiLanguage.T("\n当前探测版本：" + tag + "。", "\nDetected version: " + tag + ".");
+                return reason;
+            };
+            page.RecoverFromZip = RecoverEngineFromZipAsync;
+            page.RecoverFromDownload = RecoverEngineFromDownloadAsync;
+            page.CancelRecovery = CancelOfficialRecoveryOperation;
+            page.OpenLogs = delegate
+            {
+                OpenLogsPage(serviceTrace == null ? DiagnosticsLog.LastOperationId : serviceTrace.Id,
+                    DiagnosticsLog.LauncherLogPath(root));
+            };
+            page.FormClosed += delegate
+            {
+                if (ReferenceEquals(maintenancePage, page)) maintenancePage = null;
+            };
+            maintenancePage = page;
+            if (!OpenTransientPage(page, UiLanguage.T("版本与维护", "Versions & maintenance"), false, null))
+            {
+                maintenancePage = null;
+            }
+        }
+
+        private string MaintenanceChannelText()
+        {
+            try
+            {
+                EngineChannelSnapshot channel = ValidationEngineChannel();
+                if (channel == null) return UiLanguage.T("未检测", "Not detected");
+                string label = UiLanguage.T(channel.LabelZh, channel.LabelEn);
+                if (channel.IsCommunity) return label;
+                if (channel.State == EngineChannelState.Confirmed &&
+                    channel.Kind == EngineChannelKind.OfficialBlackwell)
+                    return label;
+                if (channel.State == EngineChannelState.Conflict)
+                    return label + UiLanguage.T(" · 来源冲突", " · source conflict");
+                if (channel.State == EngineChannelState.InstalledUnconfirmed)
+                    return label + UiLanguage.T(" · 待核验", " · needs verification");
+                return label;
+            }
+            catch
+            {
+                return UiLanguage.T("未检测", "Not detected");
+            }
+        }
+
+        private async Task<string> CheckLauncherUpdateFromMaintenanceAsync()
+        {
+            if (busy || IsSetupBlocking || launcherUpdateInProgress || updateInProgress)
+                return UiLanguage.T("当前任务完成后可检查更新。", "Finish the current operation before checking for updates.");
+            if (launcherUpdateCheckRunning)
+                return UiLanguage.T("正在检查控制台版本…", "Checking console version…");
+            if (pendingLauncherUpdate != null)
+            {
+                await StartLauncherUpdateAsync();
+                return launcherUpdateButton.Text;
+            }
+            bool failed = false;
+            bool found = false;
+            try
+            {
+                found = await CheckLauncherUpdateAsync(true);
+                failed = launcherUpdateCheckFailed;
+            }
+            catch (Exception ex)
+            {
+                failed = true;
+                return UiLanguage.T("暂时无法连接更新服务：", "Update service unavailable: ") + ex.Message;
+            }
+            if (found)
+            {
+                string tag = pendingLauncherUpdate != null ? pendingLauncherUpdate.Tag : "";
+                return UiLanguage.T("发现控制台新版本 " + tag + "，点击「更新控制台」安装。",
+                    "Console update " + tag + " available. Choose Update console to install.");
+            }
+            if (failed)
+                return UiLanguage.T("暂时无法连接更新服务，请稍后重试。",
+                    "Update service is temporarily unreachable. Try again later.");
+            return UiLanguage.T("控制台 v" + LauncherUpdateChecker.CurrentVersion + " 已是最新。",
+                "Control panel v" + LauncherUpdateChecker.CurrentVersion + " is up to date.");
+        }
+
+        private async Task<string> CheckEngineUpdateFromMaintenanceAsync()
+        {
+            await CheckForUpdatesAsync(true);
+            if (IsDisposed) return "";
+            if (engineRecoveryOffered)
+            {
+                string tag = GetRecoveryTagForCurrentRoot();
+                return UiLanguage.T(
+                    "需要核对此版本的原始文件。本地使用不受影响。" +
+                        (string.IsNullOrWhiteSpace(tag) ? "" : "（探测版本 " + tag + "）"),
+                    "Verify the original files for this version. Local use is unaffected." +
+                        (string.IsNullOrWhiteSpace(tag) ? "" : " (detected " + tag + ")"));
+            }
+            string version = BasaltVersionLabel();
+            if (basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag))
+            {
+                return UiLanguage.T("发现引擎新版本 " + latestReleaseTag + "；可在服务概览按提示确认更新。",
+                    "Engine update " + latestReleaseTag + " is available; confirm the update from the overview.");
+            }
+            int successColor = Color.FromArgb(88, 101, 116).ToArgb();
+            if (!string.IsNullOrWhiteSpace(footerLabel.Text) &&
+                footerLabel.ForeColor.ToArgb() != successColor)
+                return version + " · " + footerLabel.Text;
+            return version + UiLanguage.T(" · 已是最新", " · up to date");
+        }
+
+        private string GetRecoveryTagForCurrentRoot()
+        {
+            try
+            {
+                EngineChannelSnapshot snapshot = engineChannel;
+                if (snapshot == null || string.IsNullOrWhiteSpace(root) ||
+                    !string.Equals(EngineChannelDetector.NormalizeRoot(snapshot.Root),
+                        EngineChannelDetector.NormalizeRoot(root), StringComparison.OrdinalIgnoreCase))
+                    snapshot = ValidationEngineChannel();
+                string tag = OfficialEngineRecovery.SuggestedRecoveryTag(snapshot);
+                if (string.IsNullOrWhiteSpace(tag) && engineChannel != null)
+                    tag = OfficialEngineRecovery.SuggestedRecoveryTag(engineChannel);
+                return tag ?? "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private void CancelOfficialRecoveryOperation()
+        {
+            try
+            {
+                if (updateCancelSource != null && updateCancelAllowed)
+                    updateCancelSource.Cancel();
+            }
+            catch
+            {
+            }
+        }
+
+        private async Task<string> RecoverEngineFromZipAsync()
+        {
+            if (IsDisposed) return "";
+            if (updateInProgress || launcherUpdateInProgress || busy || IsSetupBlocking)
+                throw new InvalidOperationException(UiLanguage.T(
+                    "当前有其他任务正在运行，请稍后再试；未改动任何文件。",
+                    "Another task is running; try again later. Nothing was changed."));
+            string expectedRoot = root;
+            if (string.IsNullOrWhiteSpace(expectedRoot) || !Directory.Exists(expectedRoot))
+                throw new InvalidOperationException(UiLanguage.T(
+                    "当前引擎目录不存在，无法核对。", "The current engine folder does not exist."));
+            string zipPath = null;
+            using (var dialog = new OpenFileDialog())
+            {
+                dialog.Title = UiLanguage.T("选择原版官方 ZIP", "Choose original official ZIP");
+                dialog.Filter = "Basalt 官方 ZIP (*.zip)|*.zip|" +
+                    UiLanguage.T("所有文件", "All files") + " (*.*)|*.*";
+                dialog.CheckFileExists = true;
+                dialog.Multiselect = false;
+                dialog.RestoreDirectory = true;
+                dialog.InitialDirectory = expectedRoot;
+                if (dialog.ShowDialog(this) != DialogResult.OK)
+                    return UiLanguage.T("已取消选择 ZIP，当前目录未改动。",
+                        "ZIP selection cancelled; nothing was changed.");
+                zipPath = dialog.FileName;
+            }
+            if (IsDisposed || !Directory.Exists(expectedRoot)) return "";
+            int revision = basaltStatusRevision;
+            int contextGeneration = engineContextGeneration;
+            if (!IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
+                throw new InvalidOperationException(UiLanguage.T(
+                    "引擎目录已变化，请重新检查后再试；未改动任何文件。",
+                    "The engine folder changed; check again. Nothing was changed."));
+            OfficialRecoveryOutcome outcome = await RunOfficialRecoveryAsync(expectedRoot,
+                delegate(CancellationToken token, Action<int, long, long> progress)
+                {
+                    return OfficialEngineRecovery.RecoverFromLocalZip(expectedRoot, zipPath, token,
+                        delegate { return IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration); });
+                }, revision, contextGeneration,
+                delegate(string text)
+                {
+                    if (!IsDisposed && maintenancePage != null && !maintenancePage.IsDisposed)
+                        maintenancePage.SetRecoveryStatus(text, DashboardPalette.Warning);
+                });
+            return await CompleteOfficialRecoveryAsync(outcome, expectedRoot, revision, contextGeneration);
+        }
+
+        private async Task<string> RecoverEngineFromDownloadAsync()
+        {
+            if (IsDisposed) return "";
+            if (updateInProgress || launcherUpdateInProgress || busy || IsSetupBlocking)
+                throw new InvalidOperationException(UiLanguage.T(
+                    "当前有其他任务正在运行，请稍后再试；未改动任何文件。",
+                    "Another task is running; try again later. Nothing was changed."));
+            string expectedRoot = root;
+            if (string.IsNullOrWhiteSpace(expectedRoot) || !Directory.Exists(expectedRoot))
+                throw new InvalidOperationException(UiLanguage.T(
+                    "当前引擎目录不存在，无法核对。", "The current engine folder does not exist."));
+            string tag = GetRecoveryTagForCurrentRoot();
+            if (string.IsNullOrWhiteSpace(tag))
+                throw new InvalidOperationException(UiLanguage.T(
+                    "未探测到当前引擎的可用官方版本号，无法自动选择同版官方包；请选择已有原版 ZIP。",
+                    "No usable official version was detected, so the matching package cannot be selected; choose the existing official ZIP instead."));
+            int revision = basaltStatusRevision;
+            int contextGeneration = engineContextGeneration;
+            if (!IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
+                throw new InvalidOperationException(UiLanguage.T(
+                    "引擎目录已变化，请重新检查后再试；未改动任何文件。",
+                    "The engine folder changed; check again. Nothing was changed."));
+            BasaltReleaseAsset asset = null;
+            OfficialRecoveryOutcome metadataOutcome = null;
+            if (maintenancePage != null && !maintenancePage.IsDisposed)
+                maintenancePage.SetRecoveryStatus(UiLanguage.T("正在读取官方发布清单…", "Reading official manifest…"),
+                    DashboardPalette.Warning);
+            updateInProgress = true;
+            updateCancelSource = new CancellationTokenSource();
+            updateCancelAllowed = true;
+            CancellationToken metadataToken = updateCancelSource.Token;
+            try
+            {
+                SetOperationBusy(true);
+                BasaltReleaseAsset fetchedAsset = null;
+                OfficialRecoveryOutcome fetchedOutcome = await AwaitUpdateCheck<OfficialRecoveryOutcome>(
+                    delegate(CancellationToken ct)
+                    {
+                        BasaltReleaseAsset localAsset;
+                        OfficialRecoveryOutcome result = OfficialEngineRecovery.FetchRecoveryAssetForDownload(
+                            expectedRoot, tag, WindowsArchitecture.CurrentOs, ct, out localAsset);
+                        if (result != null && result.Success) fetchedAsset = localAsset;
+                        return result;
+                    }, BasaltUpdateCheckTimeoutMs, "官方发布清单检查超时", metadataToken);
+                if (metadataToken.IsCancellationRequested)
+                    return UiLanguage.T("已取消下载核对，当前目录与设置未改动。",
+                        "Download verification cancelled; nothing was changed.");
+                if (fetchedOutcome != null && fetchedOutcome.Success) asset = fetchedAsset;
+                else
+                {
+                    metadataOutcome = fetchedOutcome ??
+                        OfficialEngineRecovery.ClassifyManifestFetchFailure(tag,
+                            new InvalidOperationException("官方发布清单检查未返回结果"));
+                }
+            }
+            catch (Exception ex)
+            {
+                if (metadataToken.IsCancellationRequested)
+                    return UiLanguage.T("已取消下载核对，当前目录与设置未改动。",
+                        "Download verification cancelled; nothing was changed.");
+                metadataOutcome = OfficialEngineRecovery.ClassifyManifestFetchFailure(tag, ex);
+            }
+            finally
+            {
+                updateCancelAllowed = false;
+                if (updateCancelSource != null)
+                {
+                    try { updateCancelSource.Dispose(); } catch { }
+                    updateCancelSource = null;
+                }
+                updateInProgress = false;
+                if (!IsDisposed) SetOperationBusy(false);
+            }
+            if (IsDisposed) return "";
+            if (asset == null)
+            {
+                if (metadataOutcome == null)
+                {
+                    metadataOutcome = OfficialEngineRecovery.ClassifyManifestFetchFailure(
+                        tag, new InvalidOperationException("无法读取官方发布清单。"));
+                }
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                footerLabel.Text = metadataOutcome.Code == "manifest_missing"
+                    ? UiLanguage.T("该历史版本未提供官方签名清单，当前目录与设置未改动；旧目录可继续使用。",
+                        "This historical release has no official signed manifest; nothing changed and the old folder can still be used.")
+                    : UiLanguage.T("暂时无法验证官方版本，当前目录与设置未改动。",
+                        "Verification temporarily unavailable; nothing was changed.");
+                throw new InvalidOperationException(DescribeMetadataFailure(metadataOutcome, tag));
+            }
+            if (!IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
+                throw new InvalidOperationException(UiLanguage.T(
+                    "引擎目录已变化，请重新检查后再试；未改动任何文件。",
+                    "The engine folder changed; check again. Nothing was changed."));
+            if (!OfficialRecoveryDownloadConfirmForm.Ask(this, tag, asset))
+                return UiLanguage.T("已取消下载核对，当前目录与设置未改动。",
+                    "Download verification cancelled; nothing was changed.");
+            if (IsDisposed) return "";
+            if (!IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
+                throw new InvalidOperationException(UiLanguage.T(
+                    "引擎目录已变化，请重新检查后再试；未改动任何文件。",
+                    "The engine folder changed; check again. Nothing was changed."));
+            OfficialRecoveryOutcome outcome = await RunOfficialRecoveryAsync(expectedRoot,
+                delegate(CancellationToken token, Action<int, long, long> progress)
+                {
+                    return OfficialEngineRecovery.RecoverFromVerifiedAsset(expectedRoot, tag, asset,
+                        progress, token,
+                        delegate { return IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration); });
+                }, revision, contextGeneration,
+                delegate(string text)
+                {
+                    if (!IsDisposed && maintenancePage != null && !maintenancePage.IsDisposed)
+                        maintenancePage.SetRecoveryStatus(text, DashboardPalette.Warning);
+                });
+            return await CompleteOfficialRecoveryAsync(outcome, expectedRoot, revision, contextGeneration);
+        }
+
+        private string DescribeMetadataFailure(OfficialRecoveryOutcome outcome, string tag)
+        {
+            if (outcome == null) return UiLanguage.T("暂时无法验证官方版本，当前目录与设置未改动。",
+                "Verification temporarily unavailable; nothing was changed.");
+            if (outcome.MissingManifest || outcome.Code == "manifest_missing")
+            {
+                return UiLanguage.T(
+                    "官方版本 " + tag + " 的 Release 未提供签名清单 release.json / release.json.minisig；当前目录、文件与设置均未改动。旧目录可继续使用，无需删除或替换；如需使用新版本，可在配置向导中用新的空目录安装已签名的官方最新版，并把模型目录指向原 models。",
+                    "Official release " + tag + " does not publish the signed manifest release.json / release.json.minisig; nothing was changed. Keep using the old folder as-is, or install the signed latest official build into a new empty folder in Setup and point its model folder at the original models directory.");
+            }
+            if (outcome.Code == "manifest_invalid")
+            {
+                return string.IsNullOrWhiteSpace(outcome.ErrorZh)
+                    ? UiLanguage.T("官方发布清单签名验证失败，当前目录与设置未改动。",
+                        "Official release manifest signature verification failed; nothing was changed.")
+                    : outcome.ErrorZh;
+            }
+            string detail = outcome.Error(UiLanguage.English);
+            if (outcome.Temporary || outcome.Code == "manifest_unavailable")
+            {
+                return UiLanguage.T("暂时无法连接更新服务：", "Update service temporarily unavailable: ") +
+                    detail;
+            }
+            return string.IsNullOrWhiteSpace(detail)
+                ? UiLanguage.T("无法验证官方版本，当前目录与设置未改动。",
+                    "Could not verify the official version; nothing was changed.") : detail;
+        }
+
+        private string DescribeRecoveryFailure(OfficialRecoveryOutcome outcome)
+        {
+            if (outcome == null) return UiLanguage.T("核对未返回结果，当前目录未改动。",
+                "Verification returned no result; nothing was changed.");
+            if (outcome.Code == "already_authenticated")
+                return UiLanguage.T("当前目录已通过官方身份验证，无需重复核对。",
+                    "This folder is already authenticated; no repeat verification is needed.");
+            if (outcome.NotCandidate)
+                return UiLanguage.T("当前目录状态已变化或不再符合官方核对条件，未改动任何文件。",
+                    "The folder state changed or no longer qualifies for official verification; nothing was changed.");
+            if (outcome.MissingManifest || outcome.Code == "manifest_missing")
+                return DescribeMetadataFailure(outcome, outcome.Tag);
+            string detail = outcome.Error(UiLanguage.English);
+            return string.IsNullOrWhiteSpace(detail)
+                ? UiLanguage.T("未能验证当前官方版本，当前目录与设置未改动。",
+                    "Could not verify the current official version; nothing was changed.") : detail;
+        }
+
+        private async Task<string> CompleteOfficialRecoveryAsync(OfficialRecoveryOutcome outcome,
+            string expectedRoot, int revision, int contextGeneration)
+        {
+            if (IsDisposed) return "";
+            if (outcome == null)
+                throw new InvalidOperationException(DescribeRecoveryFailure(null));
+            if (outcome.Cancelled)
+                return UiLanguage.T("已取消核对，当前目录与设置未改动。",
+                    "Verification cancelled; nothing was changed.");
+            if (!outcome.Success)
+            {
+                string failure = DescribeRecoveryFailure(outcome);
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                footerLabel.Text = UiLanguage.T("核对未完成；当前目录未改动。", "Verification incomplete; nothing was changed.");
+                DiagnosticsLog.Record(new DiagnosticsEntry
+                {
+                    Level = "WARN",
+                    Area = DiagnosticsArea.Update,
+                    Operation = "验证当前官方版本",
+                    Stage = "失败",
+                    Message = outcome.Code + ": " + failure,
+                    Detail = "tag=" + (outcome.Tag ?? "") + "; root=" + expectedRoot
+                });
+                if (maintenancePage != null && !maintenancePage.IsDisposed) maintenancePage.RefreshData();
+                throw new InvalidOperationException(failure);
+            }
+            EngineChannelSnapshot refreshed = await Task.Run(
+                () => BasaltUpdateChecker.DetectChannel(expectedRoot, true));
+            if (IsDisposed) return "";
+            string normalizedExpected = EngineChannelDetector.NormalizeRoot(expectedRoot);
+            if (refreshed == null || !refreshed.OfficialAuthenticated ||
+                !string.Equals(EngineChannelDetector.NormalizeRoot(refreshed.Root),
+                    normalizedExpected, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(UiLanguage.T(
+                    "官方身份记录未能通过回读确认，当前目录保持未授权状态。",
+                    "The official identity record did not pass read-back verification; the folder remains unauthorized."));
+            }
+            EngineUpdatePolicy verifiedPolicy = EngineChannelDetector.PolicyFor(refreshed);
+            if (!verifiedPolicy.AllowOfficialCheck || !verifiedPolicy.AllowOfficialOverwrite)
+            {
+                throw new InvalidOperationException(UiLanguage.T(
+                    "官方身份已记录，但更新策略复核未通过；已保持受限状态。",
+                    "The official record was written but policy re-verification failed; updates remain restricted."));
+            }
+            bool sameRoot = !string.IsNullOrWhiteSpace(root) &&
+                string.Equals(EngineChannelDetector.NormalizeRoot(root), normalizedExpected,
+                    StringComparison.OrdinalIgnoreCase);
+            if (sameRoot)
+            {
+                engineChannel = refreshed;
+                localBasaltVersion = "v" + refreshed.CompatibleVersion.TrimStart('v', 'V');
+                GpuInfo.Invalidate();
+                engineRecoveryOffered = false;
+                engineRecoveryReason = "";
+                engineRecoveryTag = "";
+                latestReleaseTag = null;
+                latestBasaltPublishedAt = null;
+                basaltUpdateAvailable = false;
+                pendingCommunity = null;
+                lastEngineCheckKey = "";
+                lastBasaltUpdateCheckUtc = DateTime.MinValue;
+                ApplyBasaltVersionLabel();
+                RefreshUpdateNotice();
+                if (maintenancePage != null && !maintenancePage.IsDisposed) maintenancePage.RefreshData();
+                DiagnosticsLog.Record(new DiagnosticsEntry
+                {
+                    Level = "INFO",
+                    Area = DiagnosticsArea.Update,
+                    Operation = "验证当前官方版本",
+                    Stage = "已恢复",
+                    Message = "已验证当前目录与官方发布包核心文件一致，恢复官方更新资格",
+                    Detail = "tag=" + outcome.Tag + "; mode=" + (outcome.Changed ? "recovered" : "already_authenticated") +
+                        "; policy=official; " + refreshed.DiagnosticSummary()
+                });
+                // Continue the update query in the same user operation; no
+                // auto-install happens and a real upgrade still asks first.
+                await CheckForUpdatesAsync(true);
+                if (IsDisposed) return "";
+                if (basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag))
+                {
+                    return UiLanguage.T("已恢复官方身份，发现引擎新版本 " + latestReleaseTag +
+                        "；可在服务概览按提示确认更新。",
+                        "Official identity restored; engine update " + latestReleaseTag +
+                        " is available. Confirm from the overview.");
+                }
+                int successColor = Color.FromArgb(88, 101, 116).ToArgb();
+                if (footerLabel.ForeColor.ToArgb() != successColor &&
+                    !string.IsNullOrWhiteSpace(footerLabel.Text) &&
+                    footerLabel.ForeColor == DashboardPalette.Warning)
+                {
+                    return UiLanguage.T("已恢复官方身份；", "Official identity restored; ") + footerLabel.Text;
+                }
+                string version = BasaltVersionLabel();
+                return UiLanguage.T("已恢复官方身份，" + version + " 已是最新。",
+                    "Official identity restored; " + version + " is up to date.");
+            }
+            return UiLanguage.T("已验证官方身份 " + outcome.Tag + "；当前页面已切换到其他目录，未更新当前页状态。",
+                "Verified official identity " + outcome.Tag + "; the page now points at another folder.");
+        }
+
+        internal bool SidebarCollapsed { get { return sidebarCollapsed; } }
+        internal B3SidebarToggle SidebarToggleButton { get { return sidebarToggle; } }
+
+        /// <summary>
+        /// B3-III sidebar collapse. Instant, single-pass relayout (no frame-by-frame
+        /// snapshots). The toggle never moves; the main content column expands into
+        /// the freed width and header content shifts left to clear the toggle.
+        /// </summary>
+        internal void SetSidebarCollapsed(bool collapsed)
+        {
+            if (sidebarCollapsed == collapsed) return;
+            // Close popups anchored to the old geometry before moving; no selection commits.
+            if (contextPopup != null && !contextPopup.IsDisposed && contextPopup.Visible)
+            {
+                ContextSelectorPopup openPopup = contextPopup;
+                contextPopup = null;
+                openPopup.Close();
+            }
+            Control focused = FindDeepFocused(this);
+            bool focusWasInSidebar = IsSidebarControl(focused);
+            sidebarCollapsed = collapsed;
+            if (sidebarToggle != null) sidebarToggle.Expanded = !collapsed;
+            ApplySidebarVisibility();
+            UpdateSidebarToggleText();
+            if (mainLayoutReady && IsHandleCreated)
+            {
+                ApplyResponsiveLayout();
+            }
+            if (collapsed && focusWasInSidebar && sidebarToggle != null &&
+                sidebarToggle.Visible && sidebarToggle.Enabled && sidebarToggle.CanFocus)
+            {
+                sidebarToggle.Focus();
+            }
+            if (sidebarToggle != null) sidebarToggle.Invalidate();
+            Invalidate(true);
+        }
+
+        private static Control FindDeepFocused(Control root)
+        {
+            Control current = root;
+            while (current is ContainerControl)
+            {
+                Control next = ((ContainerControl)current).ActiveControl;
+                if (next == null || next == current) break;
+                current = next;
+            }
+            return current == root ? null : current;
+        }
+
+        private bool IsSidebarControl(Control control)
+        {
+            if (control == null) return false;
+            return control == overviewButton || control == historyButton || control == modelLibraryButton ||
+                   control == gpuButton || control == agentButton || control == lanShareButton ||
+                   control == tuningButton || control == setupButton || control == settingsButton ||
+                   control == launcherUpdateButton || control == updateButton ||
+                   control == sidebarToggle || control == logoBox || control == titleLabel;
+        }
+
+        /// <summary>
+        /// Sidebar (row) visibility follows the collapsed state only; Enabled and
+        /// business permissions are untouched. Restoring never resurrects a row
+        /// that was hidden for another reason because all rows derive from this
+        /// single condition.
+        /// </summary>
+        private void ApplySidebarVisibility()
+        {
+            bool showBrand = !sidebarCollapsed;
+            if (logoBox != null) logoBox.Visible = showBrand;
+            if (titleLabel != null) titleLabel.Visible = showBrand;
+            B3NavButton[] navs = { overviewButton, historyButton, modelLibraryButton, gpuButton, agentButton,
+                lanShareButton, tuningButton, setupButton, settingsButton };
+            for (int i = 0; i < navs.Length; i++)
+            {
+                if (navs[i] == null) continue;
+                navs[i].Compact = sidebarCollapsed;
+                navs[i].Visible = true;
+                navs[i].TabStop = true;
+                navs[i].Invalidate();
+            }
+            // Version cards remain visible in both expanded sidebar and the
+            // collapsed icon rail; click checks/downloads updates as before.
+            if (launcherUpdateButton != null)
+            {
+                launcherUpdateButton.Compact = sidebarCollapsed;
+                launcherUpdateButton.Visible = true;
+                launcherUpdateButton.TabStop = true;
+                launcherUpdateButton.Invalidate();
+            }
+            if (updateButton != null)
+            {
+                updateButton.Compact = sidebarCollapsed;
+                updateButton.Visible = true;
+                updateButton.TabStop = true;
+                updateButton.Invalidate();
+            }
+        }
+
+        private void UpdateSidebarToggleText()
+        {
+            if (sidebarToggle == null) return;
+            string label = sidebarCollapsed
+                ? UiLanguage.T("展开侧栏", "Expand sidebar")
+                : UiLanguage.T("收起侧栏", "Collapse sidebar");
+            sidebarToggle.AccessibleName = label;
+            sidebarToggle.AccessibleDescription = label;
+            if (footerTip != null) footerTip.SetToolTip(sidebarToggle, label);
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
@@ -1838,28 +5195,35 @@ namespace BasaltLauncher
             {
                 return;
             }
-
-            Color bgTop = UiTheme.IsLight ? UiTheme.WindowBack : Color.FromArgb(11, 15, 21);
-            Color bgBottom = UiTheme.IsLight ? Color.FromArgb(218, 225, 232) : Color.FromArgb(16, 22, 30);
-            using (var backdrop = new LinearGradientBrush(rect, bgTop, bgBottom, 90f))
+            int sideW = sidebarLayoutInitialized ? currentSideW : Px(165);
+            using (var workBrush = new SolidBrush(DashboardPalette.WorkspaceBack))
             {
-                e.Graphics.FillRectangle(backdrop, rect);
+                e.Graphics.FillRectangle(workBrush, 0, 0, rect.Width, rect.Height);
             }
-
-            if (UiTheme.IsLight) return;
-            // Anchor the reflected amber light to the logo at every zoom level.
-            Rectangle halo = new Rectangle(Px(-230), Px(-192), Px(820), Px(420));
-            if (!halo.IntersectsWith(e.ClipRectangle)) return;
-            using (var path = new GraphicsPath())
+            if (sideW > 0)
             {
-                path.AddEllipse(halo);
-                using (var light = new PathGradientBrush(path))
+                using (var sideBrush = new SolidBrush(DashboardPalette.SidebarBack))
                 {
-                    light.CenterColor = Color.FromArgb(24, 255, 169, 68);
-                    light.SurroundColors = new[] { Color.FromArgb(0, 255, 169, 68) };
-                    e.Graphics.FillPath(light, path);
+                    e.Graphics.FillRectangle(sideBrush, 0, 0, sideW, rect.Height);
                 }
             }
+            B3Backdrop.PaintMainWindowGlow(e.Graphics, sideW, rect.Width, rect.Height, EffectiveScale);
+            if (sideW <= 0) return;
+            using (var lineBrush = new SolidBrush(DashboardPalette.Line))
+            {
+                int divX = currentSideDivX > 0 ? currentSideDivX : Px(21);
+                int divW = Math.Max(1, sideW - divX * 2);
+                e.Graphics.FillRectangle(lineBrush, sideW - 1, 0, 1, rect.Height);
+                if (sidebarDividerTopY > 0)
+                    e.Graphics.FillRectangle(lineBrush, divX, sidebarDividerTopY, divW, 1);
+                if (sidebarDividerBottomY > 0)
+                    e.Graphics.FillRectangle(lineBrush, divX, sidebarDividerBottomY, divW, 1);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
         }
 
         private static void SyncButtonBackgrounds(Control parent)
@@ -1998,7 +5362,7 @@ namespace BasaltLauncher
             {
                 footerLabel.Text = UiLanguage.T("请先选择模型，再选择上下文档位。",
                     "Select a model before choosing a context tier.");
-                footerLabel.ForeColor = Color.FromArgb(240, 188, 116);
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 return;
             }
 
@@ -2014,7 +5378,7 @@ namespace BasaltLauncher
             {
                 footerLabel.Text = ContextPresets.FooterText(info) +
                     UiLanguage.T("，无法切换档位。", "; switching is unavailable.");
-                footerLabel.ForeColor = Color.FromArgb(240, 188, 116);
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 return;
             }
 
@@ -2044,11 +5408,16 @@ namespace BasaltLauncher
             };
             popup.FormClosed += delegate
             {
+                if (contextChip != null && !contextChip.IsDisposed)
+                {
+                    contextChip.Expanded = false;
+                }
                 if (contextPopup == popup) contextPopup = null;
             };
             contextPopup = popup;
 
             popup.Location = PlaceContextPopup(anchor, popup.Size, bounds, gap);
+            contextChip.Expanded = true;
             popup.Show(this);
         }
 
@@ -2099,7 +5468,7 @@ namespace BasaltLauncher
                         SavePreferences();
                     }
                 }
-                bool portOpen = await Task.Run(() => PortOpen());
+                bool portOpen = await Task.Run(() => EnginePortOpen());
                 if (busy && !force)
                 {
                     return;
@@ -2120,7 +5489,7 @@ namespace BasaltLauncher
                     // tell the user why instead of silently flipping to "stopped".
                     if (wasRunning && !busy && !exitReported)
                     {
-                        bool stillClosed = await Task.Run(() => !PortOpen());
+                        bool stillClosed = await Task.Run(() => !EnginePortOpen());
                         if (stillClosed && !busy)
                         {
                             // AI/debug tooling often stops and replaces the engine
@@ -2130,7 +5499,7 @@ namespace BasaltLauncher
                             for (int i = 0; i < 8; i++)
                             {
                                 await Task.Delay(250);
-                                if (PortOpen())
+                                if (EnginePortOpen())
                                 {
                                     recovered = true;
                                     break;
@@ -2160,18 +5529,33 @@ namespace BasaltLauncher
                             // "unexpected exit" window is not useful and looks
                             // like the user's request failed.
                             RecordRuntimeStop(exitCode);
+                            TrayHost.Notify(UiLanguage.T(
+                                "Basalt 服务运行中异常退出，详情见运行日志。",
+                                "Basalt service exited unexpectedly; see the run log."), ToolTipIcon.Warning);
                         }
                     }
                     running = false;
                     loaded = false;
                     requestBusy = false;
                     lastState = null;
-                    lanServiceShareEnabled = false;
-                    lanServiceApiKey = null;
-                    lanServiceStateKnown = false;
+                    engineInternalPort = 0;
+                    if (runtimeStopped && IsOnDemandProxyActive())
+                    {
+                        StopOnDemandProxy();
+                    }
+                    else if (!onDemandWakeEnabled && IsOnDemandProxyActive())
+                    {
+                        StopOnDemandProxy();
+                    }
+                    if (!IsStandbySleeping())
+                    {
+                        lanServiceShareEnabled = false;
+                        lanServiceApiKey = null;
+                        lanServiceStateKnown = false;
+                    }
                     // Reuse the fresh prefetch sample captured during OnLoad so
                     // the CPU tile doesn't jump ~67 ms after opening.
-                    if (initial && !force && startupPrefetchApplied && !wasRunning)
+                    if (initial && !force && startupPrefetchApplied && !wasRunning && !IsStandbySleeping())
                     {
                         startupPrefetchApplied = false;
                         return;
@@ -2181,14 +5565,18 @@ namespace BasaltLauncher
                     ServerState localSample = await ReadLocalMetricsSampleAsync();
                     UiPaint.Batch(mainCard, delegate
                     {
-                        if (wasRunning || !idleMetricsInitialized || restoreUi || !startButton.Enabled)
+                        if (wasRunning || !idleMetricsInitialized || restoreUi || !startButton.Enabled || IsStandbySleeping())
                         {
                             SetStopped();
                             if (runtimeStopped)
                             {
-                                detailLabel.Text = UiLanguage.T(
-                                    "已停止 · 服务已退出，详情见运行日志。",
-                                    "Stopped · service exited; details are in the run log.");
+                                detailLabel.Text = IsStandbySleeping()
+                                    ? UiLanguage.T(
+                                        "休眠待命 · 服务此前异常退出（详情见运行日志），下次请求可重新唤醒。",
+                                        "Standby · service exited unexpectedly (see run log); next request can wake it.")
+                                    : UiLanguage.T(
+                                        "已停止 · 服务已退出，详情见运行日志。",
+                                        "Stopped · service exited; details are in the run log.");
                                 detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
                             }
                         }
@@ -2219,16 +5607,20 @@ namespace BasaltLauncher
                         lastServiceActivityUtc = DateTime.UtcNow;
                         HideStartupProgress();
                         ClearMetrics();
-                        statusDot.DotColor = Color.FromArgb(240, 166, 58);
-                        phaseReadout.SetReadout("—", "—", statusDot.DotColor, Color.Gray, Color.Gray);
+                        statusDot.DotColor = DashboardPalette.Warning;
+                        statusLabel.Text = UiLanguage.T("未响应", "Unresponsive");
+                        statusLabel.ForeColor = DashboardPalette.Warning;
+                        phaseReadout.SetB3Readout("—", "—", "", "", false, false, false);
+                        speedTrend.ServiceRunning = false;
                         detailLabel.Text = UiLanguage.T("服务未响应，重试中…",
                             "Service is running but unresponsive. Retrying…");
-                        detailLabel.ForeColor = statusDot.DotColor;
+                        detailLabel.ForeColor = DashboardPalette.Warning;
                         ApplyServiceButton(true, true, UiLanguage.T("停止服务", "Stop service"));
                         openButton.Enabled = false;
-                        gpuButton.Enabled = agentButton.Enabled = setupButton.Enabled = true;
+                        gpuButton.Enabled = agentButton.Enabled = setupButton.Enabled = settingsButton.Enabled = true;
                         SetContextButtonsEnabled(!busy);
                         UpdatePerformanceOverlay(null);
+                        ApplyResponsiveLayout();
                         return;
                     }
                     running = false;
@@ -2260,6 +5652,12 @@ namespace BasaltLauncher
             lanServiceShareEnabled = ListeningOnAnyAddress(ServerEndpoint.Port);
             lanServiceApiKey = lanServiceShareEnabled ? lanApiKey : null;
             if (!wasRunning) lastServiceActivityUtc = DateTime.UtcNow;
+            OnDemandProxy activeProxy;
+            lock (onDemandProxyGate) { activeProxy = onDemandProxy; }
+            if (activeProxy != null && activeProxy.LastActivityUtc > lastServiceActivityUtc)
+            {
+                lastServiceActivityUtc = activeProxy.LastActivityUtc;
+            }
             modelId = state.ModelId;
             bool completed = lastState != null && lastState.CompletedRequests != state.CompletedRequests;
             if (state.DecodeLive)
@@ -2305,7 +5703,7 @@ namespace BasaltLauncher
             if (state.Status == "loading")
             {
                 SetStatus(UiLanguage.T("模型加载中…", "Loading model…"),
-                    Color.FromArgb(240, 166, 58),
+                    DashboardPalette.Warning,
                     UiLanguage.T("首次加载通常需要 6–10 秒。",
                         "First load usually takes 6–10 s."),
                     state);
@@ -2318,7 +5716,7 @@ namespace BasaltLauncher
             else if (!loaded)
             {
                 SetStatus(UiLanguage.T("模型已卸载", "Model unloaded"),
-                    Color.FromArgb(240, 166, 58),
+                    DashboardPalette.Warning,
                     UiLanguage.T("下次请求会自动加载模型。",
                         "It will load automatically on the next request."), state);
             }
@@ -2339,6 +5737,7 @@ namespace BasaltLauncher
             openButton.Enabled = true;
             agentButton.Enabled = true;
             setupButton.Enabled = true;
+            settingsButton.Enabled = true;
             SetContextButtonsEnabled(!busy);
             UpdateContextSelection();
         }
@@ -2361,6 +5760,7 @@ namespace BasaltLauncher
                 return;
             }
             UpdateSparkMetric(cpuMetric, sample.CpuPercent, FormatPercent(sample.CpuPercent), 100);
+            cpuMetric.ServiceRunning = running;
             UpdateGpuMetrics(sample);
             double ramTotal, ramFree;
             if (SystemMemory.TryRead(out ramTotal, out ramFree))
@@ -2368,13 +5768,15 @@ namespace BasaltLauncher
                 double ramUsed = Math.Max(0, ramTotal - ramFree);
                 sample.RamUsed = ramUsed * 1024d * 1024d;
                 sample.RamTotal = ramTotal * 1024d * 1024d;
-                ramMetric.Value = SystemMemory.FormatGiB(ramUsed) + " / " +
-                    SystemMemory.FormatGiB(ramTotal);
+                ramMetric.SetStructuredValue(
+                    SystemMemory.FormatGiB(ramUsed),
+                    " / " + SystemMemory.FormatGiB(ramTotal),
+                    "");
                 ramMetric.Ratio = ramTotal > 0 ? Math.Max(0, Math.Min(1, ramUsed / ramTotal)) : 0;
             }
             else
             {
-                ramMetric.Value = "—";
+                ramMetric.SetStructuredValue("—", "", "");
                 ramMetric.Ratio = 0;
             }
             UpdatePerformanceOverlay(sample);
@@ -2537,22 +5939,62 @@ namespace BasaltLauncher
             bool dual = gpus != null && gpus.Count >= 2;
             SetDualGpuView(dual);
 
+            cpuMetric.ServiceRunning = running;
+            gpuMetric.ServiceRunning = running;
+            gpuTempMetric.ServiceRunning = running;
+            gpuPowerMetric.ServiceRunning = running;
+            gpuMonitor.ServiceRunning = running;
+
             if (dual)
             {
+                List<int> confirmed = null;
+                try
+                {
+                    if (gpuCardPreference != null && gpuCardPreference.Count > 0)
+                    {
+                        confirmed = ResolveGpuCards(ContextPresets.Inspect(selectedModelPath), gpus, null);
+                        if (confirmed == null || confirmed.Count < 2)
+                        {
+                            var filtered = new List<int>();
+                            for (int i = 0; i < gpuCardPreference.Count; i++)
+                            {
+                                int wanted = gpuCardPreference[i];
+                                for (int j = 0; j < gpus.Count; j++)
+                                {
+                                    if (gpus[j] != null && gpus[j].Index == wanted && !filtered.Contains(wanted))
+                                    {
+                                        filtered.Add(wanted);
+                                        break;
+                                    }
+                                }
+                            }
+                            if (filtered.Count > 0) confirmed = filtered;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                gpuMonitor.SetConfirmedRoles(confirmed);
                 gpuMonitor.UpdateReadings(gpus);
+                UpdateDeviceSummary(gpus);
                 return;
             }
 
             GpuReading gpu = gpus != null && gpus.Count > 0 ? gpus[0] : null;
+            UpdateDeviceSummary(gpus);
             if (gpu == null)
             {
-                gpuMetric.Value = "—";
+                gpuMetric.SetStructuredValue("—", "", "");
                 gpuMetric.Ratio = 0;
-                gpuTempMetric.Value = "—";
+                gpuMetric.PushGap();
+                gpuTempMetric.SetStructuredValue("—", "", "");
                 gpuTempMetric.Ratio = 0;
-                gpuPowerMetric.Value = "—";
+                gpuTempMetric.PushGap();
+                gpuPowerMetric.SetStructuredValue("—", "", "");
                 gpuPowerMetric.Ratio = 0;
-                vramMetric.Value = "—";
+                gpuPowerMetric.PushGap();
+                vramMetric.SetStructuredValue("—", "", "");
                 vramMetric.Ratio = 0;
                 return;
             }
@@ -2561,12 +6003,69 @@ namespace BasaltLauncher
             UpdateSparkMetric(gpuTempMetric, gpu.Temperature, FormatTemp(gpu.Temperature), 100);
             UpdateSparkMetric(gpuPowerMetric, gpu.Power, FormatPower(gpu.Power),
                 gpu.PowerLimit > 0 ? gpu.PowerLimit : 300);
-            vramMetric.Value = gpu.MemoryTotalMib > 0
-                ? GpuInfo.FormatGiB(gpu.MemoryUsedMib) + " / " + GpuInfo.FormatGiB(gpu.MemoryTotalMib)
-                : "—";
-            vramMetric.Ratio = gpu.MemoryTotalMib > 0
-                ? Math.Max(0, Math.Min(1, gpu.MemoryUsedMib / gpu.MemoryTotalMib))
-                : 0;
+            if (gpu.MemoryTotalMib > 0)
+            {
+                vramMetric.SetStructuredValue(
+                    (gpu.MemoryUsedMib / 1024.0).ToString("F1", CultureInfo.InvariantCulture),
+                    " / " + (gpu.MemoryTotalMib / 1024.0).ToString("F1", CultureInfo.InvariantCulture) + " GB",
+                    "");
+                vramMetric.Ratio = Math.Max(0, Math.Min(1, gpu.MemoryUsedMib / gpu.MemoryTotalMib));
+            }
+            else
+            {
+                vramMetric.SetStructuredValue("—", "", "");
+                vramMetric.Ratio = 0;
+            }
+        }
+
+        private void UpdateDeviceSummary()
+        {
+            UpdateDeviceSummary(lastState != null ? lastState.Gpus : null);
+        }
+
+        private void UpdateDeviceSummary(IList<GpuReading> gpus)
+        {
+            if (deviceSummaryLabel == null) return;
+            string summary = "";
+            if (gpus != null && gpus.Count >= 2)
+            {
+                string page = gpuMonitor != null ? gpuMonitor.PageSummary() : "";
+                string countText = gpus.Count + UiLanguage.T(" 张 GPU", " GPUs");
+                string selectedName = "";
+                if (gpuMonitor != null)
+                {
+                    for (int i = 0; i < gpus.Count; i++)
+                    {
+                        if (gpus[i] != null && gpus[i].Index == gpuMonitor.SelectedGpuIndex && !string.IsNullOrWhiteSpace(gpus[i].Name))
+                        {
+                            selectedName = gpus[i].Name.Replace("NVIDIA GeForce ", "").Trim();
+                            break;
+                        }
+                    }
+                }
+                summary = string.IsNullOrEmpty(selectedName) ? countText : (selectedName + "  ·  " + countText);
+                if (!string.IsNullOrEmpty(page)) summary += "  ·  " + page + " ›";
+                deviceSummaryLabel.Cursor = gpus.Count > 2 ? Cursors.Hand : Cursors.Default;
+            }
+            else if (gpus != null && gpus.Count == 1 && gpus[0] != null && !string.IsNullOrWhiteSpace(gpus[0].Name))
+            {
+                summary = gpus[0].Name.Replace("NVIDIA GeForce ", "").Trim();
+                deviceSummaryLabel.Cursor = Cursors.Default;
+            }
+            else
+            {
+                summary = lastDeviceSummary ?? "";
+                deviceSummaryLabel.Cursor = Cursors.Default;
+            }
+            lastDeviceSummary = summary;
+            deviceSummaryLabel.Text = summary;
+            if (footerTip != null)
+            {
+                footerTip.SetToolTip(deviceSummaryLabel,
+                    gpus != null && gpus.Count > 2
+                        ? UiLanguage.T("点击切换显示的 GPU", "Click to cycle displayed GPUs")
+                        : summary);
+            }
         }
 
         private void SetDualGpuView(bool dual)
@@ -2587,34 +6086,47 @@ namespace BasaltLauncher
         {
             HideStartupProgress();
             TrayHost.Update(this, text);
-            statusDot.DotColor = color;
-            Color activeGold = Color.FromArgb(246, 183, 89);
-            Color idleValue = Color.FromArgb(226, 232, 240);
-            Color dimValue = Color.FromArgb(125, 138, 153);
+            bool isGreen = color.G > color.R + 20;
+            bool isRed = color.R > color.G + 40 && color.R > color.B + 40;
+            Color b3Dot = isGreen ? DashboardPalette.Green : (isRed ? DashboardPalette.Red : DashboardPalette.Warning);
+            statusDot.DotColor = b3Dot;
+            statusLabel.ForeColor = b3Dot;
+            if (text.IndexOf("运行中", StringComparison.Ordinal) >= 0 || text.IndexOf("Running", StringComparison.Ordinal) >= 0)
+            {
+                statusLabel.Text = UiLanguage.T("运行中", "Running");
+            }
+            else if (text.IndexOf("加载失败", StringComparison.Ordinal) >= 0 || text.IndexOf("failed", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                statusLabel.Text = UiLanguage.T("加载失败", "Load failed");
+            }
+            else if (text.IndexOf("加载中", StringComparison.Ordinal) >= 0 || text.IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                statusLabel.Text = UiLanguage.T("加载中", "Loading");
+            }
+            else if (text.IndexOf("卸载", StringComparison.Ordinal) >= 0 || text.IndexOf("unloaded", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                statusLabel.Text = UiLanguage.T("已卸载", "Unloaded");
+            }
+            else
+            {
+                statusLabel.Text = text;
+            }
+
             double decodeTokS = DisplayedDecodeRate(state);
-            Color decodeColor = !loaded
-                ? dimValue
-                : (state.DecodeLive
-                    ? activeGold
-                    : (state.LastDecodeTokS > 0 ? idleValue : dimValue));
-            Color prefillColor = !loaded
-                ? dimValue
-                : (state.PrefillLive
-                    ? activeGold
-                    : (state.PrefillAvailable ? idleValue : dimValue));
-            Color decodeLabel = !loaded
-                ? dimValue
-                : (state.DecodeLive ? activeGold : idleValue);
-            Color prefillLabel = !loaded
-                ? dimValue
-                : (state.PrefillLive ? activeGold : idleValue);
             int promptCachePercent = state.LastPromptTokens > 0
                 ? (int)Math.Round(100.0 * state.LastPromptReused / state.LastPromptTokens)
                 : -1;
-            phaseReadout.SetReadout(
-                loaded ? FormatRate1(decodeTokS) : "—",
-                loaded && state.PrefillAvailable ? FormatRate(state.PrefillTokS) : "—",
-                decodeLabel, prefillLabel, decodeColor, prefillColor);
+            string decodeTag = !loaded ? ""
+                : (state.DecodeLive ? UiLanguage.T("实时", "Live")
+                    : (decodeTokS > 0 ? UiLanguage.T("上次请求", "Last request") : ""));
+            string prefillTag = !loaded ? ""
+                : (state.PrefillLive ? UiLanguage.T("实时", "Live")
+                    : (state.PrefillAvailable ? UiLanguage.T("上次请求", "Last request") : ""));
+            phaseReadout.SetB3Readout(
+                loaded && decodeTokS > 0 ? decodeTokS.ToString("N1", CultureInfo.InvariantCulture) : "—",
+                loaded && state.PrefillAvailable ? Math.Round(state.PrefillTokS).ToString("N0", CultureInfo.InvariantCulture) : "—",
+                decodeTag, prefillTag, state.DecodeLive, state.PrefillLive, loaded);
+            speedTrend.ServiceRunning = running;
             speedTrend.SetSample(
                 decodeTokS,
                 state.PrefillAvailable ? state.PrefillTokS : 0,
@@ -2623,16 +6135,16 @@ namespace BasaltLauncher
                 state.PrefillLive);
             prefillNoteLabel.Text = loaded && state.LastPromptTokens > 0
                 ? string.Format(
-                    UiLanguage.T("最后提示 {0} token · {1} 秒", "Last prompt {0} tok · {1}s"),
+                    UiLanguage.T("{0} token · {1}s", "{0} tok · {1}s"),
                     state.LastPromptTokens.ToString("N0"),
                     (state.LastPromptMs / 1000.0).ToString("F2"))
                     + (promptCachePercent >= 0
                         ? UiLanguage.T(" · " + promptCachePercent + "% 缓存",
-                            " · " + promptCachePercent + "% cached")
+                            " · " + promptCachePercent + "% cache")
                         : "")
-                : "";
+                : UiLanguage.T("等待首次请求", "Waiting for first request");
             detailLabel.Text = text;
-            detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
+            detailLabel.ForeColor = DashboardPalette.Muted;
             if (!string.IsNullOrEmpty(detail) &&
                 (text.IndexOf("加载", StringComparison.Ordinal) >= 0 ||
                  text.IndexOf("卸载", StringComparison.Ordinal) >= 0 ||
@@ -2644,20 +6156,29 @@ namespace BasaltLauncher
             if (text.IndexOf("运行中", StringComparison.Ordinal) >= 0 ||
                 text.IndexOf("Running", StringComparison.Ordinal) >= 0)
             {
-                detailLabel.Text += UiLanguage.T("  ·  端口 " + ServerEndpoint.Port,
-                    "  ·  Port " + ServerEndpoint.Port);
+                detailLabel.Text = FormatRunningDetailText();
             }
 
-            ramMetric.Value = state.RamTotal > 0
-                ? FormatGiB(state.RamUsed) + " / " + FormatGiB(state.RamTotal) + "G"
-                : "—";
-            ramMetric.Ratio = state.RamTotal > 0 ? state.RamUsed / state.RamTotal : 0;
-            expertMetric.Value = loaded
-                ? state.ExpertSlots.ToString("N0") + " / " + state.ExpertTotal.ToString("N0")
-                : "—";
-            expertMetric.Ratio = loaded && state.ExpertTotal > 0
-                ? (double)state.ExpertSlots / state.ExpertTotal
-                : 0;
+            if (state.RamTotal > 0)
+            {
+                ramMetric.SetStructuredValue(FormatGiB(state.RamUsed), " / " + FormatGiB(state.RamTotal) + " GB", "");
+                ramMetric.Ratio = state.RamUsed / state.RamTotal;
+            }
+            else
+            {
+                ramMetric.SetStructuredValue("—", "", "");
+                ramMetric.Ratio = 0;
+            }
+            if (loaded)
+            {
+                expertMetric.SetStructuredValue(state.ExpertSlots.ToString("N0"), " / " + state.ExpertTotal.ToString("N0"), "");
+                expertMetric.Ratio = state.ExpertTotal > 0 ? (double)state.ExpertSlots / state.ExpertTotal : 0;
+            }
+            else
+            {
+                expertMetric.SetStructuredValue("—", "", "");
+                expertMetric.Ratio = 0;
+            }
             long contextMax = state.Context > 0
                 ? state.Context
                 : SelectedTokens(ContextPresets.Inspect(selectedModelPath));
@@ -2665,28 +6186,44 @@ namespace BasaltLauncher
             double contextRatio = contextMax > 0 ? (double)contextUsed / contextMax : 0;
             overlayContextUsed = loaded ? contextUsed : 0;
             overlayContextMax = loaded ? contextMax : 0;
-            backgroundMetric.Value = loaded
-                ? FormatCompact(contextUsed) + " / " + FormatContextSize(contextMax)
-                    + " · " + Math.Round(contextRatio * 100) + "%"
-                : "—";
-            backgroundMetric.Ratio = loaded ? contextRatio : 0;
+            if (loaded)
+            {
+                backgroundMetric.SetStructuredValue(
+                    FormatCompact(contextUsed),
+                    " / " + FormatContextSize(contextMax),
+                    "");
+                backgroundMetric.Ratio = contextRatio;
+                if (footerTip != null)
+                {
+                    footerTip.SetToolTip(backgroundMetric,
+                        FormatCompact(contextUsed) + " / " + FormatContextSize(contextMax) +
+                        " · " + Math.Round(contextRatio * 100) + "%");
+                }
+            }
+            else
+            {
+                backgroundMetric.SetStructuredValue("—", "", "");
+                backgroundMetric.Ratio = 0;
+            }
+            cpuMetric.ServiceRunning = running;
             UpdateSparkMetric(cpuMetric, state.CpuPercent, FormatPercent(state.CpuPercent), 100);
             UpdateGpuMetrics(state);
             UpdatePerformanceOverlay(state);
+            ApplyResponsiveLayout();
         }
 
         private void SetInitializingState()
         {
             HideStartupProgress();
-            statusDot.DotColor = Color.FromArgb(86, 98, 112);
-            phaseReadout.SetReadout("—", "—",
-                Color.FromArgb(142, 154, 168),
-                Color.FromArgb(125, 138, 153),
-                Color.FromArgb(125, 138, 153));
+            statusDot.DotColor = DashboardPalette.Muted;
+            statusLabel.Text = UiLanguage.T("正在检查", "Checking");
+            statusLabel.ForeColor = DashboardPalette.Muted;
+            phaseReadout.SetB3Readout("—", "—", "", "", false, false, false);
+            speedTrend.ServiceRunning = false;
             detailLabel.Text = UiLanguage.T(
                 "正在检查 Basalt 服务状态…",
                 "Checking Basalt service…");
-            detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
+            detailLabel.ForeColor = DashboardPalette.Muted;
             ClearMetrics();
             footerLabel.Text = "";
             ApplyServiceButton(false, true, UiLanguage.T("启动服务", "Start service"));
@@ -2694,61 +6231,103 @@ namespace BasaltLauncher
             agentButton.Enabled = true;
             openButton.Enabled = false;
             setupButton.Enabled = true;
+            settingsButton.Enabled = true;
             SetContextButtonsEnabled(true);
             UpdateContextSelection();
+            ApplyResponsiveLayout();
         }
 
         private void SetStopped()
         {
-            TrayHost.Update(this, UiLanguage.T("已停止", "Stopped"));
+            bool standby = IsStandbySleeping();
+            TrayHost.Update(this, standby
+                ? UiLanguage.T("休眠待命 · 端口 " + ServerEndpoint.Port, "Standby · Port " + ServerEndpoint.Port)
+                : UiLanguage.T("已停止", "Stopped"));
             liveContextTokens = 0;
             HideStartupProgress();
-            statusDot.DotColor = Color.FromArgb(86, 98, 112);
-            phaseReadout.SetReadout("—", "—",
-                Color.FromArgb(142, 154, 168),
-                Color.FromArgb(125, 138, 153),
-                Color.FromArgb(125, 138, 153));
-            detailLabel.Text = UiLanguage.T(
-                "已停止 · " + ServerEndpoint.Port + " 未监听。",
-                "Stopped · " + ServerEndpoint.Port + " is not listening.");
-            detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
+            statusDot.DotColor = standby ? DashboardPalette.Accent : DashboardPalette.Muted;
+            statusLabel.Text = standby
+                ? UiLanguage.T("休眠待命", "Standby")
+                : UiLanguage.T("已停止", "Stopped");
+            statusLabel.ForeColor = standby ? DashboardPalette.Accent : DashboardPalette.Muted;
+            phaseReadout.SetB3Readout("—", "—", "", "", false, false, false);
+            speedTrend.ServiceRunning = false;
+            int standbyIdleSec = EffectiveAutoStopSeconds();
+            detailLabel.Text = standby
+                ? (standbyIdleSec > 0
+                    ? UiLanguage.T(
+                        "休眠待命 · 端口 " + ServerEndpoint.Port + " · 收到请求自动唤醒 · 空闲 " +
+                            EngineTuning.FormatAutoStopDuration(standbyIdleSec, false) + "休眠",
+                        "Standby · Port " + ServerEndpoint.Port + " · Wake on request · Sleep after " +
+                            EngineTuning.FormatAutoStopShort(standbyIdleSec, true))
+                    : UiLanguage.T(
+                        "休眠待命 · 端口 " + ServerEndpoint.Port + " · 收到请求自动唤醒",
+                        "Standby · Port " + ServerEndpoint.Port + " · Wake on request"))
+                : UiLanguage.T(
+                    "已停止 · " + ServerEndpoint.Port + " 未监听",
+                    "Stopped · " + ServerEndpoint.Port + " idle");
+            detailLabel.ForeColor = DashboardPalette.Muted;
+            prefillNoteLabel.Text = UiLanguage.T("等待首次请求", "Waiting for first request");
             ClearMetrics();
-            ApplyServiceButton(false, true, UiLanguage.T("启动服务", "Start service"));
+            ApplyServiceButton(standby, true, standby
+                ? UiLanguage.T("停止服务", "Stop service")
+                : UiLanguage.T("启动服务", "Start service"));
             gpuButton.Enabled = true;
             agentButton.Enabled = true;
             setupButton.Enabled = true;
-            openButton.Enabled = false;
+            settingsButton.Enabled = true;
+            openButton.Enabled = standby;
             SetContextButtonsEnabled(true);
             UpdateContextSelection();
             UpdateLanShareButton();
+            UpdateEndpointText();
+            ApplyResponsiveLayout();
         }
 
         private void SetError(string message)
         {
-            HideStartupProgress();
+            bool keepStartup = showingStartup && !running;
+            if (keepStartup)
+            {
+                bool cancelled = message != null &&
+                    (message.StartsWith("已取消启动", StringComparison.Ordinal) ||
+                     message.StartsWith("Start cancelled", StringComparison.OrdinalIgnoreCase));
+                if (!startupTerminal)
+                {
+                    string reason = cancelled ? message : message;
+                    if (message != null && message.StartsWith("启动失败 · 原因与建议见弹窗", StringComparison.Ordinal))
+                        reason = UiLanguage.T("启动失败，详情见失败说明。", "Startup failed; see the failure notice.");
+                    MarkStartupTerminal(reason, !cancelled, cancelled);
+                }
+            }
+            else
+            {
+                HideStartupProgress();
+            }
             TrayHost.Update(this, message);
-            statusDot.DotColor = Color.FromArgb(240, 106, 106);
-            phaseReadout.SetReadout("—", "—",
-                Color.FromArgb(240, 106, 106),
-                Color.FromArgb(125, 138, 153),
-                Color.FromArgb(125, 138, 153));
+            statusDot.DotColor = DashboardPalette.Red;
+            statusLabel.Text = running ? UiLanguage.T("运行异常", "Error") : UiLanguage.T("已停止", "Stopped");
+            statusLabel.ForeColor = DashboardPalette.Red;
+            phaseReadout.SetB3Readout("—", "—", "", "", false, false, false);
+            speedTrend.ServiceRunning = false;
             detailLabel.Text = message;
             if (running)
             {
-                // The next metrics poll replaces the detail line.
                 footerLabel.Text = message;
-                footerLabel.ForeColor = Color.FromArgb(219, 132, 132);
+                footerLabel.ForeColor = DashboardPalette.Red;
             }
             ClearMetrics();
-            detailLabel.ForeColor = Color.FromArgb(219, 132, 132);
+            detailLabel.ForeColor = DashboardPalette.Red;
             ApplyServiceButton(running, true, running ? UiLanguage.T("停止服务", "Stop service")
                 : UiLanguage.T("启动服务", "Start service"));
             gpuButton.Enabled = true;
             agentButton.Enabled = true;
             setupButton.Enabled = true;
+            settingsButton.Enabled = true;
             openButton.Enabled = running;
             SetContextButtonsEnabled(true);
             UpdateLanShareButton();
+            ApplyResponsiveLayout();
             DiagnosticsLog.Warn(DiagnosticsArea.Ui, "主界面", "状态错误", message, "");
         }
 
@@ -2767,6 +6346,12 @@ namespace BasaltLauncher
         {
             if (failure == null || startupDialogOpen) return;
             lastStartupFailure = failure;
+            if (showingStartup && !startupTerminal && startupPhase != StartupPhase.Ready)
+            {
+                string cause = !string.IsNullOrWhiteSpace(failure.Cause)
+                    ? failure.Cause : failure.Headline;
+                MarkStartupTerminal(cause, true, false);
+            }
             if (StartupFailureHook != null)
             {
                 StartupFailureHook(failure);
@@ -2877,7 +6462,14 @@ namespace BasaltLauncher
                     Contexts[selectedContext].Label, timedOut, exitCode, startupLogOffset, startupLogStart,
                     lastStage, waited);
                 RecordStartupFailure(failure);
-                ShowStartupFailure(failure);
+                if (autoWakeInProgress)
+                {
+                    lastWakeFailureMessage = failure != null ? failure.Cause : null;
+                }
+                else
+                {
+                    ShowStartupFailure(failure);
+                }
             }
             catch (Exception ex)
             {
@@ -2905,7 +6497,14 @@ namespace BasaltLauncher
                     failure.Advice.Add(UiLanguage.T("用配置向导的“在线修复”检查运行时",
                         "Check the runtime with the setup wizard"));
                     RecordStartupFailure(failure);
-                    ShowStartupFailure(failure);
+                    if (autoWakeInProgress)
+                    {
+                        lastWakeFailureMessage = failure.Cause;
+                    }
+                    else
+                    {
+                        ShowStartupFailure(failure);
+                    }
                 }
             }
         }
@@ -3076,28 +6675,44 @@ namespace BasaltLauncher
         private void SetOperationBusy(bool value)
         {
             busy = value;
-            openWebToggle.Enabled = !value;
-            autoStopButton.Enabled = !value;
-            lanShareButton.Enabled = !value;
+            if (settingsButton != null) settingsButton.Enabled = !value;
+            if (autoStopButton != null) autoStopButton.Enabled = !value;
+            if (lanShareButton != null) lanShareButton.Enabled = !value;
+            if (settingsPage != null && !settingsPage.IsDisposed)
+                settingsPage.AutoStopPolicyLocked = value;
         }
 
         private void SetBusy(string text)
         {
             HideStartupProgress();
-            statusDot.DotColor = Color.FromArgb(240, 166, 58);
-            phaseReadout.SetReadout("—", "—",
-                Color.FromArgb(240, 166, 58),
-                Color.FromArgb(125, 138, 153),
-                Color.FromArgb(125, 138, 153));
+            statusDot.DotColor = DashboardPalette.Warning;
+            string busyMsg = text ?? "";
+            if (autoWakeInProgress)
+                statusLabel.Text = UiLanguage.T("唤醒中", "Waking");
+            else if (busyMsg.IndexOf("停止", StringComparison.Ordinal) >= 0 || busyMsg.IndexOf("Stopping", StringComparison.OrdinalIgnoreCase) >= 0)
+                statusLabel.Text = UiLanguage.T("停止中", "Stopping");
+            else if (busyMsg.IndexOf("恢复", StringComparison.Ordinal) >= 0 || busyMsg.IndexOf("Restoring", StringComparison.OrdinalIgnoreCase) >= 0)
+                statusLabel.Text = UiLanguage.T("恢复中", "Restoring");
+            else if (busyMsg.IndexOf("重启", StringComparison.Ordinal) >= 0 || busyMsg.IndexOf("Restarting", StringComparison.OrdinalIgnoreCase) >= 0)
+                statusLabel.Text = UiLanguage.T("重启中", "Restarting");
+            else if (busyMsg.IndexOf("切换", StringComparison.Ordinal) >= 0 || busyMsg.IndexOf("Switching", StringComparison.OrdinalIgnoreCase) >= 0)
+                statusLabel.Text = UiLanguage.T("切换中", "Switching");
+            else
+                statusLabel.Text = UiLanguage.T("启动中", "Starting");
+            statusLabel.ForeColor = DashboardPalette.Warning;
+            phaseReadout.SetB3Readout("—", "—", "", "", false, false, false);
+            speedTrend.ServiceRunning = false;
             ClearMetrics();
             detailLabel.Text = text;
-            detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
+            detailLabel.ForeColor = DashboardPalette.Muted;
             startButton.Enabled = false;
             gpuButton.Enabled = false;
             agentButton.Enabled = false;
             setupButton.Enabled = false;
+            settingsButton.Enabled = false;
             openButton.Enabled = false;
             SetContextButtonsEnabled(false);
+            ApplyResponsiveLayout();
         }
 
         private void ApplyServiceButton(bool serviceRunning, bool enabled, string text)
@@ -3109,55 +6724,45 @@ namespace BasaltLauncher
             startButton.Enabled = enabled;
             startButton.Text = text;
             startButton.Icon = serviceRunning ? FlatIcon.Stop : FlatIcon.Play;
-            Color normal, hover, pressed, fore, border;
-            if (serviceRunning)
-            {
-                normal = Color.FromArgb(47, 33, 37);
-                hover = Color.FromArgb(62, 43, 48);
-                pressed = Color.FromArgb(39, 27, 31);
-                fore = Color.FromArgb(240, 151, 151);
-                border = Color.FromArgb(84, 53, 60);
-            }
-            else
-            {
-                normal = Color.FromArgb(240, 166, 58);
-                hover = Color.FromArgb(247, 183, 89);
-                pressed = Color.FromArgb(219, 148, 46);
-                fore = Color.FromArgb(27, 20, 9);
-                border = Color.Transparent;
-            }
-            startButton.AnimatePalette(normal, hover, pressed, fore, border,
-                enabled ? UiMotion.PaletteMs : 0);
+            startButton.B3VectorIcon = serviceRunning ? B3Icon.Stop : B3Icon.Play;
+            startButton.B3Variant = serviceRunning ? B3ButtonVariant.Stop : B3ButtonVariant.Primary;
+            startButton.Invalidate();
         }
 
         private void ClearMetrics()
         {
             overlayContextUsed = 0;
             overlayContextMax = 0;
-            ramMetric.Value = "—";
+            ramMetric.SetStructuredValue("—", "", "");
             ramMetric.Ratio = 0;
-            expertMetric.Value = "—";
+            expertMetric.SetStructuredValue("—", "", "");
             expertMetric.Ratio = 0;
-            backgroundMetric.Value = "—";
+            backgroundMetric.SetStructuredValue("—", "", "");
             backgroundMetric.Ratio = 0;
-            cpuMetric.Value = "—";
+            cpuMetric.ServiceRunning = false;
+            cpuMetric.SetStructuredValue("—", "", "");
             cpuMetric.Ratio = 0;
             cpuMetric.ClearHistory();
-            gpuMetric.Value = "—";
+            gpuMetric.ServiceRunning = false;
+            gpuMetric.SetStructuredValue("—", "", "");
             gpuMetric.Ratio = 0;
             gpuMetric.ClearHistory();
-            gpuTempMetric.Value = "—";
+            gpuTempMetric.ServiceRunning = false;
+            gpuTempMetric.SetStructuredValue("—", "", "");
             gpuTempMetric.Ratio = 0;
             gpuTempMetric.ClearHistory();
-            gpuPowerMetric.Value = "—";
+            gpuPowerMetric.ServiceRunning = false;
+            gpuPowerMetric.SetStructuredValue("—", "", "");
             gpuPowerMetric.Ratio = 0;
             gpuPowerMetric.ClearHistory();
-            vramMetric.Value = "—";
+            vramMetric.SetStructuredValue("—", "", "");
             vramMetric.Ratio = 0;
+            gpuMonitor.ServiceRunning = false;
             gpuMonitor.Clear();
             phaseReadout.ClearValues();
+            speedTrend.ServiceRunning = false;
             speedTrend.ClearHistory();
-            detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
+            detailLabel.ForeColor = DashboardPalette.Muted;
         }
 
         // Keep the original engine line in the watchdog for diagnostics.
@@ -3179,42 +6784,245 @@ namespace BasaltLauncher
 
         private void ShowStartupProgress(double percent, string text)
         {
-            if (startupProgress == null)
+            StartupPhase phase;
+            if (percent >= 100) phase = StartupPhase.Ready;
+            else if (percent < 30) phase = StartupPhase.Preflight;
+            else if (percent < 60) phase = StartupPhase.Launch;
+            else phase = StartupPhase.Load;
+            string feedback;
+            if (phase == StartupPhase.Preflight)
+                feedback = UiLanguage.T("正在检查环境与启动条件", "Checking environment and launch conditions");
+            else if (phase == StartupPhase.Launch)
+                feedback = UiLanguage.T("环境检查已通过，正在启动引擎", "Environment checked; starting the engine");
+            else if (phase == StartupPhase.Ready)
+                feedback = UiLanguage.T("服务已就绪", "Service ready");
+            else
+                feedback = UiLanguage.T("正在等待引擎完成加载", "Waiting for the engine to finish loading");
+            ShowStartupStage(activeStartupAttempt, phase, percent, text, feedback, true);
+        }
+
+        private void ShowStartupStage(StartupAttempt attempt, StartupPhase phase, double percent,
+            string text, string feedback, bool estimated)
+        {
+            if (startupProgress == null) return;
+            int rounded = (int)Math.Round(Math.Max(0, Math.Min(100, percent)));
+            int attemptId = attempt == null ? 0 : attempt.Id;
+            if (startupTerminal && phase != StartupPhase.Ready && attemptId != 0 &&
+                attemptId != startupViewAttemptId)
+                return;
+            if (phase == StartupPhase.Preflight || phase == StartupPhase.Launch ||
+                phase == StartupPhase.Load || phase == StartupPhase.Ready)
             {
+                startupTerminal = false;
+                startupTerminalFailed = false;
+            }
+            startupViewAttemptId = attemptId;
+            startupPhase = phase;
+            startupLastPercent = rounded;
+            startupLastElapsed = attempt == null ? TimeSpan.Zero : attempt.Elapsed;
+            bool wakeMode = autoWakeInProgress && string.IsNullOrEmpty(restartPrefix);
+            startupProgress.IsTerminal = false;
+            startupProgress.WakeStyle = wakeMode;
+            if (startupMilestones != null) startupMilestones.WakeMode = wakeMode;
+            startupStage.Text = (restartPrefix ?? "") +
+                (wakeMode ? WakeStartupPhaseDisplayTitle(phase) : StartupPhaseDisplayTitle(phase, text));
+            if (phase == StartupPhase.Ready)
+                startupPercent.Text = "100%";
+            else if (estimated)
+                startupPercent.Text = UiLanguage.T("约 " + rounded + "%", "~" + rounded + "%");
+            else
+                startupPercent.Text = rounded + "%";
+            startupPercent.ForeColor = DashboardPalette.Accent;
+            startupSubtitle.Text = wakeMode
+                ? UiLanguage.T("按需唤醒 · ", "On-demand wake · ") + StartupInfoLine()
+                : StartupInfoLine();
+            startupFeedback.Text = wakeMode
+                ? WakeStartupFeedback(phase, feedback, attempt != null ? attempt.Elapsed : TimeSpan.Zero)
+                : (feedback ?? "");
+            if (phase != StartupPhase.Ready && attempt != null &&
+                startupFeedback.Text.IndexOf("已用", StringComparison.Ordinal) < 0 &&
+                startupFeedback.Text.IndexOf("elapsed", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                startupFeedback.Text += " · " + UiLanguage.T("已用 ", "elapsed ") +
+                    FormatStartupElapsed(attempt.Elapsed);
+            }
+            startupFeedback.ForeColor = phase == StartupPhase.Ready
+                ? DashboardPalette.Green : DashboardPalette.Muted;
+            statusDot.DotColor = DashboardPalette.Accent;
+            statusLabel.ForeColor = DashboardPalette.Accent;
+            statusLabel.Text = wakeMode
+                ? UiLanguage.T("唤醒中", "Waking")
+                : UiLanguage.T("启动中", "Starting");
+            detailLabel.Text = startupStage.Text + " · " + startupPercent.Text;
+            startupProgress.Value = rounded;
+            SetStartupView(true);
+            startupMilestones.SetProgress(phase, false, startupSubtitle.Text);
+            TrayHost.Update(this, detailLabel.Text);
+            ApplyResponsiveLayout();
+        }
+
+        private static string StartupPhaseDisplayTitle(StartupPhase phase, string raw)
+        {
+            string stage = (raw ?? "").Trim();
+            string lower = stage.ToLowerInvariant();
+            if (phase == StartupPhase.Preflight)
+                return string.IsNullOrEmpty(stage)
+                    ? UiLanguage.T("正在检查环境", "Checking environment") : stage;
+            if (phase == StartupPhase.Launch)
+                return string.IsNullOrEmpty(stage)
+                    ? UiLanguage.T("正在启动引擎", "Starting engine") : stage;
+            if (phase == StartupPhase.Ready)
+                return UiLanguage.T("服务已就绪", "Service ready");
+            if (phase == StartupPhase.Load)
+            {
+                if (lower.Contains("warmup") || stage.Contains("预热"))
+                    return UiLanguage.T("正在预热模型", "Warming up the model");
+                if (lower.Contains("compile") || stage.Contains("编译"))
+                    return UiLanguage.T("正在编译算子", "Compiling kernels");
+                if (lower.Contains("tokenizer") || stage.Contains("分词器"))
+                    return UiLanguage.T("正在加载分词器", "Loading tokenizer");
+                if (lower.Contains("weights") || stage.Contains("权重"))
+                    return UiLanguage.T("正在加载模型权重", "Loading model weights");
+                if (lower.Contains("waitservice") || lower.Contains("waiting") ||
+                    stage.Contains("等待响应") || stage.Contains("等待引擎响应"))
+                    return UiLanguage.T("正在等待引擎响应", "Waiting for the engine");
+                return UiLanguage.T("正在加载模型", "Loading model");
+            }
+            if (phase == StartupPhase.Failed)
+                return UiLanguage.T("启动失败", "Startup failed");
+            if (phase == StartupPhase.Cancelled)
+                return UiLanguage.T("已取消启动", "Startup cancelled");
+            return stage;
+        }
+
+        private static string WakeStartupPhaseDisplayTitle(StartupPhase phase)
+        {
+            if (phase == StartupPhase.Preflight)
+                return UiLanguage.T("正在检查唤醒环境", "Checking wake environment");
+            if (phase == StartupPhase.Launch)
+                return UiLanguage.T("正在唤醒引擎", "Waking engine");
+            if (phase == StartupPhase.Ready)
+                return UiLanguage.T("模型已唤醒就绪", "Model awake and ready");
+            if (phase == StartupPhase.Failed)
+                return UiLanguage.T("自动唤醒失败", "Auto-wake failed");
+            if (phase == StartupPhase.Cancelled)
+                return UiLanguage.T("已取消自动唤醒", "Auto-wake cancelled");
+            return UiLanguage.T("正在唤醒模型", "Waking model");
+        }
+
+        private static string WakeStartupFeedback(StartupPhase phase, string rawFeedback, TimeSpan elapsed)
+        {
+            if (phase == StartupPhase.Preflight)
+                return UiLanguage.T("收到请求自动唤醒 · 正在检查唤醒条件",
+                    "Wake requested · checking wake conditions");
+            if (phase == StartupPhase.Launch)
+                return UiLanguage.T("收到请求自动唤醒 · 正在拉起引擎进程",
+                    "Wake requested · launching engine process");
+            if (phase == StartupPhase.Ready)
+                return UiLanguage.T("自动唤醒成功 · 耗时 ", "Auto-wake complete · elapsed ") +
+                    FormatStartupElapsed(elapsed);
+            string raw = rawFeedback ?? "";
+            const string stageMarkerZh = "当前阶段 ";
+            const string stageMarkerEn = "this stage ";
+            int marker = raw.IndexOf(stageMarkerZh, StringComparison.Ordinal);
+            if (marker < 0)
+                marker = raw.IndexOf(stageMarkerEn, StringComparison.OrdinalIgnoreCase);
+            if (marker >= 0)
+                return UiLanguage.T("唤醒模型中 · ", "Waking model · ") + raw.Substring(marker);
+            return UiLanguage.T("收到请求自动唤醒 · 正在加载模型并等待就绪",
+                "Wake requested · loading model and waiting for ready");
+        }
+
+        private string StartupInfoLine()
+        {
+            var parts = new List<string>();
+            string model = StartupModelLabel();
+            if (!string.IsNullOrWhiteSpace(model)) parts.Add(model);
+            if (quantChip != null && !string.IsNullOrWhiteSpace(quantChip.Text))
+                parts.Add(quantChip.Text.Trim());
+            try
+            {
+                string ctx = Contexts[selectedContext].Label;
+                if (!string.IsNullOrWhiteSpace(ctx)) parts.Add(ctx);
+            }
+            catch { }
+            if (parts.Count == 0 && !string.IsNullOrWhiteSpace(deviceSummaryLabel.Text))
+                parts.Add(deviceSummaryLabel.Text.Trim());
+            if (parts.Count == 0)
+                parts.Add(UiLanguage.T("端口 " + ServerEndpoint.Port, "Port " + ServerEndpoint.Port));
+            return string.Join(" · ", parts.ToArray());
+        }
+
+        private static string FormatStartupElapsed(TimeSpan elapsed)
+        {
+            long total = Math.Max(0, (long)elapsed.TotalSeconds);
+            long hours = total / 3600;
+            long minutes = (total % 3600) / 60;
+            long seconds = total % 60;
+            if (hours > 0)
+                return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}:{2:00}",
+                    hours, minutes, seconds);
+            return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", minutes, seconds);
+        }
+
+        private void MarkStartupTerminal(string reason, bool failed, bool cancel = false)
+        {
+            if (startupProgress == null || !showingStartup) return;
+            if (startupPhase == StartupPhase.Ready) return;
+            if (startupTerminal)
+            {
+                if (string.IsNullOrWhiteSpace(startupFeedback.Text) && !string.IsNullOrWhiteSpace(reason))
+                    startupFeedback.Text = reason;
                 return;
             }
-            int rounded = (int)Math.Round(Math.Max(0, Math.Min(100, percent)));
-            startupStage.Text = (restartPrefix ?? "") + text;
-            startupPercent.Text = rounded + "%";
-            startupPercent.ForeColor = UiTheme.IsLight ? Color.FromArgb(36, 87, 123) : Color.FromArgb(240, 188, 113);
-            detailLabel.Text = startupStage.Text + " · " + startupPercent.Text;
-            SetStartupView(true);
-            startupProgress.Value = rounded;
-            TrayHost.Update(this, detailLabel.Text);
+            startupTerminal = true;
+            startupTerminalFailed = failed;
+            startupPhase = failed ? StartupPhase.Failed : StartupPhase.Cancelled;
+            bool terminalWake = autoWakeInProgress && string.IsNullOrEmpty(restartPrefix);
+            startupProgress.IsTerminal = true;
+            startupProgress.WakeStyle = terminalWake;
+            if (startupMilestones != null) startupMilestones.WakeMode = terminalWake;
+            startupMilestones.SetProgress(startupPhase, failed, startupSubtitle.Text);
+            startupStage.Text = terminalWake
+                ? (failed ? UiLanguage.T("自动唤醒失败", "Auto-wake failed")
+                    : UiLanguage.T("已取消自动唤醒", "Auto-wake cancelled"))
+                : (failed
+                    ? UiLanguage.T("启动失败", "Startup failed")
+                    : UiLanguage.T("已取消启动", "Startup cancelled"));
+            string message = string.IsNullOrWhiteSpace(reason)
+                ? (failed ? UiLanguage.T("启动没有完成", "Startup did not complete")
+                    : UiLanguage.T("启动已取消", "Startup cancelled"))
+                : reason.Trim();
+            startupFeedback.Text = message;
+            startupFeedback.ForeColor = failed ? DashboardPalette.Red : DashboardPalette.Warning;
+            startupPercent.ForeColor = failed ? DashboardPalette.Red : DashboardPalette.Warning;
+            statusLabel.Text = failed ? UiLanguage.T("启动失败", "Start failed")
+                : UiLanguage.T("已取消", "Cancelled");
+            detailLabel.Text = message;
+            TrayHost.Update(this, message);
+            ApplyResponsiveLayout();
         }
 
         /// <summary>
         /// Holds the completed 100% startup view briefly so the bar can finish
         /// animating to the end and the frame is actually painted before the
-        /// main view replaces it. Without this the 100% state was set and
-        /// hidden in the same UI turn, leaving the bar visually stuck near the
-        /// end while the percentage already read 100%.
+        /// main view replaces it.
         /// </summary>
         private async Task HoldStartupReadyAsync()
         {
             if (startupProgress == null) return;
             var clock = Stopwatch.StartNew();
-            const int minimumVisibleMs = 200;
-            const int maximumWaitMs = 900;
+            const int settleHoldMs = 650;
+            const int maximumWaitMs = 1800;
+            long completedAt = -1;
             while (clock.ElapsedMilliseconds < maximumWaitMs)
             {
                 await Task.Delay(16);
                 if (IsDisposed || Disposing || startupProgress == null) return;
-                if (clock.ElapsedMilliseconds >= minimumVisibleMs &&
-                    startupProgress.IsDisplayComplete)
-                {
+                if (completedAt < 0 && startupProgress.IsDisplayComplete)
+                    completedAt = clock.ElapsedMilliseconds;
+                if (completedAt >= 0 && clock.ElapsedMilliseconds - completedAt >= settleHoldMs)
                     return;
-                }
             }
         }
 
@@ -3229,19 +7037,45 @@ namespace BasaltLauncher
                 mainCard.SuspendLayout();
                 try
                 {
-                    statusDot.Visible = phaseReadout.Visible = speedTrend.Visible = !active;
+                    phaseReadout.Visible = speedTrend.Visible = !active;
                     detailLabel.Visible = prefillNoteLabel.Visible = !active;
                     startupStage.Visible = startupPercent.Visible = startupProgress.Visible = active;
+                    if (startupSubtitle != null) startupSubtitle.Visible = active;
+                    if (startupElapsed != null) startupElapsed.Visible = false;
+                    if (startupFeedback != null) startupFeedback.Visible = active;
+                    if (startupMilestones != null) startupMilestones.Visible = active;
+                    if (startupLogLink != null) startupLogLink.Visible = false;
                 }
                 finally { mainCard.ResumeLayout(false); }
             });
+            startupMilestones.SetViewActive(active);
+            startupProgress.SetActive(active);
+            mainCard.Invalidate();
         }
 
         private void HideStartupProgress()
         {
             if (startupProgress == null) return;
             SetStartupView(false);
+            startupProgress.IsTerminal = false;
+            startupProgress.WakeStyle = false;
             startupProgress.Value = 0;
+            startupTerminal = false;
+            startupTerminalFailed = false;
+            startupPhase = StartupPhase.None;
+            startupViewAttemptId = 0;
+            startupLastPercent = 0;
+            startupLastElapsed = TimeSpan.Zero;
+            if (startupStage != null) startupStage.Text = "";
+            if (startupPercent != null) startupPercent.Text = "";
+            if (startupElapsed != null) startupElapsed.Text = "";
+            if (startupSubtitle != null) startupSubtitle.Text = "";
+            if (startupFeedback != null) startupFeedback.Text = "";
+            if (startupMilestones != null)
+            {
+                startupMilestones.WakeMode = false;
+                startupMilestones.Reset();
+            }
             restartPrefix = null;
             if (restartFooter != null && footerLabel.Text == restartFooter) footerLabel.Text = "";
             restartFooter = null;
@@ -3252,9 +7086,17 @@ namespace BasaltLauncher
             if (!busy) return false;
             StartupAttempt attempt = activeStartupAttempt;
             if (attempt == null || !attempt.RequestCancel()) return false;
-            detailLabel.Text = UiLanguage.T("正在取消启动…", "Cancelling start…");
-            startupStage.Text = detailLabel.Text;
-            detailLabel.ForeColor = Color.FromArgb(240, 166, 58);
+            string message = UiLanguage.T("正在取消启动…", "Cancelling start…");
+            detailLabel.Text = message;
+            detailLabel.ForeColor = DashboardPalette.Warning;
+            if (showingStartup && !startupTerminal)
+            {
+                startupProgress.IsTerminal = true;
+                startupMilestones.SetProgress(StartupPhase.Cancelled, false, startupSubtitle.Text);
+                startupFeedback.Text = message + " · " + UiLanguage.T("已用 ", "elapsed ") +
+                    FormatStartupElapsed(attempt.Elapsed);
+                startupFeedback.ForeColor = DashboardPalette.Warning;
+            }
             return true;
         }
 
@@ -3565,9 +7407,26 @@ namespace BasaltLauncher
             return string.Join(" + ", parts.ToArray());
         }
 
+        private bool gpuOpeningPreparing;
+
         private async Task ShowGpuConfigAsync()
         {
-            if (busy || gpuDialogOpen || setupOpen) return;
+            UiSyncContext.Ensure();
+            if (HasOpenPrimaryPage("gpuConfig"))
+            {
+                if (activeBranchKey != "gpuConfig" || activePageEntry == null ||
+                    activePageEntry.Page == null || !activePageEntry.Page.Visible)
+                    NavigateToPrimary("gpuConfig", null, UiLanguage.T("多卡配置", "Multi-GPU"), gpuButton);
+                return;
+            }
+            if (gpuOpeningPreparing) return;
+            if (gpuDialogOpen)
+            {
+                footerLabel.ForeColor = DashboardPalette.Muted;
+                footerLabel.Text = UiLanguage.T("正在处理显卡配置，请稍候…", "Finishing GPU settings…");
+                return;
+            }
+            if (busy || IsSetupBlocking) return;
             gpuDialogOpen = true;
             try { await EditGpuConfigAsync(); }
             catch (Exception ex)
@@ -3575,7 +7434,11 @@ namespace BasaltLauncher
                 SetError("显卡配置失败：" + ex.Message);
                 ShowStartupException(ex, "显卡配置失败");
             }
-            finally { gpuDialogOpen = false; }
+            finally
+            {
+                gpuOpeningPreparing = false;
+                gpuDialogOpen = false;
+            }
         }
 
         internal static bool SameGpuSelection(IList<int> current, IList<int> proposed)
@@ -3588,36 +7451,49 @@ namespace BasaltLauncher
 
         private async Task EditGpuConfigAsync()
         {
-            // Reuse the monitor's recent GPU snapshot and cached model header
-            // so opening the dialog happens synchronously without spawning
-            // nvidia-smi or disk I/O on the UI thread.
-            List<GpuReading> gpus = GpuInfo.PeekCached(5000);
-            BasaltModelInfo info = null;
-            bool modelCached = string.IsNullOrWhiteSpace(selectedModelPath) ||
-                BasaltModelInspector.TryGetCached(selectedModelPath, out info);
-            GpuDeviceView view = null;
-            if (gpus != null && modelCached)
+            int navRevision = navigationRevision;
+            gpuOpeningPreparing = true;
+            List<GpuReading> gpus;
+            BasaltModelInfo info;
+            GpuDeviceView view;
+            try
             {
-                view = GpuDeviceView.FromEnvironment(gpus);
-            }
-            else
-            {
-                await Task.Yield();
-                if (gpus == null)
+                // Reuse the monitor's recent GPU snapshot and cached model header
+                // so opening the dialog happens synchronously without spawning
+                // nvidia-smi or disk I/O on the UI thread.
+                gpus = GpuInfo.PeekCached(5000);
+                info = null;
+                bool modelCached = string.IsNullOrWhiteSpace(selectedModelPath) ||
+                    BasaltModelInspector.TryGetCached(selectedModelPath, out info);
+                view = null;
+                if (gpus != null && modelCached)
                 {
-                    gpus = await Task.Run(delegate
-                    {
-                        GpuInfo.Invalidate();
-                        return GpuInfo.Read();
-                    });
-                }
-                if (IsDisposed || Disposing) return;
-                await Task.Run(delegate
-                {
-                    if (!modelCached) info = BasaltModelInspector.Inspect(selectedModelPath);
                     view = GpuDeviceView.FromEnvironment(gpus);
-                });
-                if (IsDisposed || Disposing) return;
+                }
+                else
+                {
+                    await Task.Yield();
+                    if (IsDisposed || Disposing || navRevision != navigationRevision) return;
+                    if (gpus == null)
+                    {
+                        gpus = await Task.Run(delegate
+                        {
+                            GpuInfo.Invalidate();
+                            return GpuInfo.Read();
+                        });
+                    }
+                    if (IsDisposed || Disposing || navRevision != navigationRevision) return;
+                    await Task.Run(delegate
+                    {
+                        if (!modelCached) info = BasaltModelInspector.Inspect(selectedModelPath);
+                        view = GpuDeviceView.FromEnvironment(gpus);
+                    });
+                    if (IsDisposed || Disposing || navRevision != navigationRevision) return;
+                }
+            }
+            finally
+            {
+                gpuOpeningPreparing = false;
             }
 #if BASALT_GPU_SIMULATION
             // The simulated card has no CUDA identity. Treat the test build as
@@ -3628,7 +7504,7 @@ namespace BasaltLauncher
             if (current.Count == 0 && !string.IsNullOrWhiteSpace(gpuPreferenceWarning))
             {
                 footerLabel.Text = gpuPreferenceWarning;
-                footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 UiPrompt.Show(this, gpuPreferenceWarning,
                     UiLanguage.T("显卡配置不可用", "GPU configuration unavailable"),
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -3636,7 +7512,7 @@ namespace BasaltLauncher
             else if (!string.IsNullOrWhiteSpace(gpuPreferenceWarning))
             {
                 footerLabel.Text = gpuPreferenceWarning;
-                footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 UiPrompt.Show(this, gpuPreferenceWarning,
                     UiLanguage.T("显卡配置已变化", "GPU configuration changed"),
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -3653,10 +7529,13 @@ namespace BasaltLauncher
             {
                 using (var dialog = new GpuConfigForm(gpus, dialogSelection, info, view, ValidationEngineChannel()))
                 {
-                    if (dialog.ShowDialog(this) != DialogResult.OK)
+                    DialogResult gpuResult = await ShowPageForResultAsync(dialog, "gpuConfig",
+                        UiLanguage.T("多卡配置", "Multi-GPU"), gpuButton);
+                    if (gpuResult != DialogResult.OK)
                     {
                         return;
                     }
+                    int navRevisionAfterClose = navigationRevision;
 #if BASALT_GPU_SIMULATION
                     UiPrompt.Show(this,
                         "GPU 模拟测试模式：角色按钮和布局可以手动操作，但不会写入配置，也不会启动或调用 Basalt 引擎。",
@@ -3686,6 +7565,7 @@ namespace BasaltLauncher
                     }
                     if (!mapped)
                     {
+                        if (navigationRevision != navRevisionAfterClose) return;
                         string unavailable = UiLanguage.T(
                             "所选显卡在当前 CUDA 环境中不可见。请移除 CUDA_VISIBLE_DEVICES=-1，或重新选择可见的卡。",
                             "The selected GPU is not visible in this CUDA environment. Remove CUDA_VISIBLE_DEVICES=-1 or choose a visible card.");
@@ -3736,7 +7616,7 @@ namespace BasaltLauncher
 
                     footerLabel.Text = UiLanguage.T("正在用实际引擎验证显卡组合…",
                         "Validating the GPU combination with the engine…");
-                    footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                    footerLabel.ForeColor = DashboardPalette.Warning;
                     Tuple<bool, string> check;
                     SetOperationBusy(true);
                     Enabled = false;
@@ -3767,6 +7647,7 @@ namespace BasaltLauncher
                     }
                     if (!check.Item1)
                     {
+                        if (navigationRevision != navRevisionAfterClose) return;
                         string reason = string.IsNullOrWhiteSpace(check.Item2)
                             ? UiLanguage.T("引擎拒绝了这组显卡配置。", "The engine rejected this GPU combination.")
                             : check.Item2;
@@ -3823,9 +7704,9 @@ namespace BasaltLauncher
             {
                 return;
             }
-            if (running)
+            if (running || IsStandbySleeping())
             {
-                await StopServiceAsync();
+                await StopServiceAsync(false);
             }
             else
             {
@@ -3833,16 +7714,23 @@ namespace BasaltLauncher
             }
         }
 
-        private async Task StartServiceAsync()
+        private async Task StartServiceAsync(bool triggeredByProxyWake = false)
         {
 #if BASALT_GPU_SIMULATION
             if (GpuInfo.SimulationMode)
             {
                 footerLabel.Text = "GPU 模拟测试：不会启动 Basalt 服务";
-                footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
-                UiPrompt.Show(this,
-                    "当前是 GPU 模拟测试版本。第二张 RTX 5060 Ti 只用于界面验证，不会启动真实服务。",
-                    "GPU 模拟测试", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                if (!triggeredByProxyWake)
+                {
+                    UiPrompt.Show(this,
+                        "当前是 GPU 模拟测试版本。第二张 RTX 5060 Ti 只用于界面验证，不会启动真实服务。",
+                        "GPU 模拟测试", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                else
+                {
+                    lastWakeFailureMessage = "GPU simulation mode does not start the engine.";
+                }
                 return;
             }
 #endif
@@ -3869,15 +7757,30 @@ namespace BasaltLauncher
                 }
             }
 
+            lastWakeFailureMessage = null;
             if (!File.Exists(RuntimeLayout.Engine(root)))
             {
+                if (triggeredByProxyWake)
+                {
+                    lastWakeFailureMessage = UiLanguage.T("运行环境不完整，找不到 basalt.exe。", "Runtime incomplete: basalt.exe not found.");
+                    SetError(lastWakeFailureMessage);
+                    TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
+                    return;
+                }
                 FailStart("无法启动", "运行环境不完整，找不到 basalt.exe。",
-                    "点右下角“配置向导”，安装或在线修复 Basalt 运行时",
+                    "点左侧“配置向导”，安装或在线修复 Basalt 运行时",
                     "确认 Basalt 目录选择正确");
                 return;
             }
             if (!RuntimeLayout.HasServer(root))
             {
+                if (triggeredByProxyWake)
+                {
+                    lastWakeFailureMessage = UiLanguage.T("运行环境不完整，缺少 serve/server.py。", "Runtime incomplete: serve/server.py missing.");
+                    SetError(lastWakeFailureMessage);
+                    TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
+                    return;
+                }
                 FailStart("无法启动", "运行环境不完整，缺少 serve/server.py 服务入口。",
                     "重新解压 Basalt ZIP，或在“配置向导”里点在线修复",
                     "确认 Basalt 目录选择正确");
@@ -3886,6 +7789,13 @@ namespace BasaltLauncher
             string python = RuntimeEnvironment.Python(root);
             if (string.IsNullOrWhiteSpace(python) || !File.Exists(python))
             {
+                if (triggeredByProxyWake)
+                {
+                    lastWakeFailureMessage = UiLanguage.T("运行环境不完整，找不到 Python。", "Runtime incomplete: Python not found.");
+                    SetError(lastWakeFailureMessage);
+                    TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
+                    return;
+                }
                 FailStart("无法启动", "运行环境不完整，找不到 Python。",
                     "打开“配置向导”，点“安装 Python 环境”",
                     "装好后重新启动服务");
@@ -3897,6 +7807,13 @@ namespace BasaltLauncher
             }
             if (string.IsNullOrWhiteSpace(selectedModelPath))
             {
+                if (triggeredByProxyWake)
+                {
+                    lastWakeFailureMessage = UiLanguage.T("没有可用模型。", "No usable model selected.");
+                    SetError(lastWakeFailureMessage);
+                    TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
+                    return;
+                }
                 FailStart("无法启动", "没有可用模型。",
                     "把 .basalt 模型放进 models 文件夹",
                     "打开“配置向导”选择模型");
@@ -3909,6 +7826,13 @@ namespace BasaltLauncher
                 selectedModelPath, engineVersion, ValidationEngineChannel());
             if (!modelCheck.Usable)
             {
+                if (triggeredByProxyWake)
+                {
+                    lastWakeFailureMessage = modelCheck.Cause;
+                    SetError(lastWakeFailureMessage);
+                    TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
+                    return;
+                }
                 ShowModelValidationFailure(modelCheck, "无法启动");
                 return;
             }
@@ -3930,23 +7854,54 @@ namespace BasaltLauncher
             }
             catch (Exception ex)
             {
+                if (triggeredByProxyWake)
+                {
+                    lastWakeFailureMessage = "配置文件修复失败：" + ex.Message;
+                    SetError(lastWakeFailureMessage);
+                    TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + ex.Message, ToolTipIcon.Error);
+                    return;
+                }
                 ShowConfigFailure("配置失败", "配置文件修复失败：" + ex.Message);
                 return;
             }
             if (!LauncherConfig.IsUsableConfig(configPath, out configError))
             {
+                if (triggeredByProxyWake)
+                {
+                    lastWakeFailureMessage = "启动配置不可用：" + configError;
+                    SetError(lastWakeFailureMessage);
+                    TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + configError, ToolTipIcon.Error);
+                    return;
+                }
                 ShowConfigFailure("配置失败", "启动配置不可用：" + configError);
                 return;
             }
 
+            autoWakeInProgress = triggeredByProxyWake;
+            OnDemandProxy existingProxy;
+            lock (onDemandProxyGate) { existingProxy = onDemandProxy; }
+            if (existingProxy != null) existingProxy.ClearWakeFailureCooldown();
+            var wakeWatch = Stopwatch.StartNew();
             SetOperationBusy(true);
             try
             {
-                SetBusy(UiLanguage.T("启动 ", "Starting ") + Contexts[selectedContext].Label);
-                startButton.Text = UiLanguage.T("启动中…", "Starting…");
-                StartupOutcome outcome = await StartServerInternalAsync();
+                if (triggeredByProxyWake)
+                {
+                    SetBusy(UiLanguage.T("收到请求，正在自动唤醒 ", "Request received, waking ") + Contexts[selectedContext].Label);
+                    startButton.Text = UiLanguage.T("唤醒中…", "Waking…");
+                    TrayHost.Notify(UiLanguage.T(
+                        "收到请求，正在自动唤醒模型（" + StartupModelLabel() + "）…",
+                        "Request received, waking model (" + StartupModelLabel() + ")…"), ToolTipIcon.Info);
+                }
+                else
+                {
+                    SetBusy(UiLanguage.T("启动 ", "Starting ") + Contexts[selectedContext].Label);
+                    startButton.Text = UiLanguage.T("启动中…", "Starting…");
+                }
+                StartupOutcome outcome = await StartServerInternalAsync(true, true, triggeredByProxyWake);
                 if (outcome == StartupOutcome.Cancelled)
                 {
+                    lastWakeFailureMessage = UiLanguage.T("已取消启动。", "Start cancelled.");
                     if (lastStartupCleanupFailed)
                     {
                         SetError(UiLanguage.T(
@@ -3960,6 +7915,9 @@ namespace BasaltLauncher
                 }
                 else if (outcome == StartupOutcome.Failed)
                 {
+                    lastWakeFailureMessage = lastStartupFailure != null && !string.IsNullOrWhiteSpace(lastStartupFailure.Cause)
+                        ? lastStartupFailure.Cause
+                        : UiLanguage.T("启动失败，详情见运行日志。", "Startup failed; see the run log.");
                     // Safety net: any start path that came back without a notice
                     // still has to explain itself. lastStartupFailure is set by
                     // the reporting path, so this never double-asks the user.
@@ -3973,20 +7931,54 @@ namespace BasaltLauncher
                         {
                         }
                     }
-                    SetError("启动失败 · 原因与建议见弹窗。");
+                    if (triggeredByProxyWake)
+                    {
+                        SetError(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage);
+                        TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
+                    }
+                    else
+                    {
+                        SetError("启动失败 · 原因与建议见弹窗。");
+                    }
                 }
-                else if (openWebOnStart)
+                else
                 {
-                    Program.OpenBrowserDeferred();
+                    lastWakeFailureMessage = null;
+                    if (triggeredByProxyWake)
+                    {
+                        string elapsedText = FormatStartupElapsed(wakeWatch.Elapsed);
+                        footerLabel.Text = UiLanguage.T(
+                            "已响应请求自动唤醒模型（耗时 " + elapsedText + "）",
+                            "Model woken on request (" + elapsedText + ")");
+                        footerLabel.ForeColor = DashboardPalette.Green;
+                        TrayHost.Notify(UiLanguage.T(
+                            "模型已自动唤醒就绪（" + StartupModelLabel() + " · 耗时 " + elapsedText + "）",
+                            "Model woken and ready (" + StartupModelLabel() + " · " + elapsedText + ")"), ToolTipIcon.Info);
+                    }
+                    else if (openWebOnStart)
+                    {
+                        Program.OpenBrowserDeferred();
+                    }
                 }
             }
             catch (Exception ex)
             {
-                ShowStartupException(ex);
-                SetError("启动失败：" + ex.Message);
+                lastWakeFailureMessage = ex.Message;
+                if (triggeredByProxyWake)
+                {
+                    DiagnosticsLog.Error(DiagnosticsArea.Service, "自动唤醒", "异常", ex.Message, ex.ToString());
+                    SetError(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + ex.Message);
+                    TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + ex.Message, ToolTipIcon.Error);
+                }
+                else
+                {
+                    ShowStartupException(ex);
+                    SetError("启动失败：" + ex.Message);
+                }
             }
             finally
             {
+                autoWakeInProgress = false;
                 activeStartupAttempt = null;
                 SetOperationBusy(false);
                 SetContextButtonsEnabled(true);
@@ -4041,9 +8033,9 @@ namespace BasaltLauncher
                         ? UiLanguage.T("所选显卡算力未知，社区渠道不会猜测为兼容主卡；请确认显卡或改选官方渠道。",
                             "The selected GPU capability is unknown; the community channel will not guess compatibility. Use the official channel or a confirmed card.")
                         : UiLanguage.T("所选显卡（sm_" + selectedGpu.ComputeCapability.ToString("0.0",
-                            CultureInfo.InvariantCulture) + "）不是已确认的 sm_89，社区渠道拒绝作为主卡。",
+                            CultureInfo.InvariantCulture) + "）不是已确认的 " + readyChannel.RequiredSm + "，社区渠道拒绝作为主卡。",
                             "The selected GPU (sm_" + selectedGpu.ComputeCapability.ToString("0.0",
-                            CultureInfo.InvariantCulture) + ") is not a confirmed sm_89; the community channel refuses it as main card.");
+                            CultureInfo.InvariantCulture) + ") is not a confirmed " + readyChannel.RequiredSm + "; the community channel refuses it as main card.");
                     return false;
                 }
             }
@@ -4405,13 +8397,13 @@ namespace BasaltLauncher
         }
 
 private async Task<StartupOutcome> StartServerInternalAsync(
-            bool savePreferencesOnReady = true, bool allowCancel = true)
+            bool savePreferencesOnReady = true, bool allowCancel = true, bool triggeredByProxyWake = false)
         {
 #if BASALT_GPU_SIMULATION
             if (GpuInfo.SimulationMode)
             {
                 footerLabel.Text = "GPU 模拟测试：不会启动 Basalt 服务";
-                footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 UiPrompt.Show(this,
                     "当前是 GPU 模拟测试版本。第二张 RTX 5060 Ti 只用于界面验证，不会启动真实服务。",
                     "GPU 模拟测试", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -4460,7 +8452,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             "模型上限无法验证，正在按 " + requested + " 预检",
                             "Model limit unverified. Checking " + requested);
                     }
-                    ShowStartupProgress(6, preflightText);
+                    ShowStartupStage(attempt, StartupPhase.Preflight, 6, preflightText,
+                        UiLanguage.T("正在检查环境与启动条件", "Checking environment and launch conditions"), true);
                     StartupPreflightResult plan;
                     if (StartupPreflightOverride != null)
                     {
@@ -4540,22 +8533,56 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     if (!string.IsNullOrWhiteSpace(gpuPreferenceWarning))
                     {
                         detailLabel.Text = gpuPreferenceWarning;
-                        detailLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                        detailLabel.ForeColor = DashboardPalette.Warning;
                     }
-                    ShowStartupProgress(20, UiLanguage.T("启动引擎", "Starting engine"));
+                    ShowStartupStage(attempt, StartupPhase.Launch, 33,
+                        UiLanguage.T("正在启动引擎", "Starting engine"),
+                        UiLanguage.T("环境检查已通过，正在启动引擎", "Environment checked; starting the engine"), true);
                     lastServiceActivityUtc = DateTime.UtcNow;
-                    for (int launchTry = 0; launchTry < 3; launchTry++)
+                    bool useProxyMode = onDemandWakeEnabled && StartupLaunchOverride == null;
+                    if (useProxyMode)
                     {
-                        int startPort = ServerEndpoint.FirstFree(ServerEndpoint.Port);
-                        if (startPort == 0)
+                        if (!EnsureOnDemandProxyRunning())
                         {
                             throw new InvalidOperationException(
-                                ServerEndpoint.PoolLabel + "端口都被占用");
+                                UiLanguage.T("无法在端口 " + ServerEndpoint.Port + " 启动按需唤醒代理，请检查端口占用。",
+                                    "Could not bind the on-demand wake proxy on port " + ServerEndpoint.Port + "."));
                         }
-                        if (startPort != ServerEndpoint.Port)
+                    }
+                    else if (!onDemandWakeEnabled)
+                    {
+                        StopOnDemandProxy();
+                        engineInternalPort = 0;
+                    }
+                    for (int launchTry = 0; launchTry < 3; launchTry++)
+                    {
+                        int launchPort;
+                        if (useProxyMode)
                         {
-                            ServerEndpoint.Use(startPort);
-                            UpdateEndpointText();
+                            launchPort = OnDemandProxy.FindFreeInternalPort(engineInternalPort);
+                            if (launchPort == 0)
+                            {
+                                throw new InvalidOperationException(
+                                    UiLanguage.T("找不到可用的内部回环端口启动引擎。",
+                                        "No free internal loopback port available for the engine."));
+                            }
+                            engineInternalPort = launchPort;
+                        }
+                        else
+                        {
+                            int startPort = ServerEndpoint.FirstFree(ServerEndpoint.Port);
+                            if (startPort == 0)
+                            {
+                                throw new InvalidOperationException(
+                                    ServerEndpoint.PoolLabel + "端口都被占用");
+                            }
+                            if (startPort != ServerEndpoint.Port)
+                            {
+                                ServerEndpoint.Use(startPort);
+                                UpdateEndpointText();
+                            }
+                            launchPort = startPort;
+                            engineInternalPort = 0;
                         }
                         try
                         {
@@ -4567,13 +8594,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             else
                             {
                                 StartServer(plan.LaunchInfo, plan.LaunchCards, plan.Cards,
-                                    savePreferencesOnReady, plan.PeerReserve);
+                                    savePreferencesOnReady, plan.PeerReserve, launchPort, useProxyMode);
                             }
                             attempt.AttachLaunch(serverProcess, lanKeyFilePath);
                             break;
                         }
                         catch (InvalidOperationException ex)
                         {
+                            if (useProxyMode) engineInternalPort = 0;
                             if (launchTry >= 2 ||
                                 ex.Message.IndexOf("已被占用", StringComparison.Ordinal) < 0)
                             {
@@ -4588,7 +8616,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     // The port is written to the launch config before the process starts.
                     // Remember it only after the service responds, so closing the app
                     // during a failed/slow load cannot strand Agent configs on a new port.
-                    ShowStartupProgress(30, UiLanguage.T("等待响应", "Waiting for service"));
+                    ShowStartupStage(attempt, StartupPhase.Load, 66,
+                        UiLanguage.T("正在等待引擎响应", "Waiting for the engine"),
+                        UiLanguage.T("正在等待引擎完成加载", "Waiting for the engine to finish loading"), true);
                     var startupClock = Stopwatch.StartNew();
                     ServerState state = null;
                     long nextPollMs = 0;
@@ -4744,7 +8774,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                                         "This start attempt has already ended and cannot commit."));
                                 }
                                 DeleteAttemptLanKeyFile(attempt);
-                                ShowStartupProgress(100, UiLanguage.T("已就绪", "Ready"));
+                                ShowStartupStage(attempt, StartupPhase.Ready, 100,
+                                    UiLanguage.T("服务已就绪", "Service ready"),
+                                    UiLanguage.T("服务已就绪 · 耗时 ", "Service ready · elapsed ") +
+                                        FormatStartupElapsed(attempt.Elapsed), false);
                                 await HoldStartupReadyAsync();
                                 Process readyProcess = attempt.PeekOwnedProcess();
                                 if (readyProcess != null && readyProcess.HasExited)
@@ -4767,15 +8800,30 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                                 if (!string.IsNullOrWhiteSpace(gpuPreferenceWarning))
                                 {
                                     footerLabel.Text = gpuPreferenceWarning;
-                                    footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                                    footerLabel.ForeColor = DashboardPalette.Warning;
                                 }
                                 return StartupOutcome.Ready;
                             }
                         }
 
-                        double percent = 30 + 62 * (1 - Math.Exp(-elapsed / 15.0));
+                        double percent = 66 + 33 * (1 - Math.Exp(-elapsed / 15.0));
                         string stage = StartupStageLabel(watchdog.LastStage, elapsed);
-                        ShowStartupProgress(Math.Min(92, percent), stage);
+                        string loadFeedback;
+                        if (watchdog.LastStageFraction.HasValue)
+                        {
+                            int stagePercent = (int)Math.Round(
+                                watchdog.LastStageFraction.Value * 100.0);
+                            loadFeedback = UiLanguage.T(
+                                "仍在加载 · 当前阶段 " + stagePercent + "%",
+                                "Still loading · this stage " + stagePercent + "%");
+                        }
+                        else
+                        {
+                            loadFeedback = UiLanguage.T("正在等待引擎完成加载",
+                                "Waiting for the engine to finish loading");
+                        }
+                        ShowStartupStage(attempt, StartupPhase.Load, Math.Min(99, percent), stage,
+                            loadFeedback, true);
                     }
                 }
                 catch
@@ -4840,15 +8888,16 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     serviceTrace.Step("取消启动", "用户点击取消启动", waitInfo.Trim());
                 footerLabel.Text = UiLanguage.T("已取消启动，服务未运行。",
                     "Start cancelled; the service is not running.");
-                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 TrayHost.Notify(footerLabel.Text);
+                MarkStartupTerminal(footerLabel.Text, false, true);
             }
             else
             {
                 // Never claim the attempt stopped when its process/key could
                 // not be cleaned up. Keep the endpoint on the attempt's port so
                 // the survivor can still be addressed by Stop service.
-                running = PortOpen(ServerEndpoint.Port, 150);
+                running = EnginePortOpen(150);
                 loaded = false;
                 if (serviceTrace != null)
                     serviceTrace.Step("取消启动", "用户点击取消启动但清理未完成", waitInfo.Trim());
@@ -4880,7 +8929,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 return StartupProcessCleanupOverride(attempt);
             Process process = attempt.PeekOwnedProcess();
             if (process == null) return true;
-            int startedPort = ServerEndpoint.Port;
+            int startedPort = ActiveEnginePort();
             try
             {
                 if (!process.HasExited)
@@ -4907,6 +8956,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     {
                         attempt.DetachOwnedProcess();
                         if (ReferenceEquals(serverProcess, process)) serverProcess = null;
+                        engineInternalPort = 0;
                         return true;
                     }
                     System.Threading.Thread.Sleep(100);
@@ -4985,43 +9035,81 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
         }
 
+        private bool HasVisibleOwnedModalForm()
+        {
+            Form[] owned = OwnedForms;
+            for (int i = 0; i < owned.Length; i++)
+            {
+                Form f = owned[i];
+                if (f != null && !f.IsDisposed && f.Visible && f.Modal) return true;
+            }
+            return false;
+        }
+
         private async Task CheckAutoStopAsync()
         {
-            if (autoStopMinutes <= 0 || !running || busy || setupOpen || refreshing || requestBusy ||
-                gpuDialogOpen || lanDialogOpening || agentDialogOpening || modelPickerOpening ||
-                !Enabled || OwnedForms.Length > 0 || (ActiveForm != null && ActiveForm != this))
+            int limitSec = EffectiveAutoStopSeconds();
+            // Hosted B3 pages keep their branch root cached after tab switches, so
+            // page-lifetime flags (gpuDialogOpen / lanDialogOpening) stay true even
+            // after the user leaves the page. Only real service work, active proxy
+            // traffic and on-screen modal UI defer background sleep; the busy flag
+            // already covers post-close apply/restart work.
+            if (limitSec <= 0 || !running || busy || refreshing || requestBusy ||
+                gpuOpeningPreparing || agentDialogOpening || modelPickerOpening ||
+                !Enabled || HasVisibleOwnedModalForm() || HasActiveModalPage() ||
+                (ActiveForm != null && ActiveForm != this))
             {
                 return;
+            }
+            OnDemandProxy activeProxy;
+            lock (onDemandProxyGate) { activeProxy = onDemandProxy; }
+            if (activeProxy != null)
+            {
+                if (activeProxy.ActiveConnections > 0)
+                {
+                    lastServiceActivityUtc = DateTime.UtcNow;
+                    return;
+                }
+                if (activeProxy.LastActivityUtc > lastServiceActivityUtc)
+                {
+                    lastServiceActivityUtc = activeProxy.LastActivityUtc;
+                }
             }
             if (lastServiceActivityUtc == default(DateTime))
             {
                 lastServiceActivityUtc = DateTime.UtcNow;
                 return;
             }
-            if ((DateTime.UtcNow - lastServiceActivityUtc).TotalMinutes < autoStopMinutes)
+            if ((DateTime.UtcNow - lastServiceActivityUtc).TotalSeconds < limitSec)
             {
                 return;
             }
             stopReasonHint = "auto_stop";
-            await StopServiceAsync();
+            bool wantStandby = onDemandWakeEnabled && !NeedsSetup();
+            if (AutoStopActionOverride != null) await AutoStopActionOverride();
+            else await StopServiceAsync(wantStandby);
             stopReasonHint = "manual_stop";
             if (!running)
             {
-                footerLabel.Text = UiLanguage.T("已按设置自动停止服务",
-                    "Service stopped automatically");
-                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                if (wantStandby && IsStandbySleeping())
+                {
+                    footerLabel.Text = UiLanguage.T(
+                        "空闲已达 " + EngineTuning.FormatAutoStopDuration(limitSec, false) + "，已自动休眠释放显存（收到请求自动唤醒）",
+                        "Slept after " + EngineTuning.FormatAutoStopDuration(limitSec, true) + " idle to free VRAM (will wake on request)");
+                }
+                else
+                {
+                    footerLabel.Text = UiLanguage.T("已按设置自动停止服务",
+                        "Service stopped automatically");
+                }
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 TrayHost.Notify(footerLabel.Text);
             }
         }
 
         private void ShowRunHistory()
         {
-            using (var dialog = new RunHistoryDialog(
-                runHistoryStore,
-                () => ServerEndpoint.BaseUrl,
-                () => PollingApiKey(),
-                FlushLiveHistoryAfterBenchAsync))
-                dialog.ShowDialog(this);
+            OpenRunHistoryPage();
         }
 
         private async Task FlushLiveHistoryAfterBenchAsync()
@@ -5060,10 +9148,22 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
         }
 
-        private async Task StopServiceAsync()
+        private async Task StopServiceAsync(bool enterStandby = false)
         {
-            if (busy || !running)
+            if (busy)
             {
+                return;
+            }
+            if (!running)
+            {
+                if (IsStandbySleeping() && !enterStandby)
+                {
+                    StopOnDemandProxy();
+                    SetStopped();
+                    UpdatePageHeaderStatus();
+                    footerLabel.Text = UiLanguage.T("服务已停止", "Service stopped");
+                    footerLabel.ForeColor = DashboardPalette.Muted;
+                }
                 return;
             }
 
@@ -5081,32 +9181,51 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             // Only a user stop from this window may offer the record it just saved.
             RunHistoryRecorder stoppedRun;
             lock (runHistoryGate)
-                stoppedRun = stopReasonHint == "manual_stop" ? runHistoryRecorder : null;
+                stoppedRun = !enterStandby && stopReasonHint == "manual_stop" ? runHistoryRecorder : null;
+            stoppingToStandby = enterStandby && onDemandWakeEnabled;
             SetOperationBusy(true);
             try
             {
-                SetBusy("正在停止服务");
-                startButton.Text = UiLanguage.T("停止中…", "Stopping…");
+                SetBusy(enterStandby ? UiLanguage.T("正在休眠释放显存", "Sleeping to free VRAM") : "正在停止服务");
+                startButton.Text = enterStandby ? UiLanguage.T("休眠中…", "Sleeping…") : UiLanguage.T("停止中…", "Stopping…");
                 startButton.Icon = FlatIcon.Stop;
-                bool stopped = await StopServerInternalAsync();
+                bool stopped = await StopServerInternalAsync(
+                    stopReasonHint ?? "manual_stop", stoppingToStandby);
                 if (!stopped)
                 {
-                    SetError("停止失败：" + ServerEndpoint.Port + " 仍在监听。");
+                    SetError("停止失败：" + ActiveEnginePort() + " 仍在监听。");
                     DiagnosticsLog.Warn(DiagnosticsArea.Service, "停止服务", "失败",
-                        "端口 " + ServerEndpoint.Port + " 仍在监听", "");
+                        "端口 " + ActiveEnginePort() + " 仍在监听", "");
                     return;
                 }
                 running = false;
                 loaded = false;
                 requestBusy = false;
+                if (enterStandby && onDemandWakeEnabled && !NeedsSetup())
+                {
+                    EnsureOnDemandProxyRunning();
+                }
+                else
+                {
+                    StopOnDemandProxy();
+                }
                 SetStopped();
+                if (enterStandby && (IsStandbySleeping() || stoppingToStandby))
+                {
+                    footerLabel.Text = UiLanguage.T(
+                        "引擎已休眠释放显存 · 端口 " + ServerEndpoint.Port + " 保持待命，收到请求自动唤醒",
+                        "Engine slept to free VRAM · Port " + ServerEndpoint.Port + " on standby");
+                    footerLabel.ForeColor = DashboardPalette.Accent;
+                }
                 DiagnosticsLog.Record(new DiagnosticsEntry { OperationId = serviceTrace == null ? null : serviceTrace.Id,
-                    Level = "INFO", Area = DiagnosticsArea.Service, Operation = "停止服务", Stage = "完成",
+                    Level = "INFO", Area = DiagnosticsArea.Service, Operation = enterStandby ? "休眠服务" : "停止服务", Stage = "完成",
                     Message = "端口 " + ServerEndpoint.Port });
             }
             finally
             {
                 SetOperationBusy(false);
+                stoppingToStandby = false;
+                UpdateLanShareButton();
                 SetContextButtonsEnabled(true);
             }
             OfferRunHistory(stoppedRun);
@@ -5119,27 +9238,43 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             lanServiceApiKey = null;
         }
 
-        private async Task<bool> StopServerInternalAsync()
+        private void PreserveOrClearLanStateForStop(bool preserveLanStandby)
         {
-            return await StopServerInternalAsync(stopReasonHint ?? "manual_stop");
+            if (preserveLanStandby && onDemandWakeEnabled && IsOnDemandProxyActive())
+            {
+                // Proxy keeps listening during standby; keep LAN companion
+                // service and topology state alive so phone presence survives.
+                lanServiceStateKnown = true;
+                lanServiceShareEnabled = ListeningOnAnyAddress(ServerEndpoint.Port);
+                lanServiceApiKey = lanServiceShareEnabled ? lanApiKey : null;
+                return;
+            }
+            ClearActualLanState();
         }
 
-        private async Task<bool> StopServerInternalAsync(string reason)
+        private async Task<bool> StopServerInternalAsync()
+        {
+            return await StopServerInternalAsync(stopReasonHint ?? "manual_stop", false);
+        }
+
+        private async Task<bool> StopServerInternalAsync(string reason, bool preserveLanStandby = false)
         {
             stopReasonHint = "manual_stop";
             // The key is already in the running server's memory (it is read
             // before the listener binds), so the temporary file is no longer
             // needed on any stop path.
             DeleteLanKeyFile();
-            if (!PortOpen())
+            int targetPort = ActiveEnginePort();
+            if (!EnginePortOpen())
             {
+                engineInternalPort = 0;
                 DeleteLanKeyFile();
-                ClearActualLanState();
+                PreserveOrClearLanStateForStop(preserveLanStandby);
                 CompleteRunHistory(string.IsNullOrEmpty(reason) ? "manual_stop" : reason, -1);
                 return true;
             }
 
-            int pid = FindPidByPort();
+            int pid = FindPidByPort(targetPort);
             if (pid == 0)
             {
                 return false;
@@ -5163,11 +9298,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         // trust the actual listening state in that case.
                         if (stop.ExitCode != 0)
                         {
-                            bool closed = !PortOpen();
+                            bool closed = !PortOpen(targetPort);
                             if (closed)
                             {
+                                engineInternalPort = 0;
                                 DeleteLanKeyFile();
-                                ClearActualLanState();
+                                PreserveOrClearLanStateForStop(preserveLanStandby);
                                 CompleteRunHistory(string.IsNullOrEmpty(reason) ? "manual_stop" : reason, -1);
                             }
                             return closed;
@@ -5177,11 +9313,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             catch
             {
-                bool closed = !PortOpen();
+                bool closed = !PortOpen(targetPort);
                 if (closed)
                 {
+                    engineInternalPort = 0;
                     DeleteLanKeyFile();
-                    ClearActualLanState();
+                    PreserveOrClearLanStateForStop(preserveLanStandby);
                     CompleteRunHistory(string.IsNullOrEmpty(reason) ? "manual_stop" : reason, -1);
                 }
                 return closed;
@@ -5190,10 +9327,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             for (int i = 0; i < 30; i++)
             {
                 await Task.Delay(200);
-                if (!PortOpen())
+                if (!PortOpen(targetPort))
                 {
+                    engineInternalPort = 0;
                     DeleteLanKeyFile();
-                    ClearActualLanState();
+                    PreserveOrClearLanStateForStop(preserveLanStandby);
                     CompleteRunHistory(string.IsNullOrEmpty(reason) ? "manual_stop" : reason, -1);
                     return true;
                 }
@@ -5203,6 +9341,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async Task OnContextClickedAsync(int index)
         {
+            UiSyncContext.Ensure();
             if (busy || index < 0 || index >= Contexts.Count)
             {
                 return;
@@ -5216,7 +9355,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 UpdateContextSelection();
                 footerLabel.Text = UiLanguage.T("请先选择模型，再选择上下文档位。",
                     "Select a model before choosing a context tier.");
-                footerLabel.ForeColor = Color.FromArgb(240, 188, 116);
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 return;
             }
             string targetYarn = YarnKey(info, index);
@@ -5229,7 +9368,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 footerLabel.Text = ContextPresets.FooterText(info) +
                     UiLanguage.T("；该档位不可选，未更改。",
                         "; that tier is unavailable and was not applied.");
-                footerLabel.ForeColor = Color.FromArgb(240, 188, 116);
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 return;
             }
 
@@ -5464,11 +9603,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 {
                     footerLabel.Text = UiLanguage.T("已取消更改，已恢复原设置。",
                         "Change cancelled; previous settings restored.");
-                    footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                    footerLabel.ForeColor = DashboardPalette.Warning;
                     return;
                 }
                 footerLabel.Text = "已恢复原设置";
-                footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 string cause = lastStartupFailure == null ||
                     string.IsNullOrWhiteSpace(lastStartupFailure.Cause) ||
                     string.Equals(failure, lastStartupFailure.Cause, StringComparison.Ordinal)
@@ -5854,7 +9993,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         SetStopped();
                         footerLabel.Text = UiLanguage.T("已切换模型 · 点“启动服务”后生效",
                             "Model switched · start the service to apply");
-                        footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                        footerLabel.ForeColor = DashboardPalette.Warning;
                         return;
                     }
 
@@ -6065,15 +10204,13 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async void ShowModelSwitchMenu(Control anchor)
         {
+            UiSyncContext.Ensure();
             if (busy || modelPickerOpening)
             {
-                if (modelPicker != null && !modelPicker.IsDisposed)
-                {
-                    modelPicker.Activate();
-                }
                 return;
             }
 
+            int navRevision = navigationRevision;
             modelPickerOpening = true;
             try
             {
@@ -6101,7 +10238,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         }
                         preloaded = SetupWizardForm.ScanModels(root);
                     });
-                    if (IsDisposed || Disposing) return;
+                    if (IsDisposed || Disposing || navRevision != navigationRevision) return;
                 }
                 using (var picker = new ModelPickerForm(currentPath,
                     currentAlias, root, preloaded, hadBasaltFile))
@@ -6109,7 +10246,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     modelPicker = picker;
                     try
                     {
-                        if (picker.ShowDialog(this) != DialogResult.OK ||
+                        // Picker is a modal popup over the current page, not a
+                        // hosted page: the overview keeps its layout and state.
+                        if (picker.ShowModalWindow(this) != DialogResult.OK ||
                             string.IsNullOrWhiteSpace(picker.SelectedModelPath))
                         {
                             return;
@@ -6141,30 +10280,63 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async Task OnUpdateButtonClickAsync()
         {
-            if (updateCheckRunning || updateInProgress || busy || setupOpen ||
+            UiSyncContext.Ensure();
+            if (updateCheckRunning || updateInProgress || busy || IsSetupBlocking ||
                 launcherUpdateInProgress)
             {
                 return;
             }
-            if (pendingCommunity != null && basaltUpdateAvailable)
+            bool sameCachedEngine = engineChannel != null &&
+                !string.IsNullOrWhiteSpace(root) &&
+                string.Equals(EngineChannelDetector.NormalizeRoot(engineChannel.Root),
+                    EngineChannelDetector.NormalizeRoot(root), StringComparison.OrdinalIgnoreCase) &&
+                ExeMetadataMatches(root, engineChannel.Identity);
+            if (!sameCachedEngine)
+            {
+                pendingCommunity = null;
+                latestReleaseTag = null;
+                basaltUpdateAvailable = false;
+            }
+            EngineUpdatePolicy currentPolicy = sameCachedEngine
+                ? EngineChannelDetector.PolicyFor(engineChannel) : null;
+            bool officialReady = sameCachedEngine && pendingCommunity == null &&
+                (engineChannel.OfficialAuthenticated ||
+                 (currentPolicy != null && currentPolicy.AllowOfficialCheck &&
+                  currentPolicy.AllowOfficialOverwrite));
+            if (sameCachedEngine && pendingCommunity != null && basaltUpdateAvailable &&
+                engineChannel.IsConfirmed && engineChannel.IsCommunity &&
+                engineChannel.Kind == pendingCommunity.Channel)
             {
                 await RunOnlineUpdateAsync(pendingCommunity.Tag);
                 return;
             }
-            if (pendingCommunity == null && !string.IsNullOrWhiteSpace(latestReleaseTag) &&
+            if (officialReady && !string.IsNullOrWhiteSpace(latestReleaseTag) &&
                 (string.IsNullOrWhiteSpace(localBasaltVersion) ||
                  BasaltUpdateChecker.CompareVersions(latestReleaseTag, localBasaltVersion) > 0))
             {
                 await RunOnlineUpdateAsync(latestReleaseTag);
                 return;
             }
-            await CheckForUpdatesAsync(true);
+            // One click on the engine version card checks the release feed,
+            // verifies the original official files on demand when the folder
+            // is blocked by policy (for example a stale credential), then
+            // installs a newly found update without another dialog.
+            await CheckForUpdatesAsync(true, true);
+            if (IsDisposed || updateInProgress || updateCheckRunning) return;
+            string installTag = pendingCommunity != null
+                ? (basaltUpdateAvailable ? pendingCommunity.Tag : null)
+                : (basaltUpdateAvailable ? latestReleaseTag : null);
+            if (!string.IsNullOrWhiteSpace(installTag))
+            {
+                await RunOnlineUpdateAsync(installTag);
+            }
         }
 
         private async Task OnLauncherUpdateButtonClickAsync()
         {
-            if (launcherUpdateCheckRunning || launcherUpdateInProgress ||
-                updateInProgress || busy || setupOpen)
+            UiSyncContext.Ensure();
+            if (launcherUpdateCheckRunning || launcherUpdateInProgress || updateInProgress ||
+                busy || IsSetupBlocking)
             {
                 return;
             }
@@ -6174,39 +10346,43 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 return;
             }
 
-            launcherStatusRevision++;
-            launcherUpdateCheckFailed = false;
-            launcherUpdateButton.Enabled = false;
-            launcherUpdateButton.Text = UiLanguage.T("正在检查更新…", "Checking for updates…");
-            launcherUpdateButton.Invalidate();
+            if (launcherUpdateButton != null)
+            {
+                launcherUpdateButton.Enabled = false;
+                launcherUpdateButton.Text = UiLanguage.T("正在检查控制台更新…", "Checking console update…");
+                launcherUpdateButton.ForeColor = DashboardPalette.Muted;
+                launcherUpdateButton.BorderColor = Color.Transparent;
+                launcherUpdateButton.Invalidate();
+            }
             bool found = false;
             try
             {
                 found = await CheckLauncherUpdateAsync(true);
-                if (found)
-                {
-                    await StartLauncherUpdateAsync();
-                }
             }
             finally
             {
-                if (!IsDisposed)
-                {
+                if (!IsDisposed && launcherUpdateButton != null)
                     launcherUpdateButton.Enabled = true;
-                    if (!launcherUpdateButtonActive && !launcherUpdateInProgress)
-                    {
-                        launcherUpdateButton.Text = LauncherUpdateLabel();
-                        launcherUpdateButton.ForeColor = Color.FromArgb(146, 158, 172);
-                        launcherUpdateButton.BorderColor = Color.Transparent;
-                        launcherUpdateButton.Invalidate();
-                    }
-                }
             }
-
-            if (!found && !launcherUpdateCheckFailed && !IsDisposed)
+            if (IsDisposed || Disposing) return;
+            if (found && pendingLauncherUpdate != null)
             {
-                ShowLauncherLatestStatus();
+                await StartLauncherUpdateAsync();
+                return;
             }
+            if (launcherUpdateCheckFailed)
+            {
+                if (launcherUpdateButton != null)
+                {
+                    launcherUpdateButton.Text = UiLanguage.T("控制台更新失败 · 重试", "Console update failed · retry");
+                    launcherUpdateButton.ForeColor = DashboardPalette.Warning;
+                    launcherUpdateButton.BorderColor = DashboardPalette.Stroke;
+                    launcherUpdateButton.Invalidate();
+                }
+                return;
+            }
+            if (pendingLauncherUpdate == null)
+                ShowLauncherLatestStatus();
         }
 
         /// <summary>
@@ -6229,7 +10405,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 LauncherUpdateTarget launcherTarget = LauncherUpdateTarget.Resolve(
                     Application.ExecutablePath);
                 LauncherReleaseInfo release = await AwaitUpdateCheck<LauncherReleaseInfo>(
-                    ct => LauncherUpdateChecker.FetchLatestRelease(launcherTarget, ct),
+                    ct => LauncherUpdateFetchOverride != null
+                        ? LauncherUpdateFetchOverride(ct)
+                        : LauncherUpdateChecker.FetchLatestRelease(launcherTarget, ct),
                     LauncherUpdateCheckTimeoutMs,
                     "控制台版本检查超时");
                 int comparison = BasaltUpdateChecker.CompareVersions(
@@ -6239,7 +10417,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     ShowLauncherUpdateAvailable(release);
                     if (manual)
                     {
-                        footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                        footerLabel.ForeColor = DashboardPalette.Warning;
                         footerLabel.Text = UiLanguage.T(
                             "发现控制台新版本 " + release.Tag,
                             "Control panel update " + release.Tag + " available");
@@ -6324,32 +10502,25 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             finally { checkingModels = false; }
         }
 
-        private async void OnUpdateNoticeLinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
+        private async void OnUpdateNoticeClicked(object sender, EventArgs e)
         {
-            string url = e.Link == null ? null : e.Link.LinkData as string;
-            if (url == "models" && modelNoticeFolder != null)
-            {
-                ModelLibraryForm.ShowLibrary(modelNoticeFolder, RefreshUpdateNotice);
-                return;
-            }
-            // The Basalt version in the update notice is an in-app shortcut:
-            // clicking it checks/installs the engine update instead of
-            // leaving the card for a browser page.
-            if (BasaltUpdateChecker.IsReleaseTagUrl(url) || url == "community-update")
+            // Top-right update pill triggers in-app one-click update directly,
+            // matching the bottom-left Engine / Console update buttons instead
+            // of opening GitHub in an external browser.
+            if (basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag))
             {
                 await OnUpdateButtonClickAsync();
                 return;
             }
-            if (!string.IsNullOrWhiteSpace(url))
+            if (pendingLauncherUpdate != null && !string.IsNullOrWhiteSpace(pendingLauncherUpdate.Tag))
             {
-                OpenReleasePage(url);
+                await OnLauncherUpdateButtonClickAsync();
             }
         }
 
         /// <summary>
-        /// Renders the single-line update reminder. Each version is a link to
-        /// its release page, so the changelog stays on the release page and is
-        /// never duplicated (or truncated) inside the window.
+        /// Renders the compact top-right update pill beside the Start/Stop
+        /// button. Clicking it launches the in-app update directly.
         /// </summary>
         private void RefreshUpdateNotice()
         {
@@ -6358,64 +10529,66 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 return;
             }
 
-            string consolePart = null;
-            string consoleUrl = null;
-            if (pendingLauncherUpdate != null &&
-                !string.IsNullOrWhiteSpace(pendingLauncherUpdate.Tag))
-            {
-                consolePart = UiLanguage.T("控制台 ", "Console ") + pendingLauncherUpdate.Tag +
-                    UpdateDateSuffix(pendingLauncherUpdate.PublishedAt);
-                consoleUrl = pendingLauncherUpdate.NotesUrl;
-            }
+            bool hasEngine = basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag);
+            bool hasConsole = pendingLauncherUpdate != null &&
+                !string.IsNullOrWhiteSpace(pendingLauncherUpdate.Tag);
+            bool wasVisible = launcherUpdateNotice.Visible;
+            string prevText = launcherUpdateNotice.Text;
 
-            string basaltPart = null;
-            string basaltUrl = null;
-            if (basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag))
-            {
-                basaltPart = (pendingCommunity == null ? "Basalt " : EngineChannelSnapshot.KindLabel(pendingCommunity.Channel) + " ") + latestReleaseTag +
-                    UpdateDateSuffix(latestBasaltPublishedAt);
-                basaltUrl = pendingCommunity != null ? "community-update" : BasaltUpdateChecker.RepositoryUrl + "/releases/tag/" +
-                    Uri.EscapeDataString(latestReleaseTag);
-            }
-
-            var parts = new List<string>();
-            var urls = new List<string>();
-            if (consolePart != null)
-            {
-                parts.Add(consolePart);
-                urls.Add(consoleUrl);
-            }
-            if (basaltPart != null)
-            {
-                parts.Add(basaltPart);
-                urls.Add(basaltUrl);
-            }
-            launcherUpdateNotice.Links.Clear();
-            if (parts.Count == 0)
+            if (!hasEngine && !hasConsole)
             {
                 launcherUpdateNotice.Text = "";
                 launcherUpdateNotice.Visible = false;
+                if (wasVisible) ApplyResponsiveLayout();
                 return;
             }
-            string separator = " ｜ ";
-            string prefix = UiLanguage.T("发现新版本：", "Updates: ");
-            if (TextRenderer.MeasureText(prefix + string.Join(separator, parts), launcherUpdateNotice.Font).Width >
-                launcherUpdateNotice.Width - 10)
+
+            string engineTag = hasEngine
+                ? (pendingCommunity == null
+                    ? latestReleaseTag
+                    : CommunityUpdates.ShortDisplayTag(pendingCommunity.Channel, latestReleaseTag))
+                : "";
+            string consoleTag = hasConsole ? pendingLauncherUpdate.Tag : "";
+
+            string pillText;
+            string tipText;
+            if (hasEngine && hasConsole)
             {
-                prefix = "";
-                separator = "  |  ";
-                for (int i = 0; i < parts.Count; i++)
-                    parts[i] = parts[i].Replace("（更新于 ", " ").Replace("）", "")
-                        .Replace(" (updated ", " ").Replace(")", "");
+                pillText = UiLanguage.T(engineTag + " 等 2 项可更新", "2 updates ready");
+                string engineName = pendingCommunity == null
+                    ? "Basalt" : EngineChannelSnapshot.KindLabel(pendingCommunity.Channel);
+                tipText = UiLanguage.T(
+                    "点击直接在线更新 " + engineName + " " + engineTag + "（控制台 " + consoleTag + " 也可更新）",
+                    "Click to update " + engineName + " " + engineTag + " directly (Console " + consoleTag + " also available)");
             }
-            launcherUpdateNotice.Text = prefix + string.Join(separator, parts);
-            int offset = prefix.Length;
-            for (int i = 0; i < parts.Count; i++)
+            else if (hasEngine)
             {
-                launcherUpdateNotice.Links.Add(offset, parts[i].Length, urls[i]);
-                offset += parts[i].Length + separator.Length;
+                pillText = UiLanguage.T(engineTag + " 可更新", "Update " + engineTag);
+                string engineName = pendingCommunity == null
+                    ? "Basalt" : EngineChannelSnapshot.KindLabel(pendingCommunity.Channel);
+                tipText = UiLanguage.T(
+                    "点击直接在线更新 " + engineName + " 到 " + engineTag,
+                    "Click to update " + engineName + " to " + engineTag);
             }
-            launcherUpdateNotice.Visible = true;
+            else
+            {
+                pillText = UiLanguage.T("控制台 " + consoleTag + " 可更新", "Console " + consoleTag);
+                tipText = UiLanguage.T(
+                    "点击直接更新控制台到 " + consoleTag,
+                    "Click to update the console to " + consoleTag);
+            }
+
+            launcherUpdateNotice.Text = pillText;
+            launcherUpdateNotice.Visible = activePageEntry == null;
+            if (footerTip != null)
+            {
+                footerTip.SetToolTip(launcherUpdateNotice, tipText);
+            }
+            if (wasVisible != launcherUpdateNotice.Visible ||
+                !string.Equals(prevText, pillText, StringComparison.Ordinal))
+            {
+                ApplyResponsiveLayout();
+            }
         }
 
         private static string UpdateDateSuffix(DateTime? publishedAtUtc)
@@ -6454,8 +10627,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 launcherUpdateButton.Text = UiLanguage.T(
                     "控制台 v" + LauncherUpdateChecker.CurrentVersion + " → " + release.Tag,
                     "Console v" + LauncherUpdateChecker.CurrentVersion + " → " + release.Tag);
-                launcherUpdateButton.ForeColor = Color.FromArgb(246, 183, 89);
-                launcherUpdateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                launcherUpdateButton.ForeColor = DashboardPalette.Warning;
+                launcherUpdateButton.BorderColor = DashboardPalette.Stroke;
                 launcherUpdateButton.Invalidate();
             }
         }
@@ -6501,7 +10674,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private async Task StartLauncherUpdateAsync()
         {
             LauncherReleaseInfo release = pendingLauncherUpdate;
-            if (release == null || launcherUpdateInProgress || busy || setupOpen || updateCheckRunning)
+            if (release == null || launcherUpdateInProgress || busy || IsSetupBlocking || updateCheckRunning)
             {
                 return;
             }
@@ -6521,7 +10694,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async Task RunLauncherUpdateAsync(LauncherReleaseInfo release)
         {
-            if (release == null || launcherUpdateInProgress || updateInProgress || busy || setupOpen)
+            if (release == null || launcherUpdateInProgress || updateInProgress || busy || IsSetupBlocking)
             {
                 return;
             }
@@ -6582,7 +10755,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             {
                                 footerLabel.Text = UiLanguage.T("下载 ", "Download ") +
                                     (percent >= 0 ? percent + "%" : "…") + speedText;
-                                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                                footerLabel.ForeColor = DashboardPalette.Warning;
                             }
                         }));
                     }
@@ -6652,9 +10825,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 }
                 launcherUpdateButton.Text = UiLanguage.T("更新已停止", "Update stopped");
                 TrayHost.Update(this, launcherUpdateButton.Text);
-                launcherUpdateButton.ForeColor = Color.FromArgb(201, 161, 96);
-                launcherUpdateButton.BorderColor = Color.FromArgb(92, 68, 35);
-                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                launcherUpdateButton.ForeColor = DashboardPalette.Warning;
+                launcherUpdateButton.BorderColor = DashboardPalette.Stroke;
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 footerLabel.Text = UiLanguage.T("已停止更新，控制台文件没有改动。",
                     "Update stopped; nothing was changed.");
             }
@@ -6669,9 +10842,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 }
                 launcherUpdateButton.Text = UiLanguage.T("需要手动更新", "Manual update required");
                 TrayHost.Update(this, launcherUpdateButton.Text);
-                launcherUpdateButton.ForeColor = Color.FromArgb(201, 161, 96);
-                launcherUpdateButton.BorderColor = Color.FromArgb(92, 68, 35);
-                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                launcherUpdateButton.ForeColor = DashboardPalette.Warning;
+                launcherUpdateButton.BorderColor = DashboardPalette.Stroke;
+                footerLabel.ForeColor = DashboardPalette.Warning;
                 footerLabel.Text = UiLanguage.English
                     ? "Manual update required; current files were not changed."
                     : "需要手动更新，现有文件没有改动。";
@@ -6766,7 +10939,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             if (channel != null && channel.IsCommunity)
             {
                 string channelName = UiLanguage.T(channel.LabelZh, channel.LabelEn);
-                string full = CommunityUpdates.InstalledTag(channel);
+                string full = CommunityUpdates.ShortDisplayTag(channel.Kind, CommunityUpdates.InstalledTag(channel));
                 return string.IsNullOrWhiteSpace(full) ? channelName : channelName + " " + full;
             }
             if (channel != null && channel.State == EngineChannelState.Conflict)
@@ -6943,6 +11116,22 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 engineChannel = refreshed;
                 localBasaltVersion = "v" + refreshed.CompatibleVersion.TrimStart('v', 'V');
                 GpuInfo.Invalidate();
+                // The recovered channel invalidates every old failure/update
+                // cache derived from the unconfirmed snapshot. Continue the
+                // caller's check with a fresh key instead of showing stale
+                // updates or an old unverified-channel warning.
+                engineRecoveryOffered = false;
+                engineRecoveryReason = "";
+                engineRecoveryTag = "";
+                latestReleaseTag = null;
+                latestBasaltPublishedAt = null;
+                basaltUpdateAvailable = false;
+                pendingCommunity = null;
+                lastEngineCheckKey = "";
+                lastBasaltUpdateCheckUtc = DateTime.MinValue;
+                ApplyBasaltVersionLabel();
+                RefreshUpdateNotice();
+                if (maintenancePage != null && !maintenancePage.IsDisposed) maintenancePage.RefreshData();
                 DiagnosticsLog.Record(new DiagnosticsEntry
                 {
                     Level = "INFO",
@@ -6969,262 +11158,220 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
         }
 
-        private async Task<EngineChannelSnapshot> OfferManualOfficialRecoveryAsync(
-            EngineChannelSnapshot channel, EngineUpdatePolicy policy, int revision, int contextGeneration)
+        private bool IsOfficialVerificationCandidate(EngineChannelSnapshot channel)
         {
-            string suggestedTag = OfficialEngineRecovery.SuggestedRecoveryTag(channel);
-            string reason = UiLanguage.T(policy.ReasonZh, policy.ReasonEn);
-            OfficialRecoveryPromptChoice choice = OfficialRecoveryChoiceForm.Ask(this, root,
-                suggestedTag, reason);
-            if (IsDisposed || choice == OfficialRecoveryPromptChoice.None)
+            return channel != null && !channel.IsCommunity && !channel.OfficialAuthenticated &&
+                OfficialEngineRecovery.IsEligibleCandidate(channel);
+        }
+
+        private string DescribeAutoRecoveryFailure(OfficialRecoveryOutcome outcome)
+        {
+            if (outcome == null)
+                return UiLanguage.T("未能核对当前版本的原始官方文件，当前目录未改动。",
+                    "Could not verify the original official files for this version; nothing was changed.");
+            if (outcome.MissingManifest || outcome.Code == "manifest_missing")
+                return UiLanguage.T("该历史版本未提供官方签名清单，未改动当前目录；旧目录可继续使用。",
+                    "This historical release has no signed official manifest; nothing changed and the old folder remains usable.");
+            if (outcome.Code == "manifest_invalid")
+                return UiLanguage.T("官方发布清单签名验证失败，未改动当前目录。",
+                    "Official release manifest signature verification failed; nothing was changed.");
+            if (outcome.Code == "manifest_unavailable" || outcome.Code == "download_failed")
+                return UiLanguage.T("暂时无法获取官方同版包，未改动当前目录；请稍后重试。",
+                    "Could not obtain the signed official package right now; nothing was changed; try again later.");
+            if (outcome.Mismatch || outcome.Code == "content_mismatch" ||
+                outcome.Code == "package_invalid" || outcome.Code == "package_platform" ||
+                outcome.Code == "download_mismatch")
+                return UiLanguage.T("当前目录核心文件与官方同版包不一致，已拒绝恢复。",
+                    "The current folder's core files do not match the signed official package; recovery was refused.");
+            if (outcome.Cancelled)
+                return UiLanguage.T("已取消官方版本核对，当前目录未改动。",
+                    "Official version verification was cancelled; nothing was changed.");
+            if (outcome.Temporary)
+                return UiLanguage.T("暂时无法验证官方版本，当前目录未改动。",
+                    "Official verification is temporarily unavailable; nothing was changed.");
+            return UiLanguage.T("未能核对当前版本的原始官方文件，当前目录未改动。",
+                "Could not verify the original official files for this version; nothing was changed.");
+        }
+
+        private void ApplyAutoRecoveryFailureState(OfficialRecoveryOutcome outcome, string tag)
+        {
+            engineRecoveryOffered = true;
+            engineRecoveryTag = tag ?? "";
+            engineRecoveryReason = UiLanguage.T(
+                "自动核对原始文件未通过；可在维护页手动核对或选择原版 ZIP。",
+                "Automatic original-file verification failed; verify manually or choose the original ZIP from maintenance.");
+            latestReleaseTag = null;
+            latestBasaltPublishedAt = null;
+            basaltUpdateAvailable = false;
+            pendingCommunity = null;
+            lastEngineCheckKey = "";
+            lastBasaltUpdateCheckUtc = DateTime.UtcNow;
+            if (!IsDisposed)
             {
-                return channel;
-            }
-            string expectedRoot = root;
-            if (string.IsNullOrWhiteSpace(expectedRoot) || !Directory.Exists(expectedRoot))
-            {
-                return channel;
-            }
-            if (!IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
-                return channel;
-            OfficialRecoveryOutcome outcome = null;
-            if (choice == OfficialRecoveryPromptChoice.ChooseZip)
-            {
-                string zipPath = null;
-                using (var dialog = new OpenFileDialog())
-                {
-                    dialog.Title = UiLanguage.T("选择原版官方 ZIP", "Choose original official ZIP");
-                    dialog.Filter = "Basalt 官方 ZIP (*.zip)|*.zip|" +
-                        UiLanguage.T("所有文件", "All files") + " (*.*)|*.*";
-                    dialog.CheckFileExists = true;
-                    dialog.Multiselect = false;
-                    dialog.RestoreDirectory = true;
-                    if (!string.IsNullOrWhiteSpace(expectedRoot) && Directory.Exists(expectedRoot))
-                        dialog.InitialDirectory = expectedRoot;
-                    if (dialog.ShowDialog(this) != DialogResult.OK) return channel;
-                    zipPath = dialog.FileName;
-                }
-                outcome = await RunOfficialRecoveryAsync(expectedRoot,
-                    delegate(CancellationToken token, Action<int, long, long> progress)
-                    {
-                        return OfficialEngineRecovery.RecoverFromLocalZip(expectedRoot, zipPath, token,
-                            delegate { return IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration); });
-                    }, revision, contextGeneration);
-            }
-            else if (choice == OfficialRecoveryPromptChoice.Download)
-            {
-                if (string.IsNullOrWhiteSpace(suggestedTag))
-                {
-                    UiPrompt.Show(this, UiLanguage.T(
-                        "未探测到当前引擎的可用官方版本号，无法自动选择同版官方包；请选择原版 ZIP，或在配置向导另选空目录安装官方 Basalt。",
-                        "No usable official version was detected, so the matching package cannot be selected automatically. Choose the original ZIP or install official Basalt into a new empty folder."),
-                        UiLanguage.T("暂时无法验证官方版本", "Verification temporarily unavailable"),
-                        MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return channel;
-                }
-                BasaltReleaseAsset asset = null;
-                OfficialRecoveryOutcome metadataOutcome = null;
-                updateButton.Text = UiLanguage.T("读取官方清单…", "Reading manifest…");
+                ApplyBasaltVersionLabel();
+                RefreshUpdateNotice();
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                footerLabel.Text = DescribeAutoRecoveryFailure(outcome);
+                updateButton.ForeColor = Color.FromArgb(146, 158, 172);
+                updateButton.BorderColor = Color.Transparent;
                 updateButton.Invalidate();
-                try
-                {
-                    BasaltReleaseAsset fetchedAsset = null;
-                    OfficialRecoveryOutcome fetchedOutcome = await AwaitUpdateCheck<OfficialRecoveryOutcome>(
-                        ct =>
-                        {
-                            BasaltReleaseAsset localAsset;
-                            OfficialRecoveryOutcome result = OfficialEngineRecovery.FetchRecoveryAssetForDownload(
-                                expectedRoot, suggestedTag, WindowsArchitecture.CurrentOs, ct,
-                                out localAsset);
-                            if (result != null && result.Success) fetchedAsset = localAsset;
-                            return result;
-                        },
-                        BasaltUpdateCheckTimeoutMs, "官方发布清单检查超时");
-                    if (fetchedOutcome != null && fetchedOutcome.Success)
-                    {
-                        asset = fetchedAsset;
-                    }
-                    else
-                    {
-                        metadataOutcome = fetchedOutcome ??
-                            OfficialEngineRecovery.ClassifyManifestFetchFailure(suggestedTag,
-                                new InvalidOperationException("官方发布清单检查未返回结果"));
-                    }
-                }
-                catch (Exception ex)
-                {
-                    metadataOutcome = OfficialEngineRecovery.ClassifyManifestFetchFailure(
-                        suggestedTag, ex);
-                }
-                if (IsDisposed || !IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
-                    return channel;
-                if (asset == null)
-                {
-                    if (metadataOutcome == null)
-                    {
-                        metadataOutcome = OfficialEngineRecovery.ClassifyManifestFetchFailure(
-                            suggestedTag, new InvalidOperationException("无法读取官方发布清单。"));
-                    }
-                    bool metadataMissing = metadataOutcome.MissingManifest ||
-                        metadataOutcome.Code == "manifest_missing";
-                    bool metadataSignature = metadataOutcome.Code == "manifest_invalid";
-                    string zh = (string.IsNullOrWhiteSpace(metadataOutcome.ErrorZh)
-                            ? "无法读取官方发布清单。" : metadataOutcome.ErrorZh) +
-                        "\n\n当前目录、文件与设置未改动，服务运行状态不受影响。" +
-                        (metadataMissing ? "" :
-                            (metadataSignature
-                                ? "请确认所选版本与网络来源，或在配置向导另选空目录安装官方 Basalt 后切换。"
-                                : "可检查网络后重试，或在配置向导另选空目录安装官方 Basalt 后切换。"));
-                    string en = (string.IsNullOrWhiteSpace(metadataOutcome.ErrorEn)
-                            ? "Could not read the official release manifest." : metadataOutcome.ErrorEn) +
-                        "\n\nNothing was changed and the running service was not stopped." +
-                        (metadataMissing ? "" :
-                            (metadataSignature
-                                ? " Check the release source, or install official Basalt into a new empty folder and switch."
-                                : " Check the network and retry later, or install official Basalt into a new empty folder and switch."));
-                    string title = metadataMissing
-                        ? UiLanguage.T("历史版本缺少签名清单", "Historical release has no signed manifest")
-                        : (metadataSignature
-                            ? UiLanguage.T("官方清单校验失败", "Official manifest verification failed")
-                            : UiLanguage.T("暂时无法验证官方版本", "Verification temporarily unavailable"));
-                    UiPrompt.Show(this, UiLanguage.T(zh, en), title,
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
-                    footerLabel.Text = metadataMissing
-                        ? UiLanguage.T("该历史版本未提供官方签名清单，当前目录与设置未改动；旧目录可继续使用。",
-                            "This historical release has no official signed manifest; nothing changed and the old folder can still be used.")
-                        : UiLanguage.T("暂时无法验证官方版本，当前目录与设置未改动。",
-                            "Verification temporarily unavailable; nothing was changed.");
-                    return channel;
-                }
-                if (!IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
-                {
-                    return channel;
-                }
-                if (!OfficialRecoveryDownloadConfirmForm.Ask(this, suggestedTag, asset))
-                {
-                    return channel;
-                }
-                if (!IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
-                {
-                    return channel;
-                }
-                outcome = await RunOfficialRecoveryAsync(expectedRoot,
-                    delegate(CancellationToken token, Action<int, long, long> progress)
-                    {
-                        return OfficialEngineRecovery.RecoverFromVerifiedAsset(expectedRoot,
-                            suggestedTag, asset, progress, token,
-                            delegate { return IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration); });
-                    }, revision, contextGeneration);
             }
-            if (IsDisposed) return channel;
+            if (maintenancePage != null && !maintenancePage.IsDisposed) maintenancePage.RefreshData();
+            try
+            {
+                DiagnosticsLog.Record(new DiagnosticsEntry
+                {
+                    Level = "WARN",
+                    Area = DiagnosticsArea.Update,
+                    Operation = "自动核对当前官方版本",
+                    Stage = "失败",
+                    Message = DescribeAutoRecoveryFailure(outcome),
+                    Detail = "code=" + (outcome == null ? "" : outcome.Code) +
+                        "; tag=" + (tag ?? "") + "; detail=" + (outcome == null ? "" : outcome.Error(false))
+                });
+            }
+            catch
+            {
+            }
+        }
+
+        /// <summary>
+        /// User-clicked verification for legacy/copied official folders: read the
+        /// signed official manifest for the detected version, download the
+        /// matching official package, compare every core file read-only and
+        /// commit only the official identity record/credential transactionally.
+        /// Never bypasses manifest signature, SHA-256, archive or root checks.
+        /// </summary>
+        private async Task<OfficialRecoveryOutcome> TryAutoVerifyOfficialFilesAsync(
+            string expectedRoot, EngineChannelSnapshot channel, int revision, int contextGeneration)
+        {
+            if (!IsOfficialVerificationCandidate(channel))
+            {
+                return new OfficialRecoveryOutcome
+                {
+                    Code = "not_candidate",
+                    NotCandidate = true,
+                    ErrorZh = "当前目录不符合自动核对条件，未改动任何文件。",
+                    ErrorEn = "This folder does not qualify for automatic verification; nothing was changed."
+                };
+            }
+            string tag = OfficialEngineRecovery.SuggestedRecoveryTag(channel);
+            if (string.IsNullOrWhiteSpace(tag))
+            {
+                var unknown = new OfficialRecoveryOutcome
+                {
+                    Code = "version_unknown",
+                    ErrorZh = "未探测到当前引擎的可用官方版本号，无法自动核对原始文件。",
+                    ErrorEn = "No usable official version was detected, so the original files cannot be verified automatically."
+                };
+                ApplyAutoRecoveryFailureState(unknown, tag);
+                return unknown;
+            }
+            OfficialRecoveryOutcome outcome = await RunOfficialRecoveryAsync(expectedRoot,
+                delegate(CancellationToken token, Action<int, long, long> progress)
+                {
+                    if (token.IsCancellationRequested)
+                        return new OfficialRecoveryOutcome { Cancelled = true, Code = "cancelled" };
+                    BasaltReleaseAsset asset = null;
+                    OfficialRecoveryOutcome fetched = OfficialEngineRecovery.FetchRecoveryAssetForDownload(
+                        expectedRoot, tag, WindowsArchitecture.CurrentOs, token, out asset);
+                    if (fetched == null)
+                    {
+                        return new OfficialRecoveryOutcome
+                        {
+                            Code = "manifest_unavailable",
+                            Temporary = true,
+                            ErrorZh = "官方发布清单检查未返回结果。",
+                            ErrorEn = "The official manifest check returned no result."
+                        };
+                    }
+                    if (!fetched.Success || asset == null) return fetched;
+                    return OfficialEngineRecovery.RecoverFromVerifiedAsset(expectedRoot, tag, asset,
+                        progress, token, delegate
+                        {
+                            return IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration);
+                        });
+                }, revision, contextGeneration, null);
             if (outcome == null)
             {
-                return channel;
-            }
-            if (!IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
-            {
-                // A stale UI callback must not apply status or touch the UI for
-                // an older task generation; disk metadata is already bound to
-                // the verified plan and the next launch/check reads it back.
-                return channel;
-            }
-            if (outcome.Success)
-            {
-                EngineChannelSnapshot refreshed = await Task.Run(
-                    () => BasaltUpdateChecker.DetectChannel(expectedRoot, true));
-                if (IsDisposed || !IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
+                outcome = new OfficialRecoveryOutcome
                 {
-                    return channel;
-                }
-                if (refreshed == null || !refreshed.OfficialAuthenticated)
+                    Code = "no_result",
+                    ErrorZh = "官方版本自动核对未返回结果。",
+                    ErrorEn = "Automatic official verification returned no result."
+                };
+            }
+            if (outcome.Cancelled)
+            {
+                if (!IsDisposed)
                 {
-                    ShowOfficialRecoveryFailure(new OfficialRecoveryOutcome
-                    {
-                        Code = "commit_failed",
-                        ErrorZh = "官方身份记录未能通过回读确认，已保持未授权状态。",
-                        ErrorEn = "The official identity record did not pass read-back verification; the folder remains unauthorized."
-                    });
-                    return channel;
+                    ApplyBasaltVersionLabel();
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                    footerLabel.Text = DescribeAutoRecoveryFailure(outcome);
+                    updateButton.Invalidate();
                 }
-                engineChannel = refreshed;
-                localBasaltVersion = "v" + refreshed.CompatibleVersion.TrimStart('v', 'V');
-                GpuInfo.Invalidate();
-                ApplyBasaltVersionLabel();
-                SavePreferences();
+                return outcome;
+            }
+            if (!outcome.Success)
+            {
+                ApplyAutoRecoveryFailureState(outcome, tag);
+                return outcome;
+            }
+            EngineChannelSnapshot refreshed = await Task.Run(
+                () => BasaltUpdateChecker.DetectChannel(expectedRoot, true));
+            if (IsDisposed) return outcome;
+            string normalizedExpected = EngineChannelDetector.NormalizeRoot(expectedRoot);
+            EngineUpdatePolicy verifiedPolicy = refreshed == null ? null : EngineChannelDetector.PolicyFor(refreshed);
+            if (refreshed == null || !refreshed.OfficialAuthenticated ||
+                !string.Equals(EngineChannelDetector.NormalizeRoot(refreshed.Root),
+                    normalizedExpected, StringComparison.OrdinalIgnoreCase) ||
+                verifiedPolicy == null || !verifiedPolicy.AllowOfficialCheck ||
+                !verifiedPolicy.AllowOfficialOverwrite ||
+                !IsEngineContextCurrent(expectedRoot, contextGeneration))
+            {
+                var readback = new OfficialRecoveryOutcome
+                {
+                    Code = "readback_failed",
+                    ErrorZh = "官方身份记录未能通过回读确认，当前目录保持未授权状态。",
+                    ErrorEn = "The official identity record did not pass read-back verification; the folder remains unauthorized."
+                };
+                if (IsEngineContextCurrent(expectedRoot, contextGeneration))
+                    ApplyAutoRecoveryFailureState(readback, tag);
+                return readback;
+            }
+            if (!IsEngineContextCurrent(expectedRoot, contextGeneration)) return outcome;
+            engineChannel = refreshed;
+            localBasaltVersion = "v" + refreshed.CompatibleVersion.TrimStart('v', 'V');
+            GpuInfo.Invalidate();
+            engineRecoveryOffered = false;
+            engineRecoveryReason = "";
+            engineRecoveryTag = "";
+            latestReleaseTag = null;
+            latestBasaltPublishedAt = null;
+            basaltUpdateAvailable = false;
+            pendingCommunity = null;
+            lastEngineCheckKey = "";
+            lastBasaltUpdateCheckUtc = DateTime.MinValue;
+            ApplyBasaltVersionLabel();
+            RefreshUpdateNotice();
+            if (maintenancePage != null && !maintenancePage.IsDisposed) maintenancePage.RefreshData();
+            try
+            {
                 DiagnosticsLog.Record(new DiagnosticsEntry
                 {
                     Level = "INFO",
                     Area = DiagnosticsArea.Update,
                     Operation = "验证当前官方版本",
-                    Stage = "已恢复",
-                    Message = "已验证当前目录与官方发布包核心文件一致，恢复官方更新资格",
-                    Detail = refreshed.DiagnosticSummary()
+                    Stage = "已自动恢复",
+                    Message = "已自动获取并校验官方签名清单与同版官方包，逐项核对当前目录核心文件一致后恢复官方更新资格",
+                    Detail = "tag=" + outcome.Tag + "; mode=" + (outcome.Changed ? "recovered" : "already_authenticated") +
+                        "; policy=official; " + refreshed.DiagnosticSummary()
                 });
-                footerLabel.ForeColor = Color.FromArgb(112, 176, 128);
-                footerLabel.Text = UiLanguage.T("已恢复官方身份验证，正在重新检查可用更新…",
-                    "Official identity restored; checking available updates…");
-                UiPrompt.Show(this, UiLanguage.T(
-                    "已验证当前目录的 exe 与启动核心文件和官方版本 " + outcome.Tag +
-                    " 一致，已恢复此目录的官方更新资格。\n\n" +
-                    "引擎本体、模型和配置均未修改；接下来会重新检查可用更新，真正升级前仍会再次确认。",
-                    "Verified the installed exe and core startup files against official " + outcome.Tag +
-                    ". Official update eligibility is restored for this folder.\n\n" +
-                    "The engine body, models and configs were untouched. Available updates will be checked next; real upgrades still ask for confirmation."),
-                    UiLanguage.T("官方身份已恢复", "Official identity restored"),
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return refreshed;
             }
-            if (outcome.Cancelled)
+            catch
             {
-                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
-                footerLabel.Text = UiLanguage.T(outcome.ErrorZh, outcome.ErrorEn);
-                return channel;
             }
-            ShowOfficialRecoveryFailure(outcome);
-            return channel;
-        }
-
-        private void ShowOfficialRecoveryFailure(OfficialRecoveryOutcome outcome)
-        {
-            string reason = outcome == null ? "" : outcome.Error(UiLanguage.English);
-            if (outcome != null && (outcome.MissingManifest || outcome.Code == "manifest_missing"))
-            {
-                string missingTitle = UiLanguage.T("历史版本缺少签名清单",
-                    "Historical release has no signed manifest");
-                string missingReason = string.IsNullOrWhiteSpace(reason)
-                    ? UiLanguage.T(
-                        "该官方版本未提供签名清单 release.json / release.json.minisig；当前目录与设置未改动。旧目录可继续使用，或在新空目录安装已签名官方最新版并指向原模型目录。",
-                        "This official release does not publish the signed manifest release.json / release.json.minisig; nothing was changed. Keep using the old folder, or install the signed official latest build into a new empty folder and point it at the original models directory.")
-                    : reason;
-                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
-                footerLabel.Text = UiLanguage.T("该历史版本未提供官方签名清单，当前目录与设置未改动；旧目录可继续使用。",
-                    "This historical release has no official signed manifest; nothing changed and the old folder can still be used.");
-                UiPrompt.Show(this, missingReason, missingTitle,
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-            bool mismatch = outcome != null && outcome.Mismatch;
-            bool temporary = outcome != null && outcome.Temporary;
-            string title = mismatch
-                ? UiLanguage.T("与官方版本不匹配", "Does not match the official version")
-                : (temporary ? UiLanguage.T("暂时无法验证官方版本", "Verification temporarily unavailable")
-                    : UiLanguage.T("无法验证官方版本", "Could not verify official version"));
-            string fallback = mismatch
-                ? UiLanguage.T(
-                    "\n\n当前目录、文件与设置未改动，此目录不会获得官方原位更新资格。请确认所选的是与旧版官方一致的原版 ZIP，或在配置向导另选空目录安装官方 Basalt 后切换。",
-                    "\n\nNothing was changed and this folder will not gain in-place official updates. Confirm the ZIP matches the old official release, or install official Basalt into a new empty folder and switch.")
-                : (temporary
-                    ? UiLanguage.T(
-                        "\n\n当前目录、文件与设置未改动。可稍后重试，或在配置向导另选空目录安装官方 Basalt 后切换。",
-                        "\n\nNothing was changed. Retry later, or install official Basalt into a new empty folder and switch.")
-                    : UiLanguage.T(
-                        "\n\n当前目录、文件与设置未改动。请确认文件来源，或在配置向导另选空目录安装官方 Basalt 后切换。",
-                        "\n\nNothing was changed. Check the source, or install official Basalt into a new empty folder and switch."));
-            footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
-            footerLabel.Text = title + UiLanguage.T("；当前目录未改动。", "; nothing was changed.");
-            UiPrompt.Show(this, reason + fallback, title,
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return outcome;
         }
 
         private bool IsRecoveryTaskCurrent(string expectedRoot, int revision, int contextGeneration)
@@ -7242,7 +11389,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async Task<OfficialRecoveryOutcome> RunOfficialRecoveryAsync(string expectedRoot,
             Func<CancellationToken, Action<int, long, long>, OfficialRecoveryOutcome> action,
-            int revision, int contextGeneration)
+            int revision, int contextGeneration, Action<string> statusSink = null)
         {
             if (updateInProgress || busy || IsDisposed ||
                 !IsRecoveryTaskCurrent(expectedRoot, revision, contextGeneration))
@@ -7265,6 +11412,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     UiLanguage.T("正在验证官方版本", "Verifying official version"),
                     UiLanguage.T("只读核对 exe 与启动核心文件，不修改引擎本体、模型和配置…",
                         "Comparing exe and core startup files read-only; engine body, models and configs stay untouched…"));
+                if (statusSink != null)
+                    statusSink(UiLanguage.T("正在核对本机版本…", "Verifying local version…"));
                 updateButton.Text = UiLanguage.T("正在验证官方版本…", "Verifying official version…");
                 updateButton.Invalidate();
                 var speed = new DownloadSpeedMonitor();
@@ -7290,12 +11439,20 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             detailLabel.Text = UiLanguage.T("只读核对准备 · ", "Read-only verification · ") + sizeText;
                             footerLabel.ForeColor = slow == DownloadSlowState.Slow
                                 ? Color.FromArgb(224, 158, 126)
-                                : Color.FromArgb(201, 161, 96);
+                                : DashboardPalette.Warning;
                             footerLabel.Text = (slow == DownloadSlowState.Slow
                                     ? UiLanguage.T("下载较慢 · ", "Slow download · ")
                                     : UiLanguage.T("下载 ", "Download ")) +
                                 (percent >= 0 ? percent + "% · " : "") + sizeText;
                             updateButton.Invalidate();
+                            if (statusSink != null)
+                            {
+                                statusSink(percent >= 0
+                                    ? UiLanguage.T("正在下载同版官方包 " + percent + "% · " + sizeText,
+                                        "Downloading matching official package " + percent + "% · " + sizeText)
+                                    : UiLanguage.T("正在下载同版官方包 · " + sizeText,
+                                        "Downloading matching official package · " + sizeText));
+                            }
                         }));
                     }
                     catch
@@ -7365,6 +11522,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             string scannedRoot = root;
             int contextGeneration = engineContextGeneration;
+            int revision = basaltStatusRevision;
             try
             {
                 // Always verify the engine on disk once at launch. An update
@@ -7412,27 +11570,32 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         }
 
         internal static async Task<T> AwaitUpdateCheck<T>(
-            Func<CancellationToken, T> check, int timeoutMs, string timeoutMessage)
+            Func<CancellationToken, T> check, int timeoutMs, string timeoutMessage,
+            CancellationToken cancel = default(CancellationToken))
         {
             using (var deadline = new CancellationTokenSource(timeoutMs))
+            using (var linked = cancel.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, cancel) : null)
             {
+                CancellationToken token = linked != null ? linked.Token : deadline.Token;
                 try
                 {
-                    T result = await Task.Run(() => check(deadline.Token));
-                    deadline.Token.ThrowIfCancellationRequested();
+                    T result = await Task.Run(() => check(token));
+                    token.ThrowIfCancellationRequested();
                     return result;
                 }
                 catch (OperationCanceledException ex)
                 {
+                    if (cancel.IsCancellationRequested) throw;
                     if (!deadline.IsCancellationRequested) throw;
                     throw new TimeoutException(timeoutMessage, ex);
                 }
             }
         }
 
-        private async Task CheckForUpdatesAsync(bool manual = false)
+        private async Task CheckForUpdatesAsync(bool manual = false, bool autoVerifyOfficial = false)
         {
-            if (updateCheckRunning || updateInProgress || busy || setupOpen)
+            if (updateCheckRunning || updateInProgress || busy || IsSetupBlocking)
             {
                 return;
             }
@@ -7446,6 +11609,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             int contextGeneration = engineContextGeneration;
             if (manual)
             {
+                engineRecoveryOffered = false;
+                engineRecoveryReason = "";
+                engineRecoveryTag = "";
                 updateButton.Enabled = false;
                 updateButton.Text = UiLanguage.T("正在检查更新…", "Checking for updates…");
                 updateButton.Invalidate();
@@ -7454,7 +11620,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 string local = localBasaltVersion;
                 EngineChannelSnapshot channel = engineChannel;
-                if (channel == null || !channel.ProbeAttempted ||
+                if (manual || channel == null || !channel.ProbeAttempted ||
                     !string.Equals(EngineChannelDetector.NormalizeRoot(channel.Root),
                         EngineChannelDetector.NormalizeRoot(checkRoot), StringComparison.OrdinalIgnoreCase) ||
                     !ExeMetadataMatches(checkRoot, channel.Identity))
@@ -7470,8 +11636,64 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 string checkKey = channel.Kind.ToString() + "|" + EngineOperationTokens.HashRootIdentity(checkRoot);
                 if (!manual && checkKey == lastEngineCheckKey &&
                     DateTime.UtcNow - lastBasaltUpdateCheckUtc < BasaltUpdateCheckInterval) return;
+                bool needsCommunityPersist =
+                    (!channel.IsCommunity &&
+                     channel.ProbeSucceeded &&
+                     channel.State == EngineChannelState.InstalledUnconfirmed &&
+                     (EngineChannelSnapshot.IsCommunityKind(channel.HintKind))) ||
+                    (channel.IsConfirmed &&
+                     channel.IsCommunity &&
+                     channel.Authentication == "probe" &&
+                     channel.ProbeSucceeded);
+                if (needsCommunityPersist)
+                {
+                    string autoZh, autoEn;
+                    if (EngineChannelDetector.AutoPersistChannel(channel, out autoZh, out autoEn))
+                    {
+                        EngineChannelSnapshot persisted = await Task.Run(
+                            () => BasaltUpdateChecker.DetectChannel(checkRoot, true));
+                        if (!IsEngineContextCurrent(checkRoot, contextGeneration)) return;
+                        if (persisted != null && persisted.IsConfirmed && persisted.IsCommunity)
+                        {
+                            channel = persisted;
+                            engineChannel = persisted;
+                        }
+                    }
+                }
                 if (!channel.IsCommunity) channel = await TryAutoRecoverOfficialAsync(channel);
                 if (!IsEngineContextCurrent(checkRoot, contextGeneration)) return;
+                EngineUpdatePolicy preCheckPolicy = channel.IsCommunity
+                    ? null : EngineChannelDetector.PolicyFor(channel);
+                if (!channel.IsCommunity && manual && autoVerifyOfficial &&
+                    (preCheckPolicy == null || !preCheckPolicy.AllowOfficialCheck ||
+                     !preCheckPolicy.AllowOfficialOverwrite) &&
+                    IsOfficialVerificationCandidate(channel))
+                {
+                    OfficialRecoveryOutcome verified = await TryAutoVerifyOfficialFilesAsync(
+                        checkRoot, channel, revision, contextGeneration);
+                    if (!IsEngineContextCurrent(checkRoot, contextGeneration)) return;
+                    if (verified == null || verified.Cancelled || !verified.Success)
+                    {
+                        if (manual && !IsDisposed)
+                        {
+                            if (verified == null || verified.Cancelled)
+                            {
+                                ApplyBasaltVersionLabel();
+                                footerLabel.ForeColor = DashboardPalette.Warning;
+                                footerLabel.Text = DescribeAutoRecoveryFailure(verified);
+                            }
+                            updateButton.Invalidate();
+                        }
+                        return;
+                    }
+                    channel = engineChannel;
+                    if (channel == null || !channel.OfficialAuthenticated)
+                    {
+                        ApplyAutoRecoveryFailureState(null, "");
+                        return;
+                    }
+                }
+                checkKey = channel.Kind.ToString() + "|" + EngineOperationTokens.HashRootIdentity(checkRoot);
                 local = localBasaltVersion;
                 if (channel.IsCommunity)
                 {
@@ -7491,6 +11713,23 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
                 if (channel.IsConfirmed && channel.IsCommunity)
                 {
+                    if (WindowsArchitecture.CurrentOs != WindowsArchitectureKind.X64)
+                    {
+                        pendingCommunity = null;
+                        latestReleaseTag = null;
+                        latestBasaltPublishedAt = null;
+                        basaltUpdateAvailable = false;
+                        RefreshUpdateNotice();
+                        if (manual)
+                        {
+                            ApplyBasaltVersionLabel();
+                            footerLabel.ForeColor = DashboardPalette.Warning;
+                            footerLabel.Text = UiLanguage.T(
+                                "社区引擎在线更新仅支持 Windows x64。",
+                                "Community engine online updates require Windows x64.");
+                        }
+                        return;
+                    }
                     string installed = CommunityUpdates.InstalledTag(channel);
                     Version current = CommunityUpdates.VersionOf(channel.Kind, installed);
                     CommunityEngineRelease next = await AwaitUpdateCheck<CommunityEngineRelease>(
@@ -7503,22 +11742,34 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     basaltUpdateAvailable = CommunityUpdates.VersionOf(next.Channel, next.Tag) > current;
                     pendingCommunity = basaltUpdateAvailable ? next : null;
                     latestReleaseTag = basaltUpdateAvailable ? next.Tag : null;
-                    latestBasaltPublishedAt = null;
+                    latestBasaltPublishedAt = basaltUpdateAvailable ? next.PublishedAt : null;
                     lastEngineCheckKey = checkKey;
                     lastBasaltUpdateCheckUtc = DateTime.UtcNow;
                     SavePreferences();
                     RefreshUpdateNotice();
+                    string communityLabel = UiLanguage.T(channel.LabelZh, channel.LabelEn);
+                    string shortNext = CommunityUpdates.ShortDisplayTag(next.Channel, next.Tag);
+                    string shortInstalled = CommunityUpdates.ShortDisplayTag(channel.Kind, installed);
                     if (basaltUpdateAvailable)
                     {
-                        updateButton.Text = channel.LabelZh + " → " + next.Tag;
-                        updateButton.ForeColor = Color.FromArgb(246, 183, 89);
-                        updateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                        updateButton.Text = communityLabel + " → " + shortNext;
+                        updateButton.ForeColor = DashboardPalette.Warning;
+                        updateButton.BorderColor = DashboardPalette.Stroke;
                     }
                     else if (manual)
                     {
-                        updateButton.Text = channel.LabelZh + " " + installed;
-                        footerLabel.Text = UiLanguage.T("没有可用更新", "No updates available");
+                        updateButton.Text = BasaltLatestVersionLabel();
+                        updateButton.ForeColor = Color.FromArgb(146, 158, 172);
+                        updateButton.BorderColor = Color.Transparent;
+                        footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+                        footerLabel.Text = UiLanguage.T(
+                            channel.LabelZh + " 已是最新版本 " + shortInstalled,
+                            channel.LabelEn + " is up to date (" + shortInstalled + ")");
                         ResetBasaltStatusLater(revision);
+                    }
+                    else
+                    {
+                        ApplyBasaltVersionLabel();
                     }
                     return;
                 }
@@ -7526,14 +11777,31 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 EngineUpdatePolicy channelPolicy = EngineChannelDetector.PolicyFor(channel);
                 if (!channelPolicy.AllowOfficialCheck)
                 {
+                    if (OfficialEngineRecovery.IsEligibleCandidate(channel))
+                    {
+                        engineRecoveryOffered = true;
+                        engineRecoveryTag = OfficialEngineRecovery.SuggestedRecoveryTag(channel);
+                        engineRecoveryReason = UiLanguage.T(
+                            "需要核对此版本的原始文件。本地使用不受影响。",
+                            "Verify the original files for this version. Local use is unaffected.");
+                    }
+                    else
+                    {
+                        engineRecoveryOffered = false;
+                        engineRecoveryReason = "";
+                        engineRecoveryTag = "";
+                    }
                     DiagnosticsLog.Record(new DiagnosticsEntry
                     {
                         Level = "INFO",
                         Area = DiagnosticsArea.Update,
                         Operation = "检查 Basalt 更新",
-                        Stage = "已跳过",
-                        Message = channelPolicy.ReasonZh,
-                        Detail = channel.DiagnosticSummary()
+                        Stage = engineRecoveryOffered ? "需要核验" : "已跳过",
+                        Message = engineRecoveryOffered ? engineRecoveryReason : channelPolicy.ReasonZh,
+                        Detail = "state=" + channel.State + "; auth=" + channel.Authentication +
+                            "; probe=" + channel.ProbeAttempted + "/" + channel.ProbeSucceeded +
+                            "; version=" + channel.ProbeVersion + "; tag=" + engineRecoveryTag +
+                            "; policy=" + channelPolicy.ReasonZh
                     });
                     latestReleaseTag = null;
                     latestBasaltPublishedAt = null;
@@ -7544,19 +11812,25 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     if (manual)
                     {
                         ApplyBasaltVersionLabel();
-                        string reason = UiLanguage.T(channelPolicy.ReasonZh, channelPolicy.ReasonEn);
-                        if (!string.IsNullOrWhiteSpace(channel.SourceRepository))
+                        string reason = engineRecoveryOffered
+                            ? UiLanguage.T(engineRecoveryReason, "Verify the original files for this version. Local use is unaffected.")
+                            : UiLanguage.T(channelPolicy.ReasonZh, channelPolicy.ReasonEn);
+                        if (!engineRecoveryOffered && !string.IsNullOrWhiteSpace(channel.SourceRepository))
                         {
                             reason += "（" + channel.SourceRepository + (string.IsNullOrWhiteSpace(channel.SourceTag)
                                 ? "" : " · " + channel.SourceTag) + "）";
                         }
-                        footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                        footerLabel.ForeColor = DashboardPalette.Warning;
                         footerLabel.Text = reason;
                         updateButton.ForeColor = Color.FromArgb(146, 158, 172);
                         updateButton.BorderColor = Color.Transparent;
                     }
+                    if (maintenancePage != null && !maintenancePage.IsDisposed) maintenancePage.RefreshData();
                     return;
                 }
+                engineRecoveryOffered = false;
+                engineRecoveryReason = "";
+                engineRecoveryTag = "";
 
                 if (!IsEngineContextCurrent(checkRoot, contextGeneration)) return;
                 BasaltReleaseInfo release = await AwaitUpdateCheck<BasaltReleaseInfo>(
@@ -7579,8 +11853,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     updateButton.Text = string.IsNullOrWhiteSpace(local)
                         ? release.Tag + UiLanguage.T(" · 在线安装", " · Install")
                         : BasaltShortVersionLabel() + " → " + release.Tag;
-                    updateButton.ForeColor = Color.FromArgb(246, 183, 89);
-                    updateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                    updateButton.ForeColor = DashboardPalette.Warning;
+                    updateButton.BorderColor = DashboardPalette.Stroke;
                 }
                 else if (manual)
                 {
@@ -7763,7 +12037,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             else
                             {
                                 footerLabel.Text = "正在配置 Python 与 CUDA 环境…";
-                                footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                                footerLabel.ForeColor = DashboardPalette.Warning;
                             }
                             detailLabel.Text = text;
                             TrayHost.Update(this, text);
@@ -7785,6 +12059,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     throw new OperationCanceledException(cancelToken);
                 }
 
+                if (IsOnDemandProxyActive())
+                {
+                    StopOnDemandProxy();
+                }
+
                 if (wasRunning)
                 {
                     TrayHost.RestoreIfBackground();
@@ -7795,7 +12074,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     if (!stopped)
                     {
                         throw new InvalidOperationException(
-                            "无法停止 " + ServerEndpoint.Port + " 上的旧服务，更新已取消");
+                            "无法停止 " + ActiveEnginePort() + " 上的旧服务，更新已取消");
                     }
                     running = false;
                     loaded = false;
@@ -7830,10 +12109,21 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         }
                     }));
 
-                localBasaltVersion = BasaltUpdateChecker.ReadLocalVersion(root) ?? tag;
                 pendingCommunity = null;
                 latestReleaseTag = community == null ? tag : null;
                 InvalidateEngineCaches();
+                EngineChannelSnapshot updatedChannel = ValidationEngineChannel();
+                if (community != null && updatedChannel != null && updatedChannel.IsCommunity)
+                {
+                    localBasaltVersion = CommunityUpdates.InstalledTag(updatedChannel);
+                    lastEngineCheckKey = updatedChannel.Kind.ToString() + "|" +
+                        EngineOperationTokens.HashRootIdentity(root);
+                    lastBasaltUpdateCheckUtc = DateTime.UtcNow;
+                }
+                else
+                {
+                    localBasaltVersion = BasaltUpdateChecker.ReadLocalVersion(root) ?? tag;
+                }
                 SavePreferences();
                 updateButton.Text = "已更新到 " + tag;
                 updateButton.ForeColor = Color.FromArgb(78, 211, 154);
@@ -7865,7 +12155,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         !lastStartupCleanupFailed)
                     {
                         finalFooter = "已更新到 " + tag + "，已取消启动服务；点“启动服务”可再次启动";
-                        finalFooterColor = Color.FromArgb(240, 166, 58);
+                        finalFooterColor = DashboardPalette.Warning;
                     }
                     else if (updateOutcome == StartupOutcome.Cancelled)
                     {
@@ -7875,7 +12165,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     else
                     {
                         finalFooter = "已更新到 " + tag + "，但服务启动失败，请点“启动服务”";
-                        finalFooterColor = Color.FromArgb(240, 166, 58);
+                        finalFooterColor = DashboardPalette.Warning;
                     }
                 }
                 else
@@ -7890,10 +12180,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 Debug.WriteLine("online update stopped by user");
                 updateButton.Text = "Basalt 更新已停止";
                 TrayHost.Update(this, updateButton.Text);
-                updateButton.ForeColor = Color.FromArgb(201, 161, 96);
-                updateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                updateButton.ForeColor = DashboardPalette.Warning;
+                updateButton.BorderColor = DashboardPalette.Stroke;
                 finalFooter = "已停止更新，引擎文件没有改动。";
-                finalFooterColor = Color.FromArgb(201, 161, 96);
+                finalFooterColor = DashboardPalette.Warning;
             }
             catch (Exception ex)
             {
@@ -7964,23 +12254,25 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private void SetUpdateBusy(string status, string detail)
         {
-            statusDot.DotColor = Color.FromArgb(240, 166, 58);
-            phaseReadout.SetReadout("—", "—",
-                Color.FromArgb(240, 166, 58),
-                Color.FromArgb(125, 138, 153),
-                Color.FromArgb(125, 138, 153));
+            statusDot.DotColor = DashboardPalette.Warning;
+            statusLabel.Text = UiLanguage.T("更新中", "Updating");
+            statusLabel.ForeColor = DashboardPalette.Warning;
+            phaseReadout.SetB3Readout("—", "—", "", "", false, false, false);
+            speedTrend.ServiceRunning = false;
             detailLabel.Text = status + " · " + detail;
-            detailLabel.ForeColor = Color.FromArgb(118, 131, 146);
+            detailLabel.ForeColor = DashboardPalette.Muted;
             startButton.Enabled = false;
             gpuButton.Enabled = false;
             agentButton.Enabled = false;
             setupButton.Enabled = false;
+            settingsButton.Enabled = false;
             openButton.Enabled = false;
             // The active update button stays enabled so its progress text keeps
             // full contrast; its click handler already ignores busy states.
             updateButton.Enabled = updateInProgress;
             launcherUpdateButton.Enabled = launcherUpdateInProgress;
             SetContextButtonsEnabled(false);
+            ApplyResponsiveLayout();
         }
 
         private void UpdateDownloadProgress(int percent, long received, long total, bool slow)
@@ -8013,7 +12305,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 : (slow ? "下载较慢 · " : "") + "已下载 " + sizeText;
             footerLabel.ForeColor = slow
                 ? Color.FromArgb(224, 158, 126)
-                : Color.FromArgb(201, 161, 96);
+                : DashboardPalette.Warning;
             if (slow)
             {
                 footerTip.SetToolTip(footerLabel, "下载较慢。可换网络或开启加速后重试。");
@@ -8069,16 +12361,19 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async Task ShowAgentConfigAsync()
         {
+            UiSyncContext.Ensure();
             if (busy || agentDialogOpening)
             {
                 return;
             }
             if (agentDialog != null && !agentDialog.IsDisposed)
             {
-                agentDialog.Activate();
+                NavigateToPrimary("agent", delegate { return agentDialog; },
+                    UiLanguage.T("Agent 配置", "Agent settings"), agentButton);
                 return;
             }
 
+            int navRevision = navigationRevision;
             agentDialogOpening = true;
             try
             {
@@ -8086,7 +12381,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 if (running)
                 {
                     await Task.Yield();
+                    if (navRevision != navigationRevision) return;
                     live = await Task.Run(() => FetchState());
+                    if (IsDisposed || Disposing || navRevision != navigationRevision) return;
                     if (live != null)
                     {
                         lastState = live;
@@ -8131,22 +12428,34 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 {
                     contextTokens = await Task.Run(() => SelectedTokens(ContextPresets.Inspect(selectedModelPath)));
                 }
-                if (IsDisposed || Disposing) return;
-                using (var dialog = new AgentConfigForm(
+                if (IsDisposed || Disposing || navRevision != navigationRevision) return;
+                string modelArchitecture = cachedInfo == null ? null : cachedInfo.Architecture;
+                if (string.IsNullOrWhiteSpace(modelArchitecture) &&
+                    !string.IsNullOrWhiteSpace(selectedModelPath))
+                {
+                    BasaltModelInfo architectureInfo;
+                    if (BasaltModelInspector.TryGetCached(selectedModelPath, out architectureInfo))
+                    {
+                        modelArchitecture = architectureInfo.Architecture;
+                    }
+                }
+                var dialog = new AgentConfigForm(
                     ServerEndpoint.ApiBaseUrl,
                     apiKey,
                     string.IsNullOrWhiteSpace(modelId) ? "Qwen4-35B-A3B" : modelId,
-                    contextTokens))
+                    contextTokens, modelArchitecture);
+                agentDialog = dialog;
+                dialog.FormClosed += delegate
                 {
-                    agentDialog = dialog;
-                    try
-                    {
-                        dialog.ShowDialog(this);
-                    }
-                    finally
-                    {
-                        agentDialog = null;
-                    }
+                    if (ReferenceEquals(agentDialog, dialog)) agentDialog = null;
+                    UpdatePageHeaderStatus();
+                };
+                bool opened = NavigateToPrimary("agent", delegate { return dialog; },
+                    UiLanguage.T("Agent 配置", "Agent settings"), agentButton);
+                if (!opened)
+                {
+                    if (ReferenceEquals(agentDialog, dialog)) agentDialog = null;
+                    dialog.Dispose();
                 }
             }
             catch (Exception ex)
@@ -8161,7 +12470,20 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async Task ShowLanShareDialogAsync()
         {
-            if (busy || lanDialogOpening)
+            UiSyncContext.Ensure();
+            if (HasOpenPrimaryPage("lanShare"))
+            {
+                NavigateToPrimary("lanShare", null, UiLanguage.T("局域网共享", "LAN sharing"), lanShareButton);
+                return;
+            }
+            if (lanDialogOpening)
+            {
+                footerLabel.ForeColor = DashboardPalette.Muted;
+                footerLabel.Text = UiLanguage.T("正在应用局域网共享设置，请稍候…",
+                    "Applying LAN sharing settings…");
+                return;
+            }
+            if (busy)
             {
                 return;
             }
@@ -8182,9 +12504,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 string initialKey = key;
                 using (var dialog = new LanShareForm(initialShare, key, running, modelId,
                            ServerEndpoint.Port, actualKnown && lanServiceShareEnabled,
-                           actualKnown))
+                           actualKnown, GetLanCompanionService))
                 {
-                    if (dialog.ShowDialog(this) != DialogResult.OK)
+                    DialogResult lanResult = await ShowPageForResultAsync(dialog, "lanShare",
+                        UiLanguage.T("局域网共享", "LAN sharing"), lanShareButton);
+                    if (lanResult != DialogResult.OK)
                     {
                         return;
                     }
@@ -8270,13 +12594,27 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         lanServiceStateKnown = false;
                         lanServiceShareEnabled = false;
                         lanServiceApiKey = null;
-                        UpdateLanShareButton();
-                        footerLabel.Text = lanShareEnabled
-                            ? UiLanguage.T("局域网共享已保存 · 启动服务后生效",
-                                "LAN sharing saved · start the service to apply")
-                            : UiLanguage.T("局域网共享已关闭", "LAN sharing is off");
+                        if (IsStandbySleeping())
+                        {
+                            EnsureOnDemandProxyRunning(true);
+                            SetStopped();
+                        }
+                        else
+                        {
+                            UpdateLanShareButton();
+                        }
+                        footerLabel.Text = IsStandbySleeping()
+                            ? (lanShareEnabled
+                                ? UiLanguage.T("局域网共享已开启 · 休眠待命端口已生效",
+                                    "LAN sharing is on · standby port updated")
+                                : UiLanguage.T("局域网共享已关闭 · 休眠待命仅本机可访问",
+                                    "LAN sharing is off · standby port is local-only"))
+                            : (lanShareEnabled
+                                ? UiLanguage.T("局域网共享已保存 · 启动服务后生效",
+                                    "LAN sharing saved · start the service to apply")
+                                : UiLanguage.T("局域网共享已关闭", "LAN sharing is off"));
                         footerLabel.ForeColor = lanShareEnabled
-                            ? Color.FromArgb(201, 161, 96)
+                            ? DashboardPalette.Warning
                             : Color.FromArgb(88, 101, 116);
                         if (shouldPrompt)
                         {
@@ -8331,6 +12669,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         // and authenticated service has started.
                         lanShareEnabled = dialog.ShareEnabled;
                         lanApiKey = pendingKey;
+                        if (IsOnDemandProxyActive())
+                        {
+                            StopOnDemandProxy();
+                        }
                         string failure = null;
                         bool started = false;
                         Exception startError = null;
@@ -8537,10 +12879,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         }
 
         private void StartServer(BasaltModelInfo launchInfo, IList<int> launchCards, IList<int> physicalCards,
-            bool persistLanKey, int peerReserve)
+            bool persistLanKey, int peerReserve, int launchPort = 0, bool bindLocalOnly = false)
         {
-            if (PortOpen(ServerEndpoint.Port))
-                throw new InvalidOperationException(ServerEndpoint.Port + " 已被占用，请先关闭正在监听的服务。");
+            int targetPort = launchPort > 0 ? launchPort : ServerEndpoint.Port;
+            if (PortOpen(targetPort))
+                throw new InvalidOperationException(targetPort + " 已被占用，请先关闭正在监听的服务。");
             string python = RuntimeEnvironment.Python(root);
             if (!File.Exists(python)) throw new InvalidOperationException("缺少 Python 环境，请在配置向导中选择在线修复。");
             if (launchInfo == null || !launchInfo.Valid)
@@ -8549,8 +12892,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             // not physical nvidia-smi indexes. The service runs model_plan in
             // that same inherited environment before it narrows the child.
             string config = LauncherConfig.ForLaunch(root, Contexts[selectedContext].Config,
-                selectedModelPath, selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards,
-                YarnSelected(launchInfo, selectedContext), peerReserve, physicalCards);
+                selectedModelPath, selectedModelAlias, targetPort, lanShareEnabled, launchCards,
+                YarnSelected(launchInfo, selectedContext), peerReserve, physicalCards, bindLocalOnly);
             FinishPreviousRunForNewLaunch();
             PrepareRunHistoryLaunch(config, launchInfo);
             PreparePoolWorkerObservation(config, physicalCards);
@@ -8593,9 +12936,13 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             psi.CreateNoWindow = true;
             if (serverProcess != null) serverProcess.Dispose();
             serverProcess = EngineCapabilities.StartProbe(psi);
+            if (bindLocalOnly && serverProcess != null)
+            {
+                AssignProxyEngineJob(serverProcess);
+            }
             pendingRunPid = serverProcess != null ? serverProcess.Id : 0;
             if (serviceTrace != null)
-                serviceTrace.Step("进程", "端口 " + ServerEndpoint.Port + " LAN=" + lanShareEnabled,
+                serviceTrace.Step("进程", "端口 " + targetPort + (bindLocalOnly ? " (代理=" + ServerEndpoint.Port + ")" : "") + " LAN=" + lanShareEnabled,
                     "启动包装进程 PID=" + (serverProcess == null ? "未知" : serverProcess.Id.ToString()) +
                     " 日志起始偏移=" + startupLogOffset);
         }
@@ -8890,6 +13237,32 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 return lanShareEnabled || running ? lanApiKey : null;
             }
             return null;
+        }
+
+        // URL for Program.OpenBrowser. Null keeps the plain loopback address;
+        // while LAN sharing runs, the Web UI goes through a local relay that
+        // adds the API key so the browser does not stop at the key screen.
+        private string BuildWebUiUrl()
+        {
+            try
+            {
+                bool sharing = (running || IsStandbySleeping()) &&
+                    (lanServiceStateKnown ? lanServiceShareEnabled : lanShareEnabled);
+                if (!sharing || string.IsNullOrWhiteSpace(lanApiKey)) return null;
+                lock (webUiProxyGate)
+                {
+                    if (IsDisposed || Disposing) return null;
+                    if (webUiProxy == null)
+                    {
+                        webUiProxy = new WebUiLocalProxy(delegate { return lanApiKey; });
+                    }
+                    return webUiProxy.Url;
+                }
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private void PrepareRunHistoryLaunch(string configPath, BasaltModelInfo launchInfo)
@@ -9492,7 +13865,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private ServerState FetchState()
         {
-            return FetchState(ServerEndpoint.Port, 2500);
+            return FetchState(ActiveEnginePort(), 2500);
         }
 
         private ServerState FetchState(int port, int timeoutMs)
@@ -10068,10 +14441,13 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             tile.SparkMax = max > 0 ? max : 100;
             if (value < 0 || double.IsNaN(value) || double.IsInfinity(value))
             {
-                tile.Value = "—";
+                // Never treat a missing reading as 0: show a dash and break the trend.
+                tile.SetStructuredValue("—", "", "");
                 tile.Ratio = 0;
+                tile.PushGap();
                 return;
             }
+            tile.ClearStructuredValue();
             tile.Value = text;
             tile.Ratio = value / tile.SparkMax;
             tile.PushHistory(value);
@@ -10244,7 +14620,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             gpuCardPreference = null;
             gpuCardUuidPreference = null;
             gpuPreferenceWarning = "";
-            UiLanguage.English = false;
+            UiLanguage.SetCommitted(false);
             UiZoom.Load();
             ServerEndpoint.Use(ServerEndpoint.DefaultPort);
             string savedModel = null;
@@ -10319,7 +14695,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     else if (line.StartsWith("language=", StringComparison.OrdinalIgnoreCase))
                     {
                         string value = line.Substring("language=".Length).Trim();
-                        UiLanguage.English = value.Equals("en", StringComparison.OrdinalIgnoreCase);
+                        UiLanguage.SetCommitted(value.Equals("en", StringComparison.OrdinalIgnoreCase));
                     }
                     else if (line.StartsWith("server_port=", StringComparison.OrdinalIgnoreCase))
                     {
@@ -10520,9 +14896,81 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             modelId = string.IsNullOrWhiteSpace(selectedModelAlias)
                 ? modelDisplayName
                 : selectedModelAlias;
-            if (modelSubtitle != null)
+            RefreshModelHeaderText();
+        }
+
+        private static void SplitModelNameAndQuant(string rawName, BasaltModelInfo info,
+            out string baseName, out string quant)
+        {
+            baseName = (rawName ?? "").Trim();
+            quant = "";
+            if (string.IsNullOrEmpty(baseName)) return;
+
+            string[] tokens = new[]
             {
-                modelSubtitle.Text = ModelSubtitleText();
+                "NVFP4", "MXFP8", "MXFP4", "FP8", "FP4", "BF16", "FP16", "INT8", "INT4",
+                "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q4_K_S", "Q4_0", "AWQ", "GPTQ"
+            };
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string tok = tokens[i];
+                string suffixDash = "-" + tok;
+                string suffixUnder = "_" + tok;
+                string suffixSpace = " " + tok;
+                if (baseName.EndsWith(suffixDash, StringComparison.OrdinalIgnoreCase) && baseName.Length > suffixDash.Length)
+                {
+                    quant = tok;
+                    baseName = baseName.Substring(0, baseName.Length - suffixDash.Length).Trim();
+                    return;
+                }
+                if (baseName.EndsWith(suffixUnder, StringComparison.OrdinalIgnoreCase) && baseName.Length > suffixUnder.Length)
+                {
+                    quant = tok;
+                    baseName = baseName.Substring(0, baseName.Length - suffixUnder.Length).Trim();
+                    return;
+                }
+                if (baseName.EndsWith(suffixSpace, StringComparison.OrdinalIgnoreCase) && baseName.Length > suffixSpace.Length)
+                {
+                    quant = tok;
+                    baseName = baseName.Substring(0, baseName.Length - suffixSpace.Length).Trim();
+                    return;
+                }
+            }
+        }
+
+        private void RefreshModelHeaderText()
+        {
+            if (modelButton == null || quantChip == null) return;
+            if (string.IsNullOrWhiteSpace(selectedModelPath))
+            {
+                cachedModelBaseName = UiLanguage.T("未选择模型", "No model");
+                cachedModelQuant = "";
+            }
+            else
+            {
+                string raw = !string.IsNullOrWhiteSpace(modelDisplayName)
+                    ? modelDisplayName
+                    : (!string.IsNullOrWhiteSpace(selectedModelAlias) ? selectedModelAlias : Path.GetFileNameWithoutExtension(selectedModelPath));
+                BasaltModelInfo info = null;
+                try { info = ContextPresets.Inspect(selectedModelPath); } catch { }
+                SplitModelNameAndQuant(raw, info, out cachedModelBaseName, out cachedModelQuant);
+                if (string.IsNullOrEmpty(cachedModelBaseName)) cachedModelBaseName = raw;
+            }
+            modelButton.Text = cachedModelBaseName;
+            modelButton.AccessibleName = string.IsNullOrEmpty(cachedModelQuant)
+                ? cachedModelBaseName
+                : (cachedModelBaseName + " " + cachedModelQuant);
+            quantChip.Text = cachedModelQuant;
+            quantChip.Visible = !string.IsNullOrEmpty(cachedModelQuant);
+            if (footerTip != null)
+            {
+                footerTip.SetToolTip(modelButton, string.IsNullOrWhiteSpace(selectedModelPath)
+                    ? UiLanguage.T("点击选择或切换模型", "Click to select or switch model")
+                    : ModelSubtitleText());
+            }
+            if (mainLayoutReady && IsHandleCreated)
+            {
+                ApplyResponsiveLayout();
             }
         }
 
@@ -10568,7 +15016,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private void LoadAutoStopPreference()
         {
-            autoStopMinutes = EngineTuning.LoadAutoStopMinutes();
+            autoStopSeconds = EngineTuning.LoadAutoStopSeconds();
+            autoStopMinutes = autoStopSeconds >= 60 && autoStopSeconds % 60 == 0
+                ? autoStopSeconds / 60 : 0;
+            onDemandWakeEnabled = EngineTuning.LoadOnDemandWake();
             UpdateAutoStopButton();
         }
 
@@ -10578,10 +15029,23 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 return;
             }
-            autoStopButton.Text = autoStopMinutes <= 0
-                ? UiLanguage.T("自动停止服务 关", "Auto-stop off")
-                : UiLanguage.T("自动停止服务 " + autoStopMinutes + "分",
-                    "Auto-stop " + autoStopMinutes + "m");
+            int limitSec = EffectiveAutoStopSeconds();
+            autoStopButton.Text = UiLanguage.T("自动停止", "Auto-stop");
+            if (limitSec <= 0)
+            {
+                autoStopButton.BadgeText = "";
+                autoStopButton.AccessibleName = UiLanguage.T("自动停止 · 关", "Auto-stop · off");
+            }
+            else
+            {
+                autoStopButton.BadgeText = EngineTuning.FormatAutoStopShort(limitSec, UiLanguage.English);
+                autoStopButton.BadgeColor = DashboardPalette.Accent;
+                autoStopButton.AccessibleName = UiLanguage.T(
+                    "自动停止 · " + EngineTuning.FormatAutoStopDuration(limitSec, false),
+                    "Auto-stop · " + EngineTuning.FormatAutoStopDuration(limitSec, true));
+            }
+            if (footerTip != null) footerTip.SetToolTip(autoStopButton, autoStopButton.AccessibleName);
+            autoStopButton.Invalidate();
         }
 
         private static string LauncherUpdateLabel()
@@ -10632,25 +15096,6 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             launcherUpdateButton.ForeColor = Color.FromArgb(146, 158, 172);
             launcherUpdateButton.BorderColor = Color.Transparent;
             launcherUpdateButton.Invalidate();
-        }
-
-        private void ShowAutoStopDialog()
-        {
-            if (busy) return;
-            using (var dialog = new AutoStopForm(autoStopMinutes))
-            {
-                if (dialog.ShowDialog(this) != DialogResult.OK)
-                {
-                    return;
-                }
-            }
-            LoadAutoStopPreference();
-            lastServiceActivityUtc = DateTime.UtcNow;
-            footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
-            footerLabel.Text = autoStopMinutes <= 0
-                ? UiLanguage.T("已关闭自动停止服务", "Auto-stop service disabled")
-                : UiLanguage.T("已设置空闲 " + autoStopMinutes + " 分钟后停止服务",
-                    "Stop after " + autoStopMinutes + " idle minutes");
         }
 
         private bool PreferencesPointTo(string path, string alias)
@@ -10719,7 +15164,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     values.Add(new KeyValuePair<string, string>(LanCredentials.ProtectedKey, protectedKey));
                 }
                 values.Add(new KeyValuePair<string, string>("language",
-                    UiLanguage.English ? "en" : "zh"));
+                    UiLanguage.CommittedEnglish ? "en" : "zh"));
                 values.Add(new KeyValuePair<string, string>("server_port",
                     ServerEndpoint.Port.ToString(CultureInfo.InvariantCulture)));
                 values.Add(new KeyValuePair<string, string>("gpu_cards",
@@ -10738,8 +15183,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     GetModelPreferenceValue()));
                 values.Add(new KeyValuePair<string, string>("selected_model_alias",
                     selectedModelAlias ?? ""));
+                int savedSec = EffectiveAutoStopSeconds();
+                int savedMin = savedSec >= 60 && savedSec % 60 == 0 ? savedSec / 60 : 0;
                 values.Add(new KeyValuePair<string, string>("auto_stop_minutes",
-                    autoStopMinutes.ToString(CultureInfo.InvariantCulture)));
+                    savedMin.ToString(CultureInfo.InvariantCulture)));
+                values.Add(new KeyValuePair<string, string>("auto_stop_seconds",
+                    savedSec.ToString(CultureInfo.InvariantCulture)));
+                values.Add(new KeyValuePair<string, string>("on_demand_wake",
+                    onDemandWakeEnabled ? "1" : "0"));
                 values.Add(new KeyValuePair<string, string>("local_basalt_version",
                     localBasaltVersion ?? ""));
                 values.Add(new KeyValuePair<string, string>("last_engine_check_key", lastEngineCheckKey));
@@ -10776,47 +15227,216 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 return;
             }
-            addressLabel.Text = UiLanguage.T(
-                ServerEndpoint.ApiBaseUrl + "    ·    关闭窗口不会卸载模型",
-                ServerEndpoint.ApiBaseUrl + "    ·    Model stays loaded on close");
+            addressLabel.Text = ServerEndpoint.ApiBaseUrl;
+            if (footerTip != null)
+            {
+                string tooltip = IsStandbySleeping()
+                    ? UiLanguage.T(
+                        "点击复制 API 地址 · 休眠待命中，收到请求将自动唤醒模型",
+                        "Click to copy API URL · Standby: incoming requests wake the model automatically")
+                    : (IsOnDemandProxyActive()
+                        ? UiLanguage.T(
+                            "点击复制 API 地址 · 按需代理运行中，空闲自动休眠释放显存",
+                            "Click to copy API URL · On-demand proxy active; sleeps when idle to free VRAM")
+                        : UiLanguage.T(
+                            "点击复制 API 地址 · 关闭窗口不会卸载模型",
+                            "Click to copy API URL · Model stays loaded on close"));
+                footerTip.SetToolTip(addressLabel, tooltip);
+            }
+        }
+
+        private void UpdateStaticToolTips()
+        {
+            if (footerTip == null) return;
+            footerTip.SetToolTip(addressLabel, UiLanguage.T(
+                "点击复制 API 地址 · 关闭窗口不会卸载模型",
+                "Click to copy API URL · Model stays loaded on close"));
+            footerTip.SetToolTip(autoStopButton, UiLanguage.T(
+                "设置自动停止服务", "Set automatic service stop"));
+            footerTip.SetToolTip(overviewButton, UiLanguage.T("服务概览", "Overview"));
+            footerTip.SetToolTip(historyButton, UiLanguage.T("查看最近运行记录", "View recent run history"));
+            footerTip.SetToolTip(modelLibraryButton, UiLanguage.T("已安装与可下载模型", "Installed and downloadable models"));
+            footerTip.SetToolTip(launcherUpdateButton, UiLanguage.T(
+                "控制台 " + LauncherUpdateLabel() + " · 点击检查并更新控制台",
+                "Console " + LauncherUpdateLabel() + " · click to check and update the console"));
+            footerTip.SetToolTip(updateButton, UiLanguage.T(
+                "引擎 " + BasaltVersionLabel() + " · 点击检查并更新 Basalt",
+                "Engine " + BasaltVersionLabel() + " · click to check and update Basalt"));
+            footerTip.SetToolTip(launcherUpdateNotice, UiLanguage.T(
+                "点击直接在线更新",
+                "Click to update directly"));
+            footerTip.SetToolTip(settingsButton, UiLanguage.T("打开设置", "Open settings"));
+            footerTip.SetToolTip(setupButton, UiLanguage.T("打开配置向导", "Open setup wizard"));
+            footerTip.SetToolTip(gpuButton, UiLanguage.T("配置多卡分工", "Configure multi-GPU roles"));
+            footerTip.SetToolTip(agentButton, UiLanguage.T("配置编程 Agent 接入", "Configure coding agents"));
+            footerTip.SetToolTip(tuningButton, UiLanguage.T(
+                "调整模型显存与推理性能参数", "Tune VRAM and inference performance"));
+            footerTip.SetToolTip(lanShareButton, UiLanguage.T("局域网共享", "LAN sharing"));
+            if (sidebarToggle != null)
+            {
+                string toggleLabel = sidebarCollapsed
+                    ? UiLanguage.T("展开侧栏", "Expand sidebar")
+                    : UiLanguage.T("收起侧栏", "Collapse sidebar");
+                footerTip.SetToolTip(sidebarToggle, toggleLabel);
+            }
         }
 
         internal void ApplyLanguage()
         {
-            UiLanguage.Apply(this);
-            UpdateEndpointText();
-            UpdateAutoStopButton();
-            UpdateLanShareButton();
-            if (gpuButton != null)
+            Text = UiLanguage.T("Basalt 控制台", "Basalt Console");
+#if BASALT_GPU_SIMULATION
+            Text = UiLanguage.T("Basalt 控制台 · GPU 模拟测试", "Basalt Console · GPU Simulation");
+#endif
+            if (overviewButton != null)
             {
-                gpuButton.Text = UiLanguage.T("多卡配置", "Multi-GPU");
-            }
-            if (startButton != null && !busy)
-            {
-                ApplyServiceButton(running, true, running
-                    ? UiLanguage.T("停止服务", "Stop service")
-                    : UiLanguage.T("启动服务", "Start service"));
-            }
-            if (launcherUpdateButton != null && !launcherUpdateButtonActive &&
-                !launcherUpdateInProgress && !launcherUpdateCheckRunning)
-            {
-                launcherUpdateButton.Text = LauncherUpdateLabel();
-            }
-            ApplyBasaltVersionLabel();
-            if (phaseReadout != null)
-            {
-                phaseReadout.Invalidate();
-            }
-            if (contextChip != null)
-            {
-                contextChip.Invalidate();
+                overviewButton.Text = UiLanguage.T("服务概览", "Overview");
+                overviewButton.AccessibleName = overviewButton.Text;
             }
             if (historyButton != null)
             {
-                string historyText = UiLanguage.T("运行记录", "Run history");
-                historyButton.AccessibleName = historyText;
-                if (historyTip != null) historyTip.SetToolTip(historyButton, historyText);
+                historyButton.Text = UiLanguage.T("运行记录", "Run history");
+                historyButton.AccessibleName = historyButton.Text;
+                if (historyTip != null) historyTip.SetToolTip(historyButton, UiLanguage.T("查看最近运行记录", "View recent run history"));
             }
+            if (modelLibraryButton != null)
+            {
+                modelLibraryButton.Text = UiLanguage.T("模型库", "Models");
+                modelLibraryButton.AccessibleName = modelLibraryButton.Text;
+                if (historyTip != null) historyTip.SetToolTip(modelLibraryButton,
+                    UiLanguage.T("已安装与可下载模型", "Installed and downloadable models"));
+            }
+            if (gpuButton != null)
+            {
+                gpuButton.Text = UiLanguage.T("多卡配置", "Multi-GPU");
+                gpuButton.AccessibleName = gpuButton.Text;
+            }
+            if (agentButton != null)
+            {
+                agentButton.Text = UiLanguage.T("Agent 配置", "Agents");
+                agentButton.AccessibleName = agentButton.Text;
+            }
+            if (tuningButton != null)
+            {
+                tuningButton.Text = UiLanguage.T("性能调优", "Tuning");
+                tuningButton.AccessibleName = tuningButton.Text;
+            }
+            if (setupButton != null)
+            {
+                setupButton.Text = UiLanguage.T("配置向导", "Setup wizard");
+                setupButton.AccessibleName = setupButton.Text;
+            }
+            if (settingsButton != null)
+            {
+                settingsButton.Text = UiLanguage.T("设置", "Settings");
+                settingsButton.AccessibleName = settingsButton.Text;
+            }
+            if (modeLabel != null) modeLabel.Text = UiLanguage.T("本地推理", "Local inference");
+            if (resourcesTitleLabel != null) resourcesTitleLabel.Text = UiLanguage.T("资源监控", "Resources");
+            if (openButton != null) openButton.Text = UiLanguage.T("打开 Web UI", "Open Web UI");
+            if (gpuTempMetric != null) gpuTempMetric.Text = UiLanguage.T("GPU 温度", "GPU Temp");
+            if (gpuPowerMetric != null) gpuPowerMetric.Text = UiLanguage.T("GPU 功耗", "GPU Power");
+            if (cpuMetric != null) cpuMetric.Text = UiLanguage.T("CPU 占用", "CPU");
+            if (gpuMetric != null) gpuMetric.Text = UiLanguage.T("GPU 占用", "GPU");
+            if (ramMetric != null) ramMetric.Text = UiLanguage.T("内存", "RAM");
+            if (vramMetric != null) vramMetric.Text = UiLanguage.T("显存", "VRAM");
+            if (backgroundMetric != null) backgroundMetric.Text = UiLanguage.T("上下文占用", "Context used");
+            if (expertMetric != null) expertMetric.Text = UiLanguage.T("专家", "Experts");
+            if (launcherUpdateButton != null)
+            {
+                launcherUpdateButton.LeftLabel = UiLanguage.T("控制台", "Console");
+                if (!launcherUpdateButtonActive && !launcherUpdateInProgress && !launcherUpdateCheckRunning)
+                {
+                    launcherUpdateButton.Text = LauncherUpdateLabel();
+                }
+                launcherUpdateButton.Invalidate();
+            }
+            if (updateButton != null)
+            {
+                updateButton.LeftLabel = UiLanguage.T("引擎", "Engine");
+                updateButton.Invalidate();
+            }
+            if (statusLabel != null && !busy)
+            {
+                if (showingStartup) statusLabel.Text = UiLanguage.T("启动中", "Starting");
+                else if (!running)
+                {
+                    bool standby = IsStandbySleeping();
+                    statusLabel.Text = standby
+                        ? UiLanguage.T("休眠待命", "Standby")
+                        : UiLanguage.T("已停止", "Stopped");
+                    if (detailLabel != null)
+                    {
+                        int standbyIdleSec = EffectiveAutoStopSeconds();
+                        detailLabel.Text = standby
+                            ? (standbyIdleSec > 0
+                                ? UiLanguage.T(
+                                    "休眠待命 · 端口 " + ServerEndpoint.Port + " · 收到请求自动唤醒 · 空闲 " +
+                                        EngineTuning.FormatAutoStopDuration(standbyIdleSec, false) + "休眠",
+                                    "Standby · Port " + ServerEndpoint.Port + " · Wake on request · Sleep after " +
+                                        EngineTuning.FormatAutoStopShort(standbyIdleSec, true))
+                                : UiLanguage.T(
+                                    "休眠待命 · 端口 " + ServerEndpoint.Port + " · 收到请求自动唤醒",
+                                    "Standby · Port " + ServerEndpoint.Port + " · Wake on request"))
+                            : UiLanguage.T("已停止 · " + ServerEndpoint.Port + " 未监听",
+                                "Stopped · " + ServerEndpoint.Port + " idle");
+                    }
+                    if (prefillNoteLabel != null)
+                        prefillNoteLabel.Text = UiLanguage.T("等待首次请求", "Waiting for first request");
+                }
+                else if (loaded)
+                {
+                    statusLabel.Text = UiLanguage.T("运行中", "Running");
+                    if (lastState != null)
+                    {
+                        double dec = DisplayedDecodeRate(lastState);
+                        string dTag = lastState.DecodeLive ? UiLanguage.T("实时", "Live")
+                            : (dec > 0 ? UiLanguage.T("上次请求", "Last request") : "");
+                        string pTag = lastState.PrefillLive ? UiLanguage.T("实时", "Live")
+                            : (lastState.PrefillAvailable ? UiLanguage.T("上次请求", "Last request") : "");
+                        phaseReadout.SetB3Readout(
+                            dec > 0 ? dec.ToString("N1", CultureInfo.InvariantCulture) : "—",
+                            lastState.PrefillAvailable ? Math.Round(lastState.PrefillTokS).ToString("N0", CultureInfo.InvariantCulture) : "—",
+                            dTag, pTag, lastState.DecodeLive, lastState.PrefillLive, loaded);
+                        if (detailLabel != null)
+                            detailLabel.Text = FormatRunningDetailText();
+                        if (prefillNoteLabel != null)
+                        {
+                            int cp = lastState.LastPromptTokens > 0
+                                ? (int)Math.Round(100.0 * lastState.LastPromptReused / lastState.LastPromptTokens) : -1;
+                            prefillNoteLabel.Text = lastState.LastPromptTokens > 0
+                                ? string.Format(
+                                    UiLanguage.T("{0} token · {1}s", "{0} tok · {1}s"),
+                                    lastState.LastPromptTokens.ToString("N0"),
+                                    (lastState.LastPromptMs / 1000.0).ToString("F2"))
+                                    + (cp >= 0 ? UiLanguage.T(" · " + cp + "% 缓存", " · " + cp + "% cache") : "")
+                                : UiLanguage.T("等待首次请求", "Waiting for first request");
+                        }
+                    }
+                }
+            }
+            if (activePageEntry != null && pageTitleLabel != null)
+            {
+                pageTitleLabel.Text = BuildBreadcrumb(ActiveBranch, activePageEntry);
+                UpdatePageHeaderStatus();
+            }
+            UpdateEndpointText();
+            UpdateAutoStopButton();
+            UpdateLanShareButton();
+            UpdateSidebarToggleText();
+            UpdateStaticToolTips();
+            UpdateDeviceSummary();
+            RefreshModelHeaderText();
+            if (startButton != null && !busy)
+            {
+                bool active = running || IsStandbySleeping();
+                ApplyServiceButton(active, startButton.Enabled, active
+                    ? UiLanguage.T("停止服务", "Stop service")
+                    : UiLanguage.T("启动服务", "Start service"));
+            }
+            ApplyBasaltVersionLabel();
+            if (phaseReadout != null) phaseReadout.Invalidate();
+            if (contextChip != null) contextChip.Invalidate();
+            if (mainLayoutReady && IsHandleCreated) ApplyResponsiveLayout();
             Invalidate(true);
         }
 
@@ -10845,6 +15465,37 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             if (disposing)
             {
+                Func<string> handler = openBrowserUrlHandler;
+                if (handler != null && ReferenceEquals(Program.OpenBrowserUrlProvider, handler))
+                {
+                    Program.OpenBrowserUrlProvider = null;
+                }
+                WebUiLocalProxy proxy;
+                lock (webUiProxyGate)
+                {
+                    proxy = webUiProxy;
+                    webUiProxy = null;
+                }
+                if (proxy != null)
+                {
+                    try { proxy.Dispose(); } catch { }
+                }
+                StopOnDemandProxy();
+                if (proxyEngineJob != null)
+                {
+                    try { proxyEngineJob.Dispose(); } catch { }
+                    proxyEngineJob = null;
+                }
+                LanCompanionService companion;
+                lock (lanCompanionGate)
+                {
+                    companion = lanCompanion;
+                    lanCompanion = null;
+                }
+                if (companion != null)
+                {
+                    try { companion.Dispose(); } catch { }
+                }
                 SuspendRunHistoryOnConsoleExit();
                 if (pollTimer != null)
                 {
@@ -10883,7 +15534,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             int minY = bounds.Top + gap;
             int maxY = bounds.Bottom - gap - popupSize.Height;
             if (maxY < minY) maxY = minY;
-            Point point = new Point(anchor.Right - popupSize.Width, anchor.Bottom + gap);
+            int leftInset = (int)Math.Round(gap * 0.5f);
+            Point point = new Point(anchor.Left + leftInset, anchor.Bottom + gap);
             if (point.Y + popupSize.Height > bounds.Bottom - gap)
             {
                 int aboveY = anchor.Top - gap - popupSize.Height;
@@ -10981,47 +15633,47 @@ private async Task<StartupOutcome> StartServerInternalAsync(
     {
         public override Color ToolStripDropDownBackground
         {
-            get { return UiTheme.IsLight ? UiTheme.CardTopBack : Color.FromArgb(21, 27, 35); }
+            get { return DashboardPalette.CardBack; }
         }
         public override Color ImageMarginGradientBegin
         {
-            get { return UiTheme.IsLight ? UiTheme.CardTopBack : Color.FromArgb(21, 27, 35); }
+            get { return DashboardPalette.CardBack; }
         }
         public override Color ImageMarginGradientMiddle
         {
-            get { return UiTheme.IsLight ? UiTheme.CardTopBack : Color.FromArgb(21, 27, 35); }
+            get { return DashboardPalette.CardBack; }
         }
         public override Color ImageMarginGradientEnd
         {
-            get { return UiTheme.IsLight ? UiTheme.CardTopBack : Color.FromArgb(21, 27, 35); }
+            get { return DashboardPalette.CardBack; }
         }
         public override Color MenuBorder
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(208, 216, 226) : Color.FromArgb(45, 56, 69); }
+            get { return DashboardPalette.Line; }
         }
         public override Color MenuItemBorder
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(196, 206, 218) : Color.FromArgb(45, 56, 69); }
+            get { return DashboardPalette.Line; }
         }
         public override Color MenuItemSelected
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(234, 240, 247) : Color.FromArgb(39, 47, 58); }
+            get { return DashboardPalette.SelectionBack; }
         }
         public override Color MenuItemSelectedGradientBegin
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(234, 240, 247) : Color.FromArgb(39, 47, 58); }
+            get { return DashboardPalette.SelectionBack; }
         }
         public override Color MenuItemSelectedGradientEnd
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(234, 240, 247) : Color.FromArgb(39, 47, 58); }
+            get { return DashboardPalette.SelectionBack; }
         }
         public override Color SeparatorDark
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(220, 227, 236) : Color.FromArgb(45, 56, 69); }
+            get { return DashboardPalette.Line; }
         }
         public override Color SeparatorLight
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(220, 227, 236) : Color.FromArgb(45, 56, 69); }
+            get { return DashboardPalette.Line; }
         }
     }
 
@@ -11047,12 +15699,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private readonly int currentIndex;
         private readonly long currentTokens;
         private readonly string footerText;
+        private readonly bool footerInHeader;
+        private readonly int headerHeightBase;
         private readonly Control anchorControl;
         private readonly float scale;
         private readonly Font titleFont;
         private readonly Font subFont;
         private readonly Font itemFont;
-        private readonly Font tokenFont;
+        private readonly Font itemBoldFont;
         private readonly Font footFont;
         private int hoverIndex = -1;
         private int activeIndex = -1;
@@ -11062,15 +15716,21 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private bool layeredEntrance;
         private Point targetLocation;
 
-        private const int BaseWidth = 136;
-        private const int MaxBaseWidth = 216;
-        private const int BaseHeader = 6;
-        private const int BaseRow = 42;
-        private const int BaseFooter = 30;
+        // Slim single-column vertical flyout without redundant title (the anchor
+        // chip already reads "上下文"). 104x258 logical for 8 tiers with short
+        // limit header (26 header + 4 top gap + 8x28 rows + 4 bottom gap).
+        private const int BaseWidth = 104;
+        private const int MaxHeaderWidth = 136;
+        private const int MaxBaseWidth = 196;
+        private const int BaseHeader = 26;
+        private const int BaseListTop = 4;
+        private const int BaseRow = 28;
+        private const int BaseBottom = 4;
+        private const int BaseFooter = 24;
 
         internal static int NaturalHeight(int itemCount, float dpiScale)
         {
-            int baseHeight = BaseHeader + BaseRow * Math.Max(1, itemCount) + BaseFooter;
+            int baseHeight = BaseHeader + BaseListTop + BaseRow * Math.Max(1, itemCount) + BaseBottom;
             return (int)Math.Round(baseHeight * dpiScale);
         }
 
@@ -11084,12 +15744,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             anchorControl = anchor;
             // A short work area at 200% must not push the last row or the footer
             // outside the screen. Shrink the popup as one block, never clip it.
-            int naturalHeight = BaseHeader + BaseRow * Math.Max(1, items.Count) + BaseFooter;
+            int probeHeight = BaseHeader + BaseListTop + BaseRow * Math.Max(1, items.Count) + BaseBottom;
             float fittedScale = dpiScale;
-            if (maxHeight > 0 && naturalHeight * fittedScale > maxHeight)
+            if (maxHeight > 0 && probeHeight * fittedScale > maxHeight)
             {
                 fittedScale = Math.Min(fittedScale,
-                    Math.Max(0.75f, maxHeight / (float)naturalHeight));
+                    Math.Max(0.75f, maxHeight / (float)probeHeight));
             }
             scale = fittedScale;
 
@@ -11107,11 +15767,13 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                      ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.ResizeRedraw, true);
 
-            titleFont = UiScale.CreateFont("Microsoft YaHei UI", 8.6F, FontStyle.Bold, scale);
-            subFont = UiScale.CreateFont("Microsoft YaHei UI", 6.9F, FontStyle.Regular, scale);
-            itemFont = UiScale.CreateFont("Microsoft YaHei UI", 9.6F, FontStyle.Bold, scale);
-            tokenFont = UiScale.CreateFont("Microsoft YaHei UI", 6.8F, FontStyle.Regular, scale);
-            footFont = UiScale.CreateFont("Microsoft YaHei UI", 6.9F, FontStyle.Regular, scale);
+            titleFont = B3Fonts.ScaledTextPx(11.5f, FontStyle.Regular, scale);
+            subFont = B3Fonts.ScaledTextPx(11f, FontStyle.Regular, scale);
+            itemFont = B3Fonts.ScaledTextPx(13f, FontStyle.Regular, scale);
+            itemBoldFont = B3Fonts.ScaledTextPx(13f, FontStyle.Bold, scale);
+            footFont = B3Fonts.ScaledTextPx(11f, FontStyle.Regular, scale);
+            footerInHeader = FitsInHeader(footerText);
+            headerHeightBase = footerInHeader ? BaseHeader : 0;
 
             activeIndex = CurrentItemIndex();
             if (activeIndex < 0 && items.Count > 0)
@@ -11119,10 +15781,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 activeIndex = 0;
             }
 
-            int popupWidth = ComputePopupWidth(anchor);
+            int baseHeight = headerHeightBase + BaseListTop + BaseRow * Math.Max(1, items.Count) + BaseBottom;
+            bool hasBottomFooter = !footerInHeader && !string.IsNullOrWhiteSpace(footerText);
+            int popupWidth = ComputePopupWidth();
             ClientSize = new Size(
                 popupWidth,
-                S(BaseHeader + BaseRow * Math.Max(1, items.Count) + BaseFooter));
+                S(baseHeight + (hasBottomFooter ? BaseFooter : 0)));
             UpdateRegion();
 
             Shown += delegate
@@ -11133,16 +15797,54 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             };
         }
 
-        private int ComputePopupWidth(Control anchor)
+        private bool FitsInHeader(string footer)
         {
-            int targetWidth = anchor != null && !anchor.IsDisposed && anchor.Width > 0
-                ? anchor.Width
-                : S(BaseWidth);
-            int maxWidth = Math.Max(targetWidth, S(MaxBaseWidth));
-            int needed = targetWidth;
+            if (string.IsNullOrWhiteSpace(footer))
+            {
+                return false;
+            }
+            int footW = MeasureText(footer, subFont);
+            int needed = S(10) + footW + S(10);
+            return needed <= S(MaxHeaderWidth);
+        }
 
-            // RowBounds insets by S(10) and OnPaint reserves S(48) for dot/checkmark padding.
-            int labelPadding = S(60);
+        private static int MeasureText(string text, Font font)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return 0;
+            }
+            // Measure through a 96-DPI bitmap DC: pixel-unit fonts paint at 1:1
+            // physical size there, while the desktop DC on 200% DPI inflates
+            // text widths ~16% and would widen the 164 logical flyout.
+            using (var probe = new Bitmap(1, 1))
+            using (Graphics g = Graphics.FromImage(probe))
+            {
+                return TextRenderer.MeasureText(g, text, font,
+                    new Size(10000, 1000),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width;
+            }
+        }
+
+        private int ComputePopupWidth()
+        {
+            int width = S(BaseWidth);
+            int maxWidth = Math.Max(width, S(MaxBaseWidth));
+
+            if (footerInHeader)
+            {
+                int footW = MeasureText(footerText, subFont);
+                width = Math.Max(width, S(10) + footW + S(10));
+            }
+            else if (!string.IsNullOrWhiteSpace(footerText))
+            {
+                int footW = MeasureText(footerText, footFont);
+                width = Math.Max(width, S(12) + footW + S(12));
+            }
+
+            // Row bounds inset S(4); label starts S(10) in; checkmark column S(22)
+            // and right inset S(4) are reserved so labels never clip.
+            int labelPadding = S(4 + 10 + 10 + 22 + 4);
             for (int i = 0; i < items.Count; i++)
             {
                 string label = items[i].Label;
@@ -11150,27 +15852,15 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 {
                     continue;
                 }
-                int labelWidth = TextRenderer.MeasureText(
-                    label, itemFont, new Size(int.MaxValue, int.MaxValue),
-                    TextFormatFlags.NoPrefix).Width + labelPadding;
-                if (labelWidth > needed)
+                int labelW = Math.Max(MeasureText(label, itemFont),
+                    MeasureText(label, itemBoldFont)) + labelPadding;
+                if (labelW > width)
                 {
-                    needed = labelWidth;
+                    width = labelW;
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(footerText))
-            {
-                int footerWidth = TextRenderer.MeasureText(
-                    footerText, footFont, new Size(int.MaxValue, int.MaxValue),
-                    TextFormatFlags.NoPrefix).Width + S(26);
-                if (footerWidth > needed)
-                {
-                    needed = footerWidth;
-                }
-            }
-
-            return Math.Min(maxWidth, needed);
+            return Math.Min(maxWidth, width);
         }
 
         protected override CreateParams CreateParams
@@ -11377,92 +16067,114 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // Fully self-painted rounded surface; never clear a flat rectangle
+            // behind the rounded corners.
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            e.Graphics.Clear(UiTheme.Surface(BackColor));
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-            UiTheme.PaintMenu(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), S(13));
+            Color popBack = DashboardPalette.ButtonBack;
+            float penW = Math.Max(1f, 0.75f * scale);
+            using (GraphicsPath fillPath = CardPanel.RoundRectF(
+                       new RectangleF(0f, 0f, Math.Max(1f, Width), Math.Max(1f, Height)), Sf(6f)))
+            using (var fill = new SolidBrush(popBack))
+            {
+                g.FillPath(fill, fillPath);
+            }
+            RectangleF frame = new RectangleF(penW / 2f, penW / 2f,
+                Math.Max(1f, Width - penW), Math.Max(1f, Height - penW));
+            using (GraphicsPath strokePath = CardPanel.RoundRectF(frame, Math.Max(1f, Sf(6f) - penW / 2f)))
+            using (var pen = new Pen(DashboardPalette.Stroke, penW))
+            {
+                g.DrawPath(pen, strokePath);
+            }
+
+            if (footerInHeader && !string.IsNullOrWhiteSpace(footerText))
+            {
+                TextRenderer.DrawText(g, footerText, subFont,
+                    new Rectangle(S(10), 0, Width - S(20), S(headerHeightBase)), DashboardPalette.Muted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                float divY = Sf(headerHeightBase) - 0.5f * scale;
+                using (var divider = new Pen(
+                           DashboardPalette.Mix(DashboardPalette.Line, popBack, 0.65f),
+                           Math.Max(1f, 0.5f * scale)))
+                {
+                    g.DrawLine(divider, S(10), divY, Width - S(10), divY);
+                }
+            }
+
+            Color selFill = DashboardPalette.Mix(DashboardPalette.PrimaryFill, popBack, 0.18f);
+            Color selEdge = Color.FromArgb(UiTheme.IsLight ? 84 : 74, DashboardPalette.PrimaryFill);
+            Color hoverFill = DashboardPalette.Mix(DashboardPalette.Ink, popBack, 0.085f);
+            int current = CurrentItemIndex();
             for (int i = 0; i < items.Count; i++)
             {
                 Rectangle row = RowBounds(i);
+                Rectangle paintRow = new Rectangle(row.X, row.Y + S(1),
+                    row.Width, Math.Max(1, row.Height - S(2)));
                 bool hover = i == hoverIndex;
-                bool current = i == CurrentItemIndex();
                 bool active = i == activeIndex;
+                bool selected = i == current;
 
-                if (hover || current || active)
+                if (selected || hover || active)
                 {
-                    UiTheme.PaintMenuSelection(e.Graphics, row, S(8), hover || active);
+                    using (GraphicsPath rp = CardPanel.RoundRectF(paintRow, Sf(4f)))
+                    using (var rb = new SolidBrush(selected ? selFill : hoverFill))
+                    {
+                        g.FillPath(rb, rp);
+                        if (selected)
+                        {
+                            using (var sp = new Pen(selEdge, Math.Max(1f, 0.85f * scale)))
+                                g.DrawPath(sp, rp);
+                        }
+                    }
                 }
 
-                int dotX = row.X + S(11);
-                int dotY = row.Top + row.Height / 2;
-                using (var dot = new SolidBrush(hover || current || active
-                           ? Color.FromArgb(240, 166, 58)
-                           : (UiTheme.IsLight ? Color.FromArgb(164, 178, 196) : Color.FromArgb(78, 92, 108))))
-                {
-                    e.Graphics.FillEllipse(dot, dotX, dotY - S(2), S(4), S(4));
-                }
+                Color itemInk = selected
+                    ? DashboardPalette.Accent
+                    : ((hover || active) ? DashboardPalette.Ink : DashboardPalette.Text);
+                int padL = S(10);
+                int checkSpace = selected ? S(22) : S(8);
+                int textX = row.X + padL;
+                int textW = Math.Max(1, row.Width - padL - checkSpace);
+                TextRenderer.DrawText(g, items[i].Label, selected ? itemBoldFont : itemFont,
+                    new Rectangle(textX, row.Y, textW, row.Height), itemInk,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
-                Color itemInk = UiTheme.IsLight
-                    ? (hover || active || current ? Color.FromArgb(148, 78, 8) : Color.FromArgb(30, 40, 52))
-                    : (hover ? Color.FromArgb(255, 242, 218)
-                        : active ? Color.FromArgb(246, 231, 205)
-                        : current ? Color.FromArgb(236, 222, 198)
-                        : Color.FromArgb(226, 233, 241));
-                TextRenderer.DrawText(e.Graphics, items[i].Label, itemFont,
-                    new Rectangle(row.X + S(21), row.Y, row.Width - S(48), row.Height),
-                    itemInk,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-
-                int cx = row.Right - S(16);
-                int cy = row.Top + row.Height / 2;
-                Color accentInk = UiTheme.IsLight ? Color.FromArgb(200, 118, 18) : Color.FromArgb(240, 166, 58);
-                if (current)
+                if (selected)
                 {
-                    using (var check = new Pen(accentInk,
-                               Math.Max(1.2f, scale * 1.15f)))
+                    float cx = row.Right - 13f * scale;
+                    float cy = row.Top + row.Height / 2f;
+                    using (var check = new Pen(DashboardPalette.Accent, Math.Max(1.2f, scale * 1.15f)))
                     {
                         check.StartCap = LineCap.Round;
                         check.EndCap = LineCap.Round;
-                        e.Graphics.DrawLines(check, new[]
+                        check.LineJoin = LineJoin.Round;
+                        g.DrawLines(check, new[]
                         {
-                            new PointF(cx - S(4), cy),
-                            new PointF(cx - S(1), cy + S(3)),
-                            new PointF(cx + S(4), cy - S(4))
+                            new PointF(cx - 3.8f * scale, cy),
+                            new PointF(cx - 1.0f * scale, cy + 2.8f * scale),
+                            new PointF(cx + 3.8f * scale, cy - 3.6f * scale)
                         });
-                    }
-                }
-                else if (hover)
-                {
-                    using (var arrow = new Pen(accentInk, Math.Max(1f, scale)))
-                    {
-                        e.Graphics.DrawLine(arrow, cx - S(3), cy - S(3), cx, cy);
-                        e.Graphics.DrawLine(arrow, cx, cy, cx - S(3), cy + S(3));
-                    }
-                }
-
-                if (i < items.Count - 1)
-                {
-                    Color sepColor = UiTheme.IsLight ? Color.FromArgb(226, 232, 240) : Color.FromArgb(31, 40, 51);
-                    using (var sep = new Pen(sepColor, Math.Max(1f, scale * 0.7f)))
-                    {
-                        e.Graphics.DrawLine(sep, row.X + S(14), row.Bottom - S(1),
-                            row.Right - S(14), row.Bottom - S(1));
                     }
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(footerText))
+            if (!footerInHeader && !string.IsNullOrWhiteSpace(footerText))
             {
-                int footerTop = S(BaseHeader + BaseRow * items.Count);
-                TextRenderer.DrawText(e.Graphics, footerText, footFont,
-                    new Rectangle(S(12), footerTop, Width - S(24), S(BaseFooter - 6)),
-                    UiTheme.Ink(Color.FromArgb(126, 140, 155)),
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                int footerTop = S(headerHeightBase + BaseListTop + BaseRow * Math.Max(1, items.Count) + BaseBottom);
+                TextRenderer.DrawText(g, footerText, footFont,
+                    new Rectangle(S(10), footerTop, Width - S(20), S(BaseFooter)), DashboardPalette.Muted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
             }
         }
 
@@ -11500,8 +16212,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         internal Rectangle RowBounds(int index)
         {
-            return new Rectangle(S(5), S(BaseHeader) + S(BaseRow * index),
-                Width - S(10), S(BaseRow));
+            return new Rectangle(S(4), S(headerHeightBase + BaseListTop) + S(BaseRow * index),
+                Width - S(8), S(BaseRow));
         }
 
         private int HitTest(Point point)
@@ -11522,7 +16234,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 return;
             }
-            using (GraphicsPath path = CardPanel.RoundRect(new Rectangle(0, 0, Width, Height), S(12)))
+            using (GraphicsPath path = CardPanel.RoundRect(new Rectangle(0, 0, Width, Height), S(6)))
             {
                 Region old = Region;
                 Region = new Region(path);
@@ -11538,9 +16250,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             return (int)Math.Round(value * scale);
         }
 
-        private static string FormatTokens(long value)
+        private float Sf(float value)
         {
-            return value.ToString("N0");
+            return value * scale;
         }
 
         protected override void Dispose(bool disposing)
@@ -11552,37 +16264,44 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 titleFont.Dispose();
                 subFont.Dispose();
                 itemFont.Dispose();
-                tokenFont.Dispose();
+                itemBoldFont.Dispose();
                 footFont.Dispose();
             }
             base.Dispose(disposing);
         }
     }
 
-    internal sealed class AgentConfigForm : ScaledForm
+    internal sealed class AgentConfigForm : B3PageControl
     {
         private readonly Label copyStatus;
         private readonly string currentModel;
+        private readonly string currentArchitecture;
         private readonly long currentContext;
         private readonly string apiKey;
         private readonly Dictionary<AgentPresetKind, Label> presetStates =
             new Dictionary<AgentPresetKind, Label>();
 
+        public AgentConfigForm(string baseUrl, string apiKey, string model, long contextTokens)
+            : this(baseUrl, apiKey, model, contextTokens, null)
+        {
+        }
+
         public AgentConfigForm(string baseUrl, string apiKey, string model,
-            long contextTokens = 0)
+            long contextTokens, string architecture)
         {
             currentModel = model;
+            currentArchitecture = architecture;
             currentContext = contextTokens;
             this.apiKey = string.IsNullOrWhiteSpace(apiKey) ? "local" : apiKey.Trim();
-            Text = "Agent 配置";
+            Text = UiLanguage.T("Agent 配置", "Agent settings");
             ClientSize = new Size(480, 360);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
@@ -11594,66 +16313,42 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             title.Location = new Point(20, 10);
             title.Size = new Size(330, 32);
             title.Font = new Font("Microsoft YaHei UI", 15.5F, FontStyle.Bold, GraphicsUnit.Point);
-            title.ForeColor = Color.FromArgb(246, 248, 251);
+            title.ForeColor = DashboardPalette.Ink;
             title.BackColor = Color.Transparent;
-            title.Text = "Agent 配置";
+            title.Text = UiLanguage.T("Agent 配置", "Agent settings");
             Controls.Add(title);
 
-            var subtitle = new Label();
-            subtitle.AutoSize = false;
-            subtitle.Location = new Point(22, 40);
-            subtitle.Size = new Size(430, 18);
-            subtitle.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Regular, GraphicsUnit.Point);
-            subtitle.ForeColor = Color.FromArgb(136, 148, 162);
-            subtitle.BackColor = Color.Transparent;
-            subtitle.Text = "OpenAI Compatible   ·   本机 Basalt 服务";
-            Controls.Add(subtitle);
-
             var card = new CardPanel();
-            card.Location = new Point(20, 60);
+            card.Location = new Point(20, 50);
             card.Size = new Size(440, 116);
-            card.BackColor = Color.FromArgb(19, 25, 33);
-            card.BorderColor = Color.FromArgb(40, 51, 63);
-            card.Radius = 14;
+            card.BackColor = DashboardPalette.CardBack;
+            card.B3Style = true;
+            card.Radius = 9;
             Controls.Add(card);
 
-            AddField(card, "接口地址", baseUrl, 6, true);
+            AddField(card, UiLanguage.T("接口地址", "Base URL"), baseUrl, 6, true);
             AddField(card, "API Key", apiKey, 42, true);
-            AddField(card, "当前模型", model, 78, true);
+            AddField(card, UiLanguage.T("当前模型", "Model"), model, 78, true);
 
             var presetTitle = new Label();
             presetTitle.AutoSize = false;
             presetTitle.Location = new Point(20, 180);
             presetTitle.Size = new Size(220, 18);
-            presetTitle.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold, GraphicsUnit.Point);
-            presetTitle.ForeColor = Color.FromArgb(230, 235, 241);
+            presetTitle.Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold, GraphicsUnit.Point);
+            presetTitle.ForeColor = DashboardPalette.Ink;
             presetTitle.BackColor = Color.Transparent;
-            presetTitle.Text = "一键接入";
+            presetTitle.Text = UiLanguage.T("一键接入", "Connect an app");
             Controls.Add(presetTitle);
 
             AddPresetCard(AgentPresetKind.DeepSeekHarness, "DeepSeek Harness", 20, 212);
             AddPresetCard(AgentPresetKind.WorkBuddy, "WorkBuddy", 248, 212);
 
-            var note = new Label();
-            note.AutoSize = false;
-            note.Location = new Point(20, 296);
-            note.Size = new Size(440, 16);
-            note.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
-            note.ForeColor = Color.FromArgb(106, 118, 132);
-            note.BackColor = Color.Transparent;
-            note.Text = "API Key 填 local 即可；一键配置会先备份，取消接入会移除 Basalt 配置。";
-            Controls.Add(note);
-
             var close = new FlatButton();
-            close.Text = "关闭";
+            close.Text = UiLanguage.T("关闭", "Close");
             close.Location = new Point(384, 318);
             close.Size = new Size(76, 28);
             close.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular, GraphicsUnit.Point);
-            close.NormalBack = Color.FromArgb(27, 34, 43);
-            close.HoverBack = Color.FromArgb(40, 49, 61);
-            close.PressedBack = Color.FromArgb(22, 28, 36);
-            close.BorderColor = Color.FromArgb(44, 55, 68);
-            close.ForeColor = Color.FromArgb(170, 181, 193);
+            close.B3Variant = B3ButtonVariant.Secondary;
             close.BackColor = Color.Transparent;
             close.TabStop = true;
             close.Cursor = Cursors.Hand;
@@ -11678,14 +16373,56 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             copyStatus.AutoSize = false;
             copyStatus.Location = new Point(20, 320);
             copyStatus.Size = new Size(354, 24);
-            copyStatus.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
-            copyStatus.ForeColor = Color.FromArgb(78, 211, 154);
+            copyStatus.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Regular, GraphicsUnit.Point);
+            copyStatus.ForeColor = DashboardPalette.Green;
             copyStatus.BackColor = Color.Transparent;
             copyStatus.TextAlign = ContentAlignment.MiddleLeft;
             Controls.Add(copyStatus);
+            WorkspaceLayout = delegate(int width, int height)
+            {
+                title.Visible = false;
+                int w = width - 2;
+                int spacing = height >= 470 ? 54 : 44;
+                int fieldHeight = spacing * 3 + 12;
+                PlaceInPage(card, 1, 4, w, fieldHeight);
+                foreach (Control child in card.Controls)
+                {
+                    Rectangle b = OriginalBounds(child);
+                    int row = b.Y / 36;
+                    if (b.Height == 1)
+                        PlaceInPage(child, 18, (row + 1) * spacing + 5, w - 36, 1);
+                    else
+                    {
+                        int y = row * spacing + (spacing - 28) / 2 + 6;
+                        if (child is FlatButton) PlaceInPage(child, w - 94, y, 76, 28);
+                        else if (b.X == 14) PlaceInPage(child, 18, y, 94, 28);
+                        else PlaceInPage(child, 118, y, w - 228, 28);
+                    }
+                }
+                int presetsY = fieldHeight + 58;
+                PlaceInPage(presetTitle, 2, presetsY - 32, w, 24);
+                int tileWidth = (w - 14) / 2;
+                foreach (Control tile in Controls)
+                {
+                    if (!(tile is CardPanel) || tile == card) continue;
+                    bool right = OriginalBounds(tile).X > 100;
+                    PlaceInPage(tile, right ? width - tileWidth - 1 : 1, presetsY, tileWidth, 116);
+                    foreach (Control child in tile.Controls)
+                    {
+                        Rectangle b = OriginalBounds(child);
+                        if (child is FlatButton)
+                            PlaceInPage(child, b.X == 10 ? 16 : tileWidth / 2 + 4, 68, (tileWidth - 40) / 2, 30);
+                        else PlaceInPage(child, 16, b.Y == 9 ? 13 : 36, tileWidth - 32, 20);
+                    }
+                }
+                int minFooterY = presetsY + 132;
+                int footerY = Math.Max(minFooterY, height - 36);
+                PlaceInPage(copyStatus, 2, footerY, w - 108, 32);
+                PlaceInPage(close, width - 91, footerY, 90, 32);
+            };
 
             // Populate preset states before the window appears so cards do
-            // not first paint "检测中" and then change a frame later.
+            // not first paint UiLanguage.T("检测中", "Checking") and then change a frame later.
             RefreshPresetStates();
             Shown += delegate
             {
@@ -11704,9 +16441,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             var card = new CardPanel();
             card.Location = new Point(x, 202);
             card.Size = new Size(width, 88);
-            card.BackColor = Color.FromArgb(18, 24, 32);
-            card.BorderColor = Color.FromArgb(40, 51, 63);
-            card.Radius = 12;
+            card.BackColor = DashboardPalette.CardBack;
+            card.B3Style = true;
+            card.Radius = 9;
             Controls.Add(card);
 
             var title = new Label();
@@ -11714,7 +16451,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             title.Location = new Point(12, 9);
             title.Size = new Size(width - 24, 16);
             title.Font = new Font("Microsoft YaHei UI", 8.1F, FontStyle.Bold, GraphicsUnit.Point);
-            title.ForeColor = Color.FromArgb(232, 237, 243);
+            title.ForeColor = DashboardPalette.Ink;
             title.BackColor = Color.Transparent;
             title.Text = titleText;
             title.AutoEllipsis = true;
@@ -11725,23 +16462,19 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             state.Location = new Point(12, 27);
             state.Size = new Size(width - 24, 14);
             state.Font = new Font("Microsoft YaHei UI", 6.9F, FontStyle.Regular, GraphicsUnit.Point);
-            state.ForeColor = Color.FromArgb(126, 139, 153);
+            state.ForeColor = DashboardPalette.Muted;
             state.BackColor = Color.Transparent;
-            state.Text = "检测中";
+            state.Text = UiLanguage.T("检测中", "Checking");
             state.AutoEllipsis = true;
             card.Controls.Add(state);
             presetStates[kind] = state;
 
             var configure = new FlatButton();
-            configure.Text = "一键配置";
+            configure.Text = UiLanguage.T("一键配置", "Connect");
             configure.Location = new Point(10, 55);
             configure.Size = new Size((width - 28) / 2, 25);
-            configure.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
-            configure.NormalBack = Color.FromArgb(43, 35, 22);
-            configure.HoverBack = Color.FromArgb(57, 45, 27);
-            configure.PressedBack = Color.FromArgb(33, 27, 17);
-            configure.BorderColor = Color.FromArgb(86, 66, 36);
-            configure.ForeColor = Color.FromArgb(240, 166, 58);
+            configure.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Bold, GraphicsUnit.Point);
+            configure.B3Variant = B3ButtonVariant.Tonal;
             configure.BackColor = Color.Transparent;
             configure.Cursor = Cursors.Hand;
             configure.Click += delegate
@@ -11751,15 +16484,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             card.Controls.Add(configure);
 
             var undo = new FlatButton();
-            undo.Text = "取消接入";
+            undo.Text = UiLanguage.T("取消接入", "Disconnect");
             undo.Location = new Point(configure.Right + 8, 55);
             undo.Size = new Size((width - 28) / 2, 25);
             undo.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
-            undo.NormalBack = Color.FromArgb(30, 39, 50);
-            undo.HoverBack = Color.FromArgb(44, 56, 69);
-            undo.PressedBack = Color.FromArgb(23, 30, 38);
-            undo.BorderColor = Color.FromArgb(44, 55, 68);
-            undo.ForeColor = Color.FromArgb(190, 201, 212);
+            undo.B3Variant = B3ButtonVariant.Secondary;
             undo.BackColor = Color.Transparent;
             undo.Cursor = Cursors.Hand;
             undo.Click += delegate
@@ -11774,10 +16503,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             foreach (var pair in presetStates)
             {
                 var info = AgentPresets.Inspect(pair.Key);
-                pair.Value.Text = info.State;
+                pair.Value.Text = UiLanguage.T(info.State, info.Ready ? "Connected" :
+                    (info.HasBasalt ? "Update needed" : "Not connected"));
                 pair.Value.ForeColor = info.Ready
-                    ? Color.FromArgb(78, 211, 154)
-                    : Color.FromArgb(240, 166, 58);
+                    ? DashboardPalette.Green
+                    : DashboardPalette.Warning;
             }
         }
 
@@ -11787,36 +16517,36 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             var info = AgentPresets.Inspect(kind);
             if (!info.Installed)
             {
-                copyStatus.ForeColor = Color.FromArgb(240, 166, 58);
+                copyStatus.ForeColor = DashboardPalette.Warning;
                 copyStatus.Text = "未检测到 " + name + "，请先安装软件后再试。";
                 return;
             }
 
-            copyStatus.ForeColor = Color.FromArgb(136, 148, 162);
+            copyStatus.ForeColor = DashboardPalette.Muted;
             copyStatus.Text = "正在配置 " + name + "…";
             Application.DoEvents();
 
             var outcome = AgentPresets.Configure(kind,
                 ServerEndpoint.ApiBaseUrl, apiKey,
-                GetPresetModelName(), GetPresetContextTokens());
+                GetPresetModelName(), GetPresetContextTokens(), currentArchitecture);
 
             if (outcome.Applied && !AgentPresets.IsBasaltServiceReachable())
             {
-                copyStatus.ForeColor = Color.FromArgb(240, 166, 58);
+                copyStatus.ForeColor = DashboardPalette.Warning;
                 copyStatus.Text = name + " 配置已写入；Basalt 服务未启动，请先启动服务再测试连接。";
             }
             else
             {
                 copyStatus.ForeColor = outcome.Applied
-                    ? Color.FromArgb(78, 211, 154)
-                    : Color.FromArgb(240, 166, 58);
+                    ? DashboardPalette.Green
+                    : DashboardPalette.Warning;
                 copyStatus.Text = outcome.Message;
             }
 
             if (outcome.Applied)
             {
-                state.Text = "已配置";
-                state.ForeColor = Color.FromArgb(78, 211, 154);
+                state.Text = UiLanguage.T("已配置", "Connected");
+                state.ForeColor = DashboardPalette.Green;
             }
         }
 
@@ -11826,25 +16556,25 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             var info = AgentPresets.Inspect(kind);
             if (!info.HasBasalt)
             {
-                copyStatus.ForeColor = Color.FromArgb(240, 166, 58);
+                copyStatus.ForeColor = DashboardPalette.Warning;
                 copyStatus.Text = "当前没有可取消的 " + name + " Basalt 配置。";
                 return;
             }
 
-            copyStatus.ForeColor = Color.FromArgb(136, 148, 162);
+            copyStatus.ForeColor = DashboardPalette.Muted;
             copyStatus.Text = "正在取消 " + name + " 接入…";
             Application.DoEvents();
 
             var outcome = AgentPresets.Undo(kind);
             copyStatus.ForeColor = outcome.Applied
-                ? Color.FromArgb(78, 211, 154)
-                : Color.FromArgb(240, 166, 58);
+                ? DashboardPalette.Green
+                : DashboardPalette.Warning;
             copyStatus.Text = outcome.Message;
             RefreshPresetStates();
             if (outcome.Applied)
             {
-                state.Text = "未配置";
-                state.ForeColor = Color.FromArgb(240, 166, 58);
+                state.Text = UiLanguage.T("未配置", "Not connected");
+                state.ForeColor = DashboardPalette.Warning;
             }
         }
 
@@ -11893,15 +16623,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
 
             var copy = new FlatButton();
-            copy.Text = "复制";
+            copy.Text = UiLanguage.T("复制", "Copy");
             copy.Location = new Point(370, y - 1);
             copy.Size = new Size(54, 26);
             copy.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
-            copy.NormalBack = Color.FromArgb(29, 37, 46);
-            copy.HoverBack = Color.FromArgb(42, 53, 65);
-            copy.PressedBack = Color.FromArgb(23, 30, 38);
-            copy.BorderColor = Color.FromArgb(44, 55, 68);
-            copy.ForeColor = Color.FromArgb(170, 181, 193);
+            copy.B3Variant = B3ButtonVariant.SubtleCard;
             copy.BackColor = Color.Transparent;
             copy.Cursor = Cursors.Hand;
             copy.Click += delegate
@@ -11909,21 +16635,21 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 try
                 {
                     Clipboard.SetText(value ?? "");
-                    copyStatus.Text = "已复制：" + label;
+                    copyStatus.Text = UiLanguage.T("已复制：", "Copied: ") + label;
                 }
                 catch
                 {
-                    copyStatus.Text = "复制失败";
+                    copyStatus.Text = UiLanguage.T("复制失败", "Copy failed");
                 }
             };
             card.Controls.Add(copy);
 
-            if (y < 160)
+            if (y < 78)
             {
                 var line = new Panel();
                 line.Location = new Point(14, y + 26);
                 line.Size = new Size(412, 1);
-                line.BackColor = Color.FromArgb(33, 42, 53);
+                line.BackColor = DashboardPalette.InnerLine;
                 card.Controls.Add(line);
             }
         }
@@ -11963,6 +16689,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private Color dotColor = Color.FromArgb(142, 154, 168);
         private Color shownColor = Color.FromArgb(142, 154, 168);
         private bool colorInitialized;
+        internal bool B3Style;
 
         public Color DotColor
         {
@@ -12008,6 +16735,15 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             float cx = Width / 2f;
             float cy = Height / 2f;
             float unit = Math.Min(Width, Height);
+            if (B3Style)
+            {
+                float d = Math.Max(4f, Math.Min(unit, 7f * UiScale.For(this)));
+                using (var core = new SolidBrush(shownColor))
+                {
+                    e.Graphics.FillEllipse(core, cx - d / 2f, cy - d / 2f, d, d);
+                }
+                return;
+            }
 
             using (var halo = new SolidBrush(Color.FromArgb(Enabled ? 34 : 14, shownColor)))
             {
@@ -12029,31 +16765,72 @@ private async Task<StartupOutcome> StartServerInternalAsync(
     {
         private int value;
         private float displayValue;
+        private bool viewActive = true;
+        private bool terminal;
+        private double advanceStart = -1;
+        private double readyStart = -1;
+        private const double ReadyDuration = 0.52;
+        private readonly System.Windows.Forms.Timer pulseTimer = new System.Windows.Forms.Timer { Interval = 16 };
+        private readonly System.Diagnostics.Stopwatch pulseClock = System.Diagnostics.Stopwatch.StartNew();
+        internal bool B3Style;
+        private bool wakeStyle;
 
-        private readonly System.Windows.Forms.Timer sweep = new System.Windows.Forms.Timer { Interval = 16 };
-        private readonly System.Diagnostics.Stopwatch clock = new System.Diagnostics.Stopwatch();
-
-        private void SyncSweep()
+        internal bool WakeStyle
         {
-            bool active = Visible && value > 0 && value < 100 && UiMotion.Enabled;
-            if (active == sweep.Enabled) return;
-            if (active) clock.Restart();
-            else clock.Reset();
-            sweep.Enabled = active;
+            get { return wakeStyle; }
+            set
+            {
+                if (wakeStyle == value) return;
+                wakeStyle = value;
+                Invalidate();
+            }
+        }
+
+        internal bool IsTerminal
+        {
+            get { return terminal; }
+            set
+            {
+                if (terminal == value) return;
+                terminal = value;
+                SyncPulse();
+            }
+        }
+
+        private bool HasPulse
+        {
+            get
+            {
+                return viewActive && Visible && !terminal && UiMotion.Enabled &&
+                    (readyStart < 0 || pulseClock.Elapsed.TotalSeconds - readyStart < ReadyDuration);
+            }
+        }
+
+        private void SyncPulse()
+        {
+            bool active = HasPulse;
+            if (pulseTimer.Enabled != active) pulseTimer.Enabled = active;
+            if (active && !pulseClock.IsRunning) pulseClock.Start();
             Invalidate();
+        }
+
+        internal void SetActive(bool active)
+        {
+            viewActive = active;
+            SyncPulse();
         }
 
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
-            if (!Disposing && !IsDisposed) SyncSweep();
+            if (!Disposing && !IsDisposed) SyncPulse();
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                sweep.Dispose();
+                pulseTimer.Dispose();
                 UiMotion.Stop(this);
             }
             base.Dispose(disposing);
@@ -12066,10 +16843,15 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                      ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.SupportsTransparentBackColor |
                      ControlStyles.ResizeRedraw, true);
-            sweep.Tick += delegate
+            pulseTimer.Tick += delegate
             {
-                SyncSweep();
-                if (sweep.Enabled) Invalidate();
+                if (!HasPulse)
+                {
+                    pulseTimer.Enabled = false;
+                    Invalidate();
+                    return;
+                }
+                Invalidate();
             };
             BackColor = Color.Transparent;
         }
@@ -12080,22 +16862,31 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             set
             {
                 int next = Math.Max(0, Math.Min(100, value));
-                if (next == this.value)
+                if (next == this.value) return;
+                bool surge = next - this.value >= 5;
+                this.value = next;
+                readyStart = -1;
+                if (next == 0 || terminal || !UiMotion.Enabled)
                 {
+                    UiMotion.Stop(this);
+                    displayValue = next;
+                    advanceStart = -1;
+                    SyncPulse();
                     return;
                 }
-                this.value = next;
-                SyncSweep();
-                // Finishing at 100% gets a slightly quicker response so the
-                // completed state lands promptly instead of dragging behind
-                // the just-set percentage.
+                if (surge) advanceStart = pulseClock.Elapsed.TotalSeconds;
+                // Finishing at 100% responds slightly faster so the completed
+                // frame lands promptly instead of trailing the readout.
                 float response = next >= 100 ? 0.24f : 0.34f;
                 UiMotion.Spring(this, "startup-progress", displayValue, next, response, 1.0f,
                     delegate(float progress)
                     {
                         displayValue = Math.Max(0f, Math.Min(100f, progress));
+                        if (IsDisplayComplete && readyStart < 0)
+                            readyStart = pulseClock.Elapsed.TotalSeconds;
                         Invalidate();
                     }, 0.04f);
+                SyncPulse();
             }
         }
 
@@ -12109,85 +16900,487 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             get { return value >= 100 && displayValue >= 99.95f; }
         }
 
+        private static Color WithAlpha(Color color, int alpha)
+        {
+            return Color.FromArgb(Math.Max(0, Math.Min(255, alpha)), color.R, color.G, color.B);
+        }
+
+        // Both edges fade out, even when the band is clipped by the advancing fill.
+        private static void DrawSheen(Graphics g, RectangleF rail, float center, float width, int alpha)
+        {
+            if (alpha <= 0 || width < 2f) return;
+            var rect = new RectangleF(center - width * 0.72f, rail.Y, width, rail.Height);
+            Color tint = Color.FromArgb(255, 247, 197);
+            using (var brush = new LinearGradientBrush(rect, WithAlpha(tint, 0), WithAlpha(tint, 0), 0f))
+            {
+                brush.InterpolationColors = new ColorBlend
+                {
+                    Positions = new[] { 0f, 0.36f, 0.72f, 1f },
+                    Colors = new[] { WithAlpha(tint, 0), WithAlpha(tint, alpha / 4),
+                        WithAlpha(tint, alpha), WithAlpha(tint, 0) }
+                };
+                g.FillRectangle(brush, rect);
+            }
+        }
+
+        // On-demand wake lifts the ribbon with a soft warm glow that fades out
+        // just before the leading edge. No dark tick grooves: they read as black
+        // scale marks inside the bar. The leading edge stays pixel-identical so
+        // milestone alignment is unchanged.
+        private static void DrawWakeLift(Graphics g, RectangleF rail, float end, bool light)
+        {
+            float bodyEnd = end - rail.Height * 0.45f;
+            if (bodyEnd <= 2f) return;
+            float fadeW = Math.Max(6f, rail.Height * 0.9f);
+            float fadeStart = bodyEnd > fadeW * 2f ? 1f - fadeW / bodyEnd : 0.06f;
+            var rect = new RectangleF(0f, rail.Y, bodyEnd, rail.Height);
+            Color tint = Color.FromArgb(255, 238, 190);
+            int alpha = light ? 30 : 42;
+            using (var brush = new LinearGradientBrush(rect, WithAlpha(tint, alpha), WithAlpha(tint, 0), 0f))
+            {
+                brush.InterpolationColors = new ColorBlend
+                {
+                    Positions = new[] { 0f, fadeStart, 1f },
+                    Colors = new[] { WithAlpha(tint, alpha * 7 / 10),
+                        WithAlpha(tint, alpha), WithAlpha(tint, 0) }
+                };
+                g.FillRectangle(brush, rect);
+            }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             if (Width <= 0 || Height <= 0) return;
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            float h = Height;
             bool light = UiTheme.IsLight;
-            var rail = new RectangleF(0, 0, Width, h);
-            using (var path = CardPanel.RoundRectF(rail, h / 2))
-            using (var track = new SolidBrush(light ? Color.FromArgb(204, 214, 224) : Color.FromArgb(39, 50, 64)))
-                g.FillPath(track, path);
-
-            float end = Width * displayValue / 100f;
-            if (end < 0.5f) return;
-            var bounds = new RectangleF(0, 0, end, h);
-            using (var path = CardPanel.RoundRectF(bounds, h / 2))
-            using (var fill = new LinearGradientBrush(bounds, Color.Black, Color.Black, 0f))
+            bool animate = viewActive && !terminal && UiMotion.Enabled;
+            float w = Width;
+            float railH = Math.Max(1f, (float)Math.Round(Height * 0.50f));
+            var rail = new RectangleF(0, (float)Math.Floor((Height - railH) / 2f), w, railH);
+            double seconds = pulseClock.Elapsed.TotalSeconds;
+            float end = w * displayValue / 100f;
+            using (var trackPath = CardPanel.RoundRectF(rail, railH / 2f))
             {
-                fill.InterpolationColors = new ColorBlend {
-                    Positions = new[] { 0f, 0.56f, 0.94f, 1f },
-                    Colors = light
-                        ? new[] { Color.FromArgb(53, 85, 128), Color.FromArgb(44, 118, 161),
-                            Color.FromArgb(24, 150, 177), Color.FromArgb(25, 109, 151) }
-                        : new[] { Color.FromArgb(198, 88, 40), Color.FromArgb(244, 133, 41),
-                            Color.FromArgb(255, 186, 70), Color.FromArgb(255, 218, 140) }
-                };
-                g.FillPath(fill, path);
-                if (!sweep.Enabled || end < h) return;
-                GraphicsState state = g.Save();
-                try
+                using (var track = new SolidBrush(light ? Color.FromArgb(221, 226, 233)
+                    : Color.FromArgb(49, 61, 76)))
+                    g.FillPath(track, trackPath);
+                if (end < 0.8f)
                 {
-                    // Lighting stays inside the animated value, including during a stall.
-                    g.SetClip(path, CombineMode.Intersect);
-                    PaintFlow(g, end, h, light, clock.Elapsed.TotalSeconds);
+                    if (animate)
+                    {
+                        GraphicsState state = g.Save();
+                        try
+                        {
+                            g.SetClip(trackPath, CombineMode.Intersect);
+                            float cycle = (float)(seconds % 1.6 / 1.6);
+                            DrawSheen(g, rail, w * (1.45f * cycle - 0.15f), w * 0.40f, 135);
+                        }
+                        finally { g.Restore(state); }
+                    }
+                    return;
                 }
-                finally { g.Restore(state); }
             }
-        }
 
-        private void PaintFlow(Graphics g, float end, float h, bool light, double seconds)
-        {
-            Color ice = light ? Color.FromArgb(198, 252, 255) : Color.FromArgb(255, 247, 206);
-            // A short burst for each advance. At rest a pair of staggered
-            // streaks accelerates into the leading edge, then dissipates.
-            float advance = UiMotion.Clamp01((value - displayValue) / 6f);
-            float phase = (float)((seconds % 1.58) / 1.58);
-            float travel = Math.Min(1f, phase / 0.78f);
-            float x = end * travel * (0.52f + 0.48f * travel);
-            float impact = (float)Math.Exp(-Math.Pow((phase - 0.79) / 0.092, 2));
-            float tail = Math.Min(end, h * (7f + 10f * advance + 5f * impact));
-            Streak(g, end, tail, 0, h, ice, 95 + (int)(125 * advance + 32 * impact));
-            float length = Math.Min(end * 0.6f, h * 17);
-            int alpha = (int)(190 * Math.Min(1f, travel * 5) * Math.Min(1f, (1f - phase) * 5));
-            Streak(g, x, length, 0, h, ice, alpha / 2);
-            Streak(g, x, length * 0.72f, h * 0.18f, h * 0.28f, ice, alpha);
-            Streak(g, x - length * 0.22f, length * 0.52f, h * 0.63f, h * 0.2f, ice, alpha);
-            float core = h * (0.42f + 0.22f * impact);
-            using (var tip = new SolidBrush(Color.FromArgb(192 + (int)(60 * impact), ice)))
-                g.FillEllipse(tip, end - (h + core) / 2f, (h - core) / 2f, core, core);
-        }
-
-        private static void Streak(Graphics g, float head, float length, float y,
-            float height, Color color, int alpha)
-        {
-            if (alpha <= 0 || head <= 0 || length < 1f) return;
-            var rect = new RectangleF(head - length, y, length, height);
-            using (var brush = new LinearGradientBrush(rect, Color.FromArgb(0, color),
-                Color.FromArgb(alpha, color), 0f))
+            var bounds = new RectangleF(0, rail.Y, Math.Max(railH, end), railH);
+            using (var path = CardPanel.RoundRectF(bounds, railH / 2f))
             {
-                brush.Blend = new Blend {
-                    Positions = new[] { 0f, 0.62f, 0.92f, 1f },
-                    Factors = new[] { 0f, 0.22f, 1f, 0f }
-                };
-                g.FillRectangle(brush, rect);
+                if (B3Style)
+                {
+                    // A single satin ribbon. Keep contrast along the direction of
+                    // travel so the leading edge never reads as a slider thumb.
+                    Color copper = light ? Color.FromArgb(185, 85, 21) : Color.FromArgb(213, 99, 32);
+                    Color amber = light ? Color.FromArgb(229, 135, 18) : Color.FromArgb(248, 156, 41);
+                    Color gold = light ? Color.FromArgb(247, 177, 41) : Color.FromArgb(255, 204, 89);
+                    using (var fill = new LinearGradientBrush(bounds, copper, gold, 0f))
+                    {
+                        fill.InterpolationColors = new ColorBlend
+                        {
+                            Positions = new[] { 0f, 0.58f, 1f },
+                            Colors = new[] { copper, amber, gold }
+                        };
+                        g.FillPath(fill, path);
+                    }
+                    if (wakeStyle)
+                    {
+                        GraphicsState slotState = g.Save();
+                        try
+                        {
+                            g.SetClip(path, CombineMode.Intersect);
+                            DrawWakeLift(g, rail, end, light);
+                        }
+                        finally { g.Restore(slotState); }
+                    }
+                    if (!animate) return;
+                    GraphicsState state = g.Save();
+                    try
+                    {
+                        g.SetClip(path, CombineMode.Intersect);
+                        if (readyStart >= 0)
+                        {
+                            float t = (float)Math.Min(1, (seconds - readyStart) / ReadyDuration);
+                            DrawSheen(g, rail, w * (1.6f * t - 0.18f), w * 0.55f, 142);
+                        }
+                        else
+                        {
+                            float cycle = (float)(seconds % 2.35 / 2.35);
+                            float band = Math.Min(end * 0.76f, railH * 24f);
+                            float x = (end + band) * cycle - band * 0.28f;
+                            DrawSheen(g, rail, x, band, 79);
+                            // Reserve the stronger accent for real stage jumps.
+                            double age = seconds - advanceStart;
+                            if (age < 0.48)
+                            {
+                                float fade = 1f - (float)(age / 0.48);
+                                DrawSheen(g, rail, end, Math.Min(end, railH * 19f), (int)(135 * fade));
+                            }
+                        }
+                    }
+                    finally { g.Restore(state); }
+                    return;
+                }
+                using (var fill = new LinearGradientBrush(bounds, Color.Black, Color.Black, 0f))
+                {
+                    fill.InterpolationColors = new ColorBlend
+                    {
+                        Positions = new[] { 0f, 0.56f, 0.94f, 1f },
+                        Colors = light
+                            ? new[] { Color.FromArgb(53, 85, 128), Color.FromArgb(44, 118, 161),
+                                Color.FromArgb(24, 150, 177), Color.FromArgb(25, 109, 151) }
+                            : new[] { Color.FromArgb(198, 88, 40), Color.FromArgb(244, 133, 41),
+                                Color.FromArgb(255, 186, 70), Color.FromArgb(255, 218, 140) }
+                    };
+                    g.FillPath(fill, path);
+                }
             }
         }
     }
 
+    /// <summary>
+    /// Four real startup milestones: environment checks, engine launch, model
+    /// loading and readiness. Only the current node breathes; completed nodes
+    /// turn into amber checks and failed/cancelled attempts stop all motion.
+    /// </summary>
+    internal sealed class StartupMilestoneBar : Control
+    {
+        private readonly System.Windows.Forms.Timer pulseTimer = new System.Windows.Forms.Timer { Interval = 55 };
+        private readonly System.Diagnostics.Stopwatch pulseClock = System.Diagnostics.Stopwatch.StartNew();
+        private Font labelFont;
+        private Font labelBoldFont;
+        private float uiScale = 1f;
+        private int completedCount;
+        private int activeIndex = -1;
+        private StartupPhase phase = StartupPhase.None;
+        private bool viewActive;
+        private bool wakeMode;
+
+        internal bool WakeMode
+        {
+            get { return wakeMode; }
+            set
+            {
+                if (wakeMode == value) return;
+                wakeMode = value;
+                Invalidate();
+            }
+        }
+
+        internal StartupMilestoneBar()
+        {
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.SupportsTransparentBackColor |
+                     ControlStyles.ResizeRedraw, true);
+            BackColor = Color.Transparent;
+            pulseTimer.Tick += delegate
+            {
+                if (!AnimationNeeded)
+                {
+                    pulseTimer.Stop();
+                    Invalidate();
+                    return;
+                }
+                InvalidateActiveNode();
+            };
+            RebuildFonts();
+        }
+
+        private bool AnimationNeeded
+        {
+            get
+            {
+                return viewActive && Visible && UiMotion.Enabled && activeIndex >= 0 &&
+                    phase != StartupPhase.None && phase != StartupPhase.Ready &&
+                    phase != StartupPhase.Cancelled && phase != StartupPhase.Failed;
+            }
+        }
+
+        internal void SetUiScale(float scale)
+        {
+            float next = Math.Max(0.5f, scale);
+            if (Math.Abs(next - uiScale) < 0.001f) return;
+            uiScale = next;
+            RebuildFonts();
+            Invalidate();
+        }
+
+        private void RebuildFonts()
+        {
+            Font oldLabel = labelFont;
+            Font oldBold = labelBoldFont;
+            labelFont = B3Fonts.ScaledTextPx(11.2f, FontStyle.Regular, uiScale);
+            labelBoldFont = B3Fonts.ScaledTextPx(11.2f, FontStyle.Bold, uiScale);
+            if (oldLabel != null) oldLabel.Dispose();
+            if (oldBold != null) oldBold.Dispose();
+        }
+
+        internal void ApplyPalette()
+        {
+            Invalidate();
+        }
+
+        internal void SetViewActive(bool active)
+        {
+            viewActive = active;
+            SyncPulse();
+        }
+
+        internal void Reset()
+        {
+            completedCount = 0;
+            activeIndex = -1;
+            phase = StartupPhase.None;
+            pulseTimer.Stop();
+            Invalidate();
+        }
+
+        internal void SetProgress(StartupPhase nextPhase, bool failedOrCancelled, string unusedInfo)
+        {
+            switch (nextPhase)
+            {
+                case StartupPhase.Preflight:
+                    completedCount = 0;
+                    activeIndex = 0;
+                    break;
+                case StartupPhase.Launch:
+                    completedCount = 1;
+                    activeIndex = 1;
+                    break;
+                case StartupPhase.Load:
+                    completedCount = 2;
+                    activeIndex = 2;
+                    break;
+                case StartupPhase.Ready:
+                    completedCount = 4;
+                    activeIndex = -1;
+                    break;
+                default:
+                    activeIndex = -1;
+                    break;
+            }
+            phase = nextPhase;
+            SyncPulse();
+            Invalidate();
+        }
+
+        private void SyncPulse()
+        {
+            bool active = AnimationNeeded;
+            if (pulseTimer.Enabled != active) pulseTimer.Enabled = active;
+            if (active && !pulseClock.IsRunning) pulseClock.Start();
+        }
+
+        private static float NodeFraction(int index)
+        {
+            switch (index)
+            {
+                case 1: return 1f / 3f;
+                case 2: return 2f / 3f;
+                case 3: return 1f;
+                default: return 0f;
+            }
+        }
+
+        private static float NodeCenterX(float width, float radius, int index)
+        {
+            float span = Math.Max(0f, width - radius * 2f);
+            return radius + span * NodeFraction(index);
+        }
+
+        private Rectangle ActiveNodeBounds()
+        {
+            if (activeIndex < 0) return ClientRectangle;
+            float r = Math.Max(4.5f, Math.Min(7f, Height * 0.29f));
+            float x = NodeCenterX(Width, r, activeIndex);
+            int left = Math.Max(0, (int)Math.Floor(x - r - 10f));
+            int right = Math.Min(Width, (int)Math.Ceiling(x + r + 10f));
+            return new Rectangle(left, 0, Math.Max(0, right - left), Height);
+        }
+
+        private void InvalidateActiveNode()
+        {
+            Rectangle r = ActiveNodeBounds();
+            if (r.Width > 0 && r.Height > 0) Invalidate(r);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Disposing && !IsDisposed) SyncPulse();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                pulseTimer.Dispose();
+                if (labelFont != null) labelFont.Dispose();
+                if (labelBoldFont != null) labelBoldFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private string[] Labels()
+        {
+            // Wake labels keep the exact same character counts as manual start so
+            // node spacing, connector lines and the right-aligned end never shift.
+            return wakeMode
+                ? new[]
+                {
+                    UiLanguage.T("唤醒预检", "Checks"),
+                    UiLanguage.T("唤醒引擎", "Engine"),
+                    UiLanguage.T("唤醒模型", "Model"),
+                    UiLanguage.T("就绪", "Ready")
+                }
+                : new[]
+                {
+                    UiLanguage.T("环境检查", "Checks"),
+                    UiLanguage.T("启动引擎", "Engine"),
+                    UiLanguage.T("加载模型", "Load model"),
+                    UiLanguage.T("就绪", "Ready")
+                };
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Width <= 0 || Height <= 0) return;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            string[] labels = Labels();
+            float w = Width;
+            float cy = Height / 2f;
+            float r = Math.Max(4.5f, Math.Min(7f, Height * 0.29f));
+            float[] cx = new float[4];
+            float[] labelX = new float[4];
+            float[] labelW = new float[4];
+            float[] textW = new float[4];
+            bool[] doneFlags = new bool[4];
+            bool[] currentFlags = new bool[4];
+            for (int i = 0; i < 4; i++)
+            {
+                cx[i] = NodeCenterX(w, r, i);
+                doneFlags[i] = i < completedCount;
+                currentFlags[i] = i == activeIndex && !doneFlags[i];
+                Font measureFont = currentFlags[i] ? labelBoldFont : labelFont;
+                textW[i] = TextRenderer.MeasureText(
+                    g, labels[i], measureFont, new Size(10000, Height),
+                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+            }
+            // The ready label sits to the left of the final node so the node
+            // itself can align with the right edge of the progress bar.
+            labelW[3] = textW[3] + 2f;
+            labelX[3] = Math.Max(r + 4f, cx[3] - r - 6f - labelW[3]);
+            for (int i = 0; i < 3; i++)
+            {
+                labelX[i] = cx[i] + r + 6f;
+                float nextLimit = i == 2 ? labelX[3] - 8f : cx[i + 1] - r - 4f;
+                labelW[i] = Math.Max(10f, nextLimit - labelX[i]);
+                textW[i] = Math.Min(labelW[i], textW[i]);
+            }
+
+            using (var penLine = new Pen(DashboardPalette.Line, 1.4f))
+            using (var penDone = new Pen(DashboardPalette.PrimaryFill, 1.6f))
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    // Connector starts after this step's label and stops before the
+                    // next label/node, so the line never crosses milestone text.
+                    float x1 = labelX[i] + textW[i] + 10f;
+                    float x2 = i == 2 ? labelX[3] - 10f : cx[i + 1] - r - 3f;
+                    if (x2 <= x1) continue;
+                    Pen pen = i < completedCount ? penDone : penLine;
+                    g.DrawLine(pen, x1, cy, x2, cy);
+                }
+            }
+
+            double pulse = AnimationNeeded
+                ? (0.5 + 0.5 * Math.Sin((pulseClock.Elapsed.TotalSeconds / 1.8) * Math.PI * 2.0))
+                : 0.5;
+            for (int i = 0; i < 4; i++)
+            {
+                float x = cx[i];
+                RectangleF labelRect = new RectangleF(labelX[i], 0, labelW[i], Height);
+                bool done = doneFlags[i];
+                bool current = currentFlags[i];
+                if (done)
+                {
+                    using (var fill = new SolidBrush(DashboardPalette.PrimaryFill))
+                        g.FillEllipse(fill, x - r, cy - r, r * 2f, r * 2f);
+                    using (var check = new Pen(DashboardPalette.OnPrimary, Math.Max(1.5f, r * 0.30f)))
+                    {
+                        check.StartCap = LineCap.Round;
+                        check.EndCap = LineCap.Round;
+                        g.DrawLines(check, new[]
+                        {
+                            new PointF(x - r * 0.42f, cy + r * 0.02f),
+                            new PointF(x - r * 0.10f, cy + r * 0.34f),
+                            new PointF(x + r * 0.46f, cy - r * 0.30f)
+                        });
+                    }
+                }
+                else if (current)
+                {
+                    double ripple = AnimationNeeded
+                        ? (pulseClock.Elapsed.TotalSeconds / 1.65) % 1.0
+                        : 0.6;
+                    float rippleR = r + 1.2f + (float)ripple * 4.4f;
+                    int rippleAlpha = (int)(76 * (1.0 - ripple));
+                    if (rippleAlpha > 0)
+                    {
+                        using (var ripplePen = new Pen(Color.FromArgb(rippleAlpha, DashboardPalette.Accent), 1.2f))
+                            g.DrawEllipse(ripplePen, x - rippleR, cy - rippleR, rippleR * 2f, rippleR * 2f);
+                    }
+                    int haloAlpha = (int)(38 + 52 * pulse);
+                    using (var halo = new SolidBrush(Color.FromArgb(haloAlpha, DashboardPalette.Accent)))
+                        g.FillEllipse(halo, x - r - 3.2f, cy - r - 3.2f,
+                            (r + 3.2f) * 2f, (r + 3.2f) * 2f);
+                    using (var ring = new Pen(DashboardPalette.Accent, 1.7f))
+                        g.DrawEllipse(ring, x - r, cy - r, r * 2f, r * 2f);
+                    using (var dot = new SolidBrush(DashboardPalette.Accent))
+                    {
+                        float dr = Math.Max(2.2f, r * 0.46f);
+                        g.FillEllipse(dot, x - dr, cy - dr, dr * 2f, dr * 2f);
+                    }
+                }
+                else
+                {
+                    using (var ring = new Pen(DashboardPalette.Stroke, 1.5f))
+                        g.DrawEllipse(ring, x - r, cy - r, r * 2f, r * 2f);
+                }
+
+                Color labelColor = done || current ? DashboardPalette.Ink : DashboardPalette.Muted;
+                TextFormatFlags labelAlign = i == 3 ? TextFormatFlags.Right : TextFormatFlags.Left;
+                TextRenderer.DrawText(g, labels[i], current ? labelBoldFont : labelFont,
+                    Rectangle.Round(labelRect), labelColor,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix |
+                    labelAlign);
+            }
+        }
+    }
     internal sealed class PhaseReadout : Control
     {
         private readonly Font labelFont = new Font("Microsoft YaHei UI", 18.5F,
@@ -12196,10 +17389,17 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             FontStyle.Bold, GraphicsUnit.Point);
         private string decodeValue = "—";
         private string prefillValue = "—";
+        private string decodeMeta = "";
+        private string prefillMeta = "";
+        private bool decodeLive;
+        private bool prefillLive;
+        private bool b3Loaded;
         private Color decodeLabelColor = Color.FromArgb(142, 154, 168);
         private Color prefillLabelColor = Color.FromArgb(142, 154, 168);
         private Color decodeValueColor = Color.FromArgb(235, 240, 246);
         private Color prefillValueColor = Color.FromArgb(235, 240, 246);
+        internal bool B3Style;
+        internal float LayoutInterpolation;
 
         public PhaseReadout()
         {
@@ -12209,6 +17409,19 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                      ControlStyles.SupportsTransparentBackColor |
                      ControlStyles.ResizeRedraw, true);
             BackColor = Color.Transparent;
+        }
+
+        public void SetB3Readout(string decode, string prefill, string decodeTag, string prefillTag,
+            bool isDecodeLive, bool isPrefillLive, bool isLoaded)
+        {
+            decodeValue = string.IsNullOrEmpty(decode) ? "—" : decode;
+            prefillValue = string.IsNullOrEmpty(prefill) ? "—" : prefill;
+            decodeMeta = decodeTag ?? "";
+            prefillMeta = prefillTag ?? "";
+            decodeLive = isDecodeLive;
+            prefillLive = isPrefillLive;
+            b3Loaded = isLoaded;
+            Invalidate();
         }
 
         public void SetReadout(string decode, string prefill, Color decodeLabel, Color prefillLabel,
@@ -12233,6 +17446,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             decodeValue = "—";
             prefillValue = "—";
+            decodeMeta = "";
+            prefillMeta = "";
+            decodeLive = false;
+            prefillLive = false;
+            b3Loaded = false;
             decodeValueColor = Color.FromArgb(125, 138, 153);
             prefillValueColor = Color.FromArgb(125, 138, 153);
             Invalidate();
@@ -12242,6 +17460,18 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            if (B3Style)
+            {
+                float scale = UiScale.For(this);
+                int midX = Width / 2;
+                int padX = (int)Math.Round(20f * scale);
+                DrawB3Half(e.Graphics, scale, padX, midX - padX,
+                    UiLanguage.T("解码速度", "Decode speed"), decodeValue, decodeMeta, decodeLive);
+                DrawB3Half(e.Graphics, scale, midX + padX, Width - padX,
+                    UiLanguage.T("预填充速度", "Prefill speed"), prefillValue, prefillMeta, prefillLive);
+                return;
+            }
 
             int dividerX = (int)Math.Round(Width * 280f / 590f);
             Color dividerColor = UiTheme.IsLight
@@ -12256,6 +17486,84 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 UiTheme.Ink(decodeLabelColor), UiTheme.Ink(decodeValueColor));
             DrawGroup(e.Graphics, dividerX + S(16), Width, UiLanguage.T("预填充", "PREFILL"), prefillValue,
                 UiTheme.Ink(prefillLabelColor), UiTheme.Ink(prefillValueColor));
+        }
+
+        private void DrawB3Half(Graphics g, float scale, int left, int right,
+            string title, string value, string meta, bool isLive)
+        {
+            int w = Math.Max(1, right - left);
+            const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+            Font titleFont = B3Fonts.ScaledTextPx(13f + 0.5f * LayoutInterpolation, FontStyle.Bold, scale);
+            Font numFont = B3Fonts.ScaledNumericPx(30f + 3f * LayoutInterpolation, FontStyle.Bold, scale);
+            Font unitFont = B3Fonts.ScaledNumericPx(12.5f + 0.5f * LayoutInterpolation, FontStyle.Regular, scale);
+            Font metaFont = B3Fonts.ScaledTextPx(11f + 0.5f * LayoutInterpolation, FontStyle.Regular, scale);
+            try
+            {
+                int dotD = (int)Math.Round(7f * scale);
+                int titleY = (int)Math.Round(2f * scale);
+                int titleH = (int)Math.Round(18f * scale);
+                // Stage-aware small status dot: gold while generating, quiet
+                // neutral when idle. No permanent blue/teal decoration dots.
+                Color dotColor = isLive
+                    ? DashboardPalette.SpeedLiveLine
+                    : DashboardPalette.Mix(DashboardPalette.Muted, DashboardPalette.CardBack, 0.42f);
+                using (var dotBrush = new SolidBrush(dotColor))
+                {
+                    g.FillEllipse(dotBrush, left, titleY + (titleH - dotD) / 2f, dotD, dotD);
+                }
+                int titleX = left + dotD + (int)Math.Round(7f * scale);
+                TextRenderer.DrawText(g, title, titleFont,
+                    new Rectangle(titleX, titleY, Math.Max(1, w - (titleX - left) - (int)Math.Round(56f * scale)), titleH),
+                    DashboardPalette.Ink,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | flags);
+
+                if (!string.IsNullOrEmpty(meta))
+                {
+                    TextRenderer.DrawText(g, meta, metaFont,
+                        new Rectangle(left, titleY, w, titleH),
+                        DashboardPalette.Muted,
+                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter | flags);
+                }
+
+                string numberText = string.IsNullOrEmpty(value) ? "—" : value.Trim();
+                if (numberText.EndsWith(" tok/s", StringComparison.OrdinalIgnoreCase))
+                {
+                    numberText = numberText.Substring(0, numberText.Length - 6).Trim();
+                }
+                else if (numberText.EndsWith("tok/s", StringComparison.OrdinalIgnoreCase))
+                {
+                    numberText = numberText.Substring(0, numberText.Length - 5).Trim();
+                }
+                if (string.IsNullOrEmpty(numberText)) numberText = "—";
+                bool hasValue = b3Loaded && numberText != "—" && numberText != "–";
+                // B3-III: idle valid value is graphite in Light / near-white in
+                // Dark; live decode/prefill turns gold; unit and meta stay neutral.
+                Color valueInk = hasValue
+                    ? (isLive ? DashboardPalette.SpeedLive : DashboardPalette.SpeedIdle)
+                    : DashboardPalette.Muted;
+                int numTop = (int)Math.Round(24f * scale);
+                int numH = Math.Max(20, Height - numTop);
+                Size numSize = TextRenderer.MeasureText(g, numberText, numFont, new Size(w, numH), flags);
+                TextRenderer.DrawText(g, numberText, numFont,
+                    new Rectangle(left, numTop, Math.Min(w, numSize.Width + 2), numH),
+                    valueInk,
+                    TextFormatFlags.Left | TextFormatFlags.Bottom | flags);
+                int unitX = left + numSize.Width + (int)Math.Round(5f * scale);
+                if (unitX < right - 16)
+                {
+                    TextRenderer.DrawText(g, "tok/s", unitFont,
+                        new Rectangle(unitX, numTop, Math.Max(1, right - unitX), numH - (int)Math.Round(5f * scale)),
+                        DashboardPalette.Muted,
+                        TextFormatFlags.Left | TextFormatFlags.Bottom | flags);
+                }
+            }
+            finally
+            {
+                titleFont.Dispose();
+                numFont.Dispose();
+                unitFont.Dispose();
+                metaFont.Dispose();
+            }
         }
 
         private void DrawGroup(Graphics graphics, int x, int maxRight, string label, string value,
@@ -12311,7 +17619,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private const int MinimumSampleMilliseconds = 1000;
         private readonly List<float> decodeHistory = new List<float>();
         private readonly List<float> prefillHistory = new List<float>();
-        private readonly Color activeLine = Color.FromArgb(246, 183, 89);
+        private readonly Color activeLine = DashboardPalette.Warning;
         private readonly Color idleLine = Color.FromArgb(196, 205, 216);
         private readonly Font axisFont = new Font("Consolas", 7.2F,
             FontStyle.Regular, GraphicsUnit.Point);
@@ -12320,6 +17628,27 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private bool prefillActive;
         private double shownDecode;
         private double shownPrefill;
+        internal bool B3Style;
+        private bool serviceRunning;
+        private int hoverSide = -1;
+        private int hoverIndex = -1;
+        private Point hoverPoint;
+
+        internal bool ServiceRunning
+        {
+            get { return serviceRunning; }
+            set
+            {
+                if (serviceRunning == value) return;
+                serviceRunning = value;
+                if (!value)
+                {
+                    hoverSide = -1;
+                    hoverIndex = -1;
+                }
+                Invalidate();
+            }
+        }
 
         public SpeedTrendPanel()
         {
@@ -12395,8 +17724,78 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             shownDecode = 0;
             shownPrefill = 0;
             lastSampleTick = 0;
+            hoverSide = -1;
+            hoverIndex = -1;
             if (hadHistory)
             {
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (B3Style)
+            {
+                UpdateHover(e.Location);
+            }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            if (hoverSide != -1 || hoverIndex != -1)
+            {
+                hoverSide = -1;
+                hoverIndex = -1;
+                Invalidate();
+            }
+            base.OnMouseLeave(e);
+        }
+
+        private void UpdateHover(Point pt)
+        {
+            if (!serviceRunning)
+            {
+                if (hoverSide != -1)
+                {
+                    hoverSide = -1;
+                    hoverIndex = -1;
+                    Invalidate();
+                }
+                return;
+            }
+            float scale = UiScale.For(this);
+            int midX = Width / 2;
+            int padX = (int)Math.Round(18f * scale);
+            int side = pt.X < midX ? 0 : 1;
+            List<float> samples = side == 0 ? decodeHistory : prefillHistory;
+            if (samples.Count == 0)
+            {
+                if (hoverSide != -1) { hoverSide = -1; hoverIndex = -1; Invalidate(); }
+                return;
+            }
+            float left = (side == 0 ? padX : midX + padX);
+            float right = (side == 0 ? midX - padX : Width - padX);
+            float plotW = Math.Max(1f, right - left);
+            if (pt.X < left || pt.X > right)
+            {
+                if (hoverSide != -1) { hoverSide = -1; hoverIndex = -1; Invalidate(); }
+                return;
+            }
+            int offset = Capacity - samples.Count;
+            float norm = (pt.X - left) / plotW;
+            int slot = (int)Math.Round(norm * (Capacity - 1));
+            int idx = slot - offset;
+            if (idx < 0 || idx >= samples.Count)
+            {
+                if (hoverSide != -1) { hoverSide = -1; hoverIndex = -1; Invalidate(); }
+                return;
+            }
+            if (hoverSide != side || hoverIndex != idx || hoverPoint != pt)
+            {
+                hoverSide = side;
+                hoverIndex = idx;
+                hoverPoint = pt;
                 Invalidate();
             }
         }
@@ -12404,6 +17803,21 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            if (B3Style)
+            {
+                float scale = UiScale.For(this);
+                int midX = Width / 2;
+                int padX = (int)Math.Round(20f * scale);
+                int b3ChartTop = (int)Math.Round(2f * scale);
+                int b3ChartH = Math.Max(16, Height - (int)Math.Round(4f * scale));
+                DrawB3Chart(e.Graphics, scale, 0,
+                    new Rectangle(padX, b3ChartTop, Math.Max(30, midX - padX * 2), b3ChartH),
+                    decodeHistory, decodeActive);
+                DrawB3Chart(e.Graphics, scale, 1,
+                    new Rectangle(midX + padX, b3ChartTop, Math.Max(30, Width - midX - padX * 2), b3ChartH),
+                    prefillHistory, prefillActive);
+                return;
+            }
 
             int dividerX = (int)Math.Round(Width * 280f / 590f);
             Color dividerColor = UiTheme.IsLight
@@ -12426,6 +17840,180 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             DrawChart(e.Graphics,
                 new Rectangle(rightX, chartTop, rightWidth, chartHeight),
                 prefillHistory, prefillActive, shownPrefill);
+        }
+
+        private void DrawB3Chart(Graphics g, float scale, int side, Rectangle bounds,
+            List<float> samples, bool live)
+        {
+            if (bounds.Width < 20 || bounds.Height < 14) return;
+            float left = bounds.Left;
+            float right = bounds.Right;
+            float top = bounds.Top + bounds.Height * 0.05f;
+            float mid = bounds.Top + bounds.Height * 0.52f;
+            float bottom = bounds.Top + bounds.Height * 0.98f;
+
+            // Quiet dashed grid: never competes with the curve.
+            using (var gridPen = new Pen(Color.FromArgb(UiTheme.IsLight ? 105 : 85, DashboardPalette.Stroke), 1f))
+            {
+                gridPen.DashStyle = DashStyle.Custom;
+                gridPen.DashPattern = new[] { 2f, 4f };
+                g.DrawLine(gridPen, left, top, right, top);
+                g.DrawLine(gridPen, left, mid, right, mid);
+                g.DrawLine(gridPen, left, bottom, right, bottom);
+            }
+
+            if (!serviceRunning || samples.Count == 0)
+            {
+                return;
+            }
+            // B3-III: one palette source for number, curve, end dot, legend dot
+            // and the low-alpha fill under the curve; idle keeps the historical
+            // curve in graphite/near-white instead of a faded blue-green.
+            Color accent = DashboardPalette.SpeedLine(live);
+
+            float max = 40f;
+            for (int i = 0; i < samples.Count; i++)
+            {
+                float v = samples[i];
+                if (!float.IsNaN(v) && v > max) max = v;
+            }
+            max = TightMaximum(max);
+
+            float plotW = Math.Max(1f, right - left);
+            float plotH = Math.Max(1f, bottom - top);
+            int offset = Capacity - samples.Count;
+            var pts = new List<PointF>(samples.Count);
+            for (int i = 0; i < samples.Count; i++)
+            {
+                float v = samples[i];
+                if (float.IsNaN(v)) continue;
+                float x = left + plotW * (offset + i) / (Capacity - 1f);
+                float y = bottom - plotH * Math.Min(v, max) / max;
+                pts.Add(new PointF(x, y));
+            }
+            if (pts.Count == 0) return;
+
+            if (pts.Count >= 2)
+            {
+                using (var curve = BuildSmoothPath(pts))
+                {
+                    using (var area = (GraphicsPath)curve.Clone())
+                    {
+                        area.AddLine(pts[pts.Count - 1].X, bottom, pts[0].X, bottom);
+                        area.CloseFigure();
+                        using (var fill = new LinearGradientBrush(
+                            new RectangleF(left, top, plotW, plotH + 1f),
+                            Color.FromArgb(live ? 42 : (UiTheme.IsLight ? 16 : 24), accent),
+                            Color.FromArgb(0, accent), 90f))
+                        {
+                            g.FillPath(fill, area);
+                        }
+                    }
+                    using (var pen = new Pen(accent, Math.Max(1.4f, 1.8f * scale)))
+                    {
+                        pen.StartCap = LineCap.Round;
+                        pen.EndCap = LineCap.Round;
+                        pen.LineJoin = LineJoin.Round;
+                        g.DrawPath(pen, curve);
+                    }
+                }
+            }
+            else
+            {
+                using (var pen = new Pen(accent, Math.Max(1.4f, 1.8f * scale)))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawLine(pen, Math.Max(left, pts[0].X - 2f), pts[0].Y, pts[0].X, pts[0].Y);
+                }
+            }
+
+            {
+                PointF last = pts[pts.Count - 1];
+                float haloR = 5.5f * scale;
+                float dotR = 3f * scale;
+                using (var halo = new SolidBrush(Color.FromArgb(live ? 46 : 28, accent)))
+                using (var dot = new SolidBrush(accent))
+                {
+                    g.FillEllipse(halo, last.X - haloR, last.Y - haloR, haloR * 2f, haloR * 2f);
+                    g.FillEllipse(dot, last.X - dotR, last.Y - dotR, dotR * 2f, dotR * 2f);
+                }
+            }
+
+            if (hoverSide == side && hoverIndex >= 0 && hoverIndex < samples.Count)
+            {
+                float hv = samples[hoverIndex];
+                if (!float.IsNaN(hv))
+                {
+                    float hx = left + plotW * (offset + hoverIndex) / (Capacity - 1f);
+                    float hy = bottom - plotH * Math.Min(hv, max) / max;
+                    using (var guide = new Pen(DashboardPalette.Stroke, 1f))
+                    {
+                        g.DrawLine(guide, hx, top, hx, bottom);
+                    }
+                    using (var dot = new SolidBrush(accent))
+                    using (var ring = new Pen(DashboardPalette.CardBack, Math.Max(1.2f, 1.5f * scale)))
+                    {
+                        float r = 3.5f * scale;
+                        g.FillEllipse(dot, hx - r, hy - r, r * 2f, r * 2f);
+                        g.DrawEllipse(ring, hx - r, hy - r, r * 2f, r * 2f);
+                    }
+                    string tip = hv.ToString("0.#") + " tok/s";
+                    Font tf = B3Fonts.ScaledNumericPx(10.5f, FontStyle.Bold, scale);
+                    try
+                    {
+                        Size sz = TextRenderer.MeasureText(g, tip, tf,
+                            new Size(200, 24), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                        int tw = sz.Width + (int)Math.Round(10f * scale);
+                        int th = (int)Math.Round(18f * scale);
+                        float tx = hx + 8f * scale;
+                        if (tx + tw > right) tx = hx - tw - 8f * scale;
+                        float ty = Math.Max(bounds.Top, Math.Min(bounds.Bottom - th, hy - th / 2f));
+                        RectangleF tipRect = new RectangleF(tx, ty, tw, th);
+                        using (GraphicsPath tp = CardPanel.RoundRectF(tipRect, 4f * scale))
+                        using (var tfb = new SolidBrush(DashboardPalette.CardBack))
+                        using (var tpen = new Pen(DashboardPalette.Stroke, 1f))
+                        {
+                            g.FillPath(tfb, tp);
+                            g.DrawPath(tpen, tp);
+                        }
+                        TextRenderer.DrawText(g, tip, tf, Rectangle.Round(tipRect), DashboardPalette.Ink,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                    }
+                    finally
+                    {
+                        tf.Dispose();
+                    }
+                }
+            }
+        }
+
+        private static GraphicsPath BuildSmoothPath(List<PointF> pts)
+        {
+            var path = new GraphicsPath();
+            if (pts.Count == 2)
+            {
+                path.AddLine(pts[0], pts[1]);
+                return path;
+            }
+            for (int i = 0; i < pts.Count - 1; i++)
+            {
+                PointF p0 = i > 0 ? pts[i - 1] : pts[i];
+                PointF p1 = pts[i];
+                PointF p2 = pts[i + 1];
+                PointF p3 = i + 2 < pts.Count ? pts[i + 2] : p2;
+                float cp1x = p1.X + (p2.X - p0.X) / 6f;
+                float cp1y = p1.Y + (p2.Y - p0.Y) / 6f;
+                float cp2x = p2.X - (p3.X - p1.X) / 6f;
+                float cp2y = p2.Y - (p3.Y - p1.Y) / 6f;
+                float minY = Math.Min(p1.Y, p2.Y);
+                float maxY = Math.Max(p1.Y, p2.Y);
+                cp1y = Math.Max(minY, Math.Min(maxY, cp1y));
+                cp2y = Math.Max(minY, Math.Min(maxY, cp2y));
+                path.AddBezier(p1, new PointF(cp1x, cp1y), new PointF(cp2x, cp2y), p2);
+            }
+            return path;
         }
 
         private void DrawChart(Graphics graphics, Rectangle bounds, List<float> samples,
@@ -12782,12 +18370,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-            int trackW = S(23);
-            int trackH = S(13);
+            int trackW = S(30);
+            int trackH = S(17);
             int gap = S(9);
             float clampedT = UiMotion.Clamp01(toggleT);
-            float clampedPress = UiMotion.Clamp01(pressT);
-            using (var font = UiScale.CreateFont("Microsoft YaHei UI", 7.5F, FontStyle.Regular, UiScale.For(this)))
+            using (var font = UiScale.CreateFont("Microsoft YaHei UI", 7.8F, FontStyle.Regular, UiScale.For(this)))
             {
                 int textWidth = TextRenderer.MeasureText(e.Graphics, Text, font,
                     new Size(10000, Height), TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
@@ -12797,61 +18384,32 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     : S(1);
                 int y = (Height - trackH) / 2;
                 RectangleF track = new RectangleF(trackLeft, y, trackW, trackH);
-                Color offTrack = UiTheme.IsLight ? Color.FromArgb(202, 212, 224) : Color.FromArgb(24, 32, 41);
-                Color accentTrack = Color.FromArgb(240, 166, 58);
-                Color trackTop = UiMotion.Blend(offTrack, accentTrack, clampedT);
-                Color trackBottom = UiMotion.Blend(
-                    UiTheme.IsLight ? Color.FromArgb(192, 203, 216) : Color.FromArgb(17, 23, 31),
-                    Color.FromArgb(222, 147, 39), clampedT);
-                Color idleBorder = UiMotion.Blend(
-                    UiTheme.IsLight ? Color.FromArgb(156, 170, 188) : Color.FromArgb(52, 65, 80),
-                    UiTheme.IsLight ? Color.FromArgb(128, 144, 164) : Color.FromArgb(76, 92, 110), hoverT);
-                Color borderColor = UiMotion.Blend(idleBorder,
-                    Color.FromArgb(246, 181, 84), clampedT);
+                Color offTrack = Enabled ? DashboardPalette.ToggleOffTrack : DashboardPalette.DisabledTrack;
+                Color trackColor = UiMotion.Blend(offTrack, Enabled ? DashboardPalette.PrimaryFill : DashboardPalette.DisabledAccent, clampedT);
                 using (GraphicsPath path = CardPanel.RoundRectF(track, trackH / 2f))
-                using (Brush fill = new LinearGradientBrush(track, trackTop, trackBottom, 90f))
-                using (var border = new Pen(borderColor, Math.Max(1f, S(1))))
+                using (var fill = new SolidBrush(trackColor))
                 {
                     e.Graphics.FillPath(fill, path);
-                    e.Graphics.DrawPath(border, path);
-                }
-                if (Focused && ShowFocusCues)
-                {
-                    float focusInset = Math.Max(1f, 1.2f * UiScale.For(this));
-                    RectangleF ringRect = new RectangleF(focusInset, focusInset,
-                        Math.Max(1f, Width - focusInset * 2f), Math.Max(1f, Height - focusInset * 2f));
-                    using (GraphicsPath ringPath = CardPanel.RoundRectF(ringRect,
-                               Math.Max(2f, S(6))))
-                    using (var ring = new Pen(UiTheme.FocusRing, Math.Max(1.2f, 1.25f * UiScale.For(this))))
-                    {
-                        e.Graphics.DrawPath(ring, ringPath);
-                    }
                 }
 
-                float inset = Math.Max(1.5f, 2f * UiScale.For(this));
-                float thumbH = Math.Max(4f, trackH - inset * 2f);
-                float stretch = thumbH * 0.24f * clampedPress;
-                float thumbW = thumbH + stretch;
+                float inset = Math.Max(2f, 3f * UiScale.For(this));
+                float thumbD = Math.Max(4f, trackH - inset * 2f);
                 float thumbLeft = track.Left + inset;
-                float thumbRight = track.Right - thumbW - inset;
+                float thumbRight = track.Right - thumbD - inset;
                 float thumbX = thumbLeft + (thumbRight - thumbLeft) * toggleT;
-                thumbX = Math.Max(track.Left + inset * 0.6f, Math.Min(track.Right - thumbW - inset * 0.6f, thumbX));
-                Color idleKnob = UiMotion.Blend(
-                    UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(151, 165, 180),
-                    UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(191, 203, 216), hoverT);
-                Color knobColor = UiMotion.Blend(idleKnob, Color.FromArgb(27, 20, 9), clampedT);
-                RectangleF knobRect = new RectangleF(thumbX, y + inset, thumbW, thumbH);
-                using (GraphicsPath knobPath = CardPanel.RoundRectF(knobRect, thumbH / 2f))
+                thumbX = Math.Max(track.Left + inset * 0.6f, Math.Min(track.Right - thumbD - inset * 0.6f, thumbX));
+                // Off knob uses the card tone on dark (matches B3ToggleSwitch), white on light.
+                Color knobColor = Enabled
+                    ? UiMotion.Blend(UiTheme.IsLight ? DashboardPalette.ButtonBack : DashboardPalette.CardBack,
+                        DashboardPalette.OnAccent, clampedT)
+                    : DashboardPalette.DisabledFore;
+                RectangleF knobRect = new RectangleF(thumbX, y + inset, thumbD, thumbD);
                 using (var knob = new SolidBrush(knobColor))
-                {
-                    e.Graphics.FillPath(knob, knobPath);
-                }
+                    e.Graphics.FillEllipse(knob, knobRect);
 
-                Color idleText = UiMotion.Blend(
-                    UiTheme.IsLight ? Color.FromArgb(72, 86, 104) : Color.FromArgb(126, 139, 154),
-                    UiTheme.IsLight ? Color.FromArgb(38, 50, 66) : Color.FromArgb(151, 164, 179), hoverT);
-                Color textColor = UiMotion.Blend(idleText,
-                    UiTheme.IsLight ? Color.FromArgb(166, 90, 8) : Color.FromArgb(216, 190, 151), clampedT);
+                Color textColor = !Enabled
+                    ? DashboardPalette.DisabledFore
+                    : UiMotion.Blend(DashboardPalette.Muted, DashboardPalette.Ink, Math.Max(hoverT, clampedT));
                 int textLeft = (int)Math.Round(track.Right + gap);
                 TextRenderer.DrawText(e.Graphics, Text, font,
                     new Rectangle(textLeft, 0, Math.Max(1, Width - textLeft), Height),
@@ -12882,6 +18440,41 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         public bool ShowRatio = true;
         public bool ShowSparkline;
         public double SparkMax = 100;
+        /// <summary>True for 0-100 fixed-axis metrics (CPU/GPU utilization); false for nominal-range metrics that expand safely on peaks.</summary>
+        public bool SparkFixedScale;
+        internal bool B3Style;
+        internal float LayoutInterpolation;
+        internal B3Icon Icon = B3Icon.None;
+        internal bool ServiceRunning;
+        private string primaryText;
+        private string secondaryText;
+        private string unitText;
+
+        internal void SetStructuredValue(string primary, string secondary, string unit)
+        {
+            string p = primary ?? "—";
+            string s = secondary ?? "";
+            string u = unit ?? "";
+            if (string.Equals(primaryText, p, StringComparison.Ordinal) &&
+                string.Equals(secondaryText, s, StringComparison.Ordinal) &&
+                string.Equals(unitText, u, StringComparison.Ordinal) &&
+                string.Equals(value, p + u + s, StringComparison.Ordinal))
+            {
+                return;
+            }
+            primaryText = p;
+            secondaryText = s;
+            unitText = u;
+            value = p + u + s;
+            Invalidate();
+        }
+
+        internal void ClearStructuredValue()
+        {
+            primaryText = null;
+            secondaryText = null;
+            unitText = null;
+        }
 
         public void PushHistory(double sample)
         {
@@ -12895,6 +18488,26 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 history.RemoveAt(0);
             }
             Invalidate();
+        }
+
+        public void PushGap()
+        {
+            // Missing reading: record a discontinuity, never a fabricated zero.
+            if (history.Count == 0 || double.IsNaN(history[history.Count - 1]))
+            {
+                return;
+            }
+            history.Add(double.NaN);
+            if (history.Count > MaxHistory)
+            {
+                history.RemoveAt(0);
+            }
+            Invalidate();
+        }
+
+        internal List<double> HistorySnapshot()
+        {
+            return new List<double>(history);
         }
 
         public void ClearHistory()
@@ -12978,6 +18591,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            if (B3Style)
+            {
+                PaintB3(e.Graphics);
+                return;
+            }
             int pad = S(11);
             TextRenderer.DrawText(e.Graphics, Text, UiScale.FontFor(this, captionFont),
                 new Rectangle(pad, S(5), Width - pad * 2, S(16)),
@@ -12988,7 +18606,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             const TextFormatFlags valueFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                                                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
             Color valueInk = UiTheme.Ink(Color.FromArgb(235, 240, 246));
-            Size needed = TextRenderer.MeasureText(value, face, new Size(10000, Math.Max(1, valueRect.Height)),
+            Size needed = TextRenderer.MeasureText(e.Graphics, value, face, new Size(10000, Math.Max(1, valueRect.Height)),
                 TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             if (needed.Width > valueRect.Width)
             {
@@ -13050,6 +18668,136 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
         }
 
+        private void PaintB3(Graphics g)
+        {
+            float scale = UiScale.For(this);
+            int padX = (int)Math.Round(16f * scale);
+            int topY = (int)Math.Round(11f * scale);
+            int capH = (int)Math.Round(15f * scale);
+            int textX = padX;
+            if (Icon != B3Icon.None)
+            {
+                float iconSize = 13f * scale;
+                B3Icons.Draw(g, Icon, new RectangleF(padX, topY + (capH - iconSize) / 2f, iconSize, iconSize), DashboardPalette.Muted);
+                textX += (int)Math.Round(iconSize + 5f * scale);
+            }
+            Font capF = B3Fonts.ScaledTextPx(12f + 1f * LayoutInterpolation, FontStyle.Regular, scale);
+            Font numF = B3Fonts.ScaledNumericPx(17f + 2f * LayoutInterpolation, FontStyle.Bold, scale);
+            Font secF = B3Fonts.ScaledNumericPx(11.5f + 0.5f * LayoutInterpolation, FontStyle.Regular, scale);
+            try
+            {
+                const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+                TextRenderer.DrawText(g, Text, capF,
+                    new Rectangle(textX, topY, Math.Max(1, Width - textX - padX), capH),
+                    DashboardPalette.Muted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | flags);
+
+                int valTop = (int)Math.Round(27f * scale);
+                int valH = (int)Math.Round(24f * scale);
+                int maxValW = Math.Max(10, Width - padX * 2);
+                string mainText = primaryText != null ? primaryText : value;
+                string subText = primaryText != null ? secondaryText : "";
+                string uText = primaryText != null ? unitText : "";
+                if (string.IsNullOrEmpty(mainText)) mainText = "—";
+                bool hasValue = mainText != "—" && mainText != "–";
+
+                if (primaryText == null)
+                {
+                    int slash = mainText.IndexOf('/');
+                    if (slash > 0)
+                    {
+                        subText = " " + mainText.Substring(slash).Trim();
+                        mainText = mainText.Substring(0, slash).Trim();
+                    }
+                    else if (mainText.EndsWith("%") && mainText.Length > 1)
+                    {
+                        uText = "%";
+                        mainText = mainText.Substring(0, mainText.Length - 1);
+                    }
+                    else if (mainText.EndsWith("°C") && mainText.Length > 2)
+                    {
+                        uText = "°C";
+                        mainText = mainText.Substring(0, mainText.Length - 2);
+                    }
+                    else if (mainText.EndsWith(" W") && mainText.Length > 2)
+                    {
+                        uText = " W";
+                        mainText = mainText.Substring(0, mainText.Length - 2);
+                    }
+                }
+
+                Size mainSz = TextRenderer.MeasureText(g, mainText, numF, new Size(maxValW, valH), flags);
+                Color mainInk = hasValue ? DashboardPalette.Ink : DashboardPalette.Muted;
+                TextRenderer.DrawText(g, mainText, numF,
+                    new Rectangle(padX, valTop, Math.Min(maxValW, mainSz.Width + 2), valH),
+                    mainInk, TextFormatFlags.Left | TextFormatFlags.Bottom | flags);
+
+                int cursorX = padX + mainSz.Width;
+                if (!string.IsNullOrEmpty(uText) && cursorX < Width - padX)
+                {
+                    Size uSz = TextRenderer.MeasureText(g, uText, secF, new Size(maxValW, valH), flags);
+                    TextRenderer.DrawText(g, uText, secF,
+                        new Rectangle(cursorX + 1, valTop, Math.Max(1, Width - padX - cursorX - 1), valH - (int)Math.Round(3f * scale)),
+                        DashboardPalette.Muted, TextFormatFlags.Left | TextFormatFlags.Bottom | flags);
+                    cursorX += uSz.Width + 2;
+                }
+                if (!string.IsNullOrEmpty(subText) && cursorX + 4 < Width - padX)
+                {
+                    TextRenderer.DrawText(g, subText, secF,
+                        new Rectangle(cursorX + 2, valTop, Math.Max(1, Width - padX - cursorX - 2), valH - (int)Math.Round(3f * scale)),
+                        DashboardPalette.Muted, TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.EndEllipsis | flags);
+                }
+
+                int bottomY = Height - (int)Math.Round(10f * scale);
+                int barW = Math.Max(10, Width - padX * 2);
+                if (ShowSparkline)
+                {
+                    // B3-III: trend metrics always reserve the chart region and
+                    // draw real sampled data only. No capsule-bar fallback.
+                    int chartTop = valTop + valH + (int)Math.Round(2f * scale);
+                    int available = bottomY - chartTop;
+                    int maxH = (int)Math.Round((20f + 2f * LayoutInterpolation) * scale);
+                    int chartH = Math.Min(maxH, available);
+                    if (chartH >= Math.Max(6, (int)Math.Round(8f * scale)))
+                    {
+                        double axisMax = B3Trend.ResolveAxisMax(history, SparkMax, SparkFixedScale);
+                        B3Trend.Draw(g, history, MaxHistory,
+                            new RectangleF(padX, bottomY - chartH, barW, chartH),
+                            axisMax, DashboardPalette.ResourceTrend, scale);
+                    }
+                }
+                else
+                {
+                    float barH = Math.Max(3f, 3f * scale);
+                    RectangleF track = new RectangleF(padX, bottomY - barH - (int)Math.Round(2f * scale), barW, barH);
+                    using (GraphicsPath tp = CardPanel.RoundRectF(track, barH / 2f))
+                    using (var tb = new SolidBrush(DashboardPalette.Track))
+                    {
+                        g.FillPath(tb, tp);
+                    }
+                    bool showFill = ShowRatio && shownRatio > 0.004f;
+                    if (showFill)
+                    {
+                        float fw = Math.Max(barH, barW * shownRatio);
+                        RectangleF fillRect = new RectangleF(padX, bottomY - barH - (int)Math.Round(2f * scale), Math.Min(barW, fw), barH);
+                        using (GraphicsPath fp = CardPanel.RoundRectF(fillRect, barH / 2f))
+                        using (var fb = new LinearGradientBrush(
+                            new RectangleF(fillRect.X - 0.5f, fillRect.Y, Math.Max(2f, fillRect.Width + 1f), Math.Max(1f, fillRect.Height)),
+                            DashboardPalette.ProgressStart, DashboardPalette.ProgressEnd, LinearGradientMode.Horizontal))
+                        {
+                            g.FillPath(fb, fp);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                capF.Dispose();
+                numF.Dispose();
+                secF.Dispose();
+            }
+        }
+
         private void DrawSparkline(Graphics g, int pad)
         {
             int left = pad;
@@ -13088,25 +18836,21 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     area.CloseFigure();
                     using (var fill = new LinearGradientBrush(
                         new Rectangle(left, top, right - left, bottom - top),
-                        Color.FromArgb(74, 240, 166, 58),
-                        Color.FromArgb(2, 240, 166, 58),
+                        Color.FromArgb(33, DashboardPalette.PrimaryFill),
+                        Color.FromArgb(2, DashboardPalette.PrimaryFill),
                         90f))
                     {
                         g.FillPath(fill, area);
                     }
                 }
-                Color sparkPen = UiTheme.IsLight
-                    ? Color.FromArgb(230, 214, 130, 22)
-                    : Color.FromArgb(226, 246, 183, 89);
+                Color sparkPen = Color.FromArgb(228, DashboardPalette.PrimaryFill);
                 using (var pen = new Pen(sparkPen,
                            Math.Max(1f, UiScale.For(this) * 0.85f)))
                 {
                     g.DrawPath(pen, line);
                 }
                 float dotRadius = Math.Max(1.5f, UiScale.For(this) * 1.2f);
-                using (var dot = new SolidBrush(UiTheme.IsLight
-                    ? Color.FromArgb(214, 130, 22)
-                    : Color.FromArgb(246, 183, 89)))
+                using (var dot = new SolidBrush(DashboardPalette.PrimaryFill))
                 {
                     PointF last = points[points.Length - 1];
                     g.FillEllipse(dot, last.X - dotRadius, last.Y - dotRadius,
@@ -13134,11 +18878,40 @@ private async Task<StartupOutcome> StartServerInternalAsync(
     internal sealed class ContextChip : Control
     {
         internal bool Yarn;
+        internal bool B3Style;
+        private bool expanded;
         private bool pressed;
         private float hoverT;
         private float pressT;
         private readonly Font captionFont;
         private readonly Font valueFont;
+
+        internal bool Expanded
+        {
+            get { return expanded; }
+            set
+            {
+                if (expanded == value) return;
+                expanded = value;
+                Invalidate();
+            }
+        }
+
+        internal int MeasureB3Width(float scale)
+        {
+            string label = (Yarn ? "YaRN · " : UiLanguage.T("上下文 ", "Context ")) + (Text ?? "");
+            Font f = B3Fonts.ScaledNumericPx(11.5f, FontStyle.Regular, scale);
+            try
+            {
+                Size sz = UiText.Measure(label, f, new Size(500, 24),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                return sz.Width + (int)Math.Round(24f * scale);
+            }
+            finally
+            {
+                f.Dispose();
+            }
+        }
 
         public ContextChip()
         {
@@ -13266,6 +19039,50 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            if (B3Style)
+            {
+                float b3Scale = UiScale.For(this);
+                RectangleF br = new RectangleF(0f, 0f, Math.Max(1f, Width - 0.5f), Math.Max(1f, Height - 0.5f));
+                float hoverLook = expanded ? 1f : hoverT;
+                if (Enabled && (hoverLook > 0.01f || pressT > 0.01f))
+                {
+                    Color hbg = UiMotion.Blend(DashboardPalette.WorkspaceBack, DashboardPalette.GhostHoverBack, hoverLook);
+                    if (pressT > 0.01f) hbg = UiMotion.Blend(hbg, DashboardPalette.GhostPressedBack, pressT);
+                    using (GraphicsPath hp = CardPanel.RoundRectF(br, 4f * b3Scale))
+                    using (var hb = new SolidBrush(hbg))
+                    {
+                        e.Graphics.FillPath(hb, hp);
+                    }
+                }
+
+                string label = (Yarn ? "YaRN · " : UiLanguage.T("上下文 ", "Context ")) + (Text ?? "");
+                Color fg = !Enabled
+                    ? DashboardPalette.DisabledFore
+                    : (Yarn ? DashboardPalette.Accent
+                        : UiMotion.Blend(DashboardPalette.Muted, DashboardPalette.Ink, hoverLook * 0.7f));
+                Font bf = B3Fonts.ScaledNumericPx(11.5f, FontStyle.Regular, b3Scale);
+                try
+                {
+                    int iconS = (int)Math.Round(12f * b3Scale);
+                    int textPad = (int)Math.Round(4f * b3Scale);
+                    int maxTW = Math.Max(1, Width - iconS - textPad * 2 - 2);
+                    Size tsz = TextRenderer.MeasureText(e.Graphics, label, bf, new Size(maxTW, Height),
+                        TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                    int tw = Math.Min(maxTW, tsz.Width + 2);
+                    TextRenderer.DrawText(e.Graphics, label, bf,
+                        new Rectangle(textPad, 0, tw, Height), fg,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                        TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    float ix = textPad + tw + (int)Math.Round(3f * b3Scale);
+                    B3Icons.Draw(e.Graphics, expanded ? B3Icon.Up : B3Icon.Down,
+                        new RectangleF(ix, (Height - iconS) / 2f + 0.5f, iconS, iconS), fg);
+                }
+                finally
+                {
+                    bf.Dispose();
+                }
+                return;
+            }
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
             int radius = S(12);
             Color borderColor;
@@ -13320,20 +19137,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     }
                 }
                 e.Graphics.DrawPath(border, path);
-                if (Focused && ShowFocusCues)
-                {
-                    float ringScale = UiScale.For(this);
-                    float inset = Math.Max(1.2f, 1.4f * ringScale);
-                    RectangleF ringRect = new RectangleF(inset, inset,
-                        Math.Max(1f, Width - 1f - inset * 2f),
-                        Math.Max(1f, Height - 1f - inset * 2f));
-                    using (GraphicsPath ringPath = CardPanel.RoundRectF(ringRect,
-                               Math.Max(1f, radius - inset)))
-                    using (var ring = new Pen(UiTheme.FocusRing, Math.Max(1.4f, 1.4f * ringScale)))
-                    {
-                        e.Graphics.DrawPath(ring, ringPath);
-                    }
-                }
+
             }
 
             using (var edge = new SolidBrush(Color.FromArgb(
@@ -13435,6 +19239,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         // release.json + MiniSign verification path.
         internal static Func<string, WindowsArchitectureKind, CancellationToken, BasaltReleaseAsset>
             WindowsAssetFetcherOverrideForTests { get; set; }
+        internal static Func<CancellationToken, BasaltReleaseInfo>
+            LatestReleaseFetcherOverrideForTests { get; set; }
 
         internal static bool IsReleaseTagUrl(string url)
         {
@@ -13504,6 +19310,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         public static BasaltReleaseInfo FetchLatestRelease(CancellationToken cancel = default(CancellationToken))
         {
+            if (LatestReleaseFetcherOverrideForTests != null)
+            {
+                return LatestReleaseFetcherOverrideForTests(cancel);
+            }
             ConfigureTls();
             return DownloadRetry.Run(delegate { return FetchLatestReleaseOnce(cancel); }, cancel);
         }
@@ -14070,6 +19880,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             Action<int, long, long> progress, string target,
             Action<SetupProgressUpdate> dependencies, CancellationToken cancel)
         {
+            if (WindowsArchitecture.CurrentOs != WindowsArchitectureKind.X64)
+                throw new EngineChannelRejectedException("社区引擎在线更新仅支持 Windows x64。");
             var current = EngineChannelDetector.Detect(target, false);
             if (!current.IsConfirmed || !current.IsCommunity || release.Channel != current.Kind ||
                 release.RepositoryUrl != CommunityUpdates.Repository(current.Kind) ||
@@ -15103,11 +20915,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
             int pad = (int)Math.Round(13 * scale);
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
-            Color idleFill = UiTheme.IsLight ? UiTheme.CardTopBack : Color.FromArgb(20, 27, 35);
-            Color selectedFill = UiTheme.IsLight ? Color.FromArgb(219, 229, 239) : Color.FromArgb(42, 34, 22);
+            Color idleFill = DashboardPalette.CardBack;
+            Color selectedFill = DashboardPalette.SelectionBack;
             Color rowFill = UiMotion.Blend(idleFill, selectedFill, selectT);
-            Color idleBorder = UiTheme.IsLight ? Color.FromArgb(212, 220, 230) : Color.FromArgb(34, 44, 55);
-            Color selectedBorder = UiTheme.IsLight ? Color.FromArgb(224, 179, 112) : Color.FromArgb(116, 84, 40);
+            Color idleBorder = DashboardPalette.Line;
+            Color selectedBorder = DashboardPalette.SelectionEdge;
             Color rowBorder = UiMotion.Blend(idleBorder, selectedBorder, selectT);
             using (GraphicsPath path = CardPanel.RoundRect(rect, (int)Math.Round(9 * scale)))
             using (var fill = new SolidBrush(rowFill))
@@ -15123,7 +20935,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 float fullBarH = Math.Max(4f, Height - 22f * scale);
                 float barH = fullBarH * (0.4f + 0.6f * selectT);
                 float barY = (Height - barH) / 2f;
-                using (var accent = new SolidBrush(Color.FromArgb((int)Math.Round(255 * selectT), 240, 166, 58)))
+                using (var accent = new SolidBrush(Color.FromArgb((int)Math.Round(255 * selectT), DashboardPalette.PrimaryFill)))
                 {
                     e.Graphics.FillRectangle(accent, 1f, barY, Math.Max(1.5f, 2f * scale), barH);
                 }
@@ -15138,24 +20950,20 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             if (IsCurrent) title += "   ·   " + UiLanguage.T("当前", "current");
             TextRenderer.DrawText(e.Graphics, title, UiScale.FontFor(this, nameFont),
                 new Rectangle(pad, (int)Math.Round(6 * scale), Width - pad * 2 - (int)Math.Round(52 * scale), (int)Math.Round(21 * scale)),
-                UiTheme.Ink(Color.FromArgb(236, 241, 247)),
+                DashboardPalette.Ink,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(e.Graphics, SizeText + "   ·   " + FormatText, UiScale.FontFor(this, detailFont),
                 new Rectangle(pad, (int)Math.Round(27 * scale), Width - pad * 2 - (int)Math.Round(52 * scale), (int)Math.Round(15 * scale)),
-                UiTheme.Ink(Color.FromArgb(121, 135, 150)),
+                DashboardPalette.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
             int cx = Width - (int)Math.Round(28 * scale);
             int cy = Height / 2;
             int radius = (int)Math.Round(9 * scale);
-            Color circleColor = UiMotion.Blend(
-                UiTheme.IsLight ? Color.FromArgb(228, 234, 242) : Color.FromArgb(39, 50, 62),
-                Color.FromArgb(240, 166, 58), selectT);
-            Color ringColor = UiMotion.Blend(
-                UiTheme.IsLight ? Color.FromArgb(172, 184, 200) : Color.FromArgb(74, 88, 103),
-                Color.FromArgb(240, 166, 58), selectT);
+            Color circleColor = UiMotion.Blend(DashboardPalette.Track, DashboardPalette.PrimaryFill, selectT);
+            Color ringColor = UiMotion.Blend(DashboardPalette.Stroke, DashboardPalette.Accent, selectT);
             using (var circle = new SolidBrush(circleColor))
             using (var ring = new Pen(ringColor, Math.Max(1f, scale * 0.9f)))
             {
@@ -15164,7 +20972,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             if (selectT > 0.02f)
             {
-                using (var check = new Pen(Color.FromArgb((int)Math.Round(255 * selectT), 36, 27, 12), Math.Max(1.5f, scale * 1.35f)))
+                using (var check = new Pen(Color.FromArgb((int)Math.Round(255 * selectT), DashboardPalette.OnAccent), Math.Max(1.5f, scale * 1.35f)))
                 {
                     check.StartCap = LineCap.Round;
                     check.EndCap = LineCap.Round;
@@ -15190,7 +20998,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         }
     }
 
-    internal sealed class ModelPickerForm : ScaledForm
+    internal sealed class ModelPickerForm : B3PageControl
     {
         public string SelectedModelPath { get; private set; }
         public string SelectedModelAlias { get; private set; }
@@ -15224,8 +21032,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
@@ -15233,32 +21041,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
             if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
-            var title = new Label();
-            title.AutoSize = false;
-            title.Location = new Point(20, 10);
-            title.Size = new Size(330, 32);
-            title.Font = new Font("Microsoft YaHei UI", 15.5F, FontStyle.Bold, GraphicsUnit.Point);
-            title.ForeColor = Color.FromArgb(246, 248, 251);
-            title.BackColor = Color.Transparent;
-            title.Text = "切换模型";
-            Controls.Add(title);
-
-            var subtitle = new Label();
-            subtitle.AutoSize = false;
-            subtitle.Location = new Point(22, 40);
-            subtitle.Size = new Size(480, 18);
-            subtitle.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Regular, GraphicsUnit.Point);
-            subtitle.ForeColor = Color.FromArgb(136, 148, 162);
-            subtitle.BackColor = Color.Transparent;
-            subtitle.Text = "扫描当前模型目录第一层；只显示通过文件头校验的模型";
-            Controls.Add(subtitle);
-
             var listCard = new CardPanel();
-            listCard.Location = new Point(20, 64);
-            listCard.Size = new Size(480, 246);
-            listCard.BackColor = Color.FromArgb(19, 25, 33);
-            listCard.BorderColor = Color.FromArgb(40, 51, 63);
-            listCard.Radius = 12;
+            listCard.Location = new Point(20, 16);
+            listCard.Size = new Size(480, 292);
+            listCard.BackColor = DashboardPalette.CardBack;
+            listCard.B3Style = true;
+            listCard.Radius = 9;
             Controls.Add(listCard);
 
             var listCaption = new Label();
@@ -15268,7 +21056,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             listCaption.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Bold, GraphicsUnit.Point);
             listCaption.ForeColor = Color.FromArgb(126, 139, 153);
             listCaption.BackColor = Color.Transparent;
-            listCaption.Text = "通过文件校验";
+            listCaption.Text = UiLanguage.T("通过文件校验", "Valid headers");
             listCard.Controls.Add(listCaption);
 
             folderLabel = new Label();
@@ -15287,11 +21075,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             changeFolderLink.Location = new Point(394, 24);
             changeFolderLink.Size = new Size(68, 16);
             changeFolderLink.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
-            changeFolderLink.ForeColor = Color.FromArgb(201, 161, 96);
+            changeFolderLink.ForeColor = DashboardPalette.Accent;
             changeFolderLink.BackColor = Color.Transparent;
             changeFolderLink.TextAlign = ContentAlignment.MiddleRight;
             changeFolderLink.Cursor = Cursors.Hand;
-            changeFolderLink.Text = "更换目录";
+            changeFolderLink.Text = UiLanguage.T("更换目录", "Change folder");
             changeFolderLink.Click += delegate { ChangeModelsFolder(); };
             listCard.Controls.Add(changeFolderLink);
 
@@ -15307,9 +21095,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
             listPanel = new UiBufferedPanel();
             listPanel.Location = new Point(10, 46);
-            listPanel.Size = new Size(446, 190);
+            listPanel.Size = new Size(446, 236);
             listPanel.AutoScroll = false;
-            listPanel.BackColor = Color.FromArgb(17, 23, 30);
+            listPanel.BackColor = DashboardPalette.CardBack;
             listPanel.Padding = new Padding(0);
             listPanel.Margin = new Padding(0);
             listPanel.MouseWheel += ListMouseWheel;
@@ -15319,44 +21107,30 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             // broke the dark theme, so the list scrolls through the same slim
             // thumb the model library and the run log use.
             listScroll = new DarkScrollBar();
-            listScroll.Location = new Point(461, 46);
-            listScroll.Size = new Size(8, 190);
+            listScroll.Location = new Point(460, 46);
+            listScroll.Size = new Size(10, 236);
             listScroll.ValueChanged += delegate { ApplyListScroll(listScroll.Value); };
             listCard.Controls.Add(listScroll);
 
             emptyLabel = new Label();
             emptyLabel.AutoSize = false;
             emptyLabel.Location = new Point(20, 62);
-            emptyLabel.Size = new Size(440, 172);
+            emptyLabel.Size = new Size(440, 218);
             emptyLabel.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
             emptyLabel.ForeColor = Color.FromArgb(100, 114, 129);
             emptyLabel.BackColor = Color.Transparent;
             emptyLabel.TextAlign = ContentAlignment.MiddleCenter;
-            emptyLabel.Text = "没有找到可用的 .basalt 模型\n请把模型放到 models 文件夹";
+            emptyLabel.Text = UiLanguage.T("没有找到可用的 .basalt 模型\n请把模型放到 models 文件夹", "No usable .basalt models found. Add models to the models folder.");
             emptyLabel.Visible = false;
             listCard.Controls.Add(emptyLabel);
             emptyLabel.BringToFront();
 
-            var note = new Label();
-            note.AutoSize = false;
-            note.Location = new Point(20, 318);
-            note.Size = new Size(292, 34);
-            note.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
-            note.ForeColor = Color.FromArgb(100, 113, 127);
-            note.BackColor = Color.Transparent;
-            note.Text = "同一文件可按多个别名出现；别名决定缓存与调优。\n通过文件头校验不代表引擎能加载，以实际启动为准。";
-            Controls.Add(note);
-
             var cancel = new FlatButton();
-            cancel.Text = "取消";
+            cancel.Text = UiLanguage.T("取消", "Cancel");
             cancel.Location = new Point(324, 322);
             cancel.Size = new Size(76, 30);
             cancel.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular, GraphicsUnit.Point);
-            cancel.NormalBack = Color.FromArgb(27, 34, 43);
-            cancel.HoverBack = Color.FromArgb(40, 49, 61);
-            cancel.PressedBack = Color.FromArgb(22, 28, 36);
-            cancel.BorderColor = Color.FromArgb(44, 55, 68);
-            cancel.ForeColor = Color.FromArgb(170, 181, 193);
+            cancel.B3Variant = B3ButtonVariant.Secondary;
             cancel.BackColor = Color.Transparent;
             cancel.Cursor = Cursors.Hand;
             cancel.Click += delegate
@@ -15367,15 +21141,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             Controls.Add(cancel);
 
             loadButton = new FlatButton();
-            loadButton.Text = "加载模型";
+            loadButton.Text = UiLanguage.T("加载模型", "Load model");
             loadButton.Location = new Point(408, 322);
             loadButton.Size = new Size(92, 30);
             loadButton.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Bold, GraphicsUnit.Point);
-            loadButton.NormalBack = Color.FromArgb(240, 166, 58);
-            loadButton.HoverBack = Color.FromArgb(247, 183, 89);
-            loadButton.PressedBack = Color.FromArgb(219, 148, 46);
-            loadButton.BorderColor = Color.Transparent;
-            loadButton.ForeColor = Color.FromArgb(27, 20, 9);
+            loadButton.B3Variant = B3ButtonVariant.Primary;
             loadButton.BackColor = Color.Transparent;
             loadButton.Cursor = Cursors.Hand;
             loadButton.Enabled = false;
@@ -15384,6 +21154,23 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             Controls.Add(loadButton);
             AcceptButton = loadButton;
             CancelButton = cancel;
+            WorkspaceLayout = delegate(int width, int height)
+            {
+                int w = width - 2, h = Math.Max(200, height - 76);
+                PlaceInPage(listCard, 1, 16, w, h);
+                PlaceInPage(folderLabel, 16, 28, w - 154, 20);
+                PlaceInPage(changeFolderLink, w - 122, 28, 106, 20);
+                PlaceInPage(statusLabel, w - 248, 8, 232, 18);
+                PlaceInPage(listPanel, 12, 46, w - 38, h - 56);
+                PlaceInPage(listScroll, w - 20, 46, 8, h - 56);
+                PlaceInPage(emptyLabel, 20, 54, w - 40, h - 64);
+                PlaceInPage(cancel, width - 199, height - 46, 76, 30);
+                PlaceInPage(loadButton, width - 115, height - 46, 92, 30);
+                var visibleRows = new List<ModelRow>();
+                foreach (Control child in listPanel.Controls)
+                    if (child is ModelRow) visibleRows.Add((ModelRow)child);
+                FitModelRows(visibleRows);
+            };
 
             Shown += delegate
             {
@@ -15447,7 +21234,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             folderLabel.Text = folder ?? "";
             selectedRow = null;
             loadButton.Enabled = false;
-            loadButton.Text = "加载模型";
+            loadButton.Text = UiLanguage.T("加载模型", "Load model");
             statusLabel.Text = "";
 
             while (listPanel.Controls.Count > 0)
@@ -15458,9 +21245,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
 
             emptyLabel.Visible = false;
+            listPanel.Visible = false;
+            listScroll.Configure(0, listPanel.ClientSize.Height, 0);
             if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
             {
-                emptyLabel.Text = "模型目录不存在\n请创建并放入 .basalt 模型：\n" + (folder ?? "");
+                emptyLabel.Text = UiLanguage.T("模型目录不存在，请先创建目录并放入 .basalt 模型。",
+                    "Create the missing folder and add .basalt models.");
                 emptyLabel.Visible = true;
                 emptyLabel.BringToFront();
                 return;
@@ -15513,12 +21303,15 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
             }
 
-            statusLabel.Text = rows.Count == 0 ? "0 个通过" : rows.Count + " 个通过";
+            listPanel.Visible = rows.Count > 0;
+            statusLabel.Text = UiLanguage.T(rows.Count + " 个通过", rows.Count + " valid");
             if (rows.Count == 0)
             {
                 emptyLabel.Text = hadBasaltFile
-                    ? "模型目录里有 .basalt 文件，但没有通过校验\n请确认模型是 BASALTMF v2/v3 格式（分片模型请保留全部 -01/-02 文件）：\n" + folder
-                    : "没有找到可用的 .basalt 模型\n请把模型放到：\n" + folder;
+                    ? UiLanguage.T("没有通过校验的模型\n请检查 BASALTMF v2/v3 格式和分片完整性。",
+                        "No valid models. Check BASALTMF v2/v3 format and include all parts.")
+                    : UiLanguage.T("还没有可用的模型\n在当前目录放入 .basalt 文件，或切换模型目录。",
+                        "Add .basalt files here or choose another model folder.");
                 emptyLabel.Visible = true;
                 emptyLabel.BringToFront();
                 FitModelRows(rows);
@@ -15557,6 +21350,16 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             return string.Equals(alias, wanted, StringComparison.OrdinalIgnoreCase);
         }
 
+        protected override void OnUiScaleApplied()
+        {
+            base.OnUiScaleApplied();
+            if (listPanel == null) return;
+            var visibleRows = new List<ModelRow>();
+            foreach (Control child in listPanel.Controls)
+                if (child is ModelRow) visibleRows.Add((ModelRow)child);
+            if (visibleRows.Count > 0) FitModelRows(visibleRows);
+        }
+
         private void FitModelRows(List<ModelRow> rows)
         {
             if (rows == null || rows.Count == 0)
@@ -15566,13 +21369,19 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 return;
             }
 
-            int rowHeight = Math.Max(1, rows[0].Height + rows[0].Margin.Bottom);
-            int content = rows.Count * rowHeight;
+            float scale = UiScale.For(this);
+            if (scale <= 0.05f) scale = 1f;
+            int rowHeight = Math.Max(1, (int)Math.Round(52 * scale));
+            int marginBottom = Math.Max(0, (int)Math.Round(6 * scale));
+            int pitch = rowHeight + marginBottom;
+            int content = rows.Count * pitch;
             int viewport = Math.Max(1, listPanel.ClientSize.Height);
 
             int width = Math.Max(100, listPanel.ClientSize.Width);
             foreach (ModelRow row in rows)
             {
+                row.Height = rowHeight;
+                row.Margin = new Padding(0, 0, 0, marginBottom);
                 row.Width = width;
             }
 
@@ -15634,12 +21443,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 bool isCurrent = IsCurrentSelection(selectedRow.ModelPath,
                     selectedRow.Alias);
                 loadButton.Enabled = !isCurrent;
-                loadButton.Text = isCurrent ? "当前模型" : "加载模型";
+                loadButton.Text = isCurrent ? "当前模型" : UiLanguage.T("加载模型", "Load model");
             }
             else
             {
                 loadButton.Enabled = false;
-                loadButton.Text = "加载模型";
+                loadButton.Text = UiLanguage.T("加载模型", "Load model");
             }
         }
 
@@ -15690,9 +21499,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
     {
         public Color BorderColor = Color.FromArgb(42, 52, 64);
         public Color FillColor = Color.Empty;
+        internal bool B3Style = true;
         internal readonly CardEdgeLight Edge = new CardEdgeLight();
         CardEdgeLight ICardLightTarget.Edge { get { return Edge; } }
-        private int radius = 18;
+        private int radius = 9;
 
         public int Radius
         {
@@ -15749,31 +21559,45 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         protected virtual Color ResolveFillColor()
         {
-            return UiTheme.Surface(FillColor);
+            return (B3Style && FillColor.IsEmpty) ? DashboardPalette.CardBack : UiTheme.Surface(FillColor);
         }
 
         protected virtual Color ResolveBorderColor()
         {
-            return UiTheme.Border(BorderColor);
+            return (B3Style && (BorderColor.IsEmpty || BorderColor == Color.FromArgb(42, 52, 64) || BorderColor == Color.FromArgb(40, 51, 63)))
+                ? DashboardPalette.Line
+                : UiTheme.Border(BorderColor);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
-            bool tinted = !FillColor.IsEmpty;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            // Scale the corner radius and border stroke with the effective DPI
+            // (and UI zoom) so cards stay smoothly rounded and crisp on high-DPI
+            // displays instead of keeping pixel-sized hairlines and tight corners.
+            float scale = UiScale.For(this);
+            if (scale <= 0.01f) scale = 1f;
+            float stroke = Math.Max(1f, scale);
+            float radius = Math.Max(4f, Radius * scale);
+            float inset = stroke * 0.5f;
+            RectangleF rect = new RectangleF(inset, inset,
+                Math.Max(1f, Width - stroke), Math.Max(1f, Height - stroke));
+            Rectangle legacyRect = new Rectangle(0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
+            bool tinted = !FillColor.IsEmpty || B3Style;
             Color fillColor = ResolveFillColor();
             Color borderColor = ResolveBorderColor();
-            using (GraphicsPath path = RoundRect(rect, Radius))
+            using (GraphicsPath path = RoundRectF(rect, radius))
             using (Brush brush = tinted
                        ? (Brush)new SolidBrush(fillColor)
-                       : UiTheme.CardBrush(this, rect))
-            using (var pen = new Pen(borderColor, 1))
+                       : UiTheme.CardBrush(this, legacyRect))
+            using (var pen = new Pen(borderColor, stroke))
             {
-                e.Graphics.FillPath(brush, path);
-                e.Graphics.DrawPath(pen, path);
-                Edge.Paint(e.Graphics, path, e.ClipRectangle);
+                g.FillPath(brush, path);
+                g.DrawPath(pen, path);
+                Edge.Paint(g, path, e.ClipRectangle);
             }
             base.OnPaint(e);
         }
@@ -15817,7 +21641,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         public Color SelectedBack = Color.Transparent;
         public Color SelectedFore = Color.Empty;
         public FlatIcon Icon = FlatIcon.None;
+        internal B3ButtonVariant B3Variant = B3ButtonVariant.None;
+        internal B3Icon B3VectorIcon = B3Icon.None;
         private bool pressed;
+        private bool pointerDown;
         private bool selected;
         private float hoverT;
         private float pressT;
@@ -15974,6 +21801,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                      ControlStyles.ResizeRedraw |
                      ControlStyles.SupportsTransparentBackColor |
                      ControlStyles.Selectable, true);
+            SetStyle(ControlStyles.StandardClick | ControlStyles.StandardDoubleClick, false);
             TabStop = true;
             AccessibleRole = AccessibleRole.PushButton;
             BackColor = Color.Transparent;
@@ -16006,6 +21834,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             if (mevent.Button == MouseButtons.Left)
             {
                 if (CanFocus) Focus();
+                pointerDown = true;
                 SetPressed(true);
             }
             base.OnMouseDown(mevent);
@@ -16041,10 +21870,15 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         protected override void OnMouseUp(MouseEventArgs mevent)
         {
+            bool trigger = mevent.Button == MouseButtons.Left && Enabled && pointerDown &&
+                ClientRectangle.Contains(mevent.Location);
+            pointerDown = false;
             if (mevent.Button == MouseButtons.Left)
             {
                 SetPressed(false);
             }
+            Capture = false;
+            if (trigger) OnClick(EventArgs.Empty);
             base.OnMouseUp(mevent);
         }
 
@@ -16052,6 +21886,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             if (!Capture)
             {
+                pointerDown = false;
                 SetPressed(false);
             }
             base.OnMouseCaptureChanged(e);
@@ -16072,6 +21907,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         protected override void OnEnabledChanged(EventArgs e)
         {
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
             bool over = Enabled && ClientRectangle.Contains(PointToClient(Cursor.Position));
             UiMotion.Animate(this, "hover", hoverT, over ? 1f : 0f,
                 over ? UiMotion.HoverInMs : UiMotion.HoverOutMs,
@@ -16083,6 +21919,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             if (!Enabled)
             {
                 pressed = false;
+                pointerDown = false;
                 UiMotion.Stop(this, "press");
                 pressT = 0;
             }
@@ -16136,6 +21973,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             float scale = UiScale.For(this);
+            if (B3Variant != B3ButtonVariant.None)
+            {
+                PaintB3(g, scale);
+                return;
+            }
             Color back;
             Color fore;
             Color baseBack, effHover, effPressed, baseFore, baseBorder;
@@ -16151,8 +21993,6 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             if (Enabled)
             {
-                // Hover fades out as the selected colour fades in; otherwise a
-                // selected pill would dip through the neutral hover grey.
                 back = UiMotion.Blend(baseBack, effHover, hoverT * (1f - selectT));
                 if (pressT > 0f)
                 {
@@ -16162,51 +22002,31 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             else
             {
-                back = UiTheme.IsLight ? Color.FromArgb(228, 234, 241) : Color.FromArgb(29, 36, 44);
-                fore = UiTheme.IsLight ? Color.FromArgb(108, 122, 138) : Color.FromArgb(91, 102, 115);
+                back = DashboardPalette.DisabledBack;
+                fore = DashboardPalette.DisabledFore;
             }
-            float inset = Enabled ? 0.65f * scale * pressT : 0f;
+            float inset = Enabled ? 0.5f * scale * pressT : 0f;
             RectangleF rect = new RectangleF(inset, inset,
                 Math.Max(1f, (Width - 1f) - inset * 2f),
                 Math.Max(1f, (Height - 1f) - inset * 2f));
 
-            float radius = Math.Min(S(9), Math.Max(S(5), Height / 4));
-            bool accentFill = Enabled && back.R >= 190 && back.G >= 110 && back.B <= 125;
+            float radius = Math.Min(S(5), Math.Max(S(3), Height / 4));
             using (GraphicsPath path = CardPanel.RoundRectF(rect, radius))
-            using (Brush brush = accentFill
-                       ? (Brush)new LinearGradientBrush(rect,
-                           UiMotion.Blend(back, Color.White, 0.14f * (1f - 0.5f * pressT)),
-                           UiMotion.Blend(back, Color.Black, 0.025f), 90f)
-                       : new SolidBrush(back))
+            using (Brush brush = new SolidBrush(back))
             {
                 g.FillPath(brush, path);
-                if (baseBorder.A > 0 || (!Enabled && UiTheme.IsLight))
+                if (baseBorder.A > 0 || !Enabled)
                 {
                     Color effectiveBorder = Enabled
                         ? baseBorder
-                        : (UiTheme.IsLight ? Color.FromArgb(196, 206, 219) : Color.FromArgb(44, 53, 64));
+                        : DashboardPalette.DisabledBorder;
                     using (var pen = new Pen(effectiveBorder, Math.Max(1f, scale * 0.8f)))
                     {
                         g.DrawPath(pen, path);
                     }
                 }
             }
-            if (Focused && ShowFocusCues)
-            {
-                float focusInset = Math.Max(1.3f, 1.5f * scale);
-                RectangleF ringRect = new RectangleF(focusInset, focusInset,
-                    Math.Max(1f, Width - 1f - focusInset * 2f),
-                    Math.Max(1f, Height - 1f - focusInset * 2f));
-                Color ringColor = accentFill
-                    ? (UiTheme.IsLight ? Color.FromArgb(255, 255, 255) : Color.FromArgb(62, 38, 9))
-                    : UiTheme.FocusRing;
-                using (GraphicsPath ringPath = CardPanel.RoundRectF(ringRect,
-                           Math.Max(1f, radius - focusInset)))
-                using (var ring = new Pen(ringColor, Math.Max(1.4f, 1.35f * scale)))
-                {
-                    g.DrawPath(ring, ringPath);
-                }
-            }
+
 
             bool iconOnly = Icon != FlatIcon.None && string.IsNullOrEmpty(Text);
             int iconSize = Icon == FlatIcon.None ? 0 : S(iconOnly ? 16 : 14);
@@ -16227,7 +22047,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 DrawIcon(g, Icon, iconBox, fore, scale);
                 return;
             }
-            Size textSize = TextRenderer.MeasureText(Text, Font,
+            Size textSize = TextRenderer.MeasureText(g, Text, Font,
                 new Size(10000, Height),
                 TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             int total = iconSize + gap + textSize.Width;
@@ -16247,6 +22067,185 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             TextRenderer.DrawText(g, Text, Font, textRect, fore,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        private void PaintB3(Graphics g, float scale)
+        {
+            Color bg, hv, pr, fg, bd;
+            switch (B3Variant)
+            {
+                case B3ButtonVariant.Primary:
+                    bg = DashboardPalette.PrimaryFill;
+                    hv = DashboardPalette.PrimaryHoverBack;
+                    pr = DashboardPalette.PrimaryPressedBack;
+                    fg = DashboardPalette.OnPrimary;
+                    bd = Color.Transparent;
+                    break;
+                case B3ButtonVariant.Tonal:
+                    bg = DashboardPalette.ActionTint;
+                    hv = DashboardPalette.SelectionBack;
+                    pr = DashboardPalette.SelectionEdge;
+                    fg = DashboardPalette.Accent;
+                    bd = DashboardPalette.SelectionEdge;
+                    break;
+                case B3ButtonVariant.Stop:
+                    bg = DashboardPalette.StopBack;
+                    hv = DashboardPalette.StopHoverBack;
+                    pr = DashboardPalette.StopPressedBack;
+                    fg = DashboardPalette.Red;
+                    bd = DashboardPalette.StopBorder;
+                    break;
+                case B3ButtonVariant.Danger:
+                    bg = DashboardPalette.ButtonBack;
+                    hv = DashboardPalette.DangerTint;
+                    pr = DashboardPalette.StopPressedBack;
+                    fg = DashboardPalette.Red;
+                    bd = DashboardPalette.FieldEdge;
+                    break;
+                case B3ButtonVariant.Link:
+                    bg = Color.Transparent;
+                    hv = Color.Transparent;
+                    pr = Color.Transparent;
+                    fg = DashboardPalette.Accent;
+                    bd = Color.Transparent;
+                    break;
+                case B3ButtonVariant.SubtleCard:
+                    bg = DashboardPalette.Mix(DashboardPalette.ButtonBack, DashboardPalette.CardBack, 0.52f);
+                    hv = DashboardPalette.ButtonHoverBack;
+                    pr = DashboardPalette.ButtonPressedBack;
+                    fg = DashboardPalette.Text;
+                    bd = DashboardPalette.Mix(DashboardPalette.Stroke, DashboardPalette.CardBack, 0.45f);
+                    break;
+                case B3ButtonVariant.Ghost:
+                    bg = Color.Transparent;
+                    hv = DashboardPalette.GhostHoverBack;
+                    pr = DashboardPalette.GhostPressedBack;
+                    fg = DashboardPalette.Text;
+                    bd = Color.Transparent;
+                    break;
+                default:
+                    bg = DashboardPalette.ButtonBack;
+                    hv = DashboardPalette.SelectionBack;
+                    pr = DashboardPalette.ButtonPressedBack;
+                    fg = DashboardPalette.Ink;
+                    bd = DashboardPalette.FieldEdge;
+                    break;
+            }
+
+            if (!Enabled)
+            {
+                if (B3Variant == B3ButtonVariant.Primary)
+                {
+                    bg = DashboardPalette.DisabledPrimaryBack;
+                    fg = DashboardPalette.DisabledPrimaryFore;
+                    bd = DashboardPalette.DisabledBorder;
+                }
+                else if (B3Variant == B3ButtonVariant.Link || B3Variant == B3ButtonVariant.Ghost)
+                {
+                    bg = Color.Transparent;
+                    fg = DashboardPalette.DisabledFore;
+                    bd = Color.Transparent;
+                }
+                else
+                {
+                    bg = DashboardPalette.DisabledBack;
+                    fg = DashboardPalette.DisabledFore;
+                    bd = DashboardPalette.DisabledBorder;
+                }
+            }
+            else
+            {
+                if (hoverT > 0.01f)
+                {
+                    bg = UiMotion.Blend(bg, hv, hoverT);
+                }
+                if (pressT > 0.01f) bg = UiMotion.Blend(bg, pr, pressT);
+            }
+
+            float stroke = Math.Max(1f, scale * 0.95f);
+            float press = (Enabled && B3Variant != B3ButtonVariant.Link) ? 0.35f * scale * pressT : 0f;
+            float margin = stroke * 0.5f + press;
+            RectangleF rect = new RectangleF(margin, margin,
+                Math.Max(1f, Width - margin * 2f),
+                Math.Max(1f, Height - margin * 2f));
+            float radius = (Height >= (int)Math.Round(35f * scale) ? 7f : 6f) * scale;
+
+            using (GraphicsPath path = CardPanel.RoundRectF(rect, radius))
+            {
+                // The amber action has a broad, directional reflection. Keep
+                // secondary surfaces uniform, including along the top edge.
+                if (Enabled && !SystemInformation.HighContrast && B3Variant == B3ButtonVariant.Primary)
+                {
+                    float intensity = (1f - pressT) * (0.14f + 0.09f * hoverT);
+                    Color sun = UiMotion.Blend(bg, Color.FromArgb(255, 206, 118), intensity);
+                    Color honey = UiMotion.Blend(bg, Color.FromArgb(196, 102, 14), intensity);
+                    using (var fill = new LinearGradientBrush(
+                        new PointF(rect.Left - 1f, rect.Top), new PointF(rect.Right + 1f, rect.Bottom), sun, honey))
+                        g.FillPath(fill, path);
+                    int rimAlpha = (int)Math.Round((UiTheme.IsLight ? 44f : 56f) * (1f - pressT * 0.65f));
+                    if (rimAlpha > 0)
+                    {
+                        using (var rim = new Pen(Color.FromArgb(rimAlpha, 255, 222, 158), stroke))
+                            g.DrawPath(rim, path);
+                    }
+                }
+                else if (bg.A > 0)
+                {
+                    using (var fill = new SolidBrush(bg)) g.FillPath(fill, path);
+                }
+                if (bd.A > 0)
+                {
+                    using (var pen = new Pen(bd, stroke))
+                    {
+                        g.DrawPath(pen, path);
+                    }
+                }
+            }
+
+
+
+            B3Icon vec = B3VectorIcon;
+            if (vec == B3Icon.None)
+            {
+                if (Icon == FlatIcon.Play) vec = B3Icon.Play;
+                else if (Icon == FlatIcon.Stop) vec = B3Icon.Stop;
+                else if (Icon == FlatIcon.Globe) vec = B3Icon.Globe;
+            }
+
+            float fontPx = Height >= (int)Math.Round(35f * scale) ? 13.5f : 12.5f;
+            FontStyle fs = (B3Variant == B3ButtonVariant.Primary || B3Variant == B3ButtonVariant.Stop) ? FontStyle.Bold : FontStyle.Regular;
+            if (B3Variant == B3ButtonVariant.Link && Enabled && hoverT > 0.25f) fs |= FontStyle.Underline;
+            Font font = B3Fonts.ScaledTextPx(fontPx, fs, scale);
+            try
+            {
+                const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+                Size textSize = TextRenderer.MeasureText(g, Text, font, new Size(Math.Max(10, Width - 12), Height), flags);
+                if (vec == B3Icon.None)
+                {
+                    TextRenderer.DrawText(g, Text, font, new Rectangle(S(4), 0, Math.Max(1, Width - S(8)), Height), fg,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | flags);
+                    return;
+                }
+                float iconSize = (vec == B3Icon.Play || vec == B3Icon.Stop ? 13f : 15f) * scale;
+                if (string.IsNullOrEmpty(Text))
+                {
+                    iconSize = 19f * scale;
+                    B3Icons.Draw(g, vec, new RectangleF((Width - iconSize) / 2f,
+                        (Height - iconSize) / 2f, iconSize, iconSize), fg);
+                    return;
+                }
+                int gap = (int)Math.Round(7f * scale);
+                int total = (int)Math.Round(iconSize) + gap + textSize.Width;
+                int startX = Math.Max((int)Math.Round(8f * scale), (Width - total) / 2);
+                B3Icons.Draw(g, vec, new RectangleF(startX, (Height - iconSize) / 2f, iconSize, iconSize), fg);
+                int tx = startX + (int)Math.Round(iconSize) + gap;
+                TextRenderer.DrawText(g, Text, font, new Rectangle(tx, 0, Math.Max(1, Width - tx - S(6)), Height), fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | flags);
+            }
+            finally
+            {
+                font.Dispose();
+            }
         }
 
         private static void DrawIcon(Graphics g, FlatIcon icon, RectangleF box, Color color, float scale)

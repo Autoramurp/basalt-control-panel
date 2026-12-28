@@ -8,6 +8,13 @@ namespace BasaltLauncher
     internal static class UiLanguage
     {
         public static bool English;
+        internal static bool CommittedEnglish;
+
+        internal static void SetCommitted(bool english)
+        {
+            English = english;
+            CommittedEnglish = english;
+        }
 
         private static readonly Dictionary<string, string> ZhToEn =
             new Dictionary<string, string>(StringComparer.Ordinal)
@@ -31,13 +38,26 @@ namespace BasaltLauncher
             { "启动服务", "Start service" },
             { "停止服务", "Stop service" },
             { "服务已启动", "Service running" },
-            { "Agent 配置", "Agent settings" },
+            { "局域网共享", "LAN sharing" },
+            { "局域网", "LAN" },
+            { "编辑", "Edit" },
+            { "完成", "Done" },
+            { "拒绝", "Deny" },
+            { "自动停止", "Auto-stop" },
+            { "服务概览", "Overview" },
+            { "运行记录", "Run history" },
+            { "多卡配置", "Multi-GPU" },
+            { "Agent 配置", "Agents" },
             { "打开 Web UI", "Open Web UI" },
             { "打开日志", "Open log" },
             { "运行日志", "Run log" },
-            { "软件更新", "Software update" },
-            { "Basalt 检查更新", "Basalt: check updates" },
+            { "软件更新", "App update" },
+            { "Basalt 检查更新", "Check Basalt update" },
             { "检查更新", "Check updates" },
+            { "设置", "Settings" },
+            { "资源监控", "Resources" },
+            { "解码速度", "Decode speed" },
+            { "预填充速度", "Prefill speed" },
             { "配置向导", "Setup wizard" },
             { "性能调优", "Performance tuning" },
             { "切换模型   ›", "Switch model   ›" },
@@ -45,9 +65,9 @@ namespace BasaltLauncher
             { "模型", "Model" },
             { "选择已有 Basalt 目录，或选一个空目录在线配置。",
               "Choose an existing Basalt folder, or pick an empty folder to install online." },
-            { "GitHub 发布页", "GitHub releases" },
+            { "Basalt GitHub 发布页", "Basalt GitHub releases" },
             { "模型下载", "Models" },
-            { "导入本地 ZIP  ›", "Import ZIP  ›" },
+            { "导入本地 Basalt.zip  ›", "Import Basalt.zip  ›" },
             { "可选择已有部署、解压目录或 Basalt ZIP，也可以选择任意空目录在线配置。",
               "Choose an existing installation, extracted folder, Basalt ZIP or empty folder." },
             { "手动配置说明", "Manual setup guide" },

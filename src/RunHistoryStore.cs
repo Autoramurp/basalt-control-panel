@@ -2479,17 +2479,6 @@ namespace BasaltLauncher
                 g.DrawLine(pen, cx - r * 0.98f, cy - r * 0.72f, cx - r * 0.44f, cy - r * 0.86f);
             }
 
-            // Keyboard-only focus ring: a subtle circle, not a square frame,
-            // and never shown for mouse focus or initial programmatic focus.
-            if (Focused && ShowFocusCues && !active)
-            {
-                using (var focus = new Pen(accent, 1.1f))
-                {
-                    focus.DashStyle = System.Drawing.Drawing2D.DashStyle.Dot;
-                    float inset = Math.Max(2f, Width / 14f);
-                    g.DrawEllipse(focus, inset, inset, Width - inset * 2f, Height - inset * 2f);
-                }
             }
-        }
     }
 }

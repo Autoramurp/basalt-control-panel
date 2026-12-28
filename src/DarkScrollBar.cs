@@ -25,6 +25,7 @@ namespace BasaltLauncher
         private bool hover;
         private float hoverT;
         private float dragT;
+        private float scrollGlowT;
         private int dragStart;
         private int dragStartValue;
 
@@ -39,9 +40,10 @@ namespace BasaltLauncher
         internal DarkScrollBar(bool horizontal)
         {
             this.horizontal = horizontal;
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+            SetStyle(ControlStyles.SupportsTransparentBackColor |
+                ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            BackColor = Color.FromArgb(12, 16, 22);
+            BackColor = Color.Transparent;
             Cursor = Cursors.Hand;
             TabStop = false;
         }
@@ -51,8 +53,10 @@ namespace BasaltLauncher
             get { return value; }
             set
             {
+                int prev = this.value;
                 StopWheelSmooth();
                 SetValue(value, true);
+                if (this.value != prev) PulseScrollGlow();
             }
         }
 
@@ -120,14 +124,32 @@ namespace BasaltLauncher
                 });
         }
 
+        private void PulseScrollGlow()
+        {
+            if (!Visible || !IsHandleCreated || dragging || hover) return;
+            if (!UiMotion.Enabled) return;
+            scrollGlowT = 1f;
+            Invalidate();
+            UiMotion.Animate(this, "scroll-glow", 1f, 0f, 420, delegate(float amount)
+            {
+                scrollGlowT = amount;
+                Invalidate();
+            });
+        }
+
+        private float ScaleFactor()
+        {
+            return Math.Max(1f, UiScale.For(this));
+        }
+
         private int ScalePx(int value)
         {
-            return Math.Max(1, (int)Math.Round(value * Math.Max(1f, UiScale.For(this))));
+            return Math.Max(1, (int)Math.Round(value * ScaleFactor()));
         }
 
         private int TrackLength
         {
-            get { return Math.Max(0, (horizontal ? Width : Height) - ScalePx(2) * 2); }
+            get { return Math.Max(0, (horizontal ? Width : Height) - ScalePx(3) * 2); }
         }
 
         private int ThumbLength
@@ -137,7 +159,7 @@ namespace BasaltLauncher
                 int track = TrackLength;
                 if (track <= 0) return 0;
                 float ratio = Math.Min(1f, viewport / (float)Math.Max(1, viewport + maximum));
-                return Math.Min(track, Math.Max(Math.Min(ScalePx(24), track), (int)Math.Round(track * ratio)));
+                return Math.Min(track, Math.Max(Math.Min(ScalePx(28), track), (int)Math.Round(track * ratio)));
             }
         }
 
@@ -147,15 +169,15 @@ namespace BasaltLauncher
             {
                 int track = TrackLength;
                 int thumb = ThumbLength;
-                int pad = ScalePx(2);
+                int pad = ScalePx(3);
                 int span = Math.Max(0, track - thumb);
                 float pos = Math.Max(0f, Math.Min(maximum, smoothValue));
                 float offset = maximum <= 0 ? 0f : span * pos / maximum;
                 if (horizontal)
                 {
-                    return new RectangleF(pad + offset, pad, thumb, Math.Max(1, Height - pad * 2));
+                    return new RectangleF(pad + offset, 0f, thumb, Math.Max(1, Height));
                 }
-                return new RectangleF(pad, pad + offset, Math.Max(1, Width - pad * 2), thumb);
+                return new RectangleF(0f, pad + offset, Math.Max(1, Width), thumb);
             }
         }
 
@@ -164,43 +186,99 @@ namespace BasaltLauncher
             get { return Rectangle.Round(ThumbBoundsF); }
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Control parent = Parent;
+            if (BackColor.A == 0 && parent != null)
+            {
+                GraphicsState state = e.Graphics.Save();
+                try
+                {
+                    e.Graphics.TranslateTransform(-Left, -Top);
+                    Rectangle clip = e.ClipRectangle;
+                    Rectangle client = new Rectangle(0, 0, Width, Height);
+                    if (clip.Width <= 0 || clip.Height <= 0) clip = client;
+                    clip.Intersect(client);
+                    clip.Offset(Left, Top);
+                    using (var pe = new PaintEventArgs(e.Graphics, clip))
+                    {
+                        InvokePaintBackground(parent, pe);
+                        InvokePaint(parent, pe);
+                    }
+                }
+                finally
+                {
+                    e.Graphics.Restore(state);
+                }
+                return;
+            }
+            base.OnPaintBackground(e);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
 
-            using (var background = new SolidBrush(BackColor))
+            if (BackColor.A != 0)
             {
-                e.Graphics.FillRectangle(background, ClientRectangle);
+                using (var background = new SolidBrush(UiTheme.Surface(BackColor)))
+                {
+                    e.Graphics.FillRectangle(background, ClientRectangle);
+                }
             }
 
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            int pad = ScalePx(2);
-            float radius = ScalePx(3);
-            RectangleF trackRect = horizontal
-                ? new RectangleF(pad, pad, TrackLength, Math.Max(1, Height - pad * 2))
-                : new RectangleF(pad, pad, Math.Max(1, Width - pad * 2), TrackLength);
-            using (var trackPath = CardPanel.RoundRectF(trackRect, radius))
-            using (var trackBrush = new SolidBrush(UiTheme.IsLight
-                ? Color.FromArgb(232, 237, 244)
-                : Color.FromArgb(23, 30, 38)))
+
+            float s = ScaleFactor();
+            int pad = ScalePx(3);
+            float crossDim = horizontal ? Height : Width;
+            float maxThick = Math.Max(2f * s, crossDim - 2f * s);
+            float idleThick = Math.Min(maxThick, 3.2f * s);
+            float activeThick = Math.Min(maxThick, 5.4f * s);
+            float interactT = Math.Max(hoverT, dragT);
+
+            // Track fades in softly only on hover/drag — completely clean at rest.
+            if (interactT > 0.01f)
             {
-                e.Graphics.FillPath(trackBrush, trackPath);
+                float trackThick = Math.Min(crossDim - 1f * s, activeThick + 1.4f * s);
+                float trackOffset = (crossDim - trackThick) * 0.5f;
+                RectangleF trackRect = horizontal
+                    ? new RectangleF(pad, trackOffset, TrackLength, trackThick)
+                    : new RectangleF(trackOffset, pad, trackThick, TrackLength);
+                if (trackRect.Width > 0.5f && trackRect.Height > 0.5f)
+                {
+                    float trackR = Math.Min(trackRect.Width, trackRect.Height) * 0.5f;
+                    Color baseTrack = DashboardPalette.ScrollTrackHover;
+                    Color trackCol = Color.FromArgb(
+                        Math.Max(1, (int)Math.Round(baseTrack.A * interactT)),
+                        baseTrack.R, baseTrack.G, baseTrack.B);
+                    using (var trackPath = CardPanel.RoundRectF(trackRect, trackR))
+                    using (var trackBrush = new SolidBrush(trackCol))
+                    {
+                        e.Graphics.FillPath(trackBrush, trackPath);
+                    }
+                }
             }
 
-            RectangleF thumbRect = ThumbBoundsF;
-            if (thumbRect.Width <= 0 || thumbRect.Height <= 0)
+            RectangleF thumbHit = ThumbBoundsF;
+            if (thumbHit.Width <= 0 || thumbHit.Height <= 0)
             {
                 return;
             }
 
-            Color idleColor = UiTheme.IsLight ? Color.FromArgb(182, 192, 205) : Color.FromArgb(58, 72, 86);
-            Color hoverColor = UiTheme.IsLight ? Color.FromArgb(164, 142, 108) : Color.FromArgb(110, 91, 58);
-            Color dragColor = UiTheme.IsLight ? Color.FromArgb(217, 138, 22) : Color.FromArgb(226, 158, 52);
-            Color thumbColor = UiMotion.Blend(idleColor, hoverColor, hoverT);
-            thumbColor = UiMotion.Blend(thumbColor, dragColor, dragT);
+            float thumbThick = idleThick + (activeThick - idleThick) * interactT;
+            float thumbOffset = (crossDim - thumbThick) * 0.5f;
+            RectangleF thumbRect = horizontal
+                ? new RectangleF(thumbHit.X, thumbOffset, thumbHit.Width, thumbThick)
+                : new RectangleF(thumbOffset, thumbHit.Y, thumbThick, thumbHit.Height);
+            float thumbR = Math.Min(thumbRect.Width, thumbRect.Height) * 0.5f;
 
-            using (var thumbPath = CardPanel.RoundRectF(thumbRect, radius))
+            float toneT = Math.Max(hoverT, scrollGlowT * 0.55f);
+            Color thumbColor = UiMotion.Blend(DashboardPalette.ScrollThumbIdle, DashboardPalette.ScrollThumbHover, toneT);
+            thumbColor = UiMotion.Blend(thumbColor, DashboardPalette.ScrollThumbDrag, dragT);
+
+            using (var thumbPath = CardPanel.RoundRectF(thumbRect, thumbR))
             using (var thumbBrush = new SolidBrush(thumbColor))
             {
                 e.Graphics.FillPath(thumbBrush, thumbPath);
@@ -318,6 +396,7 @@ namespace BasaltLauncher
         private void SmoothScrollTo(float target)
         {
             wheelTarget = Math.Max(0f, Math.Min(maximum, target));
+            PulseScrollGlow();
             if (!UiMotion.Enabled || !Visible)
             {
                 SetValue((int)Math.Round(wheelTarget), true);

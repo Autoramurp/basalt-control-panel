@@ -336,8 +336,7 @@ namespace BasaltLauncher
         {
             if (snapshot == null || !snapshot.HasEngine || snapshot.OfficialAuthenticated) return false;
             if (snapshot.IsCommunity) return false;
-            if (snapshot.HintKind == EngineChannelKind.BasaltAda ||
-                snapshot.HintKind == EngineChannelKind.BasaltRtx40) return false;
+            if (EngineChannelSnapshot.IsCommunityKind(snapshot.HintKind)) return false;
             if (snapshot.State == EngineChannelState.Conflict ||
                 snapshot.State == EngineChannelState.ProbeFailed) return false;
             if (!snapshot.ProbeAttempted || !snapshot.ProbeSucceeded ||
@@ -345,7 +344,7 @@ namespace BasaltLauncher
             for (int i = 0; i < snapshot.ProbeOutputChannels.Count; i++)
             {
                 EngineChannelKind kind = snapshot.ProbeOutputChannels[i];
-                if (kind == EngineChannelKind.BasaltAda || kind == EngineChannelKind.BasaltRtx40)
+                if (EngineChannelSnapshot.IsCommunityKind(kind))
                     return false;
             }
             if (snapshot.Authentication == "user" && snapshot.IsOfficial) return true;
@@ -363,8 +362,7 @@ namespace BasaltLauncher
         {
             if (snapshot == null || !snapshot.HasEngine || snapshot.OfficialAuthenticated) return false;
             if (snapshot.IsCommunity) return false;
-            if (snapshot.HintKind == EngineChannelKind.BasaltAda ||
-                snapshot.HintKind == EngineChannelKind.BasaltRtx40) return false;
+            if (EngineChannelSnapshot.IsCommunityKind(snapshot.HintKind)) return false;
             if (snapshot.State == EngineChannelState.Conflict ||
                 snapshot.State == EngineChannelState.ProbeFailed) return false;
             if (!snapshot.ProbeAttempted || !snapshot.ProbeSucceeded ||
@@ -372,33 +370,57 @@ namespace BasaltLauncher
             for (int i = 0; i < snapshot.ProbeOutputChannels.Count; i++)
             {
                 EngineChannelKind kind = snapshot.ProbeOutputChannels[i];
-                if (kind == EngineChannelKind.BasaltAda || kind == EngineChannelKind.BasaltRtx40)
+                if (EngineChannelSnapshot.IsCommunityKind(kind))
                     return false;
             }
             try
             {
                 string root = EngineChannelDetector.NormalizeRoot(snapshot.Root);
                 if (root.Length == 0) return false;
-                OfficialInstallCredential existingCredential;
-                if (OfficialInstallCredentialStore.TryGet(root, out existingCredential) &&
-                    (snapshot.Identity == null ||
-                     !string.Equals(existingCredential.ExeSha256, snapshot.Identity.Sha256,
-                         StringComparison.OrdinalIgnoreCase)))
-                {
-                    return false;
-                }
-                if (File.Exists(Path.Combine(root, EngineChannelDetector.SourceRecordName)))
+                string recordPath = Path.Combine(root, EngineChannelDetector.SourceRecordName);
+                bool hasSourceRecord = File.Exists(recordPath);
+                string recExeSha = "";
+                if (hasSourceRecord)
                 {
                     Dictionary<string, string> map = EngineChannelDetector.ReadSourceRecord(root);
                     string recChannel;
                     if (map.TryGetValue("channel", out recChannel))
                     {
                         EngineChannelKind recKind = EngineChannelSnapshot.ParseKey(recChannel);
-                        if (recKind == EngineChannelKind.BasaltAda ||
-                            recKind == EngineChannelKind.BasaltRtx40)
+                        if (EngineChannelSnapshot.IsCommunityKind(recKind))
                         {
                             return false;
                         }
+                    }
+                    map.TryGetValue("exe_sha256", out recExeSha);
+                    recExeSha = (recExeSha ?? "").Trim();
+                }
+                OfficialInstallCredential existingCredential;
+                if (hasSourceRecord &&
+                    OfficialInstallCredentialStore.TryGet(root, out existingCredential) &&
+                    (snapshot.Identity == null ||
+                     !string.Equals(existingCredential.ExeSha256, snapshot.Identity.Sha256,
+                         StringComparison.OrdinalIgnoreCase)))
+                {
+                    // Block mismatched record/credential pairs and same-version
+                    // in-place tampering, while still allowing a user who
+                    // unpacked a different official version (such as a legacy
+                    // pre-manifest ZIP) over a previously installed folder.
+                    bool recordMatchesCredential =
+                        !string.IsNullOrWhiteSpace(recExeSha) &&
+                        string.Equals(recExeSha, existingCredential.ExeSha256,
+                            StringComparison.OrdinalIgnoreCase);
+                    string probedVersion = OfficialInstallCredentialStore.NormalizeVersionKey(
+                        !string.IsNullOrWhiteSpace(snapshot.CompatibleVersion)
+                            ? snapshot.CompatibleVersion : snapshot.ProbeVersion);
+                    string credVersion = OfficialInstallCredentialStore.NormalizeVersionKey(
+                        existingCredential.Version);
+                    bool replacedWithDifferentVersion = recordMatchesCredential &&
+                        probedVersion.Length > 0 && credVersion.Length > 0 &&
+                        !string.Equals(probedVersion, credVersion, StringComparison.OrdinalIgnoreCase);
+                    if (!replacedWithDifferentVersion)
+                    {
+                        return false;
                     }
                 }
             }

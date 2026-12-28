@@ -39,7 +39,7 @@ namespace BasaltLauncher
                 {
                     dialog.SelectedPath = normalizedInitial;
                 }
-                return dialog.ShowDialog(owner) == DialogResult.OK ? dialog.SelectedPath : null;
+                return dialog.ShowDialog(UiPrompt.TopOwner(owner)) == DialogResult.OK ? dialog.SelectedPath : null;
             }
         }
 

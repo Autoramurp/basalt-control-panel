@@ -24,8 +24,13 @@ namespace BasaltLauncher
         internal bool PythonManaged;
         internal bool PythonProbed;
         internal bool PythonCompatible;
+        internal bool DependenciesReady;
         internal bool CudaReady;
+        internal bool VcRuntimeReady;
         internal bool EngineReady;
+        internal bool DriverChecked;
+        internal DriverRequirementStatus DriverStatus = DriverRequirementStatus.Unverified;
+        internal string DriverVersion = "";
         internal string PythonVersion = "";
         internal string Note = "";
     }
@@ -351,6 +356,7 @@ namespace BasaltLauncher
             try
             {
                 status.RootExists = Directory.Exists(root);
+                status.VcRuntimeReady = VisualCppInstalled();
                 status.HasEngine = File.Exists(RuntimeLayout.Engine(root));
                 status.HasServe = RuntimeLayout.HasServer(root);
                 status.HasRequirements = File.Exists(RequirementsPath(
@@ -377,6 +383,7 @@ namespace BasaltLauncher
                     }
                     string probe;
                     bool modules = ProbeModules(python, root, out probe);
+                    status.DependenciesReady = modules;
                     CudaLoadResult cuda = modules ? CheckCuda(python, root) : null;
                     status.CudaReady = cuda != null && cuda.Ready;
                     if (!modules)

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -82,6 +83,12 @@ namespace BasaltLauncher
         }
 
         internal static void Preview(UiThemeMode nextMode)
+        {
+            mode = nextMode;
+            systemIsLight = ReadSystemLight();
+        }
+
+        internal static void ApplyCommitted(UiThemeMode nextMode)
         {
             mode = nextMode;
             systemIsLight = ReadSystemLight();
@@ -180,94 +187,78 @@ namespace BasaltLauncher
 
         internal static Color WindowBack
         {
-            get { return IsLight ? Color.FromArgb(225, 230, 235) : Color.FromArgb(12, 16, 22); }
+            get { return DashboardPalette.WorkspaceBack; }
         }
 
         /// <summary>Shared semantic tokens for custom-painted controls.</summary>
         internal static Color Accent
         {
-            get { return IsLight ? Color.FromArgb(196, 118, 20) : Color.FromArgb(240, 166, 58); }
+            get { return DashboardPalette.Accent; }
         }
 
         internal static Color FocusRing
         {
-            get { return IsLight ? Color.FromArgb(172, 96, 8) : Color.FromArgb(255, 196, 106); }
+            get { return DashboardPalette.Accent; }
         }
 
         internal static Color TextMuted
         {
-            get { return IsLight ? Color.FromArgb(76, 92, 112) : Color.FromArgb(164, 177, 193); }
+            get { return DashboardPalette.Muted; }
         }
 
         internal static Color TextFaint
         {
-            get { return IsLight ? Color.FromArgb(94, 110, 128) : Color.FromArgb(136, 149, 164); }
+            get { return DashboardPalette.Muted; }
         }
 
         internal static Color CardBorderDefault
         {
-            get { return IsLight ? Color.FromArgb(206, 215, 226) : Color.FromArgb(46, 57, 71); }
+            get { return DashboardPalette.Line; }
         }
 
         internal static Color CardTopBack
         {
-            get { return IsLight ? Color.FromArgb(241, 244, 246) : Color.FromArgb(27, 34, 44); }
+            get { return DashboardPalette.CardBack; }
         }
 
         internal static Color CardBottomBack
         {
-            get { return IsLight ? Color.FromArgb(232, 237, 241) : Color.FromArgb(23, 29, 38); }
+            get { return DashboardPalette.CardBack; }
         }
 
         internal static void PaintNoticeBackground(Graphics g, Rectangle bounds,
             MessageBoxIcon kind = MessageBoxIcon.Error)
         {
             if (bounds.Width <= 0 || bounds.Height <= 0) return;
-            bool error = kind == MessageBoxIcon.Error;
-            Color tint = kind == MessageBoxIcon.Information
-                ? (IsLight ? Color.FromArgb(234, 239, 244) : Color.FromArgb(26, 39, 54))
-                : error ? (IsLight ? Color.FromArgb(235, 230, 232) : Color.FromArgb(39, 30, 30))
-                : (IsLight ? Color.FromArgb(238, 240, 242) : Color.FromArgb(33, 30, 27));
-            using (var brush = new System.Drawing.Drawing2D.LinearGradientBrush(
-                bounds, tint, WindowBack, error ? 148f : 46f))
+            using (var bg = new SolidBrush(DashboardPalette.WorkspaceBack))
             {
-                brush.InterpolationColors = new System.Drawing.Drawing2D.ColorBlend {
-                    Positions = new[] { 0f, 0.54f, 1f },
-                    Colors = new[] { tint, WindowBack, WindowBack }
-                };
-                g.FillRectangle(brush, bounds);
+                g.FillRectangle(bg, bounds);
+            }
+            if (kind == MessageBoxIcon.Error)
+            {
+                Color tint = Color.FromArgb(IsLight ? 9 : 13, DashboardPalette.Red);
+                using (var brush = new System.Drawing.Drawing2D.LinearGradientBrush(
+                    bounds, tint, Color.FromArgb(0, DashboardPalette.Red), 145f))
+                {
+                    g.FillRectangle(brush, bounds);
+                }
+            }
+            else if (B3Backdrop.ShouldPaintDarkGlow)
+            {
+                B3Backdrop.PaintDialogGlow(g, bounds, 1f);
             }
         }
 
         internal static Brush CardBrush(CardPanel card, Rectangle bounds)
         {
-            // Siblings sample the same light in parent coordinates. This keeps
-            // a stacked group from repeating a bright corner on every row.
-            Control parent = card.Parent;
-            bool dashboard = parent is ControlForm;
-            bool fromRight = parent is SettingsForm || parent is SetupWizardForm;
-            if (!dashboard && parent != null && parent.ClientSize.Width > 0 && parent.ClientSize.Height > 0)
-            {
-                bounds = Rectangle.Union(bounds, new Rectangle(-card.Left, -card.Top,
-                    parent.ClientSize.Width, parent.ClientSize.Height));
-            }
-            float angle = dashboard ? 62f : fromRight ? 127f : 37f;
-            var brush = new System.Drawing.Drawing2D.LinearGradientBrush(bounds, CardTopBack, CardBottomBack, angle);
-            Color reflected = IsLight ? Color.FromArgb(236, 239, 242) : Color.FromArgb(37, 36, 36);
-            Color slate = IsLight ? Color.FromArgb(232, 237, 242) : Color.FromArgb(19, 27, 38);
-            brush.InterpolationColors = new System.Drawing.Drawing2D.ColorBlend {
-                Positions = new[] { 0f, dashboard ? 0.32f : 0.39f, 0.78f, 1f },
-                Colors = new[] { reflected, CardTopBack, slate, CardBottomBack }
-            };
-            return brush;
+            return new SolidBrush(DashboardPalette.CardBack);
         }
 
         internal static void PaintMenu(Graphics g, Rectangle bounds, int radius)
         {
             using (var path = CardPanel.RoundRect(bounds, radius))
-            using (var fill = new System.Drawing.Drawing2D.LinearGradientBrush(
-                bounds, CardTopBack, CardBottomBack, 90f))
-            using (var edge = new Pen(CardBorderDefault))
+            using (var fill = new SolidBrush(DashboardPalette.CardBack))
+            using (var edge = new Pen(DashboardPalette.Line))
             {
                 g.FillPath(fill, path);
                 g.DrawPath(edge, path);
@@ -276,9 +267,9 @@ namespace BasaltLauncher
 
         internal static void PaintMenuSelection(Graphics g, Rectangle row, int radius, bool active)
         {
-            Color fill = IsLight
-                ? (active ? Color.FromArgb(216, 225, 235) : Color.FromArgb(228, 233, 239))
-                : (active ? Color.FromArgb(59, 51, 41) : Color.FromArgb(39, 48, 60));
+            Color fill = active
+                ? DashboardPalette.SelectionBack
+                : DashboardPalette.AlternateRow;
             using (var path = CardPanel.RoundRect(row, radius))
             using (var brush = new SolidBrush(fill))
                 g.FillPath(brush, path);
@@ -286,22 +277,21 @@ namespace BasaltLauncher
 
         internal static Color TitleBarText
         {
-            get { return IsLight ? Color.FromArgb(24, 32, 42) : Color.FromArgb(235, 239, 244); }
+            get { return DashboardPalette.Ink; }
         }
 
         internal static Color TitleBarBorder
         {
-            get { return IsLight ? Color.FromArgb(208, 216, 226) : Color.FromArgb(32, 40, 50); }
+            get { return DashboardPalette.Line; }
         }
 
         /// <summary>
-        /// Maps a dark-mode surface or fill color to Light mode while keeping
-        /// Dark mode and bright accent fills unchanged. Idempotent in Light mode.
+        /// Maps legacy dark-mode surface or fill colors onto unified B3-II
+        /// DashboardPalette tokens in both Light and Dark modes.
         /// </summary>
         internal static Color Surface(Color darkColor)
         {
-            if (!IsLight || darkColor.IsEmpty || darkColor.A == 0 ||
-                darkColor == Color.Transparent)
+            if (darkColor.IsEmpty || darkColor.A == 0 || darkColor == Color.Transparent)
             {
                 return darkColor;
             }
@@ -312,60 +302,70 @@ namespace BasaltLauncher
             int min = Math.Min(r, Math.Min(g, b));
             int max = Math.Max(r, Math.Max(g, b));
 
-            // Preserve already-light colors and vivid orange/green/amber accents.
-            if (min >= 200 || (r >= 200 && g >= 130 && b <= 110))
+            // Colors that already are B3-III tokens are final in either theme.
+            if (DashboardPalette.IsPaletteToken(darkColor))
             {
                 return darkColor;
             }
+            // Keep crisp white / already-light surfaces in Light mode.
+            if (IsLight && min >= 235)
+            {
+                return darkColor;
+            }
+            // Legacy amber primary fills map to the B3 primary action fill.
+            if (r >= 200 && g >= 130 && b <= 110)
+            {
+                return Color.FromArgb(darkColor.A, DashboardPalette.PrimaryFill);
+            }
 
-            // Warm amber tint surfaces (e.g. (92,68,35), (42,36,26), (52,40,22)).
+            // Warm amber tint surfaces map to neutral B3 SelectionBack.
             if (r > b + 20 && g > b + 10 && max <= 130)
             {
-                return Color.FromArgb(darkColor.A, 254, 241, 218);
+                return Color.FromArgb(darkColor.A, DashboardPalette.SelectionBack);
             }
-            // Cool green tint surfaces (e.g. (42,92,74), (20,45,38)).
+            // Cool green tint surfaces.
             if (g > r + 15 && g >= b && max <= 120)
             {
-                return Color.FromArgb(darkColor.A, 226, 246, 236);
+                return Color.FromArgb(darkColor.A, DashboardPalette.SuccessTint);
             }
-            // Reddish tint surfaces (e.g. (92,58,46), (56,30,30)).
+            // Reddish tint surfaces.
             if (r > g + 18 && r > b + 18 && max <= 130)
             {
-                return Color.FromArgb(darkColor.A, 252, 232, 232);
+                return Color.FromArgb(darkColor.A, DashboardPalette.DangerTint);
             }
 
             int lum = (r * 299 + g * 587 + b * 114) / 1000;
-            if (lum <= 16)
+            if (!IsLight)
             {
-                return Color.FromArgb(darkColor.A, WindowBack);
+                // Legacy selection fills keep their selected-row meaning.
+                if (r == 36 && g == 54 && b == 85) return Color.FromArgb(darkColor.A, DashboardPalette.SelectionBack);
+                // Legacy dark surfaces map onto B3-III graphite roles by luminance.
+                if (lum <= 25) return Color.FromArgb(darkColor.A, DashboardPalette.WorkspaceBack);
+                if (lum <= 30) return Color.FromArgb(darkColor.A, DashboardPalette.SidebarBack);
+                if (lum <= 40) return Color.FromArgb(darkColor.A, DashboardPalette.CardBack);
+                if (lum <= 50) return Color.FromArgb(darkColor.A, DashboardPalette.ButtonBack);
+                if (lum <= 82) return Color.FromArgb(darkColor.A, DashboardPalette.Track);
+                return darkColor;
             }
-            if (lum <= 24)
+
+            if (min >= 200)
             {
-                return Color.FromArgb(darkColor.A, CardTopBack);
+                return darkColor;
             }
-            if (lum <= 35)
-            {
-                return Color.FromArgb(darkColor.A, 233, 238, 244);
-            }
-            if (lum <= 58)
-            {
-                return Color.FromArgb(darkColor.A, 220, 227, 236);
-            }
-            if (lum <= 90)
-            {
-                return Color.FromArgb(darkColor.A, 206, 215, 226);
-            }
+            if (lum <= 18) return Color.FromArgb(darkColor.A, DashboardPalette.WorkspaceBack);
+            if (lum <= 30) return Color.FromArgb(darkColor.A, DashboardPalette.CardBack);
+            if (lum <= 45) return Color.FromArgb(darkColor.A, DashboardPalette.ButtonBack);
+            if (lum <= 68) return Color.FromArgb(darkColor.A, DashboardPalette.Track);
+            if (lum <= 90) return Color.FromArgb(darkColor.A, DashboardPalette.Line);
             return darkColor;
         }
 
         /// <summary>
-        /// Maps dark-mode borders and dividers to clean light-mode strokes.
-        /// Idempotent in Light mode.
+        /// Maps legacy dark-mode borders and dividers onto B3-II strokes.
         /// </summary>
         internal static Color Border(Color darkColor)
         {
-            if (!IsLight || darkColor.IsEmpty || darkColor.A == 0 ||
-                darkColor == Color.Transparent)
+            if (darkColor.IsEmpty || darkColor.A == 0 || darkColor == Color.Transparent)
             {
                 return darkColor;
             }
@@ -376,48 +376,50 @@ namespace BasaltLauncher
             int min = Math.Min(r, Math.Min(g, b));
             int max = Math.Max(r, Math.Max(g, b));
 
-            // Keep already-light borders and bright orange focus borders.
-            if (min >= 150 || (r >= 200 && g >= 130 && b <= 110))
+            if (DashboardPalette.IsPaletteToken(darkColor))
+            {
+                return darkColor;
+            }
+            // Bright amber focus borders map to B3 Accent.
+            if (r >= 200 && g >= 130 && b <= 110)
+            {
+                return Color.FromArgb(darkColor.A, DashboardPalette.Accent);
+            }
+            if (IsLight && min >= 195)
             {
                 return darkColor;
             }
 
             if (r > b + 20 && g > b + 10)
             {
-                return Color.FromArgb(darkColor.A, 224, 179, 112);
+                return Color.FromArgb(darkColor.A, DashboardPalette.WarningBorder);
             }
             if (g > r + 15 && g >= b)
             {
-                return Color.FromArgb(darkColor.A, 116, 198, 157);
+                return Color.FromArgb(darkColor.A, DashboardPalette.SuccessBorder);
             }
             if (r > g + 18 && r > b + 18)
             {
-                return Color.FromArgb(darkColor.A, 220, 148, 130);
+                return Color.FromArgb(darkColor.A, DashboardPalette.DangerBorder);
             }
-            if (max <= 44)
+            if (!IsLight)
             {
-                return Color.FromArgb(darkColor.A, 212, 220, 230);
+                if (max <= 76) return Color.FromArgb(darkColor.A, DashboardPalette.Line);
+                if (max <= 112) return Color.FromArgb(darkColor.A, DashboardPalette.Stroke);
+                return darkColor;
             }
-            if (max <= 68)
-            {
-                return Color.FromArgb(darkColor.A, 194, 204, 216);
-            }
-            if (max <= 115)
-            {
-                return Color.FromArgb(darkColor.A, 170, 182, 198);
-            }
+            if (max <= 52) return Color.FromArgb(darkColor.A, DashboardPalette.Line);
+            if (max <= 115) return Color.FromArgb(darkColor.A, DashboardPalette.Stroke);
             return darkColor;
         }
 
         /// <summary>
-        /// Maps dark-mode light typography & semantic status colors to legible
-        /// light-mode ink while preserving dark text on accent buttons.
-        /// Idempotent in Light mode.
+        /// Maps legacy dark-mode typography & semantic status colors onto
+        /// crisp B3-II Light and Dark inks.
         /// </summary>
         internal static Color Ink(Color darkColor)
         {
-            if (!IsLight || darkColor.IsEmpty || darkColor.A == 0 ||
-                darkColor == Color.Transparent)
+            if (darkColor.IsEmpty || darkColor.A == 0 || darkColor == Color.Transparent)
             {
                 return darkColor;
             }
@@ -428,46 +430,61 @@ namespace BasaltLauncher
             int min = Math.Min(r, Math.Min(g, b));
             int max = Math.Max(r, Math.Max(g, b));
 
-            // Dark ink used on accent pills (e.g. (27,20,9)) stays untouched.
+            if (DashboardPalette.IsPaletteToken(darkColor))
+            {
+                return darkColor;
+            }
+
+            // Dark text used on bright accent buttons maps to OnAccent.
             if (max <= 90)
             {
+                if (!IsLight && r == 8 && g == 31 && b == 65) return Color.FromArgb(darkColor.A, DashboardPalette.OnAccent);
+                if (r <= 40 && g <= 35 && b <= 20) return Color.FromArgb(darkColor.A, DashboardPalette.OnAccent);
                 return darkColor;
             }
 
             // Semantic status tints.
             if (r >= 195 && g >= 140 && b <= 135)
             {
-                return Color.FromArgb(darkColor.A, 154, 84, 6);
+                return Color.FromArgb(darkColor.A, DashboardPalette.Warning);
             }
             if (g >= 175 && g > r + 25)
             {
-                return Color.FromArgb(darkColor.A, 16, 116, 54);
+                return Color.FromArgb(darkColor.A, DashboardPalette.Green);
             }
             if (r >= 195 && r > g + 35 && r > b + 35 && g >= 95)
             {
-                return Color.FromArgb(darkColor.A, 185, 38, 38);
+                return Color.FromArgb(darkColor.A, DashboardPalette.Red);
             }
             if (r >= 195 && g >= 115 && g < 175 && b >= 95)
             {
-                return Color.FromArgb(darkColor.A, 166, 72, 6);
+                return Color.FromArgb(darkColor.A, DashboardPalette.Warning);
             }
             if (b >= 195 && b > r + 35)
             {
-                return Color.FromArgb(darkColor.A, 24, 96, 196);
+                return Color.FromArgb(darkColor.A, DashboardPalette.Accent);
             }
 
             int lum = (r * 299 + g * 587 + b * 114) / 1000;
+            if (!IsLight)
+            {
+                if (lum >= 220) return Color.FromArgb(darkColor.A, DashboardPalette.Ink);
+                if (lum >= 188) return Color.FromArgb(darkColor.A, DashboardPalette.Text);
+                if (lum >= 80) return Color.FromArgb(darkColor.A, DashboardPalette.Muted);
+                return darkColor;
+            }
+
             if (min >= 205 || lum >= 220)
             {
-                return Color.FromArgb(darkColor.A, 24, 32, 42);
+                return Color.FromArgb(darkColor.A, DashboardPalette.Ink);
             }
             if (lum >= 165)
             {
-                return Color.FromArgb(darkColor.A, 48, 60, 76);
+                return Color.FromArgb(darkColor.A, DashboardPalette.Text);
             }
             if (lum >= 92)
             {
-                return Color.FromArgb(darkColor.A, 76, 92, 112);
+                return Color.FromArgb(darkColor.A, DashboardPalette.Muted);
             }
             return darkColor;
         }
@@ -487,6 +504,25 @@ namespace BasaltLauncher
                 scaled.ApplyWindowTheme();
             }
 
+            var b3 = form as IB3ThemedForm;
+            if (b3 != null)
+            {
+                bool prev = applyingTree;
+                applyingTree = true;
+                UiPaint.Suspend(form);
+                try
+                {
+                    b3.ApplyB3Theme();
+                    form.Invalidate(true);
+                }
+                finally
+                {
+                    applyingTree = prev;
+                    UiPaint.Resume(form);
+                }
+                return;
+            }
+
             bool previous = applyingTree;
             applyingTree = true;
             UiPaint.Suspend(form);
@@ -499,6 +535,24 @@ namespace BasaltLauncher
             {
                 applyingTree = previous;
                 UiPaint.Resume(form);
+            }
+        }
+
+        internal static void ApplyToPageControl(Control page)
+        {
+            if (page == null || page.IsDisposed) return;
+            bool previous = applyingTree;
+            applyingTree = true;
+            UiPaint.Suspend(page);
+            try
+            {
+                ApplyControlRecursive(page, true);
+                page.Invalidate(true);
+            }
+            finally
+            {
+                applyingTree = previous;
+                UiPaint.Resume(page);
             }
         }
 
@@ -536,12 +590,25 @@ namespace BasaltLauncher
         {
             if (control == null || control.IsDisposed) return;
 
+            ApplyNativeScrollbarTheme(control);
             if (control is FlatButton)
             {
                 ((FlatButton)control).FinishPalette();
                 control.Invalidate();
             }
             else if (control is CardPanel)
+            {
+                control.Invalidate();
+            }
+            else if (control is SetupInput)
+            {
+                ((SetupInput)control).ApplyB3Theme();
+            }
+            else if (control is SetupSelect || control is CapsuleChoice ||
+                     control is ChoiceCheck || control is MiniToggle ||
+                     control is DarkScrollBar || control is OpacitySlider ||
+                     control is NoticeText || control is ExternalLinkLabel ||
+                     control is ModelRow || control is RadioButton)
             {
                 control.Invalidate();
             }
@@ -556,6 +623,25 @@ namespace BasaltLauncher
                 ApplyControlRecursive(child, false);
             }
         }
+
+        internal static void ApplyNativeScrollbarTheme(Control control)
+        {
+            if (control == null || control.IsDisposed || !control.IsHandleCreated) return;
+            var scrollable = control as ScrollableControl;
+            if (scrollable == null || !scrollable.AutoScroll) return;
+            try
+            {
+                // Win10 1809+/Win11 explorer themes style the native
+                // ScrollableControl scrollbars; match the active app theme.
+                SetWindowTheme(control.Handle, IsLight ? "Explorer" : "DarkMode_Explorer", null);
+            }
+            catch
+            {
+            }
+        }
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        private static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
 
         private static DarkPalette EnsureTracked(Control control)
         {
@@ -588,16 +674,13 @@ namespace BasaltLauncher
                 DarkPalette stored;
                 if (!OriginalColors.TryGetValue(control, out stored)) return;
                 stored.Fore = control.ForeColor;
-                if (IsLight)
+                Color mapped = Ink(stored.Fore);
+                if (mapped != control.ForeColor)
                 {
-                    Color mapped = Ink(stored.Fore);
-                    if (mapped != control.ForeColor)
-                    {
-                        bool prev = applyingTree;
-                        applyingTree = true;
-                        try { control.ForeColor = mapped; }
-                        finally { applyingTree = prev; }
-                    }
+                    bool prev = applyingTree;
+                    applyingTree = true;
+                    try { control.ForeColor = mapped; }
+                    finally { applyingTree = prev; }
                 }
             };
 
@@ -607,7 +690,7 @@ namespace BasaltLauncher
                 DarkPalette stored;
                 if (!OriginalColors.TryGetValue(control, out stored)) return;
                 stored.Back = control.BackColor;
-                if (IsLight && control.BackColor != Color.Transparent)
+                if (control.BackColor != Color.Transparent)
                 {
                     Color mapped = Surface(stored.Back);
                     if (mapped != control.BackColor)
@@ -625,8 +708,6 @@ namespace BasaltLauncher
 
         private static void ApplySingleControl(Control control, DarkPalette original, bool isRootForm)
         {
-            // FlatButton and CardPanel route their colors dynamically inside OnPaint,
-            // so we only update normal stock controls & TextBox/RichTextBox/Button/DataGridView here.
             if (control is FlatButton)
             {
                 control.Invalidate();
@@ -643,14 +724,14 @@ namespace BasaltLauncher
             var link = control as LinkLabel;
             if (link != null)
             {
-                link.ForeColor = IsLight ? Ink(original.Fore) : original.Fore;
-                link.LinkColor = IsLight ? Ink(original.LinkColor) : original.LinkColor;
-                link.ActiveLinkColor = IsLight ? Ink(original.ActiveLinkColor) : original.ActiveLinkColor;
-                link.VisitedLinkColor = IsLight ? Ink(original.VisitedLinkColor) : original.VisitedLinkColor;
-                link.DisabledLinkColor = IsLight ? Ink(original.DisabledLinkColor) : original.DisabledLinkColor;
+                link.ForeColor = Ink(original.Fore);
+                link.LinkColor = DashboardPalette.Accent;
+                link.ActiveLinkColor = DashboardPalette.Accent;
+                link.VisitedLinkColor = DashboardPalette.Accent;
+                link.DisabledLinkColor = DashboardPalette.DisabledFore;
                 if (original.Back != Color.Transparent)
                 {
-                    link.BackColor = IsLight ? Surface(original.Back) : original.Back;
+                    link.BackColor = Surface(original.Back);
                 }
                 return;
             }
@@ -658,37 +739,31 @@ namespace BasaltLauncher
             var btn = control as Button;
             if (btn != null)
             {
-                btn.BackColor = IsLight ? Surface(original.Back) : original.Back;
-                btn.ForeColor = IsLight ? Ink(original.Fore) : original.Fore;
+                btn.BackColor = DashboardPalette.ButtonBack;
+                btn.ForeColor = Ink(original.Fore);
                 if (btn.FlatStyle == FlatStyle.Flat)
                 {
-                    btn.FlatAppearance.BorderColor = IsLight
-                        ? Color.FromArgb(194, 204, 216)
-                        : Color.FromArgb(44, 55, 68);
-                    btn.FlatAppearance.MouseOverBackColor = IsLight
-                        ? Color.FromArgb(220, 227, 236)
-                        : Color.FromArgb(40, 49, 61);
-                    btn.FlatAppearance.MouseDownBackColor = IsLight
-                        ? Color.FromArgb(206, 215, 226)
-                        : Color.FromArgb(22, 28, 36);
+                    btn.FlatAppearance.BorderColor = DashboardPalette.Stroke;
+                    btn.FlatAppearance.MouseOverBackColor = DashboardPalette.SelectionBack;
+                    btn.FlatAppearance.MouseDownBackColor = DashboardPalette.ButtonPressedBack;
                 }
                 return;
             }
 
             if (isRootForm)
             {
-                control.BackColor = IsLight ? Surface(original.FormBack) : original.FormBack;
-                control.ForeColor = IsLight ? Ink(original.Fore) : original.Fore;
+                control.BackColor = DashboardPalette.WorkspaceBack;
+                control.ForeColor = DashboardPalette.Ink;
                 return;
             }
 
             if (original.Back != Color.Transparent)
             {
                 control.BackColor = (control is Panel && IsDivider(control))
-                    ? (IsLight ? Border(original.Back) : original.Back)
-                    : (IsLight ? Surface(original.Back) : original.Back);
+                    ? DashboardPalette.Line
+                    : Surface(original.Back);
             }
-            control.ForeColor = IsLight ? Ink(original.Fore) : original.Fore;
+            control.ForeColor = Ink(original.Fore);
         }
 
         private static bool IsDivider(Control control)
@@ -699,17 +774,17 @@ namespace BasaltLauncher
 
         private static void ApplyGridTheme(DataGridView grid)
         {
-            grid.BackgroundColor = IsLight ? CardTopBack : Color.FromArgb(15, 21, 29);
-            grid.GridColor = IsLight ? Color.FromArgb(226, 232, 240) : Color.FromArgb(30, 40, 52);
-            grid.DefaultCellStyle.BackColor = IsLight ? CardTopBack : Color.FromArgb(17, 23, 31);
-            grid.DefaultCellStyle.ForeColor = IsLight ? Color.FromArgb(24, 32, 42) : Color.FromArgb(226, 233, 241);
-            grid.DefaultCellStyle.SelectionBackColor = IsLight ? Color.FromArgb(232, 240, 250) : Color.FromArgb(34, 46, 61);
-            grid.DefaultCellStyle.SelectionForeColor = IsLight ? Color.FromArgb(18, 25, 34) : Color.FromArgb(245, 248, 251);
-            grid.AlternatingRowsDefaultCellStyle.BackColor = IsLight ? Color.FromArgb(235, 239, 243) : Color.FromArgb(20, 27, 36);
-            grid.ColumnHeadersDefaultCellStyle.BackColor = IsLight ? Color.FromArgb(226, 232, 238) : Color.FromArgb(21, 29, 39);
-            grid.ColumnHeadersDefaultCellStyle.ForeColor = IsLight ? Color.FromArgb(64, 78, 96) : Color.FromArgb(148, 161, 175);
-            grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = grid.ColumnHeadersDefaultCellStyle.BackColor;
-            grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = grid.ColumnHeadersDefaultCellStyle.ForeColor;
+            grid.BackgroundColor = DashboardPalette.CardBack;
+            grid.GridColor = DashboardPalette.InnerLine;
+            grid.DefaultCellStyle.BackColor = DashboardPalette.CardBack;
+            grid.DefaultCellStyle.ForeColor = DashboardPalette.Text;
+            grid.DefaultCellStyle.SelectionBackColor = DashboardPalette.SelectionBack;
+            grid.DefaultCellStyle.SelectionForeColor = DashboardPalette.Ink;
+            grid.AlternatingRowsDefaultCellStyle.BackColor = DashboardPalette.AlternateRow;
+            grid.ColumnHeadersDefaultCellStyle.BackColor = DashboardPalette.TableHeader;
+            grid.ColumnHeadersDefaultCellStyle.ForeColor = DashboardPalette.Muted;
+            grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = DashboardPalette.TableHeader;
+            grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = DashboardPalette.Muted;
             grid.Invalidate();
         }
     }

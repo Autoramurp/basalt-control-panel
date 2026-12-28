@@ -113,6 +113,8 @@ namespace BasaltLauncher
         private long? lastServiceReadBytes;
 
         internal string LastStage { get; private set; }
+        internal string LastStageLine { get; private set; }
+        internal double? LastStageFraction { get; private set; }
         internal int ProgressEvents { get; private set; }
         internal int ExtensionsUsed { get; private set; }
         internal bool IsTimedOut { get; private set; }
@@ -206,6 +208,8 @@ namespace BasaltLauncher
                     if (!lineProgressed) continue;
                     progressed = true;
                     LastStage = line.Length > 110 ? line.Substring(0, 110) : line;
+                    LastStageLine = line;
+                    LastStageFraction = ReadStageFraction(line);
                 }
             }
 
@@ -294,6 +298,51 @@ namespace BasaltLauncher
             cleaned = ChineseTelemetry.Replace(cleaned, " ");
             cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();
             return cleaned;
+        }
+
+        private static double? ReadStageFraction(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return null;
+            string cleaned = StripTelemetry(line);
+            if (cleaned.Length == 0) return null;
+            Match layer = LayerFraction.Match(cleaned);
+            if (layer.Success)
+            {
+                int index, total;
+                if (int.TryParse(layer.Groups[1].Value, NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out index) &&
+                    int.TryParse(layer.Groups[2].Value, NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out total) && total > 0)
+                    return Math.Max(0, Math.Min(1, (double)index / total));
+            }
+            Match percent = PercentValue.Match(cleaned);
+            if (percent.Success)
+            {
+                double parsed;
+                if (double.TryParse(percent.Groups[1].Value, NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out parsed))
+                    return Math.Max(0, Math.Min(1, parsed / 100.0));
+            }
+            Match word = ProgressWordValue.Match(cleaned);
+            if (word.Success)
+            {
+                string captured = word.Groups[1].Success ? word.Groups[1].Value : word.Groups[2].Value;
+                double parsed;
+                if (double.TryParse(captured, NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out parsed))
+                    return Math.Max(0, Math.Min(1, parsed / 100.0));
+            }
+            Match fraction = FractionValue.Match(cleaned);
+            if (fraction.Success)
+            {
+                double numerator, denominator;
+                if (double.TryParse(fraction.Groups[1].Value, NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out numerator) &&
+                    double.TryParse(fraction.Groups[2].Value, NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out denominator) && denominator > 0)
+                    return Math.Max(0, Math.Min(1, numerator / denominator));
+            }
+            return null;
         }
 
         private static bool TryReadProgress(string line, out string key, out double? value)

@@ -58,8 +58,8 @@ namespace BasaltLauncher
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            BackColor = Color.FromArgb(12, 16, 22);
-            Font = new Font("Microsoft YaHei UI", 9F);
+            BackColor = DashboardPalette.WorkspaceBack;
+            Font = B3Fonts.TextPx(12.5f, FontStyle.Regular);
             AutoScaleMode = AutoScaleMode.None;
             if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
             Body = new NoticeText(title, subtitle, hardware, cause, advice) { BackColor = Color.Transparent };
@@ -69,8 +69,12 @@ namespace BasaltLauncher
             log = MakeButton(this, UiLanguage.T("查看日志", "View log"), false);
             log.Click += delegate
             {
-                if (LogRequested != null) LogRequested(this, EventArgs.Empty);
-                else LogTableForm.Show(this, null, null);
+                EventHandler handler = LogRequested;
+                IWin32Window logOwner = Owner;
+                DialogResult = DialogResult.OK;
+                Close();
+                if (handler != null) handler(this, EventArgs.Empty);
+                else LogTableForm.Show(logOwner ?? this, null, null);
             };
             ok = MakeButton(this, UiLanguage.T("确定", "OK"), true);
             ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
@@ -109,8 +113,12 @@ namespace BasaltLauncher
             if (key == (Keys.Control | Keys.C) || (key == Keys.Enter && copy.Focused)) { CopyNotice(); return true; }
             if (key == Keys.Enter && log.Focused)
             {
-                if (LogRequested != null) LogRequested(this, EventArgs.Empty);
-                else LogTableForm.Show(this, null, null);
+                EventHandler handler = LogRequested;
+                IWin32Window logOwner = Owner;
+                DialogResult = DialogResult.OK;
+                Close();
+                if (handler != null) handler(this, EventArgs.Empty);
+                else LogTableForm.Show(logOwner ?? this, null, null);
                 return true;
             }
             if (key == Keys.Escape || key == Keys.Enter)
@@ -139,24 +147,7 @@ namespace BasaltLauncher
             var button = new FlatButton();
             button.Text = text;
             button.Size = new Size(96, 30);
-            button.Font = new Font("Microsoft YaHei UI", 9F,
-                accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
-            if (accent)
-            {
-                button.NormalBack = Color.FromArgb(240, 166, 58);
-                button.HoverBack = Color.FromArgb(247, 183, 89);
-                button.PressedBack = Color.FromArgb(219, 148, 46);
-                button.BorderColor = Color.Transparent;
-                button.ForeColor = Color.FromArgb(27, 20, 9);
-            }
-            else
-            {
-                button.NormalBack = Color.FromArgb(29, 37, 46);
-                button.HoverBack = Color.FromArgb(42, 53, 65);
-                button.PressedBack = Color.FromArgb(23, 30, 38);
-                button.BorderColor = Color.FromArgb(44, 55, 68);
-                button.ForeColor = Color.FromArgb(190, 200, 211);
-            }
+            button.B3Variant = accent ? B3ButtonVariant.Primary : B3ButtonVariant.Secondary;
             button.BackColor = Color.Transparent;
             parent.Controls.Add(button);
             return button;

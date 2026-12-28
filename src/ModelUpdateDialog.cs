@@ -29,9 +29,9 @@ namespace BasaltLauncher
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            BackColor = Color.FromArgb(12, 16, 22);
-            ForeColor = Color.FromArgb(235, 239, 244);
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+            BackColor = DashboardPalette.WorkspaceBack;
+            ForeColor = DashboardPalette.Ink;
+            Font = B3Fonts.TextPx(12.5f, FontStyle.Regular);
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
 
@@ -39,7 +39,7 @@ namespace BasaltLauncher
 
             int y = 14;
             AddLabel(this, entry.DisplayName, 20, y, 400, 24, 12F, true,
-                Color.FromArgb(246, 248, 251));
+                DashboardPalette.Ink);
             y += 28;
             AddLabel(this,
                 entry.SizeText + UiLanguage.T(" · 旧文件会保留备份。",
@@ -52,7 +52,7 @@ namespace BasaltLauncher
                 AddLabel(this,
                     UiLanguage.T("模型更新于 " + entry.UpdatedAt,
                         "Model updated " + entry.UpdatedAt) + " UTC",
-                    20, y, 400, 16, 8F, false, Color.FromArgb(240, 188, 116));
+                    20, y, 400, 16, 8F, false, DashboardPalette.Warning);
                 y += 20;
             }
 
@@ -66,10 +66,10 @@ namespace BasaltLauncher
                 link.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular,
                     GraphicsUnit.Point);
                 link.TabStop = true;
-                link.ForeColor = Color.FromArgb(240, 166, 58);
-                link.LinkColor = Color.FromArgb(240, 166, 58);
-                link.ActiveLinkColor = Color.FromArgb(247, 183, 89);
-                link.VisitedLinkColor = Color.FromArgb(240, 166, 58);
+                link.ForeColor = DashboardPalette.Accent;
+                link.LinkColor = DashboardPalette.Accent;
+                link.ActiveLinkColor = DashboardPalette.Accent;
+                link.VisitedLinkColor = DashboardPalette.Accent;
                 link.LinkBehavior = LinkBehavior.HoverUnderline;
                 link.BackColor = Color.Transparent;
                 link.TextAlign = ContentAlignment.MiddleLeft;
@@ -116,7 +116,7 @@ namespace BasaltLauncher
             }
             using (var dialog = new ModelUpdateDialog(entry, update))
             {
-                return dialog.ShowDialog(owner) == DialogResult.OK;
+                return dialog.ShowDialog(UiPrompt.TopOwner(owner)) == DialogResult.OK;
             }
         }
 
@@ -165,24 +165,7 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(width, height);
-            button.Font = new Font("Microsoft YaHei UI", 8.2F,
-                accent ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point);
-            if (accent)
-            {
-                button.NormalBack = Color.FromArgb(240, 166, 58);
-                button.HoverBack = Color.FromArgb(247, 183, 89);
-                button.PressedBack = Color.FromArgb(219, 148, 46);
-                button.BorderColor = Color.Transparent;
-                button.ForeColor = Color.FromArgb(27, 20, 9);
-            }
-            else
-            {
-                button.NormalBack = Color.FromArgb(29, 37, 46);
-                button.HoverBack = Color.FromArgb(42, 53, 65);
-                button.PressedBack = Color.FromArgb(23, 30, 38);
-                button.BorderColor = Color.FromArgb(44, 55, 68);
-                button.ForeColor = Color.FromArgb(190, 200, 211);
-            }
+            button.B3Variant = accent ? B3ButtonVariant.Primary : B3ButtonVariant.Secondary;
             button.BackColor = Color.Transparent;
             return button;
         }

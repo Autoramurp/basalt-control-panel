@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -12,6 +13,54 @@ using Microsoft.Win32;
 
 namespace BasaltLauncher
 {
+    [ComImport]
+    [Guid("00021401-0000-0000-C000-000000000046")]
+    internal class ShellLinkCom
+    {
+    }
+
+    [ComImport]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("000214F9-0000-0000-C000-000000000046")]
+    internal interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile,
+            int cchMaxPath, IntPtr pfd, int fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out short pwHotkey);
+        void SetHotkey(short wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath,
+            int cchIconPath, out int piIcon);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, int dwReserved);
+        void Resolve(IntPtr hwnd, int fFlags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+    }
+
+    [ComImport]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("0000010b-0000-0000-C000-000000000046")]
+    internal interface IPersistFile
+    {
+        void GetClassID(out Guid pClassID);
+        [PreserveSig]
+        int IsDirty();
+        void Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, int dwMode);
+        void Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName,
+            [MarshalAs(UnmanagedType.Bool)] bool fRemember);
+        void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+        void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+    }
+
     internal enum AgentPresetKind
     {
         DeepSeekHarness,
@@ -75,23 +124,742 @@ namespace BasaltLauncher
             get { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
         }
 
+        private static readonly object AppDiscoveryLock = new object();
+        private static readonly Dictionary<string, KeyValuePair<string, DateTime>> AppDirectoryCache =
+            new Dictionary<string, KeyValuePair<string, DateTime>>(StringComparer.OrdinalIgnoreCase);
+
         private static string DshHome
         {
             get
             {
-                string configured = Environment.GetEnvironmentVariable("DSH_HOME");
-                string expanded = ExpandHomePath(configured);
-                if (expanded != null)
+                List<string> roots = DshHomeRoots();
+                return roots.Count > 0 ? roots[0] : Path.Combine(Home, ".dsh");
+            }
+        }
+
+        private static List<string> DshHomeRoots()
+        {
+            var roots = new List<string>();
+            string configured = ExpandHomePath(Environment.GetEnvironmentVariable("DSH_HOME"));
+            if (configured != null)
+            {
+                AddDistinctPath(roots, configured);
+                return roots;
+            }
+
+            var candidates = new List<string>();
+            AddDistinctPath(candidates, Path.Combine(Home, ".dsh"));
+            AddDistinctPath(candidates, Path.Combine(Home, ".dsh-cc"));
+            string install = FindKnownAppDirectory(false);
+            if (install != null)
+            {
+                AddDistinctPath(candidates, install);
+                AddDistinctPath(candidates, Path.Combine(install, ".dsh"));
+                AddDistinctPath(candidates, Path.Combine(install, "data"));
+            }
+            AddDistinctPath(candidates, Path.Combine(Home, ".config", "dsh"));
+            AddDistinctPath(candidates, Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "dsh"));
+            AddDistinctPath(candidates, Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dsh"));
+
+            string fallback = null;
+            foreach (string candidate in candidates)
+            {
+                if (fallback == null && Directory.Exists(candidate) &&
+                    Path.GetFileName(candidate).Equals(".dsh", StringComparison.OrdinalIgnoreCase))
                 {
-                    return expanded;
+                    fallback = candidate;
                 }
+                if (LooksLikeDshHome(candidate))
+                {
+                    AddDistinctPath(roots, candidate);
+                }
+            }
+            if (roots.Count == 0)
+            {
                 string standard = Path.Combine(Home, ".dsh");
+                string legacy = Path.Combine(Home, ".dsh-cc");
                 if (Directory.Exists(standard))
                 {
-                    return standard;
+                    roots.Add(standard);
                 }
-                string legacy = Path.Combine(Home, ".dsh-cc");
-                return Directory.Exists(legacy) ? legacy : standard;
+                else if (Directory.Exists(legacy))
+                {
+                    roots.Add(legacy);
+                }
+                else if (install != null)
+                {
+                    // A portable install without an existing profile keeps its
+                    // data next to the program unless DSH_HOME says otherwise.
+                    roots.Add(install);
+                }
+                else
+                {
+                    roots.Add(fallback ?? standard);
+                }
+            }
+            return roots;
+        }
+
+        private static bool LooksLikeDshHome(string directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                return false;
+            }
+            if (FindDshProfileConfig(directory) != null)
+            {
+                return true;
+            }
+            if (Directory.Exists(Path.Combine(directory, "profiles")))
+            {
+                return true;
+            }
+            return File.Exists(Path.Combine(directory, "cordis.patch.yml")) ||
+                   File.Exists(Path.Combine(directory, "settings.yaml")) ||
+                   File.Exists(Path.Combine(directory, ".credentials.yaml"));
+        }
+
+        private static void AddDistinctPath(List<string> paths, string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+            foreach (string existing in paths)
+            {
+                if (SamePath(existing, path))
+                {
+                    return;
+                }
+            }
+            paths.Add(path);
+        }
+
+        internal static void ResetInstallDiscoveryCache()
+        {
+            lock (AppDiscoveryLock)
+            {
+                AppDirectoryCache.Clear();
+            }
+        }
+
+        private static string NormalizeNameKey(string value)
+        {
+            return Regex.Replace((value ?? "").ToLowerInvariant(), "[^a-z0-9\\u4e00-\\u9fff]", "");
+        }
+
+        private static bool IsWidgetShortcutName(string name)
+        {
+            string lower = (name ?? "").ToLowerInvariant();
+            return lower.Contains("挂件") || lower.Contains("积分") ||
+                   lower.Contains("守护") || lower.Contains("widget") ||
+                   lower.Contains("uninstall") || lower.Contains("卸载");
+        }
+
+        private static string FindKnownAppDirectory(bool workBuddy)
+        {
+            string key = workBuddy ? "workbuddy" : "dsh";
+            lock (AppDiscoveryLock)
+            {
+                KeyValuePair<string, DateTime> cached;
+                if (AppDirectoryCache.TryGetValue(key, out cached) &&
+                    (DateTime.UtcNow - cached.Value) < TimeSpan.FromSeconds(20))
+                {
+                    return cached.Key.Length == 0 ? null : cached.Key;
+                }
+            }
+
+            string found = workBuddy
+                ? LocateAppDirectory(
+                    "workbuddy",
+                    new[] { "WorkBuddy.exe", "WorkBuddy AI.exe", "CodeBuddy.exe" },
+                    new[] { "WorkBuddy", "WorkBuddy AI", "CodeBuddy" },
+                    new[] { "WORKBUDDY_INSTALL_DIR", "WORKBUDDY_HOME", "WORKBUDDY_PATH", "CODEBUDDY_INSTALL_DIR" },
+                    new[] { "workbuddy", "codebuddy" })
+                : LocateAppDirectory(
+                    "deepseekharness",
+                    new[] { "DeepSeek Harness.exe", "DeepSeekHarness.exe", "dsh.exe" },
+                    new[] { "DeepSeek Harness", "DeepSeekHarness" },
+                    new[] { "DSH_INSTALL_DIR", "DSH_INSTALL", "DSH_PATH" },
+                    new[] { "deepseekharness", "dsh" });
+
+            lock (AppDiscoveryLock)
+            {
+                AppDirectoryCache[key] = new KeyValuePair<string, DateTime>(
+                    found ?? "", DateTime.UtcNow);
+            }
+            return found;
+        }
+
+        private static string LocateAppDirectory(string registryKeyword, string[] exeNames,
+            string[] shortcutNames, string[] installEnvironmentVariables, string[] folderKeywords)
+        {
+            foreach (string variable in installEnvironmentVariables)
+            {
+                string expanded = ExpandHomePath(Environment.GetEnvironmentVariable(variable));
+                if (string.IsNullOrWhiteSpace(expanded))
+                {
+                    continue;
+                }
+                if (File.Exists(expanded) &&
+                    (HasExpectedExecutableName(expanded, exeNames) ||
+                     Regex.IsMatch(expanded, @"\.exe$", RegexOptions.IgnoreCase)))
+                {
+                    return Path.GetDirectoryName(expanded);
+                }
+                string file = FindExecutableInDirectory(expanded, exeNames, 1);
+                if (file != null)
+                {
+                    return Path.GetDirectoryName(file);
+                }
+            }
+
+            string running = FindRunningAppDirectory(exeNames);
+            if (running != null)
+            {
+                return running;
+            }
+
+            string shortcutDir = FindShortcutAppDirectory(shortcutNames, exeNames);
+            if (shortcutDir != null)
+            {
+                return shortcutDir;
+            }
+
+            string registryDir = FindRegistryAppDirectory(registryKeyword, exeNames, shortcutNames);
+            if (registryDir != null)
+            {
+                return registryDir;
+            }
+
+            return ScanDrivesForAppDirectory(exeNames, folderKeywords);
+        }
+
+        private static bool HasExpectedExecutableName(string path, string[] exeNames)
+        {
+            string fileName = Path.GetFileName(path) ?? "";
+            foreach (string exe in exeNames)
+            {
+                if (string.Equals(fileName, exe, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string FindExecutableInDirectory(string directory, string[] exeNames, int depth)
+        {
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                return null;
+            }
+            foreach (string exe in exeNames)
+            {
+                try
+                {
+                    string candidate = Path.Combine(directory, exe);
+                    if (File.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            if (depth <= 0)
+            {
+                return null;
+            }
+            string[] children;
+            try
+            {
+                children = Directory.GetDirectories(directory);
+            }
+            catch
+            {
+                return null;
+            }
+            int inspected = 0;
+            foreach (string child in children)
+            {
+                if (inspected++ >= 24)
+                {
+                    break;
+                }
+                if (IsReparseOrSystemDirectory(child))
+                {
+                    continue;
+                }
+                string file = FindExecutableInDirectory(child, exeNames, depth - 1);
+                if (file != null)
+                {
+                    return file;
+                }
+            }
+            return null;
+        }
+
+        private static bool IsReparseOrSystemDirectory(string directory)
+        {
+            try
+            {
+                FileAttributes attributes = File.GetAttributes(directory);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                return true;
+            }
+            string name = (Path.GetFileName(directory) ?? "").ToLowerInvariant();
+            return name == "node_modules" || name == ".git" || name == "$recycle.bin" ||
+                   name == "system volume information" || name == "windows" ||
+                   name == "winsxs" || name == "cache" || name == "temp" || name == "tmp";
+        }
+
+        private static string FindRunningAppDirectory(string[] exeNames)
+        {
+            string[] wanted = new string[exeNames.Length];
+            for (int i = 0; i < exeNames.Length; i++)
+            {
+                wanted[i] = NormalizeNameKey(Path.GetFileNameWithoutExtension(exeNames[i]));
+            }
+            foreach (Process process in Process.GetProcesses())
+            {
+                try
+                {
+                    string processKey = NormalizeNameKey(process.ProcessName);
+                    bool match = false;
+                    foreach (string name in wanted)
+                    {
+                        if (processKey == name)
+                        {
+                            match = true;
+                            break;
+                        }
+                    }
+                    if (!match)
+                    {
+                        continue;
+                    }
+                    string file = process.MainModule == null ? null : process.MainModule.FileName;
+                    if (!string.IsNullOrWhiteSpace(file) && File.Exists(file))
+                    {
+                        return Path.GetDirectoryName(file);
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    process.Dispose();
+                }
+            }
+            return null;
+        }
+
+        private static string ResolveShortcutTarget(string shortcut)
+        {
+            try
+            {
+                var link = (IShellLinkW)new ShellLinkCom();
+                ((IPersistFile)link).Load(shortcut, 0);
+                var buffer = new StringBuilder(1024);
+                link.GetPath(buffer, buffer.Capacity, IntPtr.Zero, 4);
+                string target = buffer.ToString();
+                if (string.IsNullOrWhiteSpace(target))
+                {
+                    return null;
+                }
+                target = Environment.ExpandEnvironmentVariables(target.Trim());
+                if (!Path.IsPathRooted(target))
+                {
+                    target = Path.Combine(Path.GetDirectoryName(shortcut) ?? "", target);
+                }
+                return target;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string FindShortcutAppDirectory(string[] shortcutNames, string[] exeNames)
+        {
+            List<string> files = EnumerateShortcutFiles();
+            for (int pass = 0; pass < 2; pass++)
+            {
+                foreach (string file in files)
+                {
+                    string name = Path.GetFileNameWithoutExtension(file);
+                    if (IsWidgetShortcutName(name))
+                    {
+                        continue;
+                    }
+                    bool match = false;
+                    foreach (string wanted in shortcutNames)
+                    {
+                        if (pass == 0
+                            ? string.Equals(name, wanted, StringComparison.OrdinalIgnoreCase)
+                            : name.IndexOf(wanted, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            match = true;
+                            break;
+                        }
+                    }
+                    if (!match)
+                    {
+                        continue;
+                    }
+                    string target = ResolveShortcutTarget(file);
+                    if (string.IsNullOrWhiteSpace(target) || !File.Exists(target))
+                    {
+                        continue;
+                    }
+                    if (exeNames != null && exeNames.Length > 0 &&
+                        !HasExpectedExecutableName(target, exeNames))
+                    {
+                        continue;
+                    }
+                    string directory = Path.GetDirectoryName(target);
+                    if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
+                    {
+                        return directory;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static List<string> EnumerateShortcutFiles()
+        {
+            var files = new List<string>();
+            var recursiveRoots = new List<string>();
+            AddRoot(recursiveRoots, Environment.GetFolderPath(Environment.SpecialFolder.StartMenu));
+            AddRoot(recursiveRoots, Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu));
+            foreach (string root in recursiveRoots)
+            {
+                EnumerateShortcutFolder(root, files, true);
+            }
+
+            var directRoots = new List<string>();
+            AddRoot(directRoots, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+            AddRoot(directRoots, Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory));
+            AddRoot(directRoots, Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
+            foreach (string root in directRoots)
+            {
+                EnumerateShortcutFolder(root, files, false);
+            }
+            return files;
+        }
+
+        /// <summary>
+        /// Enumerates shortcuts one folder at a time so a single unreadable
+        /// subfolder never discards the remaining Start Menu entries.
+        /// </summary>
+        private static void EnumerateShortcutFolder(string root, List<string> files, bool recursive)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            {
+                return;
+            }
+            var pending = new Stack<string>();
+            pending.Push(root);
+            int inspected = 0;
+            while (pending.Count > 0 && inspected++ < 400)
+            {
+                string directory = pending.Pop();
+                try
+                {
+                    files.AddRange(Directory.GetFiles(directory, "*.lnk", SearchOption.TopDirectoryOnly));
+                }
+                catch
+                {
+                }
+                if (!recursive)
+                {
+                    continue;
+                }
+                try
+                {
+                    foreach (string child in Directory.GetDirectories(directory, "*", SearchOption.TopDirectoryOnly))
+                    {
+                        try
+                        {
+                            if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) == 0)
+                            {
+                                pending.Push(child);
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static string ParseDisplayIconPath(string icon)
+        {
+            if (string.IsNullOrWhiteSpace(icon))
+            {
+                return null;
+            }
+            string value = icon.Trim();
+            if (value.StartsWith("\"", StringComparison.Ordinal))
+            {
+                int end = value.IndexOf('"', 1);
+                if (end > 1)
+                {
+                    value = value.Substring(1, end - 1);
+                }
+            }
+            else
+            {
+                int comma = value.LastIndexOf(',');
+                if (comma > 2)
+                {
+                    int number;
+                    if (int.TryParse(value.Substring(comma + 1).Trim(), out number))
+                    {
+                        value = value.Substring(0, comma);
+                    }
+                }
+            }
+            try
+            {
+                value = Environment.ExpandEnvironmentVariables(value.Trim().Trim('"'));
+            }
+            catch
+            {
+                return null;
+            }
+            return File.Exists(value) ? value : null;
+        }
+
+        private static string FindRegistryAppDirectory(string registryKeyword, string[] exeNames,
+            string[] shortcutNames)
+        {
+            RegistryKey[] hives = { Registry.CurrentUser, Registry.LocalMachine };
+            var appPathNames = new List<string>();
+            foreach (string exe in exeNames)
+            {
+                appPathNames.Add(exe);
+            }
+            foreach (string shortcut in shortcutNames)
+            {
+                appPathNames.Add(shortcut + ".exe");
+            }
+
+            foreach (RegistryKey hive in hives)
+            {
+                foreach (string name in appPathNames)
+                {
+                    try
+                    {
+                        using (RegistryKey key = hive.OpenSubKey(
+                            @"Software\Microsoft\Windows\CurrentVersion\App Paths\" + name))
+                        {
+                            string path = key == null ? null : key.GetValue(null) as string;
+                            if (!string.IsNullOrWhiteSpace(path))
+                            {
+                                path = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+                                if (File.Exists(path))
+                                {
+                                    return Path.GetDirectoryName(path);
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            string keyword = NormalizeNameKey(registryKeyword);
+            string[] uninstallPaths =
+            {
+                @"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+            };
+            foreach (RegistryKey hive in hives)
+            {
+                foreach (string uninstallPath in uninstallPaths)
+                {
+                    try
+                    {
+                        using (RegistryKey baseKey = hive.OpenSubKey(uninstallPath))
+                        {
+                            if (baseKey == null)
+                            {
+                                continue;
+                            }
+                            foreach (string subName in baseKey.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (RegistryKey sub = baseKey.OpenSubKey(subName))
+                                    {
+                                        if (sub == null)
+                                        {
+                                            continue;
+                                        }
+                                        string display = Convert.ToString(sub.GetValue("DisplayName") ?? "");
+                                        if (IsWidgetShortcutName(display) ||
+                                            NormalizeNameKey(display).IndexOf(keyword, StringComparison.Ordinal) < 0)
+                                        {
+                                            continue;
+                                        }
+                                        string location = Convert.ToString(sub.GetValue("InstallLocation") ?? "");
+                                        location = Environment.ExpandEnvironmentVariables(location.Trim().Trim('"'));
+                                        if (Directory.Exists(location))
+                                        {
+                                            string file = FindExecutableInDirectory(location, exeNames, 1);
+                                            if (file != null)
+                                            {
+                                                return Path.GetDirectoryName(file);
+                                            }
+                                        }
+                                        string icon = ParseDisplayIconPath(Convert.ToString(sub.GetValue("DisplayIcon") ?? ""));
+                                        if (icon != null &&
+                                            (HasExpectedExecutableName(icon, exeNames) ||
+                                             exeNames.Length == 0))
+                                        {
+                                            return Path.GetDirectoryName(icon);
+                                        }
+                                    }
+                                }
+                                catch
+                                {
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static string ScanDrivesForAppDirectory(string[] exeNames, string[] folderKeywords)
+        {
+            var enqueued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var visits = new List<KeyValuePair<string, int>>();
+
+            try
+            {
+                foreach (DriveInfo drive in DriveInfo.GetDrives())
+                {
+                    if (drive.DriveType == DriveType.Fixed && drive.IsReady)
+                    {
+                        TryAddScanRoot(visits, enqueued, drive.RootDirectory.FullName, 0);
+                    }
+                }
+            }
+            catch
+            {
+            }
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            TryAddScanRoot(visits, enqueued, Path.Combine(local, "Programs"), 0);
+            TryAddScanRoot(visits, enqueued, local, 0);
+            TryAddScanRoot(visits, enqueued, roaming, 0);
+            TryAddScanRoot(visits, enqueued,
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), 0);
+            TryAddScanRoot(visits, enqueued,
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), 0);
+
+            int inspected = 0;
+            var clock = Stopwatch.StartNew();
+            int index = 0;
+            while (index < visits.Count && inspected < 5000 && clock.ElapsedMilliseconds < 1600)
+            {
+                KeyValuePair<string, int> current = visits[index++];
+                string dir = current.Key;
+                int depth = current.Value;
+                if (depth > 0 && IsReparseOrSystemDirectory(dir))
+                {
+                    continue;
+                }
+                string[] children;
+                try
+                {
+                    children = Directory.GetDirectories(dir);
+                }
+                catch
+                {
+                    continue;
+                }
+                foreach (string child in children)
+                {
+                    inspected++;
+                    if (inspected >= 5000 || clock.ElapsedMilliseconds >= 1600)
+                    {
+                        break;
+                    }
+                    if (IsReparseOrSystemDirectory(child))
+                    {
+                        continue;
+                    }
+                    string name = Path.GetFileName(child) ?? "";
+                    string key = NormalizeNameKey(name);
+                    string lower = name.ToLowerInvariant();
+                    if (lower == "users" || lower == "windows" || lower == "programdata" ||
+                        lower == "$recycle.bin" || lower == "system volume information")
+                    {
+                        continue;
+                    }
+                    bool keywordMatch = false;
+                    foreach (string keyword in folderKeywords)
+                    {
+                        if (key.Contains(keyword))
+                        {
+                            keywordMatch = true;
+                            break;
+                        }
+                    }
+                    if (keywordMatch)
+                    {
+                        string file = FindExecutableInDirectory(child, exeNames, 0);
+                        if (file != null)
+                        {
+                            return Path.GetDirectoryName(file);
+                        }
+                    }
+                    if (depth < 2)
+                    {
+                        TryAddScanRoot(visits, enqueued, child, depth + 1);
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static void TryAddScanRoot(List<KeyValuePair<string, int>> visits,
+            HashSet<string> enqueued, string directory, int depth)
+        {
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                return;
+            }
+            if (enqueued.Add(directory))
+            {
+                visits.Add(new KeyValuePair<string, int>(directory, depth));
             }
         }
 
@@ -148,6 +916,7 @@ namespace BasaltLauncher
                 {
                     List<string> configs = FindDshConfigTargets();
                     info.Installed = Directory.Exists(DshHome) ||
+                                     FindKnownAppDirectory(false) != null ||
                                      FindShortcut("DeepSeek Harness") != null;
                     bool hasBasalt;
                     bool providerReady;
@@ -198,7 +967,7 @@ namespace BasaltLauncher
 
         internal static AgentPresetOutcome Configure(
             AgentPresetKind kind, string baseUrl, string apiKey, string model,
-            long contextWindow = 0)
+            long contextWindow = 0, string architecture = null)
         {
             try
             {
@@ -206,9 +975,9 @@ namespace BasaltLauncher
                 switch (kind)
                 {
                     case AgentPresetKind.DeepSeekHarness:
-                        return ConfigureDsh(baseUrl, apiKey, model, contextWindow);
+                        return ConfigureDsh(baseUrl, apiKey, model, contextWindow, architecture);
                     case AgentPresetKind.WorkBuddy:
-                        return ConfigureWorkBuddy(baseUrl, apiKey, model);
+                        return ConfigureWorkBuddy(baseUrl, apiKey, model, architecture);
                     default:
                         return PrepareQoder(baseUrl, apiKey, model);
                 }
@@ -359,12 +1128,13 @@ namespace BasaltLauncher
         }
 
         private static AgentPresetOutcome ConfigureDsh(string baseUrl, string apiKey,
-            string model, long contextWindow)
+            string model, long contextWindow, string architecture = null)
         {
             List<string> configs = FindDshConfigTargets();
             if (configs.Count == 0)
             {
                 if (!Directory.Exists(DshHome) &&
+                    FindKnownAppDirectory(false) == null &&
                     FindShortcut("DeepSeek Harness") == null)
                 {
                     return NotInstalled("DeepSeek Harness");
@@ -378,11 +1148,12 @@ namespace BasaltLauncher
 
             string dshModel = model ?? "";
             var updates = new List<KeyValuePair<string, string>>();
+            var credentialRoots = new List<string>();
             foreach (string config in configs)
             {
                 string original = File.ReadAllText(config);
-                string updated = PatchDshProvider(original, baseUrl, dshModel, contextWindow);
-                updated = PatchDshDefaultModel(updated, dshModel);
+                string updated = PatchDshProvider(original, baseUrl, dshModel, contextWindow, architecture);
+                updated = PatchDshDefaultModelCore(updated, dshModel, architecture);
                 if (!Regex.IsMatch(updated, @"(?m)^\s*basalt-qwen:\s*$"))
                 {
                     return new AgentPresetOutcome
@@ -392,22 +1163,28 @@ namespace BasaltLauncher
                     };
                 }
                 updates.Add(new KeyValuePair<string, string>(config, updated));
+                AddDistinctPath(credentialRoots, DshRootForConfig(config));
             }
             foreach (KeyValuePair<string, string> update in updates)
             {
                 Backup(update.Key);
                 WriteUtf8(update.Key, update.Value);
             }
-            EnsureDshCredential(apiKey);
+            foreach (string credentialRoot in credentialRoots)
+            {
+                EnsureDshCredential(apiKey, credentialRoot);
+            }
 
             return new AgentPresetOutcome
             {
                 Applied = true,
-                Message = "DeepSeek Harness 已配置：图片识别、思考已开启，默认最高思考等级；重启软件后生效。"
+                Message = "DeepSeek Harness 已配置：图片识别、思考已开启，默认思考等级为 " +
+                    DefaultReasoningEffort(model, architecture) + "；重启软件后生效。"
             };
         }
 
-        private static AgentPresetOutcome ConfigureWorkBuddy(string baseUrl, string apiKey, string model)
+        private static AgentPresetOutcome ConfigureWorkBuddy(string baseUrl, string apiKey, string model,
+            string architecture = null)
         {
             List<string> files = FindWorkBuddyConfigFiles();
             if (files.Count == 0)
@@ -439,7 +1216,7 @@ namespace BasaltLauncher
                 string updated;
                 string error;
                 if (!TryBuildWorkBuddyConfig(serializer, original, baseUrl, apiKey, model,
-                        out updated, out error))
+                        out updated, out error, architecture))
                 {
                     return new AgentPresetOutcome { Applied = false, Message = error };
                 }
@@ -462,12 +1239,21 @@ namespace BasaltLauncher
             return new AgentPresetOutcome
             {
                 Applied = true,
-                Message = "WorkBuddy 已配置：图片识别、思考已开启，默认最高思考等级；重启软件后生效。"
+                Message = "WorkBuddy 已配置：图片识别、思考已开启，默认思考等级为 " +
+                    DefaultReasoningEffort(model, architecture) + "；重启软件后生效。"
             };
         }
 
         private static bool TryBuildWorkBuddyConfig(JavaScriptSerializer serializer, string original,
             string baseUrl, string apiKey, string model, out string updated, out string error)
+        {
+            return TryBuildWorkBuddyConfig(serializer, original, baseUrl, apiKey, model,
+                out updated, out error, null);
+        }
+
+        private static bool TryBuildWorkBuddyConfig(JavaScriptSerializer serializer, string original,
+            string baseUrl, string apiKey, string model, out string updated, out string error,
+            string architecture)
         {
             updated = null;
             error = null;
@@ -534,8 +1320,8 @@ namespace BasaltLauncher
             target["useCustomProtocol"] = false;
 
             var reasoning = new Dictionary<string, object>();
-            reasoning["defaultEffort"] = DefaultReasoningEffort(model);
-            reasoning["supportedEfforts"] = new ArrayList(ReasoningEfforts(model));
+            reasoning["defaultEffort"] = DefaultReasoningEffort(model, architecture);
+            reasoning["supportedEfforts"] = new ArrayList(ReasoningEfforts(model, architecture));
             reasoning["canDisableThinking"] = false;
             target["reasoning"] = reasoning;
             target["maxInputTokens"] = 524000;
@@ -614,35 +1400,56 @@ namespace BasaltLauncher
         private static List<string> FindDshConfigTargets()
         {
             var targets = new List<string>();
-            string root = DshHome;
-            if (!Directory.Exists(root))
+            foreach (string root in DshHomeRoots())
             {
-                return targets;
-            }
-
-            string profile = FindDshProfileConfig(root);
-            if (profile != null)
-            {
-                targets.Add(profile);
-            }
-
-            string homePatch = Path.Combine(root, "cordis.patch.yml");
-            if (File.Exists(homePatch) &&
-                (profile == null || !SamePath(profile, homePatch)) &&
-                (profile == null || DshPatchTouchesModels(SafeRead(homePatch))))
-            {
-                targets.Add(homePatch);
-            }
-
-            if (targets.Count == 0)
-            {
-                string settings = Path.Combine(root, "settings.yaml");
-                if (File.Exists(settings))
+                if (!Directory.Exists(root))
                 {
-                    targets.Add(settings);
+                    continue;
+                }
+
+                string profile = FindDshProfileConfig(root);
+                if (profile != null)
+                {
+                    AddDistinctPath(targets, profile);
+                }
+
+                string homePatch = Path.Combine(root, "cordis.patch.yml");
+                if (File.Exists(homePatch) &&
+                    (profile == null || !SamePath(profile, homePatch)) &&
+                    (profile == null || DshPatchTouchesModels(SafeRead(homePatch))))
+                {
+                    AddDistinctPath(targets, homePatch);
+                }
+
+                if (profile == null && !File.Exists(homePatch))
+                {
+                    string settings = Path.Combine(root, "settings.yaml");
+                    if (File.Exists(settings))
+                    {
+                        AddDistinctPath(targets, settings);
+                    }
                 }
             }
             return targets;
+        }
+
+        private static string DshRootForConfig(string config)
+        {
+            try
+            {
+                string directory = Path.GetDirectoryName(Path.GetFullPath(config));
+                string parent = string.IsNullOrEmpty(directory) ? null : Path.GetDirectoryName(directory);
+                if (!string.IsNullOrEmpty(parent) &&
+                    string.Equals(Path.GetFileName(parent), "profiles", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Path.GetDirectoryName(parent);
+                }
+                return directory;
+            }
+            catch
+            {
+                return DshHome;
+            }
         }
 
         private static string FindDshProfileConfig(string root)
@@ -720,7 +1527,8 @@ namespace BasaltLauncher
             return Directory.Exists(Path.Combine(Home, ".workbuddy")) ||
                    Directory.Exists(Path.Combine(Home, ".workbuddy-ai")) ||
                    FindWorkBuddyConfigFiles().Count > 0 ||
-                   FindShortcut("WorkBuddy", "WorkBuddy AI") != null;
+                   FindKnownAppDirectory(true) != null ||
+                   FindShortcut("WorkBuddy", "WorkBuddy AI", "CodeBuddy") != null;
         }
 
         private static List<string> FindWorkBuddyCreateRoots()
@@ -731,7 +1539,35 @@ namespace BasaltLauncher
                 string root = Path.Combine(Home, name);
                 if (Directory.Exists(root))
                 {
-                    roots.Add(root);
+                    AddDistinctPath(roots, root);
+                }
+            }
+            foreach (string variable in new[]
+            {
+                "WORKBUDDY_HOME", "WORKBUDDY_DATA_DIR", "WORKBUDDY_CONFIG_DIR", "CODEBUDDY_HOME"
+            })
+            {
+                string expanded = ExpandHomePath(Environment.GetEnvironmentVariable(variable));
+                if (expanded != null && Directory.Exists(expanded))
+                {
+                    AddDistinctPath(roots, expanded);
+                }
+            }
+            string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            foreach (string baseDir in new[] { roaming, local })
+            {
+                if (string.IsNullOrWhiteSpace(baseDir) || !Directory.Exists(baseDir))
+                {
+                    continue;
+                }
+                foreach (string name in new[] { "WorkBuddy", "CodeBuddy", "workbuddy", "codebuddy" })
+                {
+                    string candidate = Path.Combine(baseDir, name);
+                    if (Directory.Exists(candidate))
+                    {
+                        AddDistinctPath(roots, candidate);
+                    }
                 }
             }
             return roots;
@@ -739,7 +1575,123 @@ namespace BasaltLauncher
 
         private static List<string> FindWorkBuddyConfigFiles()
         {
-            return FindWorkBuddyConfigFiles(Home);
+            List<string> files = FindWorkBuddyConfigFiles(Home);
+            string install = FindKnownAppDirectory(true);
+            var candidates = new List<string>();
+
+            foreach (string variable in new[]
+            {
+                "WORKBUDDY_HOME", "WORKBUDDY_DATA_DIR", "WORKBUDDY_CONFIG_DIR", "CODEBUDDY_HOME"
+            })
+            {
+                string expanded = ExpandHomePath(Environment.GetEnvironmentVariable(variable));
+                if (expanded != null)
+                {
+                    AddWorkBuddySearchDir(candidates, expanded);
+                }
+            }
+
+            string[] homePatterns = { ".workbuddy*", ".codebuddy*" };
+            foreach (string pattern in homePatterns)
+            {
+                try
+                {
+                    foreach (string dir in Directory.GetDirectories(Home, pattern))
+                    {
+                        AddWorkBuddySearchDir(candidates, dir);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            foreach (string baseDir in new[] { roaming, local })
+            {
+                if (string.IsNullOrWhiteSpace(baseDir) || !Directory.Exists(baseDir))
+                {
+                    continue;
+                }
+                try
+                {
+                    foreach (string dir in Directory.GetDirectories(baseDir))
+                    {
+                        string key = NormalizeNameKey(Path.GetFileName(dir));
+                        if (key.Equals("workbuddy", StringComparison.Ordinal) ||
+                            key.Equals("workbuddyai", StringComparison.Ordinal) ||
+                            key.Equals("codebuddy", StringComparison.Ordinal) ||
+                            key.Equals("codebuddycn", StringComparison.Ordinal))
+                        {
+                            AddWorkBuddySearchDir(candidates, dir);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(install))
+            {
+                AddWorkBuddySearchDir(candidates, install);
+            }
+
+            foreach (string candidate in candidates)
+            {
+                if (File.Exists(candidate) && IsWorkBuddyArrayFile(candidate))
+                {
+                    AddDistinctPath(files, candidate);
+                }
+            }
+            return files;
+        }
+
+        /// <summary>
+        /// Adds models.json directly under a discovered app data root and in
+        /// a couple of conventional one-level subfolders, without walking the
+        /// whole installation tree.
+        /// </summary>
+        private static void AddWorkBuddySearchDir(List<string> candidates, string directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                return;
+            }
+            string[] direct =
+            {
+                Path.Combine(directory, "models.json"),
+                Path.Combine(directory, "data", "models.json"),
+                Path.Combine(directory, "config", "models.json"),
+                Path.Combine(directory, "configs", "models.json"),
+                Path.Combine(directory, "userData", "models.json")
+            };
+            foreach (string file in direct)
+            {
+                AddDistinctPath(candidates, file);
+            }
+            try
+            {
+                int inspected = 0;
+                foreach (string child in Directory.GetDirectories(directory))
+                {
+                    if (inspected++ >= 12)
+                    {
+                        break;
+                    }
+                    string name = (Path.GetFileName(child) ?? "").ToLowerInvariant();
+                    if (name == "node_modules" || name == "resources" || name == "locales" ||
+                        name == "cache" || name == "logs" || name == "versions")
+                    {
+                        continue;
+                    }
+                    AddDistinctPath(candidates, Path.Combine(child, "models.json"));
+                }
+            }
+            catch
+            {
+            }
         }
 
         internal static List<string> FindWorkBuddyConfigFiles(string home)
@@ -779,13 +1731,18 @@ namespace BasaltLauncher
 
         private static string PatchDshDefaultModel(string text, string model)
         {
+            return PatchDshDefaultModelCore(text, model, null);
+        }
+
+        private static string PatchDshDefaultModelCore(string text, string model, string architecture)
+        {
             string normalized = (text ?? "").Replace("\r\n", "\n");
             string block = "- id: agent-default-model\n" +
                            "  name: \"@deepseek-ai/dsh-agent-default-model\"\n" +
                            "  config:\n" +
                            "    provider: basalt-qwen\n" +
                            "    model: " + YamlScalar(model) + "\n" +
-                           "    reasoningEffort: " + DefaultReasoningEffort(model);
+                           "    reasoningEffort: " + DefaultReasoningEffort(model, architecture);
 
             Match match = DshDefaultBlock.Match(normalized);
             if (!match.Success)
@@ -818,6 +1775,12 @@ namespace BasaltLauncher
         internal static string PatchDshProvider(string text, string baseUrl, string model,
             long contextWindow)
         {
+            return PatchDshProvider(text, baseUrl, model, contextWindow, null);
+        }
+
+        internal static string PatchDshProvider(string text, string baseUrl, string model,
+            long contextWindow, string architecture)
+        {
             text = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
             text = NormalizeDshProviderLayout(text);
             Match provider = DshBasaltProvider.Match(text);
@@ -829,7 +1792,7 @@ namespace BasaltLauncher
                 string parent = indent >= 2
                     ? provider.Groups["indent"].Value.Substring(0, indent - 2)
                     : "";
-                string replacement = BuildDshProviderBlock(parent, baseUrl, model, contextWindow);
+                string replacement = BuildDshProviderBlock(parent, baseUrl, model, contextWindow, architecture);
                 return text.Substring(0, start) + replacement +
                        (end < text.Length ? "\n" : "") + text.Substring(end);
             }
@@ -848,7 +1811,7 @@ namespace BasaltLauncher
                     if (lineEnd < 0) lineEnd = segment.Length;
                     string indent = emptyProviders.Groups["indent"].Value;
                     string replacement = indent + "providers:\n" +
-                                         BuildDshProviderBlock(indent, baseUrl, model, contextWindow);
+                                         BuildDshProviderBlock(indent, baseUrl, model, contextWindow, architecture);
                     string newSegment = segment.Substring(0, emptyProviders.Index) +
                                         replacement + segment.Substring(lineEnd);
                     return text.Substring(0, entryStart) + newSegment + text.Substring(entryEnd);
@@ -860,7 +1823,7 @@ namespace BasaltLauncher
                     int lineEnd = segment.IndexOf('\n', providersLine.Index);
                     if (lineEnd < 0) lineEnd = segment.Length;
                     string indent = providersLine.Groups["indent"].Value;
-                    string block = BuildDshProviderBlock(indent, baseUrl, model, contextWindow);
+                    string block = BuildDshProviderBlock(indent, baseUrl, model, contextWindow, architecture);
                     string newSegment = segment.Substring(0, lineEnd) + "\n" + block +
                                         segment.Substring(lineEnd);
                     return text.Substring(0, entryStart) + newSegment + text.Substring(entryEnd);
@@ -874,7 +1837,7 @@ namespace BasaltLauncher
                     string indent = configLine.Groups["indent"].Value;
                     string replacement = indent + "config:\n" +
                                          indent + "  providers:\n" +
-                                         BuildDshProviderBlock(indent + "  ", baseUrl, model, contextWindow);
+                                         BuildDshProviderBlock(indent + "  ", baseUrl, model, contextWindow, architecture);
                     string newSegment = segment.Substring(0, configLine.Index) +
                                         replacement + segment.Substring(lineEnd);
                     return text.Substring(0, entryStart) + newSegment + text.Substring(entryEnd);
@@ -894,7 +1857,7 @@ namespace BasaltLauncher
                 }
                 string added = childIndent + "config:\n" +
                                childIndent + "  providers:\n" +
-                               BuildDshProviderBlock(childIndent + "  ", baseUrl, model, contextWindow);
+                               BuildDshProviderBlock(childIndent + "  ", baseUrl, model, contextWindow, architecture);
                 string rebuilt = segment.TrimEnd('\n') + "\n" + added + "\n";
                 return text.Substring(0, entryStart) + rebuilt + text.Substring(entryEnd);
             }
@@ -907,7 +1870,7 @@ namespace BasaltLauncher
                 {
                     string parent = empty.Groups[1].Value;
                     string replacement = parent + "providers:\n" +
-                                         BuildDshProviderBlock(parent, baseUrl, model, contextWindow);
+                                         BuildDshProviderBlock(parent, baseUrl, model, contextWindow, architecture);
                     string suffix = text.Substring(empty.Index + empty.Length);
                     if (suffix.Length > 0 && !suffix.StartsWith("\n", StringComparison.Ordinal) &&
                         !suffix.StartsWith("\r", StringComparison.Ordinal))
@@ -921,7 +1884,7 @@ namespace BasaltLauncher
                 if (providers.Success)
                 {
                     string parent = providers.Groups["indent"].Value;
-                    string block = BuildDshProviderBlock(parent, baseUrl, model, contextWindow);
+                    string block = BuildDshProviderBlock(parent, baseUrl, model, contextWindow, architecture);
                     string suffix = text.Substring(providers.Index + providers.Length);
                     if (suffix.Length > 0 && !suffix.StartsWith("\n", StringComparison.Ordinal) &&
                         !suffix.StartsWith("\r", StringComparison.Ordinal))
@@ -939,7 +1902,7 @@ namespace BasaltLauncher
                 return text;
             }
 
-            string entryBlock = BuildDshPiAiEntry(baseUrl, model, contextWindow).TrimEnd('\n');
+            string entryBlock = BuildDshPiAiEntry(baseUrl, model, contextWindow, architecture).TrimEnd('\n');
             Match emptyArray = DshEmptyTopLevelArray.Match(text);
             if (emptyArray.Success)
             {
@@ -959,13 +1922,14 @@ namespace BasaltLauncher
             return trimmed + "\n" + entryBlock + "\n";
         }
 
-        private static string BuildDshPiAiEntry(string baseUrl, string model, long contextWindow)
+        private static string BuildDshPiAiEntry(string baseUrl, string model, long contextWindow,
+            string architecture)
         {
             return "- id: llm-pi-ai\n" +
                    "  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n" +
                    "  config:\n" +
                    "    providers:\n" +
-                   BuildDshProviderBlock("    ", baseUrl, model, contextWindow) + "\n";
+                   BuildDshProviderBlock("    ", baseUrl, model, contextWindow, architecture) + "\n";
         }
 
         private static string NormalizeDshProviderLayout(string text)
@@ -978,15 +1942,22 @@ namespace BasaltLauncher
         internal static string BuildDshProviderBlock(
             string parentIndent, string baseUrl, string model, long contextWindow)
         {
+            return BuildDshProviderBlock(parentIndent, baseUrl, model, contextWindow, null);
+        }
+
+        internal static string BuildDshProviderBlock(
+            string parentIndent, string baseUrl, string model, long contextWindow,
+            string architecture)
+        {
             string child = parentIndent + "  ";
             string field = child + "  ";
-            string effort = DefaultReasoningEffort(model);
+            string effort = DefaultReasoningEffort(model, architecture);
             long window = contextWindow > 0
                 ? contextWindow
                 : SetupWizardForm.ContextTokens[SetupWizardForm.DefaultContextIndex];
             string windowText = window.ToString(CultureInfo.InvariantCulture);
             var rows = new List<string>();
-            foreach (string level in ReasoningEfforts(model))
+            foreach (string level in ReasoningEfforts(model, architecture))
                 rows.Add(field + "    " + level + ": " + level);
             string levels = string.Join("\n", rows.ToArray());
             return child + "basalt-qwen:\n" +
@@ -1020,18 +1991,53 @@ namespace BasaltLauncher
 
         internal static string[] ReasoningEfforts(string model)
         {
-            string id = Regex.Replace((model ?? "").ToLowerInvariant(), "[^a-z0-9]", "");
-            if (id.Contains("qwen4")) return new[] { "low", "high", "xhigh" };
+            return ReasoningEfforts(model, null);
+        }
+
+        internal static string[] ReasoningEfforts(string model, string architecture)
+        {
+            string raw = (model ?? "").ToLowerInvariant();
+            string id = Regex.Replace(raw, "[^a-z0-9]", "");
+            string arch = Regex.Replace((architecture ?? "").ToLowerInvariant(), "[^a-z0-9]", "");
+            bool chineseQwen4 = raw.Contains("千问4") || raw.Contains("千问四") ||
+                                raw.Contains("qwen四");
+            if (id.Contains("qwen4") || chineseQwen4)
+                return new[] { "low", "high", "xhigh" };
             if (id.Contains("museglimmer") || id.Contains("qwen38"))
-                return new[] { "low", "medium", "high", "xhigh" };
+            {
+                if (id.Contains("museglimmer")) return new[] { "low", "medium", "high", "xhigh" };
+                return new[] { "low", "medium", "xhigh" };
+            }
             if (id.Contains("ernie55")) return new[] { "low", "medium", "high" };
             if (id.Contains("mistral5")) return new[] { "low", "high", "max" };
+            if (id.Contains("deepseekv41") || id.Contains("deepseek41"))
+                return new[] { "low", "high", "max" };
+            // The selected model may use a custom alias that carries no family
+            // name; the inspected architecture still identifies the family.
+            if (arch.Contains("qwen4")) return new[] { "low", "high", "xhigh" };
+            if (arch.Contains("museglimmer")) return new[] { "low", "medium", "high", "xhigh" };
+            if (arch.Contains("qwen38")) return new[] { "low", "medium", "xhigh" };
+            if (arch.Contains("ernie55")) return new[] { "low", "medium", "high" };
+            if (arch.Contains("mistral5")) return new[] { "low", "high", "max" };
+            if (arch.Contains("deepseek41")) return new[] { "low", "high", "max" };
             return new[] { "low", "medium", "high", "max" };
         }
 
         private static string DefaultReasoningEffort(string model)
         {
-            string[] levels = ReasoningEfforts(model);
+            return DefaultReasoningEffort(model, null);
+        }
+
+        private static string DefaultReasoningEffort(string model, string architecture)
+        {
+            string[] levels = ReasoningEfforts(model, architecture);
+            // Official model-card / template defaults: Qwen4, Mistral 5, DeepSeek
+            // 4.1 and ERNIE 5.5 default to high; Qwen3.8 and Muse Glimmer default
+            // to xhigh; unknown families keep their previous top-level default.
+            if (levels.Length == 3 && levels[0] == "low" &&
+                ((levels[1] == "high" && (levels[2] == "xhigh" || levels[2] == "max")) ||
+                 (levels[1] == "medium" && levels[2] == "high")))
+                return "high";
             return levels[levels.Length - 1];
         }
 
@@ -1075,8 +2081,27 @@ namespace BasaltLauncher
 
         private static void EnsureDshCredential(string apiKey)
         {
-            string root = DshHome;
+            EnsureDshCredential(apiKey, DshHome);
+        }
+
+        private static void EnsureDshCredential(string apiKey, string root)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                root = DshHome;
+            }
             string file = Path.Combine(root, ".credentials.yaml");
+            if (!Directory.Exists(root))
+            {
+                try
+                {
+                    Directory.CreateDirectory(root);
+                }
+                catch
+                {
+                    return;
+                }
+            }
             string key = string.IsNullOrWhiteSpace(apiKey) ? "local" : apiKey.Trim();
             if (File.Exists(file))
             {
@@ -1503,7 +2528,21 @@ namespace BasaltLauncher
 
         private static bool RemoveDshCredential()
         {
-            string file = Path.Combine(DshHome, ".credentials.yaml");
+            bool changed = false;
+            foreach (string root in DshHomeRoots())
+            {
+                changed |= RemoveDshCredential(root);
+            }
+            return changed;
+        }
+
+        private static bool RemoveDshCredential(string root)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                return false;
+            }
+            string file = Path.Combine(root, ".credentials.yaml");
             if (!File.Exists(file))
             {
                 return false;
@@ -1754,24 +2793,7 @@ namespace BasaltLauncher
 
         private static string FindShortcut(params string[] names)
         {
-            var roots = new List<string>();
-            AddRoot(roots, Environment.GetFolderPath(Environment.SpecialFolder.StartMenu));
-            AddRoot(roots, Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu));
-            AddRoot(roots, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
-            AddRoot(roots, Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory));
-
-            var files = new List<string>();
-            foreach (string root in roots)
-            {
-                try
-                {
-                    files.AddRange(Directory.GetFiles(root, "*.lnk",
-                        SearchOption.AllDirectories));
-                }
-                catch
-                {
-                }
-            }
+            List<string> files = EnumerateShortcutFiles();
 
             // Prefer an exact shortcut name. WorkBuddy, for example, also ships
             // a "WorkBuddy 积分挂件" shortcut that must not be launched instead
@@ -1779,6 +2801,10 @@ namespace BasaltLauncher
             foreach (string file in files)
             {
                 string name = Path.GetFileNameWithoutExtension(file);
+                if (IsWidgetShortcutName(name))
+                {
+                    continue;
+                }
                 foreach (string wanted in names)
                 {
                     if (string.Equals(name, wanted, StringComparison.OrdinalIgnoreCase))
@@ -1791,6 +2817,10 @@ namespace BasaltLauncher
             foreach (string file in files)
             {
                 string name = Path.GetFileNameWithoutExtension(file);
+                if (IsWidgetShortcutName(name))
+                {
+                    continue;
+                }
                 foreach (string wanted in names)
                 {
                     if (name.IndexOf(wanted, StringComparison.OrdinalIgnoreCase) >= 0)

@@ -57,8 +57,8 @@ namespace BasaltLauncher
                             (reasonEn.Length > 0 ? reasonEn : "This build is not confirmed to support this model format.") +
                             " (" + channel.LabelEn + (string.IsNullOrWhiteSpace(channel.DisplayVersion) ? "" : " " + channel.DisplayVersion) + ")");
                         result.Advice.Add(UiLanguage.T(
-                            "社区版本使用独立版本号，不与官方 0.8.0 门槛直接比较；可改用支持该格式的渠道（官方 Basalt 0.8.0+ 或已确认的 Basalt-Ada），无需重新下载模型。",
-                            "Community builds use their own version scheme and are not compared directly to the 0.8.0 threshold; use a channel that supports this format (official Basalt 0.8.0+ or confirmed Basalt-Ada) without re-downloading the model."));
+                            "社区版本使用独立版本号，不与官方 0.8.0 门槛直接比较；可改用支持该格式的渠道（官方 Basalt 0.8.0+ 或已确认的 Basalt-Ada / Basalt-Ampere），无需重新下载模型。",
+                            "Community builds use their own version scheme and are not compared directly to the 0.8.0 threshold; use a channel that supports this format (official Basalt 0.8.0+ or confirmed Basalt-Ada / Basalt-Ampere) without re-downloading the model."));
                         return result;
                     }
                     if (string.IsNullOrWhiteSpace(engineVersion))

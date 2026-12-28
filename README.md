@@ -4,9 +4,16 @@
 
 启动器只负责启动、停止、监控和配置 Basalt，不包含 Basalt 引擎源码、Python 运行环境或模型文件。
 
-> 当前版本 `3.1.28`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
+> 当前版本 `3.1.30`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
 
-## 3.1.28 更新内容
+## 3.1.30 更新内容
+
+- **全新单窗口界面**：重构侧栏单窗口布局，升级浅色/暗色主题与切页动画，优化冷启动体验。
+- **空闲自动休眠与请求自动唤醒（实验性）**：空闲定时支持秒/分钟设置，休眠释放显存与内存后收到请求可自动唤醒。
+- **局域网共享与 Kaelo 配对**：新增实时访问拓扑、扫码连接与本机 Web UI 免密入口，支持 Kaelo 手机端局域网发现与一键配对。
+- **引擎更新链路修复**：修复旧版官方压缩包检查更新误报及社区渠道限流回退问题。
+
+### 3.1.28 更新内容
 
 - **三档求解器与跨架构路由收敛**：重构质量/速度档位预算边界——质量档在满足显存与主机内存余量下拓宽无损 FP16 KV 常驻与 MTP 投机注意环（受活动上下文上限钳制）；速度档收敛宽松投机验证阈值并引入基于架构能力与专家溢出占比（Spill Ratio）的分段路由偏置/尾跳过门禁，对非 Qwen4 MoE 架构及极度溢出拓扑自动回退架构标定默认值，兼顾吞吐拉伸与跨硬件稳定性。
 - **内置基准评测管线与序列回溯**：运行记录模块集成原生四阶段基准测试引擎（`Conversation` / `Structured JSON` / `Prose` / `Prefill (16K)`），内置确定性 PRNG 语料填充、`/v1/models` 与 `/metrics` 双源就绪预检及可取消异步执行；支持基准序列特征识别与历史记录指标回溯聚合。
@@ -51,7 +58,7 @@
 ## 适配范围
 
 - **系统**：Windows 10/11 x64（.NET Framework 4.8）与 Windows ARM64（.NET Framework 4.8.1），分别使用独立安装包。
-- **显卡与渠道**：官方 Basalt 在 x64 支持 NVIDIA Blackwell（sm_120）主卡，覆盖 RTX 50 系列；在 ARM64 本地推理仅面向带兼容 NVIDIA Blackwell（sm_121，如 RTX Spark N1X）的设备，普通骁龙等 ARM 笔记本不提供 CUDA 推理能力。Basalt-Ada 与 Basalt-RTX40 为 Windows x64 社区渠道，仅接受已确认的 sm_89（RTX 40 系）主卡；Basalt-Ada 作为默认社区推荐，Basalt-RTX40 作为备选。驱动要求按平台区分：Windows x64 需 NVIDIA R580 分支或更新（CUDA 13.0.x）；Windows 11 ARM64 本地推理需 NVIDIA R616 分支或更新（RTX Spark / CUDA 13.5，616.41 是 CUDA 13.4 的首个命名版本）。无法读取或解析驱动版本时，诊断会标记为“未验证”，不会视为已满足；实际可用性取决于模型、显存、上下文和启动前预检。
+- **显卡与渠道**：官方 Basalt 在 x64 支持 NVIDIA Blackwell（sm_120）主卡，覆盖 RTX 50 系列；在 ARM64 本地推理仅面向带兼容 NVIDIA Blackwell（sm_121，如 RTX Spark N1X）的设备，普通骁龙等 ARM 笔记本不提供 CUDA 推理能力。Windows x64 上的 RTX 30 系（sm_86）可使用 Basalt-Ampere。Basalt-Ada 与 Basalt-RTX40 为 Windows x64 社区渠道，仅接受已确认的 sm_89（RTX 40 系）主卡；Basalt-Ada 作为默认社区推荐，Basalt-RTX40 作为备选。驱动要求按平台区分：Windows x64 需 NVIDIA R580 分支或更新（CUDA 13.0.x）；Windows 11 ARM64 本地推理需 NVIDIA R616 分支或更新（RTX Spark / CUDA 13.5，616.41 是 CUDA 13.4 的首个命名版本）。无法读取或解析驱动版本时，诊断会标记为“未验证”，不会视为已满足；实际可用性取决于模型、显存、上下文和启动前预检。
 - **不支持**：AMD / Intel 显卡、未配备兼容 NVIDIA Blackwell GPU 的 ARM64 设备、ARM64 社区渠道、macOS、Linux。
 
 ### 引擎渠道与校验边界
@@ -59,19 +66,19 @@
 | 渠道 | 适用主卡 | 校验与更新方式 |
 | --- | --- | --- |
 | 官方 Basalt（`jesdga95/basalt`） | x64：Blackwell sm_120（RTX 50 系）；ARM64：兼容 sm_121 设备 | 官方签名清单 `release.json` + MiniSign + SHA-256；保留官方在线更新与恢复机制 |
-| Basalt-Ada（第三方社区，`KurrynDev13/Basalt-Ada`） | Windows x64 已确认 sm_89（RTX 40 系）主卡 | 固定版本 `v0.8.0-ada.1` 与固定资产 SHA-256；不受官方 MiniSign 保护，不跟随 latest，当前仅支持单主卡 |
-| Basalt-RTX40（第三方社区，`FahadAlAlawi/basalt-RTX40`） | Windows x64 已确认 sm_89（RTX 40 系）主卡，Basalt-Ada 的备选 | 固定版本 `Basalt-RTX40-v0.3.12` 与固定资产 SHA-256；不受官方 MiniSign 保护，不跟随 latest，当前仅支持单主卡 |
+| Basalt-Ampere（第三方社区，[dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere/releases)） | Windows x64 已确认 sm_86（RTX 30 系）主卡 | 同仓库正式版更新，校验 GitHub SHA-256，单主卡 |
+| Basalt-Ada（第三方社区，`KurrynDev13/Basalt-Ada`） | Windows x64 已确认 sm_89（RTX 40 系）主卡 | 同仓库正式版更新，校验 GitHub SHA-256，单主卡 |
+| Basalt-RTX40（第三方社区，`FahadAlAlawi/basalt-RTX40`） | Windows x64 已确认 sm_89（RTX 40 系）主卡，Basalt-Ada 的备选 | 同仓库正式版更新，校验 GitHub SHA-256，单主卡 |
 
-选择空目录在线配置时会优先采用当前明确保存且可识别的物理主卡 UUID：没有明确主卡时，有兼容 Blackwell 推荐官方，否则有已确认 sm_89 推荐 Basalt-Ada 并标注 RTX40 为备选；仅不兼容卡显示“暂无兼容主卡”，信息不足显示“待检测”，不会默认推荐官方或自动下载。用户仍可手动选择渠道，切换不兼容渠道会明确提示，实际启动预检仍按当前渠道主卡规则拒绝不兼容显卡。每个渠道的识别、下载、来源记录、选卡偏好与更新互不覆盖。
+选择空目录在线配置时会优先采用当前明确保存且可识别的物理主卡 UUID：没有明确主卡时，有兼容 Blackwell 推荐官方，否则有已确认 sm_89 推荐 Basalt-Ada 并标注 RTX40 为备选，只有 sm_86 兼容时推荐 Basalt-Ampere；仅不兼容卡显示“暂无兼容主卡”，信息不足显示“待检测”，不会默认推荐官方或自动下载。用户仍可手动选择渠道，切换不兼容渠道会明确提示，实际启动预检仍按当前渠道主卡规则拒绝不兼容显卡。每个渠道的识别、下载、来源记录、选卡偏好与更新互不覆盖。
 
 ## 功能
 
 - 启动 / 停止 Basalt 服务，监控显存、内存、专家数量、上下文占用和 60 秒连续解码/预填充速度趋势图
-- 智能自动调优与 22 项性能参数调优：按显卡显存、算力/带宽、物理内存与页面文件两级预算提供 **质量 / 平衡 / 速度** 三档建议，支持 22 项参数 JSON 一键导出与跨模型安全导入
+- 智能自动调优与 25 项性能参数调优：按显卡显存、算力/带宽、物理内存与页面文件两级预算提供 **质量 / 平衡 / 速度** 三档建议，支持 25 项参数 JSON 一键导出与跨模型安全导入
 - 竖版性能悬浮窗（全部 / 仅速度 / 仅硬件 / 精简 4 种模式、40%–100% 透明度）与 **跟随系统 / 浅色模式 / 暗色模式** 主题切换
 - 64K / 128K / 192K / 256K / 384K / 512K / 768K / 1M 八档上下文切换，主界面与配置向导共用同一组预设和配置文件
-- 配置向导内置中文 / English 切换，支持局域网共享（LAN）与空闲自动停止服务
-- 配置向导与主界面始终跟随 Windows 系统缩放，并按屏幕可用空间限制实际比例，不提供手动缩放设置。
+- 设置页支持中文 / English 语言切换、界面缩放、空闲自动停止（支持秒/分钟）与 **请求自动唤醒（实验性功能）**；局域网共享支持扫码连接与 Kaelo 手机端自动发现及一键免密配对
 
 | 档位 | 配置文件 | 最大 token |
 | --- | --- | --- |
@@ -96,30 +103,30 @@
 
 - 从 `models` 目录识别可用的 `.basalt` 模型
 - 多显卡配置：支持主显卡、副显卡和停用角色，保存前检查模型与 GPU 约束
-- 首次启动配置向导：选择已有运行目录、选择空目录立即在线配置，或导入本地 ZIP 到指定目录；统一支持官方 Basalt、Basalt-Ada、Basalt-RTX40 三个渠道，自动配置对应的 Python 与 CUDA 运行环境。空目录在线配置会按物理主卡给出渠道建议并保留手动选择，详情与操作说明见 `assets/guide.html`（安装后位于 `Docs\guide.html`）
+- 首次启动配置向导：选择已有运行目录、选择空目录立即在线配置，或导入本地 ZIP 到指定目录；统一支持官方 Basalt、Basalt-Ampere、Basalt-Ada、Basalt-RTX40 四个渠道，自动配置对应的 Python 与 CUDA 运行环境。空目录在线配置会按物理主卡给出渠道建议并保留手动选择，详情与操作说明见 `assets/guide.html`（安装后位于 `Docs\guide.html`）
 - 官方引擎恢复：对未认证的旧官方目录，可用同版官方 ZIP 或同版官方下载在只读核对后恢复官方身份；历史版本缺少签名清单时准确提示并保留旧目录，可继续使用旧目录或在新空目录安装已签名官方最新版并指向原 models，不绕过 MiniSign 签名
 - 自动检查 `bin\basalt.exe`、`serve`、Python 环境（`.venv` 或 `.basalt-runtime`）、配置和模型；同模型会保留有效调优，切换模型时将单模型预设按路径、别名和上下文保存到运行目录的 `console-profiles/`
-- 模型库内置官方目录与社区目录：官方页保留 12 个可下载的主目录包，社区页列出 7 个第三方 Basalt v2 构建；卡片显示最大上下文，下载前来自已核实目录，安装后以本地文件元数据为准。社区包不属于官方发布，下载前请自行确认来源、许可和安全风险
-- 运行记录保存在本地，支持导出 CSV；显示输入、输出、总量与缓存命中率（重复上下文计入输入）
+- 模型库内置官方目录与社区目录：官方页保留 16 个可下载的主目录包，社区页列出 7 个第三方 Basalt v2 构建；卡片显示最大上下文，下载前来自已核实目录，安装后以本地文件元数据为准。社区包不属于官方发布，下载前请自行确认来源、许可和安全风险
+- 运行记录保存在本地，支持导出 CSV 与内置 4 项顺序基准测试（日常对话 / 结构化 JSON / 长文写作 / 预填充 16K）；显示输入、输出、总量与缓存命中率（重复上下文计入输入）
 - 按模型架构自动校正 `kv`、`vision`、`prefill`、专家常驻/文件映射和草稿参数，避免换模型后被引擎拒绝；RTX 40 社区渠道按 sm_89 参与模型识别、调优、三档建议与单卡限制
 - Agent 配置查看与复制
-- 自动检查当前引擎的更新，确认后安装。官方版、Basalt-Ada 和 Basalt-RTX40 各自更新，不会互相替换
+- 自动检查当前引擎的更新，确认后安装。官方版、Basalt-Ampere、Basalt-Ada 和 Basalt-RTX40 各自更新，不会互相替换
 - 可选的“启动时打开 Web UI”开关
 - 自动寻找 Basalt 根目录；找不到时打开配置向导
 
 ## 运行前提
 
 - Windows 10/11 x64 + .NET Framework 4.8，或 Windows ARM64 + .NET Framework 4.8.1。
-- x64 主卡要求 NVIDIA Blackwell（sm_120）与 R580 分支或更新驱动（官方渠道），或已确认的 sm_89（RTX 40 系）主卡（社区渠道）；当前界面最多两张卡，社区渠道仅支持单主卡。ARM64 仅面向兼容的 NVIDIA Blackwell（sm_121，如 RTX Spark N1X）、R616 分支或更新驱动并采用统一内存预算，最多单卡。实际显存、模型和上下文组合以启动前 `--gpu-plan` 预检为准。
+- x64 主卡要求 NVIDIA Blackwell（sm_120）与 R580 分支或更新驱动（官方渠道），或已确认的 sm_86（RTX 30 系）、sm_89（RTX 40 系）主卡（社区渠道）；官方渠道 Muse 最多支持 8 张卡（split）、Mistral 最多支持 6 张卡（peer），其余模型最多 2 张卡，社区渠道仅支持单主卡。ARM64 仅面向兼容的 NVIDIA Blackwell（sm_121，如 RTX Spark N1X）、R616 分支或更新驱动并采用统一内存预算，最多单卡。实际显存、模型和上下文组合以启动前 `--gpu-plan` 预检为准。
 - 不需要用户单独安装 Python 或 CUDA Toolkit。配置向导会按所选渠道和原生架构选择对应的 Python 3.12 及以上环境（默认 3.13）与 CUDA 运行库（x64 CUDA 13.0.x，ARM64 CUDA 13.5.x）；优先复用兼容环境，现有 `.venv` 只要架构与版本匹配也可直接使用。
 - 首次在线安装默认优先使用国内镜像；镜像不可用时回退 GitHub、PyPI、python.org 等官方源。ARM64 环境使用独立的 `uv`、CUDA wheel 与运行环境缓存，不与 x64 混用；社区渠道使用固定 Windows x64 资产与固定资产 SHA-256 校验。
 
 ## 三种安装入口
 
-配置向导提供三种并列入口，三个引擎渠道均可使用：
+配置向导提供三种并列入口，四个引擎渠道均可使用：
 
-1. **选择已有运行目录**：识别目录内的引擎与渠道来源；官方、Basalt-Ada、Basalt-RTX40 的来源记录相互隔离，冲突或不完整目录不会被其他渠道覆盖。缺少运行环境时可自动配置 Python 与 CUDA。
-2. **选择空目录，立即在线配置**：按当前主卡给出官方 / Basalt-Ada / Basalt-RTX40 建议并允许手动选择；官方版使用官方签名清单与 MiniSign 校验，社区版下载固定版本并校验固定资产 SHA-256，随后自动配置对应 Python 与 CUDA 环境。三个版本都直接安装到所选空目录。
+1. **选择已有运行目录**：识别目录内的引擎与渠道来源；官方、Basalt-Ampere、Basalt-Ada、Basalt-RTX40 的来源记录相互隔离，冲突或不完整目录不会被其他渠道覆盖。缺少运行环境时可自动配置 Python 与 CUDA。
+2. **选择空目录，立即在线配置**：按当前主卡给出官方 / Basalt-Ampere / Basalt-Ada / Basalt-RTX40 建议并允许手动选择；官方版使用官方签名清单与 MiniSign 校验，社区版优先获取对应仓库最新正式版，获取失败时回退到内置版本，下载后校验 SHA-256，随后自动配置对应 Python 与 CUDA 环境。四个版本都直接安装到所选空目录。
 3. **导入本地 ZIP，指定安装目录**：选择本地压缩包并指定安装目标，先确认渠道来源和架构，再校验与解压并自动配置对应 Python、CUDA 环境；不属于该渠道或架构不匹配的包会被拒绝，不进行跨渠道覆盖。
 
 旧版未认证官方目录的恢复只做只读核对，不修改引擎本体、模型和配置。若该历史版本 Release 未提供签名清单 `release.json / release.json.minisig`，控制台会明确说明并保留当前目录：旧目录可继续使用，或在新空目录安装已签名的官方最新版并把模型目录指向原 `models`，不会绕过 MiniSign 签名、也不会用 GitHub 摘要代替官方签名；这类旧版本目前不能宣称自动原地升级。
@@ -131,7 +138,7 @@
 2. 把下载好的 `.basalt` 模型文件放进 `D:\Basalt\models`。没有 `models` 文件夹就新建一个；Windows 下 `Models` 也可以。
 3. 双击 `Basalt控制台.exe`。首次启动会自动打开“配置向导”。没有手动选择过目录时，默认使用 `D:\Basalt`；如果本机没有 D 盘，会回退到 `%LOCALAPPDATA%\Basalt`。
 4. 在“运行环境”里选择刚解压的目录；模型会自动出现在“模型”列表里。
-5. 如果目录没有 `.venv`，点“安装 Python 环境”；完成后选择上下文，点“保存配置”。缺失的 `basalt_config*.json` 会自动生成；切回已保存的模型时自动恢复匹配的预设。
+5. 如果目录没有 `.venv`，点“安装 Python 环境”（或“修复 / 更新环境”）；选中模型后点“保存配置”。缺失的 `basalt_config*.json` 会自动生成；切回已保存的模型时自动恢复匹配的预设，上下文档位可在主界面首页切换。
 6. 回到主界面，点“启动服务”。
 
 目录结构应该是这样：
@@ -148,7 +155,7 @@ D:\Basalt\
 
 ### 也可以在线安装运行环境
 
-如果没有本地 Basalt 压缩包，可以在配置向导里选择空目录，按主卡建议选择渠道后点“下载并安装”。官方 Basalt 会从官方 Release 下载与原生系统架构匹配的 Windows 运行时（x64 或 ARM64），并以官方签名清单 `release.json` + MiniSign + SHA-256 验证；Basalt-Ada、Basalt-RTX40 下载固定 Windows x64 社区资产并验证固定资产 SHA-256，后续只检查当前项目的正式版本，更新前校验 GitHub 提供的 SHA-256。社区版没有官方签名。模型仍然需要按上面的方式放进 `models`。已有运行目录和本地 ZIP 也会在替换前校验 `bin\basalt.exe` 的 PE 架构与渠道规则，错误架构或跨渠道内容会被拒绝。
+如果没有本地 Basalt 压缩包，可以在配置向导里选择空目录，按主卡建议选择渠道后点“下载并安装”。官方 Basalt 会从官方 Release 下载与原生系统架构匹配的 Windows 运行时（x64 或 ARM64），并以官方签名清单 `release.json` + MiniSign + SHA-256 验证；Basalt-Ampere、Basalt-Ada、Basalt-RTX40 下载各自的 Windows x64 社区包并验证 SHA-256，后续只检查当前项目的正式版本，更新前校验 GitHub 提供的 SHA-256。社区版没有官方签名。模型仍然需要按上面的方式放进 `models`。已有运行目录和本地 ZIP 也会在替换前校验 `bin\basalt.exe` 的 PE 架构与渠道规则，错误架构或跨渠道内容会被拒绝。
 
 在已有完整引擎的目录中，“修复 / 更新环境”会检查 Python、固定版本依赖及 CUDA，必要时新建托管环境，保留用户的 .venv。向导会运行 `basalt.exe --version` 验证引擎。若确认 `bin` 中的 CUDA 13 DLL 与可用运行库冲突，修复会将冲突文件保存在 `.basalt-runtime/dll-backups/`，失败时尝试还原。引擎版本更新请使用主界面的在线更新功能。
 
@@ -177,7 +184,7 @@ D:\Basalt\
 - 社区模型页：<https://huggingface.co/models?search=Basalt>
 - ModelScope：<https://www.modelscope.cn/models>
 
-内置下载器包含 12 个官方主目录包和 7 个社区包；每一条都固定 revision、文件名、字节数和 Hugging Face LFS SHA-256，只扫描用户选定 Basalt 根目录下的 `models` 文件夹。社区包由第三方发布，控制台不代表其授权、安全对齐或回答质量；模型发布者与来源链接保留在模型库卡片中。
+内置下载器包含 16 个官方主目录包和 7 个社区包；每一条都固定 revision、文件名、字节数和 Hugging Face LFS SHA-256，只扫描用户选定 Basalt 根目录下的 `models` 文件夹。社区包由第三方发布，控制台不代表其授权、安全对齐或回答质量；模型发布者与来源链接保留在模型库卡片中。
 
 本控制台提供 Windows x64 与 Windows ARM64 两个安装包；ARM64 本地推理需要 ARM64 版 Windows、兼容的 NVIDIA Blackwell（sm_121）GPU 和可用的 ARM64 运行环境，不代表普通骁龙等 ARM 笔记本可以获得 CUDA 推理能力。上游 Basalt 和本控制台支持的其他平台不自动等同。
 
@@ -212,8 +219,8 @@ powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
 默认依次生成 x64 与 ARM64 安装包（可用 `-Architectures x64` 或 `-Architectures arm64` 只构建单个架构）：
 
 ```text
-dist\BasaltControlPanel-Setup-3.1.28.exe
-dist\BasaltControlPanel-Install-3.1.28-arm64.exe
+dist\BasaltControlPanel-Setup-3.1.30.exe
+dist\BasaltControlPanel-Install-3.1.30-arm64.exe
 dist\SHA256SUMS.txt
 ```
 
@@ -267,7 +274,7 @@ dist\SHA256SUMS.txt
 
 ## 验证边界
 
-发布前已通过离线夹具与模拟发布/托管服务验证渠道隔离、选卡与启动预检、历史版本缺签名清单提示、双架构打包与 `SHA256SUMS.txt` 校验以及托盘窗口职责；尚未在真实 Windows 虚拟机中执行安装、升级、卸载实测，也未在实机验证 Basalt-Ada / Basalt-RTX40（RTX 40 系）、官方 RTX 50 系、ARM64 设备或具体模型的完整加载与推理。上述项目需在目标硬件与正式签名后纳入人工发布复核。
+发布前已通过离线夹具与模拟发布/托管服务验证渠道隔离、选卡与启动预检、历史版本缺签名清单提示、双架构打包与 `SHA256SUMS.txt` 校验以及托盘窗口职责；尚未在真实 Windows 虚拟机中执行安装、升级、卸载实测，也未在实机验证 Basalt-Ampere（RTX 30 系）、Basalt-Ada / Basalt-RTX40（RTX 40 系）、官方 RTX 50 系、ARM64 设备或具体模型的完整加载与推理。上述项目需在目标硬件与正式签名后纳入人工发布复核。
 
 ## 后续计划
 

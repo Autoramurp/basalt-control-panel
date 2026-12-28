@@ -45,35 +45,30 @@ namespace BasaltLauncher
             SetStyle(ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.AllPaintingInWmPaint |
                      ControlStyles.UserPaint, true);
-            BackColor = Color.FromArgb(25, 32, 42);
-            FillColor = Color.FromArgb(25, 32, 42);
-            BorderColor = Color.FromArgb(58, 71, 87);
-            Radius = 14;
+            B3Style = true;
+            BackColor = DashboardPalette.CardBack;
+            FillColor = DashboardPalette.CardBack;
+            BorderColor = DashboardPalette.Line;
+            Radius = 6;
             Size = new Size(520, 200);
             Visible = false;
 
             statusDot = MakeLabel(this, "●", 10, 7, 12, 18, 7.2F, false,
-                Color.FromArgb(216, 162, 82));
+                DashboardPalette.Accent);
             statusDot.TextAlign = ContentAlignment.MiddleCenter;
 
             titleLabel = MakeLabel(this, "配置进度", 24, 7, 120, 18, 7.0F, false,
-                Color.FromArgb(138, 152, 166));
+                DashboardPalette.Muted);
 
             percentLabel = MakeLabel(this, "", 330, 7, 146, 18, 7.4F, true,
-                Color.FromArgb(226, 176, 96));
+                DashboardPalette.Accent);
             percentLabel.TextAlign = ContentAlignment.MiddleRight;
 
             closeButton = new FlatButton();
             closeButton.Location = new Point(478, 4);
             closeButton.Size = new Size(30, 30);
             closeButton.Text = "✕";
-            closeButton.Font = new Font("Microsoft YaHei UI", 9.0F, FontStyle.Regular,
-                GraphicsUnit.Point);
-            closeButton.NormalBack = Color.FromArgb(38, 48, 60);
-            closeButton.HoverBack = Color.FromArgb(54, 66, 80);
-            closeButton.PressedBack = Color.FromArgb(30, 39, 49);
-            closeButton.BorderColor = Color.FromArgb(55, 67, 81);
-            closeButton.ForeColor = Color.FromArgb(196, 207, 219);
+            closeButton.B3Variant = B3ButtonVariant.Ghost;
             closeButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             closeButton.Click += delegate
             {
@@ -81,11 +76,11 @@ namespace BasaltLauncher
                 if (handler != null) handler(this, EventArgs.Empty);
             };
             Controls.Add(closeButton);
-            tip = new ToolTip();
+            tip = B3Visuals.CreateToolTip();
             tip.SetToolTip(closeButton, "关闭进度窗口，安装会继续在后台进行");
 
             headerLabel = MakeLabel(this, "", 12, 24, 460, 32, 8.8F, true,
-                Color.FromArgb(242, 246, 250));
+                DashboardPalette.Ink);
             headerLabel.AutoEllipsis = false;
             headerLabel.TextAlign = ContentAlignment.MiddleLeft;
 
@@ -95,32 +90,26 @@ namespace BasaltLauncher
             Controls.Add(bar);
 
             detailLabel = MakeLabel(this, "", 12, 72, 496, 30, 7.2F, false,
-                Color.FromArgb(190, 201, 213));
+                DashboardPalette.Text);
             detailLabel.AutoEllipsis = false;
 
             hintLabel = MakeLabel(this, "", 12, 104, 496, 24, 7.2F, false,
-                Color.FromArgb(224, 180, 114));
+                DashboardPalette.Warning);
             hintLabel.AutoEllipsis = false;
 
             previousLabel = MakeLabel(this, "", 12, 132, 496, 18, 7.0F, false,
-                Color.FromArgb(122, 137, 153));
+                DashboardPalette.Muted);
             previousLabel.AutoEllipsis = false;
 
             footerLabel = MakeLabel(this, "关闭窗口后任务继续在后台运行", 12, 164, 296, 16,
-                6.8F, false, Color.FromArgb(104, 118, 132));
+                6.8F, false, DashboardPalette.Muted);
 
             failureHint = MakeLabel(this, "详细记录已写入运行日志", 12, 164, 168, 16,
-                6.8F, false, Color.FromArgb(104, 118, 132));
+                6.8F, false, DashboardPalette.Muted);
             failureHint.Visible = false;
 
             retryButton = MakeButton("重试", 188, 164, 74);
-            retryButton.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Bold,
-                GraphicsUnit.Point);
-            retryButton.NormalBack = Color.FromArgb(240, 166, 58);
-            retryButton.HoverBack = Color.FromArgb(247, 183, 89);
-            retryButton.PressedBack = Color.FromArgb(219, 148, 46);
-            retryButton.BorderColor = Color.Transparent;
-            retryButton.ForeColor = Color.FromArgb(27, 20, 9);
+            retryButton.B3Variant = B3ButtonVariant.Primary;
             retryButton.Click += delegate
             {
                 EventHandler handler = RetryRequested;
@@ -135,11 +124,6 @@ namespace BasaltLauncher
             };
 
             pauseButton = MakeButton("暂停", 318, 164, 86);
-            pauseButton.NormalBack = Color.FromArgb(33, 43, 55);
-            pauseButton.HoverBack = Color.FromArgb(48, 61, 76);
-            pauseButton.PressedBack = Color.FromArgb(27, 35, 45);
-            pauseButton.BorderColor = Color.FromArgb(58, 73, 90);
-            pauseButton.ForeColor = Color.FromArgb(206, 216, 228);
             pauseButton.Click += delegate
             {
                 if (paused)
@@ -155,11 +139,7 @@ namespace BasaltLauncher
             };
 
             cancelButton = MakeButton("取消", 412, 164, 84);
-            cancelButton.NormalBack = Color.FromArgb(38, 31, 33);
-            cancelButton.HoverBack = Color.FromArgb(58, 42, 44);
-            cancelButton.PressedBack = Color.FromArgb(30, 24, 26);
-            cancelButton.BorderColor = Color.FromArgb(74, 52, 55);
-            cancelButton.ForeColor = Color.FromArgb(210, 158, 158);
+            cancelButton.B3Variant = B3ButtonVariant.Danger;
             cancelButton.Click += delegate
             {
                 EventHandler handler = CancelRequested;
@@ -193,23 +173,23 @@ namespace BasaltLauncher
             titleLabel.Text = failed ? "配置失败"
                 : (completed ? "配置完成" : (paused ? "已暂停" : "配置进度"));
             titleLabel.ForeColor = failed
-                ? Color.FromArgb(214, 132, 132)
-                : (completed ? Color.FromArgb(120, 200, 160)
-                    : (paused ? Color.FromArgb(226, 180, 108) : Color.FromArgb(138, 152, 166)));
+                ? DashboardPalette.Red
+                : (completed ? DashboardPalette.Green
+                    : (paused ? DashboardPalette.Warning : DashboardPalette.Muted));
             statusDot.ForeColor = failed
-                ? Color.FromArgb(232, 110, 110)
-                : (completed ? Color.FromArgb(78, 211, 154)
-                    : (paused ? Color.FromArgb(226, 180, 108) : Color.FromArgb(216, 162, 82)));
+                ? DashboardPalette.Red
+                : (completed ? DashboardPalette.Green
+                    : (paused ? DashboardPalette.Warning : DashboardPalette.Accent));
             percentLabel.Text = percent.HasValue
                 ? (failed ? "失败 · " : "") + percent.Value + "%"
                 : "";
             percentLabel.ForeColor = failed
-                ? Color.FromArgb(232, 138, 138)
-                : (completed ? Color.FromArgb(78, 211, 154) : Color.FromArgb(226, 176, 96));
+                ? DashboardPalette.Red
+                : (completed ? DashboardPalette.Green : DashboardPalette.Accent);
             headerLabel.Text = TrimPercentSuffix(header);
             headerLabel.ForeColor = failed
-                ? Color.FromArgb(232, 138, 138)
-                : (completed ? Color.FromArgb(78, 211, 154) : Color.FromArgb(242, 246, 250));
+                ? DashboardPalette.Red
+                : (completed ? DashboardPalette.Green : DashboardPalette.Ink);
             detailLabel.Text = detail ?? "";
             detailLabel.Visible = !string.IsNullOrWhiteSpace(detail);
             hintLabel.Text = hint ?? "";
@@ -247,7 +227,7 @@ namespace BasaltLauncher
             if (value)
             {
                 titleLabel.Text = "已暂停";
-                titleLabel.ForeColor = Color.FromArgb(226, 180, 108);
+                titleLabel.ForeColor = DashboardPalette.Warning;
                 footerLabel.Text = "已暂停，下载进度会保留";
             }
             pauseButton.Visible = pausable && !failed;
@@ -269,19 +249,12 @@ namespace BasaltLauncher
         {
             base.OnPaint(e);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            // A slim warm rail instead of an all-round amber ring: it keeps
-            // the floating card recognisable without boxing it in yellow.
             Rectangle rail = new Rectangle(2, 18, 3, 26);
+            Color railColor = failed ? DashboardPalette.Red : (paused ? DashboardPalette.Warning : DashboardPalette.PrimaryFill);
             using (GraphicsPath path = Rounded(rail, 1))
-            using (var brush = new SolidBrush(Color.FromArgb(214, 158, 78)))
+            using (var brush = new SolidBrush(railColor))
             {
                 e.Graphics.FillPath(brush, path);
-            }
-            using (var highlight = new Pen(UiTheme.IsLight
-                ? Color.FromArgb(14, 20, 32, 46)
-                : Color.FromArgb(30, 235, 240, 246), 1f))
-            {
-                e.Graphics.DrawLine(highlight, Radius + 8, 2, Width - Radius - 8, 2);
             }
         }
 
@@ -323,13 +296,7 @@ namespace BasaltLauncher
             button.Text = text;
             button.Location = new Point(x, y);
             button.Size = new Size(width, 30);
-            button.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular,
-                GraphicsUnit.Point);
-            button.NormalBack = Color.FromArgb(29, 37, 46);
-            button.HoverBack = Color.FromArgb(42, 53, 65);
-            button.PressedBack = Color.FromArgb(23, 30, 38);
-            button.BorderColor = Color.FromArgb(44, 55, 68);
-            button.ForeColor = Color.FromArgb(190, 200, 211);
+            button.B3Variant = B3ButtonVariant.Secondary;
             button.Visible = false;
             Controls.Add(button);
             return button;

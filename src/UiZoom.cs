@@ -52,6 +52,11 @@ namespace BasaltLauncher
             percent = Normalize(value);
         }
 
+        internal static void ApplyCommitted(int value)
+        {
+            percent = Normalize(value);
+        }
+
         internal static bool Save(int value)
         {
             int normalized = Normalize(value);

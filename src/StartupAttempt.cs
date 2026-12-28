@@ -13,6 +13,18 @@ namespace BasaltLauncher
         Failed
     }
 
+    /// <summary>Display phase of one startup attempt; independent from UI locale.</summary>
+    internal enum StartupPhase
+    {
+        None,
+        Preflight,
+        Launch,
+        Load,
+        Ready,
+        Cancelled,
+        Failed
+    }
+
     /// <summary>
     /// State for exactly one start attempt. Cancellation is accepted only while
     /// this attempt is still cancelable; committing readiness or starting a
@@ -32,8 +44,10 @@ namespace BasaltLauncher
         private Process ownedProcess;
         private string ownedLanKeyPath;
         private int portBeforeStart;
+        private readonly Stopwatch clock = Stopwatch.StartNew();
 
         internal int Id { get; private set; }
+        internal TimeSpan Elapsed { get { return clock.Elapsed; } }
         internal bool AllowCancel { get; private set; }
         internal bool IsCancelable
         {

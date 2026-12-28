@@ -14,92 +14,131 @@ namespace BasaltLauncher
     {
         internal static Color WindowBack
         {
-            get { return UiTheme.IsLight ? UiTheme.WindowBack : Color.FromArgb(12, 16, 22); }
+            get { return DashboardPalette.WorkspaceBack; }
         }
 
         internal static Color Card
         {
-            get { return UiTheme.IsLight ? UiTheme.CardTopBack : Color.FromArgb(18, 24, 33); }
+            get { return DashboardPalette.CardBack; }
         }
 
         internal static Color CardBorder
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(206, 215, 226) : Color.FromArgb(42, 54, 69); }
+            get { return DashboardPalette.Line; }
         }
 
         internal static Color HeaderBack
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(226, 232, 238) : Color.FromArgb(23, 31, 42); }
+            get
+            {
+                if (UiTheme.IsLight)
+                    return DashboardPalette.Mix(DashboardPalette.Track, DashboardPalette.CardBack, 0.48f);
+                return DashboardPalette.Mix(DashboardPalette.CardBack,
+                    DashboardPalette.WorkspaceBack, 0.58f);
+            }
+        }
+
+        internal static Color InsetCard
+        {
+            get
+            {
+                if (UiTheme.IsLight) return DashboardPalette.ButtonBack;
+                return DashboardPalette.Mix(DashboardPalette.ButtonBack, DashboardPalette.CardBack, 0.42f);
+            }
+        }
+
+        internal static Color InsetBorder
+        {
+            get
+            {
+                return DashboardPalette.Mix(DashboardPalette.Line, DashboardPalette.CardBack,
+                    UiTheme.IsLight ? 0.82f : 0.72f);
+            }
         }
 
         internal static Color SectionBack
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(233, 238, 243) : Color.FromArgb(21, 29, 39); }
+            get { return DashboardPalette.TableHeader; }
         }
 
         internal static Color RowAlt
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(238, 241, 245) : Color.FromArgb(20, 27, 36); }
+            get
+            {
+                return DashboardPalette.Mix(DashboardPalette.Track, InsetCard, UiTheme.IsLight ? 0.16f : 0.18f);
+            }
         }
 
         internal static Color RowHover
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(238, 244, 250) : Color.FromArgb(26, 36, 49); }
+            get { return DashboardPalette.ButtonHoverBack; }
         }
 
         internal static Color RowSelected
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(223, 237, 252) : Color.FromArgb(31, 48, 68); }
+            get { return DashboardPalette.SelectionBack; }
         }
 
         internal static Color Grid
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(226, 232, 240) : Color.FromArgb(32, 43, 56); }
+            get { return DashboardPalette.InnerLine; }
         }
 
         internal static Color Ink
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(26, 36, 48) : Color.FromArgb(230, 236, 243); }
+            get { return DashboardPalette.Ink; }
         }
 
         internal static Color Muted
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(94, 108, 126) : Color.FromArgb(142, 154, 168); }
+            get { return DashboardPalette.Muted; }
         }
 
         internal static Color Faint
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(94, 110, 128) : Color.FromArgb(136, 149, 164); }
+            get { return DashboardPalette.Muted; }
         }
 
         internal static Color Accent
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(190, 112, 18) : Color.FromArgb(240, 166, 58); }
+            get { return DashboardPalette.Accent; }
         }
 
         internal static Color AccentTint
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(253, 240, 220) : Color.FromArgb(42, 34, 23); }
+            get { return DashboardPalette.SelectionBack; }
+        }
+
+        // Keyboard-focus and hover edges stay neutral: structure is shown with
+        // grey contrast, never an amber outline.
+        internal static Color FocusBorder
+        {
+            get { return DashboardPalette.Mix(CardBorder, Ink, 0.45f); }
+        }
+
+        internal static Color HoverBorder
+        {
+            get { return DashboardPalette.Mix(CardBorder, Ink, 0.25f); }
         }
 
         internal static Color BlueText
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(42, 98, 168) : Color.FromArgb(126, 174, 232); }
+            get { return DashboardPalette.Accent; }
         }
 
         internal static Color WarningText
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(154, 84, 6) : Color.FromArgb(240, 188, 116); }
+            get { return DashboardPalette.Warning; }
         }
 
         internal static Color WarningTint
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(254, 245, 229) : Color.FromArgb(38, 32, 23); }
+            get { return DashboardPalette.WarningTint; }
         }
 
         internal static Color ScrollTrack
         {
-            get { return UiTheme.IsLight ? Color.FromArgb(240, 244, 249) : Color.FromArgb(17, 23, 31); }
+            get { return DashboardPalette.TableHeader; }
         }
     }
 
@@ -135,14 +174,29 @@ namespace BasaltLauncher
             TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
             TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
 
+        internal const TextFormatFlags LeftSingleFlags =
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+            TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
+            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
+        internal const TextFormatFlags RightSingleFlags =
+            TextFormatFlags.Right | TextFormatFlags.VerticalCenter |
+            TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
+            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
         internal const TextFormatFlags CenterWrapFlags =
             TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak |
             TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl |
             TextFormatFlags.NoPadding;
 
+        internal const TextFormatFlags LeftWrapFlags =
+            TextFormatFlags.Left | TextFormatFlags.WordBreak |
+            TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl |
+            TextFormatFlags.NoPadding;
+
         internal static int MeasureCenteredWrappedHeight(string text, Font font, int width)
         {
-            return TextRenderer.MeasureText(text ?? "", font,
+            return UiText.Measure(text ?? "", font,
                 new Size(Math.Max(1, width), int.MaxValue), CenterWrapFlags).Height;
         }
 
@@ -150,7 +204,24 @@ namespace BasaltLauncher
             Rectangle bounds, Color color)
         {
             if (bounds.Width <= 0 || bounds.Height <= 0) return;
-            TextRenderer.DrawText(g, text ?? "", font, bounds, color, CenterSingleFlags);
+            TextRenderer.DrawText(g, text ?? "", font, bounds, color,
+                CenterSingleFlags | TextFormatFlags.PreserveGraphicsClipping);
+        }
+
+        internal static void DrawLeftSingle(Graphics g, string text, Font font,
+            Rectangle bounds, Color color)
+        {
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+            TextRenderer.DrawText(g, text ?? "", font, bounds, color,
+                LeftSingleFlags | TextFormatFlags.PreserveGraphicsClipping);
+        }
+
+        internal static void DrawRightSingle(Graphics g, string text, Font font,
+            Rectangle bounds, Color color)
+        {
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+            TextRenderer.DrawText(g, text ?? "", font, bounds, color,
+                RightSingleFlags | TextFormatFlags.PreserveGraphicsClipping);
         }
 
         internal static void DrawCenteredWrapped(Graphics g, string text, Font font,
@@ -161,7 +232,20 @@ namespace BasaltLauncher
             int height = Math.Min(bounds.Height, Math.Max(1, textHeight));
             int y = bounds.Y + Math.Max(0, (bounds.Height - height) / 2);
             var centered = new Rectangle(bounds.X, y, bounds.Width, Math.Max(1, textHeight));
-            TextRenderer.DrawText(g, text ?? "", font, centered, color, CenterWrapFlags);
+            TextRenderer.DrawText(g, text ?? "", font, centered, color,
+                CenterWrapFlags | TextFormatFlags.PreserveGraphicsClipping);
+        }
+
+        internal static void DrawLeftWrapped(Graphics g, string text, Font font,
+            Rectangle bounds, Color color)
+        {
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+            int textHeight = MeasureCenteredWrappedHeight(text, font, bounds.Width);
+            int height = Math.Min(bounds.Height, Math.Max(1, textHeight));
+            int y = bounds.Y + Math.Max(0, (bounds.Height - height) / 2);
+            var aligned = new Rectangle(bounds.X, y, bounds.Width, Math.Max(1, textHeight));
+            TextRenderer.DrawText(g, text ?? "", font, aligned, color,
+                LeftWrapFlags | TextFormatFlags.PreserveGraphicsClipping);
         }
     }
 
@@ -343,6 +427,23 @@ namespace BasaltLauncher
             if (s == "rollback") return UiLanguage.T("回滚", "Rollback");
             if (s == "restart") return UiLanguage.T("重启", "Restart");
             return string.IsNullOrEmpty(status) ? "—" : status;
+        }
+
+        // Short status tokens for the narrow 1:3 list column; the full label
+        // stays available in the hover tooltip and on the right details pane.
+        internal static string StatusCompactLabel(string status)
+        {
+            string s = (status ?? "").ToLowerInvariant();
+            if (s == "running") return UiLanguage.T("运行", "Run");
+            if (s == "console_exit") return UiLanguage.T("退出", "Exit");
+            if (s == "manual_stop") return UiLanguage.T("手动停", "Stop");
+            if (s == "external_stop" || s == "runtime_exit") return UiLanguage.T("已停止", "Exited");
+            if (s == "service_replaced") return UiLanguage.T("替换", "Replaced");
+            if (s == "auto_stop") return UiLanguage.T("自动停", "Auto");
+            if (s == "model_switch") return UiLanguage.T("切换", "Switch");
+            if (s == "rollback") return UiLanguage.T("回滚", "Rollback");
+            if (s == "restart") return UiLanguage.T("重启", "Restart");
+            return StatusShortLabel(status);
         }
 
         internal static string FormatListTimestamp(string raw)
@@ -576,8 +677,12 @@ internal static string RunTitle(RunRecord run)
             sections.Add(speed);
 
             // 4-item Bench breakdown: always visible (shows "—" when Bench was not run in this session).
+            string convLabel = UiLanguage.T("日常对话", "Conversation");
+            string structLabel = UiLanguage.T("结构化 JSON", "Structured JSON");
+            string proseLabel = UiLanguage.T("长文写作", "Prose");
+            string prefillLabel = FormatBenchPrefillLabel(bench != null ? bench.PrefillLabel : "Prefill (16K)");
             RunHistorySection benchSection = TwoColumn(
-                UiLanguage.T("基准测试 · Bench (tok/s)", "Bench (tok/s)"), "",
+                "Bench (tok/s)", "",
                 new RunHistoryColumn("", 0.31f, false, false),
                 new RunHistoryColumn("", 0.19f, true, false),
                 new RunHistoryColumn("", 0.31f, false, false),
@@ -586,26 +691,26 @@ internal static string RunTitle(RunRecord run)
             if (bench != null)
             {
                 var row1 = new RunHistoryRow(0,
-                    "Conversation",
+                    convLabel,
                     FormatNumber(bench.ConversationTokS, "F1"),
-                    "Structured JSON",
+                    structLabel,
                     FormatNumber(bench.StructuredJsonTokS, "F1"));
                 row1.Tooltip = UiLanguage.T(
-                    "Conversation（日常问答解码）: ",
+                    "日常对话（Conversation 解码）: ",
                     "Conversation (Q&A decode): ") + FormatNumber(bench.ConversationTokS, "F1") + " tok/s · " +
                     UiLanguage.T(
-                        "Structured JSON（结构化 JSON 生成解码）: ",
+                        "结构化 JSON（Structured JSON 解码）: ",
                         "Structured JSON (structured output decode): ") + FormatNumber(bench.StructuredJsonTokS, "F1") + " tok/s";
                 benchSection.Rows.Add(row1);
                 var row2 = new RunHistoryRow(0,
-                    "Prose",
+                    proseLabel,
                     FormatNumber(bench.ProseTokS, "F1"),
-                    bench.PrefillLabel,
+                    prefillLabel,
                     Math.Round(bench.Prefill16kTokS).ToString("N0", CultureInfo.InvariantCulture));
                 row2.Tooltip = UiLanguage.T(
-                    "Prose（散文/长文写作解码）: ",
+                    "长文写作（Prose 解码）: ",
                     "Prose (essay decode): ") + FormatNumber(bench.ProseTokS, "F1") + " tok/s · " +
-                    bench.PrefillLabel + ": " + FormatNumber(bench.Prefill16kTokS, "F1") + " tok/s (" +
+                    prefillLabel + ": " + FormatNumber(bench.Prefill16kTokS, "F1") + " tok/s (" +
                     bench.PrefillPromptTokens.ToString("N0", CultureInfo.InvariantCulture) + " token / " +
                     FormatNumber(bench.PrefillPromptMs / 1000.0, "F2") + " s)";
                 benchSection.Rows.Add(row2);
@@ -613,11 +718,11 @@ internal static string RunTitle(RunRecord run)
             else
             {
                 string emptyTip = UiLanguage.T(
-                    "本次运行未执行 4 项基准测试（Bench），无单项数据；运行 Bench 后会自动识别并填入",
+                    "本次运行未执行 4 项 Bench 测试，无单项数据；运行后会自动识别并填入",
                     "4-item Bench was not run in this session; values populate automatically after running Bench");
-                var row1 = new RunHistoryRow(0, "Conversation", "—", "Structured JSON", "—");
+                var row1 = new RunHistoryRow(0, convLabel, "—", structLabel, "—");
                 row1.Tooltip = emptyTip;
-                var row2 = new RunHistoryRow(0, "Prose", "—", "Prefill (16K)", "—");
+                var row2 = new RunHistoryRow(0, proseLabel, "—", prefillLabel, "—");
                 row2.Tooltip = emptyTip;
                 benchSection.Rows.Add(row1);
                 benchSection.Rows.Add(row2);
@@ -663,6 +768,15 @@ internal static string RunTitle(RunRecord run)
             AddCompactBenchHardwareRows(hardware, run);
             sections.Add(hardware);
             return sections;
+        }
+
+        private static string FormatBenchPrefillLabel(string raw)
+        {
+            string text = string.IsNullOrEmpty(raw) ? "Prefill (16K)" : raw;
+            if (UiLanguage.English) return text;
+            if (text.StartsWith("Prefill", StringComparison.OrdinalIgnoreCase))
+                return "预填充" + text.Substring("Prefill".Length);
+            return text;
         }
 
         private static bool ValidPositiveRate(double value)
@@ -1073,10 +1187,10 @@ internal static string RunTitle(RunRecord run)
                 if (e == null) continue;
                 string finish = (e.Finish ?? "").Trim().ToLowerInvariant();
                 string reqLabel;
-                if (bench != null && i == bench.ConvIndex) reqLabel = "Conversation";
-                else if (bench != null && i == bench.StructIndex) reqLabel = "Structured JSON";
-                else if (bench != null && i == bench.ProseIndex) reqLabel = "Prose";
-                else if (bench != null && i == bench.PrefillIndex) reqLabel = bench.PrefillLabel;
+                if (bench != null && i == bench.ConvIndex) reqLabel = UiLanguage.T("日常对话", "Conversation");
+                else if (bench != null && i == bench.StructIndex) reqLabel = UiLanguage.T("结构化 JSON", "Structured JSON");
+                else if (bench != null && i == bench.ProseIndex) reqLabel = UiLanguage.T("长文写作", "Prose");
+                else if (bench != null && i == bench.PrefillIndex) reqLabel = FormatBenchPrefillLabel(bench.PrefillLabel);
                 else
                 {
                     reqLabel = e.Id ?? "—";
@@ -1712,14 +1826,6 @@ internal static string RunTitle(RunRecord run)
             }
         }
 
-        private int RowHeight
-        {
-            get
-            {
-                return Math.Max(RunHistoryPaint.Scale(this, 29), Font.Height + RunHistoryPaint.Scale(this, 10));
-            }
-        }
-
         private int Gutter
         {
             get { return RunHistoryPaint.Scale(this, 12); }
@@ -1735,6 +1841,32 @@ internal static string RunTitle(RunRecord run)
             get { return Math.Max(0, Height - HeaderHeight); }
         }
 
+        private int EffectiveContentWidth
+        {
+            get
+            {
+                bool hasScroll = scrollBar != null && scrollBar.Visible;
+                int rightMargin = hasScroll ? (PadX + Gutter) : PadX;
+                return Math.Max(1, Width - PadX - rightMargin);
+            }
+        }
+
+        private int RowHeight
+        {
+            get
+            {
+                if (IsCompactListContent(EffectiveContentWidth))
+                {
+                    // Compact left column wraps the timestamp onto two lines
+                    // (MM-dd / HH:mm); guarantee generous room for both lines
+                    // so the time row is never vertically clipped.
+                    return Math.Max(RunHistoryPaint.Scale(this, 42),
+                        Font.Height * 2 + RunHistoryPaint.Scale(this, 10));
+                }
+                return Math.Max(RunHistoryPaint.Scale(this, 31), Font.Height + RunHistoryPaint.Scale(this, 12));
+            }
+        }
+
         private int MaxScroll
         {
             get { return Math.Max(0, records.Count * RowHeight - ViewportHeight); }
@@ -1745,17 +1877,41 @@ internal static string RunTitle(RunRecord run)
             if (scrollBar == null) return;
             int header = HeaderHeight;
             int viewport = Math.Max(1, Height - header - RunHistoryPaint.Scale(this, 2));
-            int max = Math.Max(0, records.Count * RowHeight - viewport);
-            scrollOffset = Math.Max(0, Math.Min(max, scrollOffset));
+            // Two-pass check because toggling scrollbar visibility changes
+            // EffectiveContentWidth, which may flip compact row wrapping.
             int barW = RunHistoryPaint.Scale(this, 10);
-            int top = header + RunHistoryPaint.Scale(this, 4);
+            int top = header + RunHistoryPaint.Scale(this, 6);
             scrollBar.SetBounds(Width - barW - RunHistoryPaint.Scale(this, 4), top, barW,
                 Math.Max(1, Height - top - RunHistoryPaint.Scale(this, 6)));
+            int max = Math.Max(0, records.Count * RowHeight - viewport);
+            scrollOffset = Math.Max(0, Math.Min(max, scrollOffset));
             scrollBar.Configure(max, viewport, scrollOffset);
+            int recomputedMax = Math.Max(0, records.Count * RowHeight - viewport);
+            if (recomputedMax != max)
+            {
+                scrollOffset = Math.Max(0, Math.Min(recomputedMax, scrollOffset));
+                scrollBar.Configure(recomputedMax, viewport, scrollOffset);
+            }
             scrollBar.BackColor = RunHistoryPalette.Card;
         }
 
         private int CellPadX { get { return RunHistoryPaint.Scale(this, 4); } }
+
+        private bool IsCompactListContent(int contentWidth)
+        {
+            // Keep single-line timestamps whenever all three columns comfortably fit.
+            int singleNeed = MeasuredTextWidth("12-31 23:59", Font) +
+                MeasuredTextWidth(UiLanguage.T("手动停止", "Manual"), Font) +
+                MeasuredTextWidth(UiLanguage.T("平衡", "Bal."), Font) +
+                CellPadX * 6 + RunHistoryPaint.Scale(this, 8);
+            return contentWidth < Math.Max(RunHistoryPaint.Scale(this, 195), singleNeed);
+        }
+
+        private int CellPadForContent(int contentWidth)
+        {
+            return IsCompactListContent(contentWidth)
+                ? RunHistoryPaint.Scale(this, 3) : CellPadX;
+        }
 
         private static string[] LeftHeaders()
         {
@@ -1763,57 +1919,98 @@ internal static string RunTitle(RunRecord run)
             {
                 UiLanguage.T("时间", "Time"),
                 UiLanguage.T("状态", "Status"),
-                UiLanguage.T("档位 / 模型", "Profile / model"),
-                UiLanguage.T("实际解码", "Actual decode")
+                UiLanguage.T("档位", "Profile")
             };
         }
 
-        private static string[] LeftCells(RunRecord run)
+        private static string[] LeftCells(RunRecord run, bool compact)
         {
             string timeText = RunHistoryContent.FormatListTimestamp(run == null ? null : run.StartedAt);
-            string status = run == null ? "—" : RunHistoryContent.StatusShortLabel(run.Status) +
-                (run.Partial ? "*" : "");
-            string profileModel = run == null ? "—" : RunHistoryContent.ProfileLabel(run.Profile) +
-                " · " + (string.IsNullOrEmpty(run.ModelAlias) ? "—" : run.ModelAlias);
-            string decode = RunHistoryContent.LeftRateText(run);
-            return new[] { timeText, status, profileModel, decode };
+            string status = "—";
+            if (run != null)
+            {
+                status = (compact
+                    ? RunHistoryContent.StatusCompactLabel(run.Status)
+                    : RunHistoryContent.StatusShortLabel(run.Status)) + (run.Partial ? "*" : "");
+            }
+            string profile = run == null ? "—" : RunHistoryContent.ProfileLabel(run.Profile);
+            return new[] { timeText, status, profile };
         }
 
         private int MeasuredTextWidth(string text, Font font)
         {
-            return TextRenderer.MeasureText(text ?? "", font,
+            return UiText.Measure(text ?? "", font,
                 new Size(int.MaxValue, int.MaxValue),
                 TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Width;
+        }
+
+        private int MeasuredTimeWidth(string text, Font font, bool compact)
+        {
+            if (!compact) return MeasuredTextWidth(text, font);
+            string[] parts = (text ?? "").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length <= 1) return MeasuredTextWidth(text, font);
+            int width = 0;
+            for (int i = 0; i < parts.Length; i++)
+                width = Math.Max(width, MeasuredTextWidth(parts[i], font));
+            return width;
         }
 
         private int[] ColumnWidths(int contentWidth)
         {
             string[] headers = LeftHeaders();
-            int padEach = CellPadX;
+            bool compact = IsCompactListContent(contentWidth);
+            int padEach = CellPadForContent(contentWidth);
             int timeW = MeasuredTextWidth(headers[0], boldFont);
             int statusW = MeasuredTextWidth(headers[1], boldFont);
-            int modelHeaderW = MeasuredTextWidth(headers[2], boldFont);
-            int rateW = MeasuredTextWidth(headers[3], boldFont);
+            int profileW = MeasuredTextWidth(headers[2], boldFont);
             foreach (RunRecord run in records)
             {
-                string[] cells = LeftCells(run);
-                timeW = Math.Max(timeW, MeasuredTextWidth(cells[0], Font));
+                string[] cells = LeftCells(run, compact);
+                timeW = Math.Max(timeW, MeasuredTimeWidth(cells[0], Font, compact));
                 statusW = Math.Max(statusW, MeasuredTextWidth(cells[1], Font));
-                rateW = Math.Max(rateW, MeasuredTextWidth(cells[3], Font));
+                profileW = Math.Max(profileW, MeasuredTextWidth(cells[2], Font));
             }
-            int slack = RunHistoryPaint.Scale(this, 1);
+            int slack = RunHistoryPaint.Scale(this, 2);
             int wTime = timeW + padEach * 2 + slack;
             int wStatus = statusW + padEach * 2 + slack;
-            int wRate = rateW + padEach * 2 + slack;
-            int modelMin = modelHeaderW + padEach * 2 + slack;
-            int remaining = contentWidth - wTime - wStatus - wRate;
-            int wModel = Math.Max(RunHistoryPaint.Scale(this, 28), remaining);
-            // Preserve complete time/status/rate columns; when the remaining
-            // model column is narrower than its header, let the header ellipsis
-            // rather than clipping numbers or units.
-            if (wModel < modelMin && remaining < modelMin)
-                wModel = Math.Max(1, remaining);
-            return new[] { wTime, wStatus, wModel, wRate };
+            int wProfile = profileW + padEach * 2 + slack;
+            int available = Math.Max(1, contentWidth);
+            int needTotal = wTime + wStatus + wProfile;
+            if (needTotal <= available)
+            {
+                // Distribute leftover width proportionally across all three
+                // columns instead of dumping all slack into the Profile column.
+                int extra = available - needTotal;
+                int addTime = (int)Math.Round(extra * 0.40);
+                int addStatus = (int)Math.Round(extra * 0.34);
+                int addProfile = extra - addTime - addStatus;
+                return new[] { wTime + addTime, wStatus + addStatus, wProfile + addProfile };
+            }
+
+            // Narrow column fallback: trim excess beyond header floors cleanly.
+            int minTime = MeasuredTextWidth(headers[0], boldFont) + padEach * 2 + slack;
+            int minStatus = MeasuredTextWidth(headers[1], boldFont) + padEach * 2 + slack;
+            int minProfile = MeasuredTextWidth(headers[2], boldFont) + padEach * 2 + slack;
+            int over = needTotal - available;
+            int cutProfile = Math.Min(over, Math.Max(0, wProfile - minProfile));
+            wProfile -= cutProfile;
+            over -= cutProfile;
+            int cutStatus = Math.Min(over, Math.Max(0, wStatus - minStatus));
+            wStatus -= cutStatus;
+            over -= cutStatus;
+            int cutTime = Math.Min(over, Math.Max(0, wTime - minTime));
+            wTime -= cutTime;
+            if (wTime + wStatus + wProfile > available)
+            {
+                wTime = Math.Max(1, available * 38 / 100);
+                wStatus = Math.Max(1, available * 34 / 100);
+                wProfile = Math.Max(1, available - wTime - wStatus);
+            }
+            else
+            {
+                wProfile = Math.Max(1, available - wTime - wStatus);
+            }
+            return new[] { wTime, wStatus, wProfile };
         }
 
         protected override void OnResize(EventArgs e)
@@ -1893,7 +2090,7 @@ internal static string RunTitle(RunRecord run)
         private int HitColumn(int x)
         {
             int firstLeft = PadX;
-            int contentWidth = Math.Max(1, Width - PadX - Gutter - firstLeft);
+            int contentWidth = EffectiveContentWidth;
             int[] widths = ColumnWidths(contentWidth);
             int left = firstLeft;
             for (int i = 0; i < widths.Length; i++)
@@ -1910,19 +2107,36 @@ internal static string RunTitle(RunRecord run)
             if (rowIndex >= 0 && rowIndex < records.Count)
             {
                 RunRecord run = records[rowIndex];
-                if (columnIndex == 2)
+                int contentWidth = EffectiveContentWidth;
+                bool compact = IsCompactListContent(contentWidth);
+                int[] widths = ColumnWidths(contentWidth);
+                int cellPad = CellPadForContent(contentWidth);
+                if (columnIndex >= 0 && columnIndex < widths.Length)
                 {
-                    string full = RunHistoryContent.ProfileLabel(run.Profile) + " · " +
-                        (string.IsNullOrEmpty(run.ModelAlias) ? "—" : run.ModelAlias);
-                    int contentWidth = Math.Max(1, Width - PadX - Gutter - PadX);
-                    int[] widths = ColumnWidths(contentWidth);
-                    int available = widths[2] - CellPadX * 2;
-                    if (available > 0 && MeasuredTextWidth(full, Font) > available)
-                        tip = full;
-                }
-                else if (columnIndex == 3)
-                {
-                    tip = RunHistoryContent.LeftRateTooltip(run);
+                    int available = widths[columnIndex] - cellPad * 2;
+                    if (columnIndex == 0)
+                    {
+                        string full = RunHistoryContent.FormatTimestamp(run.StartedAt);
+                        string shown = RunHistoryContent.FormatListTimestamp(run.StartedAt);
+                        if (compact || (available > 0 && MeasuredTextWidth(shown, Font) > available))
+                            tip = full;
+                    }
+                    else if (columnIndex == 1)
+                    {
+                        string full = RunHistoryContent.StatusShortLabel(run.Status) +
+                            (run.Partial ? "*" : "");
+                        string shown = compact
+                            ? RunHistoryContent.StatusCompactLabel(run.Status) + (run.Partial ? "*" : "")
+                            : full;
+                        if (!string.Equals(full, shown, StringComparison.Ordinal)) tip = full;
+                    }
+                    else if (columnIndex == 2)
+                    {
+                        string full = RunHistoryContent.ProfileLabel(run.Profile) + " · " +
+                            (string.IsNullOrEmpty(run.ModelAlias) ? "—" : run.ModelAlias);
+                        if (available > 0 && MeasuredTextWidth(full, Font) > available)
+                            tip = full;
+                    }
                 }
             }
             if (string.Equals(tip, activeTooltip, StringComparison.Ordinal)) return;
@@ -2042,21 +2256,54 @@ internal static string RunTitle(RunRecord run)
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             Color card = RunHistoryPalette.Card;
             if (scrollBar.BackColor != card) scrollBar.BackColor = card;
-            using (var back = new SolidBrush(RunHistoryPalette.WindowBack))
-                g.FillRectangle(back, ClientRectangle);
+            float scale = UiScale.For(this);
+            // Paint the page backdrop (including the amber glow in dark mode)
+            // behind the rounded card instead of clearing with a flat token:
+            // an opaque rectangular clear leaves square "ears" outside the
+            // rounded corners. The same backdrop shows through the corners.
+            PaintBackdrop(g);
+            float stroke = Math.Max(1f, scale);
+            float inset = stroke * 0.5f;
             using (GraphicsPath outer = RunHistoryPaint.RoundedRect(
-                new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), RunHistoryPaint.Scale(this, 10)))
+                new RectangleF(inset, inset, Math.Max(1f, Width - stroke), Math.Max(1f, Height - stroke)),
+                RunHistoryPaint.Scale(this, 6)))
             {
                 using (var fill = new SolidBrush(card)) g.FillPath(fill, outer);
                 GraphicsState state = g.Save();
                 g.SetClip(outer);
                 DrawContents(g);
                 g.Restore(state);
-                using (var border = new Pen(Focused ? RunHistoryPalette.Accent : RunHistoryPalette.CardBorder,
-                    Focused ? 1.5f : 1f))
+                using (var border = new Pen(RunHistoryPalette.CardBorder, stroke))
                 {
                     g.DrawPath(border, outer);
                 }
+            }
+        }
+
+        private void PaintBackdrop(Graphics g)
+        {
+            Control parent = Parent;
+            if (parent == null)
+            {
+                using (var back = new SolidBrush(RunHistoryPalette.WindowBack))
+                    g.FillRectangle(back, ClientRectangle);
+                return;
+            }
+            GraphicsState state = g.Save();
+            try
+            {
+                g.TranslateTransform(-Left, -Top);
+                Rectangle clip = new Rectangle(0, 0, Width, Height);
+                clip.Offset(Left, Top);
+                using (var pe = new PaintEventArgs(g, clip))
+                {
+                    InvokePaintBackground(parent, pe);
+                    InvokePaint(parent, pe);
+                }
+            }
+            finally
+            {
+                g.Restore(state);
             }
         }
 
@@ -2064,15 +2311,16 @@ internal static string RunTitle(RunRecord run)
         {
             int header = HeaderHeight;
             int pad = PadX;
-            int cellPad = CellPadX;
             int firstLeft = pad;
-            int right = Width - pad - Gutter;
-            int contentWidth = Math.Max(1, right - firstLeft);
+            int contentWidth = EffectiveContentWidth;
+            bool compactCells = IsCompactListContent(contentWidth);
+            int cellPad = CellPadForContent(contentWidth);
             int[] widths = ColumnWidths(contentWidth);
             string[] headers = LeftHeaders();
             using (var headerBrush = new SolidBrush(RunHistoryPalette.HeaderBack))
                 g.FillRectangle(headerBrush, 0, 0, Width, header);
-            using (var grid = new Pen(RunHistoryPalette.Grid, 1f))
+            float hair = Math.Max(1f, RunHistoryPaint.Scale(this, 1));
+            using (var grid = new Pen(RunHistoryPalette.Grid, hair))
             {
                 int x = firstLeft;
                 for (int i = 0; i < widths.Length; i++)
@@ -2081,9 +2329,8 @@ internal static string RunTitle(RunRecord run)
                     RunHistoryPaint.DrawCenteredSingle(g, headers[i], boldFont, rect,
                         RunHistoryPalette.Muted);
                     x += widths[i];
-                    if (i < widths.Length - 1) g.DrawLine(grid, x, 0, x, header);
                 }
-                g.DrawLine(grid, 0, header - 0.5f, Width, header - 0.5f);
+                g.DrawLine(grid, 0, header - hair * 0.5f, Width, header - hair * 0.5f);
             }
 
             Rectangle clip = new Rectangle(0, header, Width, Math.Max(1, Height - header));
@@ -2093,7 +2340,7 @@ internal static string RunTitle(RunRecord run)
             {
                 string empty = UiLanguage.T("暂无运行记录", "No runs recorded yet");
                 var rect = new Rectangle(pad, header + RunHistoryPaint.Scale(this, 36),
-                    Math.Max(1, Width - pad * 2 - Gutter), RunHistoryPaint.Scale(this, 60));
+                    Math.Max(1, contentWidth), RunHistoryPaint.Scale(this, 60));
                 TextRenderer.DrawText(g, empty, Font, rect, RunHistoryPalette.Faint,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.Top |
                     TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
@@ -2103,7 +2350,18 @@ internal static string RunTitle(RunRecord run)
 
             int rowHeight = RowHeight;
             int y = header - scrollOffset;
-            using (var grid = new Pen(RunHistoryPalette.Grid, 1f))
+            float rowHair = Math.Max(1f, RunHistoryPaint.Scale(this, 1));
+            int indicatorInset = RunHistoryPaint.Scale(this, 5);
+            int indicatorW = RunHistoryPaint.Scale(this, 3);
+            bool hasScroll = scrollBar != null && scrollBar.Visible;
+            int rowRight = hasScroll
+                ? Math.Max(pad + 1, scrollBar.Left - RunHistoryPaint.Scale(this, 2))
+                : Width;
+            int lineRight = hasScroll ? Math.Max(pad + 1, rowRight - RunHistoryPaint.Scale(this, 4)) : (Width - pad);
+            float rowRadius = RunHistoryPaint.Scale(this, 5);
+            int rowInsetX = hasScroll ? RunHistoryPaint.Scale(this, 3) : 0;
+            int rowInsetY = hasScroll ? RunHistoryPaint.Scale(this, 1) : 0;
+            using (var grid = new Pen(RunHistoryPalette.Grid, rowHair))
             {
                 for (int i = 0; i < records.Count; i++)
                 {
@@ -2112,23 +2370,40 @@ internal static string RunTitle(RunRecord run)
                     RunRecord run = records[i];
                     bool selected = i == selectedIndex;
                     bool hover = i == hoverIndex && !selected;
-                    Color baseBg = i % 2 == 1 ? RunHistoryPalette.RowAlt : RunHistoryPalette.Card;
+                    Color baseBg = i % 2 == 1
+                        ? DashboardPalette.Mix(DashboardPalette.Track, RunHistoryPalette.Card, UiTheme.IsLight ? 0.16f : 0.14f)
+                        : RunHistoryPalette.Card;
                     float hoverAmount = UiMotion.Clamp01(RowAlpha(hoverAlpha, i,
                         hover ? 1f : 0f));
                     float selectAmount = UiMotion.Clamp01(RowAlpha(selectAlpha, i,
                         selected ? 1f : 0f));
                     Color bg = UiMotion.Blend(baseBg, RunHistoryPalette.RowHover, hoverAmount);
                     bg = UiMotion.Blend(bg, RunHistoryPalette.RowSelected, selectAmount);
-                    using (var brush = new SolidBrush(bg))
-                        g.FillRectangle(brush, 0, top, Width, rowHeight);
+                    if (hasScroll && (selectAmount > 0.01f || hoverAmount > 0.01f))
+                    {
+                        RectangleF rf = new RectangleF(rowInsetX, top + rowInsetY,
+                            Math.Max(1, rowRight - rowInsetX), Math.Max(1, rowHeight - rowInsetY * 2));
+                        using (GraphicsPath rp = RunHistoryPaint.RoundedRect(rf, rowRadius))
+                        using (var brush = new SolidBrush(bg))
+                            g.FillPath(brush, rp);
+                    }
+                    else
+                    {
+                        using (var brush = new SolidBrush(bg))
+                            g.FillRectangle(brush, 0, top, rowRight, rowHeight);
+                    }
                     if (selected && selectAmount > 0.01f)
                     {
                         int accentAlpha = (int)Math.Round(255 * selectAmount);
-                        using (var accent = new SolidBrush(Color.FromArgb(
-                                   accentAlpha, RunHistoryPalette.Accent)))
-                            g.FillRectangle(accent, 0, top, RunHistoryPaint.Scale(this, 3), rowHeight);
+                        RectangleF pill = new RectangleF(
+                            hasScroll ? rowInsetX + RunHistoryPaint.Scale(this, 2) : RunHistoryPaint.Scale(this, 2),
+                            top + indicatorInset, indicatorW,
+                            Math.Max(4, rowHeight - indicatorInset * 2));
+                        using (GraphicsPath bar = RunHistoryPaint.RoundedRect(pill, indicatorW * 0.5f))
+                        using (var accent = new SolidBrush(Color.FromArgb(accentAlpha, RunHistoryPalette.Accent)))
+                            g.FillPath(accent, bar);
                     }
-                    string[] cells = LeftCells(run);
+                    string[] cells = LeftCells(run, compactCells);
                     int x = firstLeft;
                     for (int c = 0; c < cells.Length; c++)
                     {
@@ -2137,11 +2412,32 @@ internal static string RunTitle(RunRecord run)
                             : RunHistoryPalette.Ink;
                         var rect = new Rectangle(x + cellPad, top,
                             Math.Max(1, widths[c] - cellPad * 2), rowHeight);
-                        RunHistoryPaint.DrawCenteredSingle(g, cells[c] ?? "", Font, rect, ink);
+                        string cellText = cells[c] ?? "";
+                        if (c == 0 && compactCells && cellText.IndexOf(' ') > 0)
+                        {
+                            int sp = cellText.IndexOf(' ');
+                            string datePart = cellText.Substring(0, sp);
+                            string timePart = cellText.Substring(sp + 1).Trim();
+                            int lineH = Math.Max(1, Font.Height);
+                            int lineGap = RunHistoryPaint.Scale(this, 1);
+                            int totalH = lineH * 2 + lineGap;
+                            int startY = top + Math.Max(1, (rowHeight - totalH) / 2);
+                            RunHistoryPaint.DrawCenteredSingle(g, datePart, Font,
+                                new Rectangle(rect.X, startY, rect.Width, lineH),
+                                selected ? RunHistoryPalette.Ink : RunHistoryPalette.Muted);
+                            RunHistoryPaint.DrawCenteredSingle(g, timePart, selected ? boldFont : Font,
+                                new Rectangle(rect.X, startY + lineH + lineGap, rect.Width, lineH),
+                                RunHistoryPalette.Ink);
+                        }
+                        else
+                        {
+                            RunHistoryPaint.DrawCenteredSingle(g, cellText,
+                                (c == 0 && selected) ? boldFont : Font, rect, ink);
+                        }
                         x += widths[c];
-                        if (c < cells.Length - 1) g.DrawLine(grid, x, top, x, top + rowHeight);
                     }
-                    g.DrawLine(grid, 0, top + rowHeight - 0.5f, Width, top + rowHeight - 0.5f);
+                    g.DrawLine(grid, pad, top + rowHeight - rowHair * 0.5f,
+                        lineRight, top + rowHeight - rowHair * 0.5f);
                 }
             }
             g.Restore(state);
@@ -2151,9 +2447,9 @@ internal static string RunTitle(RunRecord run)
         {
             string s = (status ?? "").ToLowerInvariant();
             if (s == "external_stop" || s == "runtime_exit")
-                return UiTheme.IsLight ? Color.FromArgb(168, 62, 62) : Color.FromArgb(232, 138, 138);
+                return DashboardPalette.Red;
             if (s == "running")
-                return UiTheme.IsLight ? Color.FromArgb(20, 118, 62) : Color.FromArgb(118, 206, 152);
+                return DashboardPalette.Green;
             if (s == "manual_stop" || s == "auto_stop" || s == "console_exit")
                 return selected ? RunHistoryPalette.Ink : RunHistoryPalette.WarningText;
             if (s == "service_replaced" || s == "model_switch" || s == "rollback" || s == "restart")
@@ -2204,6 +2500,9 @@ internal static string RunTitle(RunRecord run)
         private bool toggleHover;
         private string activeTooltip = "";
         private Font boldFont;
+        private Font titleFont;
+        private Font smallFont;
+        private Font valueFont;
 
         internal RunDetailsTableView()
         {
@@ -2299,10 +2598,22 @@ internal static string RunTitle(RunRecord run)
 
         private void RebuildFonts()
         {
-            Font next = new Font(Font, FontStyle.Bold);
-            Font previous = boldFont;
-            boldFont = next;
-            if (previous != null) previous.Dispose();
+            Font nextBold = new Font(Font, FontStyle.Bold);
+            Font nextTitle = new Font(Font.FontFamily, Math.Max(9.5f, Font.Size + 1.3f), FontStyle.Bold, Font.Unit);
+            Font nextSmall = new Font(Font.FontFamily, Math.Max(7.5f, Font.Size - 0.7f), FontStyle.Regular, Font.Unit);
+            Font nextValue = new Font(Font.FontFamily, Math.Max(8.5f, Font.Size + 0.3f), FontStyle.Bold, Font.Unit);
+            Font prevBold = boldFont;
+            Font prevTitle = titleFont;
+            Font prevSmall = smallFont;
+            Font prevValue = valueFont;
+            boldFont = nextBold;
+            titleFont = nextTitle;
+            smallFont = nextSmall;
+            valueFont = nextValue;
+            if (prevBold != null) prevBold.Dispose();
+            if (prevTitle != null) prevTitle.Dispose();
+            if (prevSmall != null) prevSmall.Dispose();
+            if (prevValue != null) prevValue.Dispose();
         }
 
         protected override void Dispose(bool disposing)
@@ -2311,11 +2622,10 @@ internal static string RunTitle(RunRecord run)
             {
                 ClearTooltip();
                 hoverTip.Dispose();
-                if (boldFont != null)
-                {
-                    boldFont.Dispose();
-                    boldFont = null;
-                }
+                if (boldFont != null) { boldFont.Dispose(); boldFont = null; }
+                if (titleFont != null) { titleFont.Dispose(); titleFont = null; }
+                if (smallFont != null) { smallFont.Dispose(); smallFont = null; }
+                if (valueFont != null) { valueFont.Dispose(); valueFont = null; }
             }
             base.Dispose(disposing);
         }
@@ -2346,19 +2656,31 @@ internal static string RunTitle(RunRecord run)
             Invalidate();
         }
 
-        private int PadLeft { get { return RunHistoryPaint.Scale(this, 12); } }
-        private int PadRight { get { return RunHistoryPaint.Scale(this, 24); } }
-        private int PadTop { get { return RunHistoryPaint.Scale(this, 6); } }
-        private int PadBottom { get { return RunHistoryPaint.Scale(this, 6); } }
-        private int CellPadX { get { return RunHistoryPaint.Scale(this, 7); } }
-        private int CellPadY { get { return RunHistoryPaint.Scale(this, 4); } }
-        private int SectionGap { get { return RunHistoryPaint.Scale(this, 6); } }
+        private bool IsTightViewport
+        {
+            get { return Height > 0 && Height < RunHistoryPaint.Scale(this, 535); }
+        }
+
+        private int PadLeft { get { return RunHistoryPaint.Scale(this, 14); } }
+        private int PadRight
+        {
+            get
+            {
+                bool hasScroll = scrollBar != null && scrollBar.Visible;
+                return hasScroll ? RunHistoryPaint.Scale(this, 22) : PadLeft;
+            }
+        }
+        private int PadTop { get { return RunHistoryPaint.Scale(this, IsTightViewport ? 5 : 10); } }
+        private int PadBottom { get { return RunHistoryPaint.Scale(this, IsTightViewport ? 5 : 10); } }
+        private int CellPadX { get { return RunHistoryPaint.Scale(this, 10); } }
+        private int CellPadY { get { return RunHistoryPaint.Scale(this, IsTightViewport ? 2 : 4); } }
+        private int SectionGap { get { return RunHistoryPaint.Scale(this, IsTightViewport ? 4 : 10); } }
         private int ToggleHeight
         {
             get
             {
                 if (toggleHeight > 0) return toggleHeight;
-                return Math.Max(RunHistoryPaint.Scale(this, 28), Font.Height + RunHistoryPaint.Scale(this, 8));
+                return Math.Max(RunHistoryPaint.Scale(this, IsTightViewport ? 25 : 30), Font.Height + RunHistoryPaint.Scale(this, IsTightViewport ? 6 : 8));
             }
         }
         private int HeaderHeight
@@ -2366,7 +2688,8 @@ internal static string RunTitle(RunRecord run)
             get
             {
                 if (record == null) return 0;
-                return boldFont.Height + Font.Height + RunHistoryPaint.Scale(this, 18);
+                int titleH = (titleFont ?? boldFont).Height;
+                return titleH + Font.Height + RunHistoryPaint.Scale(this, IsTightViewport ? 7 : 14);
             }
         }
 
@@ -2390,6 +2713,31 @@ internal static string RunTitle(RunRecord run)
             get { return Math.Max(0, totalHeight - ViewportHeight); }
         }
 
+        private static bool IsBenchPairGrid(RunHistorySection section)
+        {
+            return section != null && section.HideHeader && section.Columns.Count == 4 &&
+                !section.Columns[0].RightAlign && section.Columns[1].RightAlign &&
+                !section.Columns[2].RightAlign && section.Columns[3].RightAlign;
+        }
+
+        private static bool IsKeyValueSection(RunHistorySection section)
+        {
+            return section != null && section.HideHeader && section.Columns.Count == 2;
+        }
+
+        private static bool IsKpiGridSection(RunHistorySection section)
+        {
+            return section != null && section.Rows != null && section.Rows.Count > 0 &&
+                section.Rows[0] != null && section.Rows[0].Labels != null;
+        }
+
+        private static bool IsSpeedSummarySection(RunHistorySection section)
+        {
+            return section != null && !section.HideHeader && section.Columns.Count == 4 &&
+                !section.Columns[0].RightAlign && section.Columns[1].RightAlign &&
+                section.Columns[2].RightAlign && section.Columns[3].RightAlign;
+        }
+
         private int[] WidthsFor(RunHistorySection section, int totalWidth)
         {
             int count = section.Columns.Count;
@@ -2409,16 +2757,33 @@ internal static string RunTitle(RunRecord run)
 
         private void RebuildLayout()
         {
+            bool prevScrollVisible = scrollBar != null && scrollBar.Visible;
+            RebuildLayoutPass();
+            bool nextScrollVisible = MaxScroll > 0;
+            if (scrollBar != null && nextScrollVisible != prevScrollVisible)
+            {
+                scrollBar.Visible = nextScrollVisible;
+                RebuildLayoutPass();
+            }
+            UpdateScrollRange();
+        }
+
+        private void RebuildLayoutPass()
+        {
             var nextLayout = new List<LayoutSection>();
             totalHeight = 0;
             toggleY = 0;
-            toggleHeight = Math.Max(RunHistoryPaint.Scale(this, 28), Font.Height + RunHistoryPaint.Scale(this, 8));
+            bool tight = IsTightViewport;
+            toggleHeight = Math.Max(RunHistoryPaint.Scale(this, tight ? 25 : 30),
+                Font.Height + RunHistoryPaint.Scale(this, tight ? 5 : 10));
             if (record != null && sections.Count > 0 && Width > 40)
             {
                 int width = TableWidth;
-                int y = 0;
+                int y = RunHistoryPaint.Scale(this, tight ? 2 : 7);
                 int index = 0;
                 bool togglePlaced = false;
+                Font labelFont = smallFont ?? Font;
+                Font numFont = valueFont ?? boldFont;
                 foreach (RunHistorySection section in sections)
                 {
                     if (section == null) { index++; continue; }
@@ -2432,13 +2797,14 @@ internal static string RunTitle(RunRecord run)
                     ls.Section = section;
                     ls.Y = y;
                     bool hasSubtitle = !string.IsNullOrEmpty(section.Subtitle);
-                    ls.TitleHeight = Math.Max(RunHistoryPaint.Scale(this, 30),
-                        boldFont.Height + RunHistoryPaint.Scale(this, 12));
+                    ls.TitleHeight = Math.Max(RunHistoryPaint.Scale(this, tight ? 17 : 23),
+                        boldFont.Height + RunHistoryPaint.Scale(this, tight ? 1 : 5));
                     if (hasSubtitle)
                         ls.TitleHeight = Math.Max(ls.TitleHeight,
-                            boldFont.Height + Font.Height + RunHistoryPaint.Scale(this, 13));
+                            boldFont.Height + labelFont.Height + RunHistoryPaint.Scale(this, 5));
                     ls.HeaderHeight = (!section.HideHeader && section.Columns.Count > 0)
-                        ? Math.Max(RunHistoryPaint.Scale(this, 25), Font.Height + RunHistoryPaint.Scale(this, 8))
+                        ? Math.Max(RunHistoryPaint.Scale(this, tight ? 20 : 24),
+                            labelFont.Height + RunHistoryPaint.Scale(this, tight ? 5 : 8))
                         : 0;
                     int[] widths = WidthsFor(section, width);
                     int x = PadLeft;
@@ -2454,11 +2820,11 @@ internal static string RunTitle(RunRecord run)
                     int rowY = ls.TitleHeight + ls.HeaderHeight;
                     if (section.Rows != null)
                     {
+                        int baseRowMin = RunHistoryPaint.Scale(this, tight ? 21 : 26);
                         foreach (RunHistoryRow row in section.Rows)
                         {
                             if (row == null) continue;
-                            int rowHeight = Math.Max(RunHistoryPaint.Scale(this, 25),
-                                Font.Height + CellPadY * 2);
+                            int rowHeight = Math.Max(baseRowMin, Font.Height + CellPadY * 2);
                             int cellsCount = row.Cells != null ? row.Cells.Length : 0;
                             for (int c = 0; c < cellsCount && c < ls.Columns.Count; c++)
                             {
@@ -2466,11 +2832,13 @@ internal static string RunTitle(RunRecord run)
                                 if (row.Labels != null && c < row.Labels.Length)
                                 {
                                     int labelH = RunHistoryPaint.MeasureCenteredWrappedHeight(
-                                        row.Labels[c] ?? "", Font, textWidth);
+                                        row.Labels[c] ?? "", labelFont, textWidth);
                                     int valueH = RunHistoryPaint.MeasureCenteredWrappedHeight(
-                                        row.Cells[c] ?? "", Font, textWidth);
+                                        row.Cells[c] ?? "", numFont, textWidth);
+                                    int kpiPad = RunHistoryPaint.Scale(this, tight ? 2 : 5);
+                                    int kpiGap = RunHistoryPaint.Scale(this, tight ? 1 : 2);
                                     rowHeight = Math.Max(rowHeight,
-                                        labelH + valueH + RunHistoryPaint.Scale(this, 2) + CellPadY * 2 + 1);
+                                        labelH + valueH + kpiGap + kpiPad * 2 + 1);
                                 }
                                 else if (ls.Columns[c].Spec.Wrap)
                                 {
@@ -2490,8 +2858,8 @@ internal static string RunTitle(RunRecord run)
                     if (!string.IsNullOrEmpty(section.Footer))
                     {
                         int footerWidth = Math.Max(1, width - CellPadX * 2);
-                        ls.FooterHeight = Math.Max(RunHistoryPaint.Scale(this, 24),
-                            RunHistoryPaint.MeasureCenteredWrappedHeight(section.Footer, Font, footerWidth) +
+                        ls.FooterHeight = Math.Max(RunHistoryPaint.Scale(this, tight ? 21 : 24),
+                            RunHistoryPaint.MeasureCenteredWrappedHeight(section.Footer, labelFont, footerWidth) +
                             CellPadY * 2);
                         rowY += ls.FooterHeight;
                     }
@@ -2512,7 +2880,6 @@ internal static string RunTitle(RunRecord run)
                 totalHeight = Math.Max(0, y);
             }
             layout = nextLayout;
-            UpdateScrollRange();
         }
 
         private Rectangle ToggleScreenRect()
@@ -2677,10 +3044,15 @@ internal static string RunTitle(RunRecord run)
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             Color card = RunHistoryPalette.Card;
             if (scrollBar.BackColor != card) scrollBar.BackColor = card;
-            using (var back = new SolidBrush(RunHistoryPalette.WindowBack))
-                g.FillRectangle(back, ClientRectangle);
+            float scale = UiScale.For(this);
+            // See RunHistoryListTable.PaintBackdrop: the corners must show the
+            // real page backdrop so the rounded card has no rectangular ears.
+            PaintBackdrop(g);
+            float stroke = Math.Max(1f, scale);
+            float inset = stroke * 0.5f;
             using (GraphicsPath outer = RunHistoryPaint.RoundedRect(
-                new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), RunHistoryPaint.Scale(this, 10)))
+                new RectangleF(inset, inset, Math.Max(1f, Width - stroke), Math.Max(1f, Height - stroke)),
+                RunHistoryPaint.Scale(this, 6)))
             {
                 using (var fill = new SolidBrush(card)) g.FillPath(fill, outer);
                 GraphicsState state = g.Save();
@@ -2694,25 +3066,54 @@ internal static string RunTitle(RunRecord run)
                     DrawTable(g);
                 }
                 g.Restore(state);
-                using (var border = new Pen(Focused ? RunHistoryPalette.Accent : RunHistoryPalette.CardBorder,
-                    Focused ? 1.5f : 1f))
+                using (var border = new Pen(RunHistoryPalette.CardBorder, stroke))
                 {
                     g.DrawPath(border, outer);
                 }
             }
         }
 
+        private void PaintBackdrop(Graphics g)
+        {
+            Control parent = Parent;
+            if (parent == null)
+            {
+                using (var back = new SolidBrush(RunHistoryPalette.WindowBack))
+                    g.FillRectangle(back, ClientRectangle);
+                return;
+            }
+            GraphicsState state = g.Save();
+            try
+            {
+                g.TranslateTransform(-Left, -Top);
+                Rectangle clip = new Rectangle(0, 0, Width, Height);
+                clip.Offset(Left, Top);
+                using (var pe = new PaintEventArgs(g, clip))
+                {
+                    InvokePaintBackground(parent, pe);
+                    InvokePaint(parent, pe);
+                }
+            }
+            finally
+            {
+                g.Restore(state);
+            }
+        }
+
         private void DrawEmpty(Graphics g)
         {
-            string empty = UiLanguage.T(
-                "暂无运行记录。启动服务后会自动记录最近 30 次运行摘要。",
-                "No runs recorded yet. The last 30 run summaries are recorded automatically.");
-            int pad = RunHistoryPaint.Scale(this, 24);
-            var rect = new Rectangle(pad, RunHistoryPaint.Scale(this, 40),
-                Math.Max(1, Width - pad * 2), RunHistoryPaint.Scale(this, 80));
-            TextRenderer.DrawText(g, empty, Font, rect, RunHistoryPalette.Muted,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.Top |
-                TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            int iconSize = RunHistoryPaint.Scale(this, 30);
+            int gap = RunHistoryPaint.Scale(this, 10);
+            int labelH = RunHistoryPaint.Scale(this, 26);
+            int totalH = iconSize + gap + labelH;
+            int top = Math.Max(iconSize / 2, (Height - totalH) / 2);
+            B3Icons.Draw(g, B3Icon.Clock, new RectangleF((Width - iconSize) / 2f,
+                top, iconSize, iconSize), DashboardPalette.Accent);
+            var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
+            using (Font heading = B3Fonts.ScaledTextPx(15f, FontStyle.Bold, UiScale.For(this)))
+                TextRenderer.DrawText(g, UiLanguage.T("暂无运行记录", "No runs recorded yet"),
+                    heading, new Rectangle(0, top + iconSize + gap, Width, labelH),
+                    DashboardPalette.Muted, flags);
         }
 
         private void DrawFixedHeader(Graphics g)
@@ -2720,44 +3121,51 @@ internal static string RunTitle(RunRecord run)
             if (record == null) return;
             using (var headerBack = new SolidBrush(RunHistoryPalette.Card))
                 g.FillRectangle(headerBack, 0, 0, Width, ViewportTop);
+            Font headingFont = titleFont ?? boldFont;
+            int contentRight = Width - PadLeft;
             var titleRect = new Rectangle(PadLeft, PadTop,
-                Math.Max(1, Width - PadLeft - PadRight),
-                Math.Max(1, boldFont.Height + RunHistoryPaint.Scale(this, 4)));
-            TextRenderer.DrawText(g, RunHistoryContent.RunTitle(record), boldFont, titleRect,
+                Math.Max(1, contentRight - PadLeft),
+                Math.Max(1, headingFont.Height + RunHistoryPaint.Scale(this, 2)));
+            TextRenderer.DrawText(g, RunHistoryContent.RunTitle(record), headingFont, titleRect,
                 RunHistoryPalette.Ink,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left |
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
                 TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-            var subRect = new Rectangle(PadLeft, titleRect.Bottom + RunHistoryPaint.Scale(this, 1),
-                Math.Max(1, Width - PadLeft - PadRight), Math.Max(1, Font.Height + 2));
+            var subRect = new Rectangle(PadLeft, titleRect.Bottom + RunHistoryPaint.Scale(this, 2),
+                Math.Max(1, contentRight - PadLeft), Math.Max(1, Font.Height + 2));
             TextRenderer.DrawText(g, RunHistoryContent.RunSubtitle(record), Font, subRect,
                 RunHistoryPalette.Muted,
                 TextFormatFlags.Top | TextFormatFlags.Left |
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
                 TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-            using (var grid = new Pen(RunHistoryPalette.Grid, 1f))
-                g.DrawLine(grid, PadLeft, ViewportTop - 1, Width - PadLeft, ViewportTop - 1);
+            float headerHair = Math.Max(1f, RunHistoryPaint.Scale(this, 1));
+            using (var grid = new Pen(RunHistoryPalette.Grid, headerHair))
+                g.DrawLine(grid, PadLeft, ViewportTop - headerHair * 0.5f,
+                    contentRight, ViewportTop - headerHair * 0.5f);
         }
 
         private void DrawToggle(Graphics g, int viewportTop, int viewportBottom)
         {
             Rectangle rect = ToggleScreenRect();
             if (rect.IsEmpty || rect.Bottom < viewportTop || rect.Top > viewportBottom) return;
+            float toggleHair = Math.Max(1f, RunHistoryPaint.Scale(this, 1));
+            float toggleInset = toggleHair * 0.5f;
             using (GraphicsPath path = RunHistoryPaint.RoundedRect(
-                new RectangleF(rect.X + 0.5f, rect.Y + 0.5f, rect.Width - 1f, rect.Height - 1f),
+                new RectangleF(rect.X + toggleInset, rect.Y + toggleInset, rect.Width - toggleHair, rect.Height - toggleHair),
                 RunHistoryPaint.Scale(this, 6)))
             {
-                using (var fill = new SolidBrush(toggleHover ? RunHistoryPalette.RowHover : RunHistoryPalette.SectionBack))
+                using (var fill = new SolidBrush(toggleHover ? RunHistoryPalette.RowHover : RunHistoryPalette.InsetCard))
                     g.FillPath(fill, path);
-                using (var border = new Pen(toggleHover ? RunHistoryPalette.Accent : RunHistoryPalette.CardBorder, 1f))
+                using (var border = new Pen(toggleHover ? RunHistoryPalette.HoverBorder : RunHistoryPalette.InsetBorder, toggleHair))
                     g.DrawPath(border, path);
             }
             string label = expanded ? UiLanguage.T("收起详情 ▾", "Less details ▾")
                 : UiLanguage.T("更多详情 ▸", "More details ▸");
-            TextRenderer.DrawText(g, label, Font, rect,
+            TextRenderer.DrawText(g, label, boldFont, rect,
                 toggleHover ? RunHistoryPalette.Accent : RunHistoryPalette.BlueText,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding |
+                TextFormatFlags.PreserveGraphicsClipping);
         }
 
         private void DrawTable(Graphics g)
@@ -2767,9 +3175,16 @@ internal static string RunTitle(RunRecord run)
             Rectangle clip = new Rectangle(0, viewportTop, Width, Math.Max(1, viewportBottom - viewportTop));
             GraphicsState state = g.Save();
             g.SetClip(clip, CombineMode.Intersect);
-            using (var grid = new Pen(RunHistoryPalette.Grid, 1f))
-            using (var titleInk = new SolidBrush(RunHistoryPalette.Ink))
-            using (var muted = new SolidBrush(RunHistoryPalette.Muted))
+            float tableHair = Math.Max(1f, RunHistoryPaint.Scale(this, 1));
+            float insetRadius = RunHistoryPaint.Scale(this, 6);
+            Font labelFont = smallFont ?? Font;
+            Font numFont = valueFont ?? boldFont;
+            int tableLeft = PadLeft;
+            int tableWidth = TableWidth;
+            int pillW = RunHistoryPaint.Scale(this, 3);
+            int pillGap = RunHistoryPaint.Scale(this, 6);
+            using (var grid = new Pen(RunHistoryPalette.Grid, tableHair))
+            using (var boxBorder = new Pen(RunHistoryPalette.InsetBorder, tableHair))
             using (var accent = new SolidBrush(RunHistoryPalette.Accent))
             {
                 foreach (LayoutSection ls in layout)
@@ -2777,122 +3192,247 @@ internal static string RunTitle(RunRecord run)
                     int top = viewportTop + ls.Y - scrollOffset;
                     if (top + ls.Height < viewportTop || top > viewportBottom) continue;
                     RunHistorySection section = ls.Section;
-                    // Section title strip with accent marker.
-                    using (var sectionBack = new SolidBrush(RunHistoryPalette.SectionBack))
-                        g.FillRectangle(sectionBack, 0, top, Width, ls.TitleHeight);
-                    g.FillRectangle(accent, 0, top, RunHistoryPaint.Scale(this, 4), ls.TitleHeight);
+                    bool isBenchPairs = IsBenchPairGrid(section);
+                    bool isKeyValue = IsKeyValueSection(section);
+                    bool isKpiGrid = IsKpiGridSection(section);
+                    bool isSpeed = IsSpeedSummarySection(section);
+
+                    // Clean section heading directly on the card surface (no heavy full-bleed bar).
                     bool hasSubtitle = !string.IsNullOrEmpty(section.Subtitle);
+                    int headingTextX = tableLeft + pillW + pillGap;
+                    int headingTextW = Math.Max(1, tableWidth - pillW - pillGap);
                     if (!hasSubtitle)
                     {
-                        var titleRect = new Rectangle(PadLeft, top, Math.Max(1, Width - PadLeft * 2),
-                            ls.TitleHeight);
+                        int pillH = Math.Max(RunHistoryPaint.Scale(this, 11), boldFont.Height - RunHistoryPaint.Scale(this, 3));
+                        int pillY = top + Math.Max(0, (ls.TitleHeight - pillH) / 2);
+                        using (GraphicsPath bar = RunHistoryPaint.RoundedRect(
+                            new RectangleF(tableLeft, pillY, pillW, pillH), pillW * 0.5f))
+                            g.FillPath(accent, bar);
+                        var titleRect = new Rectangle(headingTextX, top, headingTextW, ls.TitleHeight);
                         TextRenderer.DrawText(g, section.Title ?? "", boldFont, titleRect,
                             RunHistoryPalette.Ink,
                             TextFormatFlags.VerticalCenter | TextFormatFlags.Left |
                             TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
-                            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding |
+                            TextFormatFlags.PreserveGraphicsClipping);
                     }
                     else
                     {
-                        int titleH = Math.Max(1, boldFont.Height + 2);
-                        var titleRect = new Rectangle(PadLeft, top + RunHistoryPaint.Scale(this, 3),
-                            Math.Max(1, Width - PadLeft - PadRight), titleH);
+                        int titleH = Math.Max(1, boldFont.Height + 1);
+                        int pillH = Math.Max(RunHistoryPaint.Scale(this, 11), boldFont.Height - RunHistoryPaint.Scale(this, 3));
+                        using (GraphicsPath bar = RunHistoryPaint.RoundedRect(
+                            new RectangleF(tableLeft, top + RunHistoryPaint.Scale(this, 2), pillW, pillH), pillW * 0.5f))
+                            g.FillPath(accent, bar);
+                        var titleRect = new Rectangle(headingTextX, top, headingTextW, titleH);
                         TextRenderer.DrawText(g, section.Title ?? "", boldFont, titleRect,
                             RunHistoryPalette.Ink,
                             TextFormatFlags.Top | TextFormatFlags.Left |
                             TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
-                            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                        var subRect = new Rectangle(PadLeft, titleRect.Bottom,
-                            Math.Max(1, Width - PadLeft - PadRight), Math.Max(1, Font.Height + 2));
-                        TextRenderer.DrawText(g, section.Subtitle, Font, subRect,
+                            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding |
+                            TextFormatFlags.PreserveGraphicsClipping);
+                        var subRect = new Rectangle(headingTextX, titleRect.Bottom + RunHistoryPaint.Scale(this, 1),
+                            headingTextW, Math.Max(1, labelFont.Height + 2));
+                        TextRenderer.DrawText(g, section.Subtitle, labelFont, subRect,
                             RunHistoryPalette.Muted,
                             TextFormatFlags.Top | TextFormatFlags.Left |
                             TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
-                            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                    }
-                    g.DrawLine(grid, 0, top + ls.TitleHeight - 0.5f, Width, top + ls.TitleHeight - 0.5f);
-
-                    int headerTop = top + ls.TitleHeight;
-                    if (ls.HeaderHeight > 0)
-                    {
-                        using (var headerBack = new SolidBrush(RunHistoryPalette.HeaderBack))
-                            g.FillRectangle(headerBack, 0, headerTop, Width, ls.HeaderHeight);
-                        foreach (LayoutColumn col in ls.Columns)
-                        {
-                            var rect = new Rectangle(col.X + CellPadX, headerTop,
-                                Math.Max(1, col.Width - CellPadX * 2), ls.HeaderHeight);
-                            RunHistoryPaint.DrawCenteredSingle(g, col.Spec.Header ?? "", boldFont, rect,
-                                RunHistoryPalette.Muted);
-                            if (col != ls.Columns[ls.Columns.Count - 1])
-                                g.DrawLine(grid, col.X + col.Width, headerTop,
-                                    col.X + col.Width, headerTop + ls.HeaderHeight);
-                        }
-                        g.DrawLine(grid, 0, headerTop + ls.HeaderHeight - 0.5f,
-                            Width, headerTop + ls.HeaderHeight - 0.5f);
+                            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding |
+                            TextFormatFlags.PreserveGraphicsClipping);
                     }
 
-                    int rowIndex = 0;
-                    foreach (LayoutRow lr in ls.Rows)
+                    // Rounded inset sub-card holding the section's table/metrics.
+                    int boxTop = top + ls.TitleHeight;
+                    int boxHeight = Math.Max(2, ls.Height - ls.TitleHeight);
+                    float boxInset = tableHair * 0.5f;
+                    RectangleF boxRect = new RectangleF(tableLeft + boxInset, boxTop + boxInset,
+                        Math.Max(1f, tableWidth - tableHair), Math.Max(1f, boxHeight - tableHair));
+                    using (GraphicsPath boxPath = RunHistoryPaint.RoundedRect(boxRect, insetRadius))
                     {
-                        int rowTop = top + lr.Y;
-                        if (rowTop + lr.Height < viewportTop) { rowIndex++; continue; }
-                        if (rowTop > viewportBottom) break;
-                        bool warning = lr.Row.Tone == 1;
-                        Color bg = warning ? RunHistoryPalette.WarningTint
-                            : (rowIndex % 2 == 1 ? RunHistoryPalette.RowAlt : RunHistoryPalette.Card);
-                        using (var brush = new SolidBrush(bg))
-                            g.FillRectangle(brush, 0, rowTop, Width, lr.Height);
-                        for (int c = 0; c < ls.Columns.Count; c++)
+                        using (var boxFill = new SolidBrush(RunHistoryPalette.InsetCard))
+                            g.FillPath(boxFill, boxPath);
+                        GraphicsState boxState = g.Save();
+                        g.SetClip(boxPath, CombineMode.Intersect);
+
+                        int headerTop = boxTop;
+                        if (ls.HeaderHeight > 0)
                         {
-                            LayoutColumn col = ls.Columns[c];
-                            string text = lr.Row.Cells != null && c < lr.Row.Cells.Length
-                                ? (lr.Row.Cells[c] ?? "") : "";
-                            Color ink = warning ? RunHistoryPalette.WarningText : RunHistoryPalette.Ink;
-                            int cellWidth = Math.Max(1, col.Width - CellPadX * 2);
-                            if (lr.Row.Labels != null && c < lr.Row.Labels.Length)
+                            using (var headerBack = new SolidBrush(RunHistoryPalette.HeaderBack))
+                                g.FillRectangle(headerBack, tableLeft, headerTop, tableWidth, ls.HeaderHeight);
+                            for (int c = 0; c < ls.Columns.Count; c++)
                             {
-                                string label = lr.Row.Labels[c] ?? "";
-                                int labelH = RunHistoryPaint.MeasureCenteredWrappedHeight(label, Font, cellWidth);
-                                int valueH = RunHistoryPaint.MeasureCenteredWrappedHeight(text, Font, cellWidth);
-                                int gap = RunHistoryPaint.Scale(this, 2);
-                                int totalH = labelH + gap + valueH;
-                                int startY = rowTop + Math.Max(0, (lr.Height - totalH) / 2);
-                                var labelRect = new Rectangle(col.X + CellPadX, startY, cellWidth, labelH);
-                                var valueRect = new Rectangle(col.X + CellPadX, startY + labelH + gap,
-                                    cellWidth, valueH);
-                                RunHistoryPaint.DrawCenteredWrapped(g, label, Font, labelRect,
-                                    RunHistoryPalette.Muted);
-                                RunHistoryPaint.DrawCenteredWrapped(g, text, Font, valueRect, ink);
+                                LayoutColumn col = ls.Columns[c];
+                                var rect = new Rectangle(col.X + CellPadX, headerTop,
+                                    Math.Max(1, col.Width - CellPadX * 2), ls.HeaderHeight);
+                                if (c == 0)
+                                    RunHistoryPaint.DrawLeftSingle(g, col.Spec.Header ?? "", labelFont, rect, RunHistoryPalette.Muted);
+                                else if (col.Spec.RightAlign && !isSpeed)
+                                    RunHistoryPaint.DrawRightSingle(g, col.Spec.Header ?? "", labelFont, rect, RunHistoryPalette.Muted);
+                                else
+                                    RunHistoryPaint.DrawCenteredSingle(g, col.Spec.Header ?? "", labelFont, rect, RunHistoryPalette.Muted);
                             }
-                            else if (col.Spec.Wrap)
-                            {
-                                var cell = new Rectangle(col.X + CellPadX, rowTop + CellPadY,
-                                    cellWidth, Math.Max(1, lr.Height - CellPadY * 2));
-                                RunHistoryPaint.DrawCenteredWrapped(g, text, Font, cell, ink);
-                            }
-                            else
-                            {
-                                var cell = new Rectangle(col.X + CellPadX, rowTop, cellWidth, lr.Height);
-                                RunHistoryPaint.DrawCenteredSingle(g, text, Font, cell, ink);
-                            }
-                            if (c < ls.Columns.Count - 1)
-                                g.DrawLine(grid, col.X + col.Width, rowTop,
-                                    col.X + col.Width, rowTop + lr.Height);
+                            g.DrawLine(grid, tableLeft, headerTop + ls.HeaderHeight - tableHair * 0.5f,
+                                tableLeft + tableWidth, headerTop + ls.HeaderHeight - tableHair * 0.5f);
                         }
-                        g.DrawLine(grid, 0, rowTop + lr.Height - 0.5f,
-                            Width, rowTop + lr.Height - 0.5f);
-                        rowIndex++;
-                    }
-                    if (ls.FooterHeight > 0 && !string.IsNullOrEmpty(section.Footer))
-                    {
-                        int footerTop = top + ls.Height - ls.FooterHeight;
-                        if (footerTop + ls.FooterHeight >= viewportTop && footerTop <= viewportBottom)
+
+                        int rowIndex = 0;
+                        int totalRows = ls.Rows.Count;
+                        foreach (LayoutRow lr in ls.Rows)
                         {
-                            var footerRect = new Rectangle(PadLeft + CellPadX, footerTop,
-                                Math.Max(1, TableWidth - CellPadX * 2), ls.FooterHeight);
-                            RunHistoryPaint.DrawCenteredWrapped(g, section.Footer, Font,
-                                footerRect, RunHistoryPalette.Ink);
+                            int rowTop = top + lr.Y;
+                            if (rowTop + lr.Height < viewportTop) { rowIndex++; continue; }
+                            if (rowTop > viewportBottom) break;
+                            bool warning = lr.Row.Tone == 1;
+                            if (warning)
+                            {
+                                using (var brush = new SolidBrush(RunHistoryPalette.WarningTint))
+                                    g.FillRectangle(brush, tableLeft, rowTop, tableWidth, lr.Height);
+                            }
+                            else if (!isKpiGrid && !isBenchPairs && rowIndex % 2 == 1)
+                            {
+                                using (var brush = new SolidBrush(RunHistoryPalette.RowAlt))
+                                    g.FillRectangle(brush, tableLeft, rowTop, tableWidth, lr.Height);
+                            }
+
+                            for (int c = 0; c < ls.Columns.Count; c++)
+                            {
+                                LayoutColumn col = ls.Columns[c];
+                                string text = lr.Row.Cells != null && c < lr.Row.Cells.Length
+                                    ? (lr.Row.Cells[c] ?? "") : "";
+                                Color ink = warning ? RunHistoryPalette.WarningText : RunHistoryPalette.Ink;
+                                int cellWidth = Math.Max(1, col.Width - CellPadX * 2);
+
+                                if (lr.Row.Labels != null && c < lr.Row.Labels.Length)
+                                {
+                                    // KPI metric tile (Token usage grid).
+                                    string label = lr.Row.Labels[c] ?? "";
+                                    int labelH = RunHistoryPaint.MeasureCenteredWrappedHeight(label, labelFont, cellWidth);
+                                    int valueH = RunHistoryPaint.MeasureCenteredWrappedHeight(text, numFont, cellWidth);
+                                    int kGap = RunHistoryPaint.Scale(this, IsTightViewport ? 1 : 2);
+                                    int totalH = labelH + kGap + valueH;
+                                    int startY = rowTop + Math.Max(0, (lr.Height - totalH) / 2);
+                                    var labelRect = new Rectangle(col.X + CellPadX, startY, cellWidth, labelH);
+                                    var valueRect = new Rectangle(col.X + CellPadX, startY + labelH + kGap,
+                                        cellWidth, valueH);
+                                    RunHistoryPaint.DrawCenteredWrapped(g, label, labelFont, labelRect,
+                                        RunHistoryPalette.Muted);
+                                    RunHistoryPaint.DrawCenteredWrapped(g, text, numFont, valueRect,
+                                        text == "—" ? RunHistoryPalette.Muted : ink);
+                                    if (c < ls.Columns.Count - 1)
+                                        g.DrawLine(grid, col.X + col.Width - tableHair * 0.5f, rowTop,
+                                            col.X + col.Width - tableHair * 0.5f, rowTop + lr.Height);
+                                }
+                                else if (isBenchPairs)
+                                {
+                                    // 2x2 Bench cards: label left-aligned (Muted), value right-aligned (Bold).
+                                    var cell = new Rectangle(col.X + CellPadX, rowTop, cellWidth, lr.Height);
+                                    if (c % 2 == 0)
+                                    {
+                                        RunHistoryPaint.DrawLeftSingle(g, text, Font, cell, RunHistoryPalette.Muted);
+                                    }
+                                    else
+                                    {
+                                        bool isEmptyVal = text == "—";
+                                        RunHistoryPaint.DrawRightSingle(g, text, isEmptyVal ? Font : numFont, cell,
+                                            isEmptyVal ? RunHistoryPalette.Muted : ink);
+                                        if (c == 1)
+                                            g.DrawLine(grid, col.X + col.Width - tableHair * 0.5f, rowTop,
+                                                col.X + col.Width - tableHair * 0.5f, rowTop + lr.Height);
+                                    }
+                                }
+                                else if (isKeyValue)
+                                {
+                                    // 2-column key/value rows: clean left label + right value (or left-wrapped for long values).
+                                    if (c == 0)
+                                    {
+                                        var cell = new Rectangle(col.X + CellPadX, rowTop + CellPadY,
+                                            cellWidth, Math.Max(1, lr.Height - CellPadY * 2));
+                                        if (col.Spec.Wrap)
+                                            RunHistoryPaint.DrawLeftWrapped(g, text, Font, cell,
+                                                warning ? RunHistoryPalette.WarningText : RunHistoryPalette.Muted);
+                                        else
+                                            RunHistoryPaint.DrawLeftSingle(g, text, Font,
+                                                new Rectangle(col.X + CellPadX, rowTop, cellWidth, lr.Height),
+                                                warning ? RunHistoryPalette.WarningText : RunHistoryPalette.Muted);
+                                    }
+                                    else
+                                    {
+                                        bool singleLineFits = UiText.Width(text, Font) <= cellWidth;
+                                        bool isEmptyVal = text == "—" || text == "— / —";
+                                        Font valFont = (!warning && !isEmptyVal && singleLineFits && indexOfSection(ls) < compactCount)
+                                            ? numFont : Font;
+                                        if (col.Spec.Wrap && !singleLineFits)
+                                        {
+                                            var cell = new Rectangle(col.X + CellPadX, rowTop + CellPadY,
+                                                cellWidth, Math.Max(1, lr.Height - CellPadY * 2));
+                                            RunHistoryPaint.DrawLeftWrapped(g, text, Font, cell, ink);
+                                        }
+                                        else
+                                        {
+                                            var cell = new Rectangle(col.X + CellPadX, rowTop, cellWidth, lr.Height);
+                                            RunHistoryPaint.DrawRightSingle(g, text, valFont, cell,
+                                                isEmptyVal ? RunHistoryPalette.Muted : ink);
+                                        }
+                                    }
+                                }
+                                else if (isSpeed)
+                                {
+                                    // Speed summary table: metric name left-aligned, numbers centered & bold.
+                                    var cell = new Rectangle(col.X + CellPadX, rowTop, cellWidth, lr.Height);
+                                    if (c == 0)
+                                    {
+                                        RunHistoryPaint.DrawLeftSingle(g, text, Font, cell, RunHistoryPalette.Muted);
+                                    }
+                                    else
+                                    {
+                                        bool isEmptyVal = text == "—" || text == "未采到" || text == "Not sampled";
+                                        RunHistoryPaint.DrawCenteredSingle(g, text, isEmptyVal ? Font : numFont, cell,
+                                            isEmptyVal ? RunHistoryPalette.Muted : ink);
+                                    }
+                                }
+                                else
+                                {
+                                    // General multi-column table (Request details, Phase hardware, Natural compare).
+                                    if (col.Spec.Wrap)
+                                    {
+                                        var cell = new Rectangle(col.X + CellPadX, rowTop + CellPadY,
+                                            cellWidth, Math.Max(1, lr.Height - CellPadY * 2));
+                                        if (c == 0) RunHistoryPaint.DrawLeftWrapped(g, text, Font, cell, ink);
+                                        else RunHistoryPaint.DrawCenteredWrapped(g, text, Font, cell, ink);
+                                    }
+                                    else
+                                    {
+                                        var cell = new Rectangle(col.X + CellPadX, rowTop, cellWidth, lr.Height);
+                                        if (c == 0) RunHistoryPaint.DrawLeftSingle(g, text, Font, cell, ink);
+                                        else if (col.Spec.RightAlign) RunHistoryPaint.DrawRightSingle(g, text, Font, cell, ink);
+                                        else RunHistoryPaint.DrawCenteredSingle(g, text, Font, cell, ink);
+                                    }
+                                }
+                            }
+
+                            bool hasMoreBelow = rowIndex < totalRows - 1 || ls.FooterHeight > 0;
+                            if (hasMoreBelow)
+                            {
+                                g.DrawLine(grid, tableLeft, rowTop + lr.Height - tableHair * 0.5f,
+                                    tableLeft + tableWidth, rowTop + lr.Height - tableHair * 0.5f);
+                            }
+                            rowIndex++;
                         }
+
+                        if (ls.FooterHeight > 0 && !string.IsNullOrEmpty(section.Footer))
+                        {
+                            int footerTop = top + ls.Height - ls.FooterHeight;
+                            if (footerTop + ls.FooterHeight >= viewportTop && footerTop <= viewportBottom)
+                            {
+                                using (var footerFill = new SolidBrush(RunHistoryPalette.HeaderBack))
+                                    g.FillRectangle(footerFill, tableLeft, footerTop, tableWidth, ls.FooterHeight);
+                                var footerRect = new Rectangle(tableLeft + CellPadX, footerTop,
+                                    Math.Max(1, tableWidth - CellPadX * 2), ls.FooterHeight);
+                                RunHistoryPaint.DrawCenteredWrapped(g, section.Footer, labelFont,
+                                    footerRect, RunHistoryPalette.Muted);
+                            }
+                        }
+                        g.Restore(boxState);
+                        g.DrawPath(boxBorder, boxPath);
                     }
                 }
                 DrawToggle(g, viewportTop, viewportBottom);
@@ -2902,9 +3442,18 @@ internal static string RunTitle(RunRecord run)
             // can never show through behind the title/subtitle.
             DrawFixedHeader(g);
         }
+
+        private int indexOfSection(LayoutSection target)
+        {
+            for (int i = 0; i < layout.Count; i++)
+            {
+                if (ReferenceEquals(layout[i], target)) return i;
+            }
+            return -1;
+        }
     }
 
-    internal sealed class RunHistoryDialog : ScaledForm
+    internal sealed class RunHistoryDialog : B3PageControl, IB3ThemedForm
     {
         private readonly RunHistoryStore store;
         private readonly Func<string> baseUrlProvider;
@@ -2912,11 +3461,11 @@ internal static string RunTitle(RunRecord run)
         private readonly Func<Task> onBenchCompletedAsync;
         private readonly RunHistoryListTable list;
         private readonly RunDetailsTableView details;
-        private readonly Button benchButton;
-        private readonly Button exportButton;
-        private readonly Button deleteButton;
-        private readonly Button clearButton;
-        private readonly Button closeButton;
+        private readonly FlatButton benchButton;
+        private readonly FlatButton exportButton;
+        private readonly FlatButton deleteButton;
+        private readonly FlatButton clearButton;
+        private readonly FlatButton closeButton;
         private readonly Label statusLabel;
         private List<RunRecord> records = new List<RunRecord>();
         private string statusText = "";
@@ -2976,38 +3525,38 @@ internal static string RunTitle(RunRecord run)
             statusLabel.AutoEllipsis = true;
             statusLabel.TextAlign = ContentAlignment.MiddleLeft;
             statusLabel.ForeColor = RunHistoryPalette.Muted;
-            statusLabel.BackColor = RunHistoryPalette.WindowBack;
+            statusLabel.BackColor = Color.Transparent;
             Controls.Add(statusLabel);
 
-            closeButton = MakeButton(UiLanguage.T("关闭", "Close"));
+            closeButton = MakeButton(UiLanguage.T("关闭", "Close"), B3ButtonVariant.Secondary);
             closeButton.Location = new Point(812, 556);
             closeButton.Size = new Size(76, 32);
             closeButton.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             closeButton.Click += delegate { Close(); };
             Controls.Add(closeButton);
 
-            exportButton = MakeButton(UiLanguage.T("导出 CSV", "Export CSV"));
+            exportButton = MakeButton(UiLanguage.T("导出 CSV", "Export CSV"), B3ButtonVariant.Secondary);
             exportButton.Location = new Point(714, 556);
             exportButton.Size = new Size(90, 32);
             exportButton.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             exportButton.Click += delegate { ExportSelected(); };
             Controls.Add(exportButton);
 
-            deleteButton = MakeButton(UiLanguage.T("删除此条", "Delete selected"));
+            deleteButton = MakeButton(UiLanguage.T("删除此条", "Delete selected"), B3ButtonVariant.Danger);
             deleteButton.Location = new Point(610, 556);
             deleteButton.Size = new Size(96, 32);
             deleteButton.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             deleteButton.Click += delegate { DeleteSelected(); };
             Controls.Add(deleteButton);
 
-            clearButton = MakeButton(UiLanguage.T("清空全部", "Clear all"));
+            clearButton = MakeButton(UiLanguage.T("清空全部", "Clear all"), B3ButtonVariant.Danger);
             clearButton.Location = new Point(518, 556);
             clearButton.Size = new Size(84, 32);
             clearButton.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             clearButton.Click += delegate { ClearAll(); };
             Controls.Add(clearButton);
 
-            benchButton = MakeButton(UiLanguage.T("基准测试", "Benchmark"));
+            benchButton = MakeButton(UiLanguage.T("基准测试", "Benchmark"), B3ButtonVariant.Primary);
             benchButton.Location = new Point(420, 556);
             benchButton.Size = new Size(90, 32);
             benchButton.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
@@ -3021,7 +3570,111 @@ internal static string RunTitle(RunRecord run)
             };
 
             ApplyThemeColors();
+            LayoutPageForHost();
             Reload();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            LayoutPageForHost();
+        }
+
+        private static int HistoryPx(float value, float scale)
+        {
+            return (int)Math.Round(value * scale);
+        }
+
+        private static int MeasureButtonWidth(FlatButton button, int minimum, float scale)
+        {
+            if (button == null) return minimum;
+            int measured = UiText.Measure(button.Text ?? "", button.Font,
+                new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Width +
+                HistoryPx(22f, scale);
+            return Math.Max(minimum, measured);
+        }
+
+        private void LayoutPageForHost()
+        {
+            if (list == null || details == null || statusLabel == null ||
+                benchButton == null || clearButton == null || deleteButton == null ||
+                exportButton == null || closeButton == null)
+            {
+                return;
+            }
+            float s = EffectiveScale;
+            if (s <= 0.05f || float.IsNaN(s) || float.IsInfinity(s)) s = 1f;
+            int W = ClientSize.Width;
+            int H = ClientSize.Height;
+            if (W <= 8 || H <= 8) return;
+            int logicalW = (int)Math.Floor(W / s);
+            bool compact = logicalW < 760;
+            int pad = HistoryPx(IsHostedInWindow ? 2f : 12f, s);
+            int gap = HistoryPx(8f, s);
+            int groupGap = HistoryPx(14f, s);
+            int btnH = HistoryPx(32f, s);
+            int btnY = H - pad - btnH;
+
+            int benchW = MeasureButtonWidth(benchButton, HistoryPx(90f, s), s);
+            int clearW = MeasureButtonWidth(clearButton, HistoryPx(82f, s), s);
+            int deleteW = MeasureButtonWidth(deleteButton, HistoryPx(86f, s), s);
+            int exportW = MeasureButtonWidth(exportButton, HistoryPx(88f, s), s);
+            int closeW = MeasureButtonWidth(closeButton, HistoryPx(72f, s), s);
+            int totalButtons = clearW + deleteW + exportW + benchW + closeW + gap * 3 + groupGap;
+            if (totalButtons + pad * 2 > W)
+            {
+                // Extremely narrow host: keep all actions on screen by trimming padding.
+                gap = Math.Max(2, gap / 2);
+                groupGap = gap;
+                benchW = Math.Max(HistoryPx(70f, s), benchW - HistoryPx(8f, s));
+                clearW = Math.Max(HistoryPx(64f, s), clearW - HistoryPx(8f, s));
+                deleteW = Math.Max(HistoryPx(70f, s), deleteW - HistoryPx(10f, s));
+                exportW = Math.Max(HistoryPx(68f, s), exportW - HistoryPx(8f, s));
+                closeW = Math.Max(HistoryPx(58f, s), closeW - HistoryPx(8f, s));
+            }
+            // Group destructive actions (Clear / Delete) away from the primary
+            // Benchmark action to reduce misclicks and clarify visual hierarchy.
+            int closeX = W - pad - closeW;
+            int benchX = closeX - gap - benchW;
+            int exportX = benchX - gap - exportW;
+            int deleteX = exportX - groupGap - deleteW;
+            int clearX = deleteX - gap - clearW;
+            clearButton.SetBounds(Math.Max(0, clearX), btnY, clearW, btnH);
+            deleteButton.SetBounds(Math.Max(0, deleteX), btnY, deleteW, btnH);
+            exportButton.SetBounds(Math.Max(0, exportX), btnY, exportW, btnH);
+            benchButton.SetBounds(Math.Max(0, benchX), btnY, benchW, btnH);
+            closeButton.SetBounds(Math.Max(0, closeX), btnY, closeW, btnH);
+
+            int top = pad;
+            int contentBottom;
+            if (compact)
+            {
+                int statusH = HistoryPx(20f, s);
+                int statusY = btnY - HistoryPx(4f, s) - statusH;
+                statusLabel.SetBounds(pad, statusY, Math.Max(1, W - pad * 2), statusH);
+                contentBottom = statusY - HistoryPx(6f, s);
+            }
+            else
+            {
+                statusLabel.SetBounds(pad, btnY,
+                    Math.Max(1, clearX - pad - gap), btnH);
+                contentBottom = btnY - HistoryPx(10f, s);
+            }
+            int contentH = Math.Max(HistoryPx(70f, s), contentBottom - top);
+            int paneGap = HistoryPx(10f, s);
+            // Side-by-side split (~1:3): keep the left list wide enough for
+            // readable time/status/profile columns while reserving ~72-75% for details.
+            int availableW = Math.Max(2, W - pad * 2 - paneGap);
+            int listW = (int)Math.Round(availableW * 0.27f);
+            int minListW = Math.Min(HistoryPx(190f, s), Math.Max(1, availableW / 3));
+            int maxListW = HistoryPx(255f, s);
+            listW = Math.Max(minListW, Math.Min(maxListW, listW));
+            if (listW >= availableW) listW = Math.Max(1, availableW - 1);
+            int detailsW = Math.Max(1, availableW - listW);
+            list.Visible = true;
+            list.SetBounds(pad, top, listW, contentH);
+            details.SetBounds(pad + listW + paneGap, top, detailsW, contentH);
         }
 
         internal int RecordCount
@@ -3071,36 +3724,32 @@ internal static string RunTitle(RunRecord run)
             ShowSelected();
         }
 
-        private Button MakeButton(string text)
+        private FlatButton MakeButton(string text, B3ButtonVariant variant)
         {
-            var button = new Button();
+            var button = new FlatButton();
+            button.B3Variant = variant;
             button.Text = text;
-            button.FlatStyle = FlatStyle.Flat;
-            button.FlatAppearance.BorderColor = Color.FromArgb(52, 64, 78);
-            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(40, 49, 61);
-            button.FlatAppearance.MouseDownBackColor = Color.FromArgb(22, 28, 36);
-            button.BackColor = Color.FromArgb(25, 32, 42);
-            button.ForeColor = Color.FromArgb(230, 236, 243);
             button.Font = new Font("Microsoft YaHei UI", 8.7F, FontStyle.Regular, GraphicsUnit.Point);
             button.Margin = new Padding(8, 0, 0, 0);
             button.AccessibleRole = AccessibleRole.PushButton;
-            button.UseVisualStyleBackColor = false;
             return button;
+        }
+
+        public void ApplyB3Theme()
+        {
+            ApplyThemeColors();
+            Invalidate(true);
         }
 
         private void ApplyThemeColors()
         {
             BackColor = RunHistoryPalette.WindowBack;
             ForeColor = RunHistoryPalette.Ink;
-            statusLabel.BackColor = RunHistoryPalette.WindowBack;
+            statusLabel.BackColor = Color.Transparent;
             statusLabel.ForeColor = RunHistoryPalette.Muted;
             list.BackColor = RunHistoryPalette.WindowBack;
             details.BackColor = RunHistoryPalette.WindowBack;
-            if (benchButton != null)
-            {
-                benchButton.FlatAppearance.BorderColor = RunHistoryPalette.Accent;
-                benchButton.ForeColor = RunHistoryPalette.Accent;
-            }
+            Invalidate(true);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -3266,6 +3915,9 @@ internal static string RunTitle(RunRecord run)
         {
             base.OnUiScaleApplied();
             ApplyThemeColors();
+            LayoutPageForHost();
+            if (list != null) list.Invalidate();
+            if (details != null) details.Invalidate();
         }
 
         private void Reload()
@@ -3288,6 +3940,7 @@ internal static string RunTitle(RunRecord run)
                 }
             }
             list.SetRecords(records, select);
+            LayoutPageForHost();
             if (select >= 0)
             {
                 ShowSelected();
@@ -3331,9 +3984,8 @@ internal static string RunTitle(RunRecord run)
             if (anyLegacy) legend += UiLanguage.T(" · † 旧记录：仅自然完成", " · † legacy: natural-complete only");
             statusLabel.Text = records.Count > 0
                 ? UiLanguage.T("共 ", "") + records.Count.ToString(CultureInfo.InvariantCulture) +
-                  UiLanguage.T(" 条记录 · 选择左侧记录查看右侧表格", " runs · select a run to view its detail tables") +
-                  legend
-                : UiLanguage.T("暂无运行记录", "No runs recorded yet");
+                  UiLanguage.T(" 条记录", " runs") + legend
+                : "";
         }
 
         private void ShowSelected()
@@ -3349,7 +4001,7 @@ internal static string RunTitle(RunRecord run)
                 dialog.Filter = "CSV (*.csv)|*.csv";
                 dialog.FileName = "basalt-run-history-" +
                     DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".csv";
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                if (dialog.ShowDialog(UiPrompt.TopOwner(this)) != DialogResult.OK) return;
                 if (!RunHistoryStore.ExportCsv(dialog.FileName, records))
                 {
                     UiPrompt.Show(this, UiLanguage.T("导出失败，请检查目标目录写入权限。", "Export failed; check write permission."),

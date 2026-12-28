@@ -6,8 +6,9 @@ dist/
 obj/
 bin/
 
-# All compiled binaries are release assets, not source
+# Keep the ready-to-use launcher in the repository root
 *.exe
+!Basalt控制台.exe
 
 # Local Basalt runtime and models (never commit these)
 runtime/
@@ -24,14 +25,14 @@ control_prefs.ini
 launcher_run.log
 control_error.log
 
-# IDE / OS
+# IDE
 .vs/
 .idea/
-.vscode/
-*.user
-*.suo
-Thumbs.db
-.DS_Store
+
+# Local notes and internal docs (never commit)
+docs/
+AGENTS.md
+monitor-test.jsonl
 
 # Python virtualenv accidentally created locally
 .venv/

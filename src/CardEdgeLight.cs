@@ -21,7 +21,7 @@ namespace BasaltLauncher
 
         public bool PreFilterMessage(ref Message message)
         {
-            const int MouseMove = 0x0200, MouseLeave = 0x02A3, NcMouseMove = 0x00A0;
+            const int MouseMove = 0x0200, MouseLeave = 0x02A3, NcMouseMove = 0x00A0, Activate = 0x0006;
             if (message.Msg == MouseMove)
             {
                 lastWindow = message.HWnd;
@@ -40,8 +40,28 @@ namespace BasaltLauncher
                 }
                 Track(card != null && card.ClientRectangle.Contains(point) ? card : null, point);
             }
-            else if (message.Msg == NcMouseMove || (message.Msg == MouseLeave && message.HWnd == lastWindow))
+            else if (message.Msg == NcMouseMove)
                 Track(null, Point.Empty);
+            else if (message.Msg == MouseLeave && message.HWnd == lastWindow)
+            {
+                // Moving between child controls inside the same card keeps the
+                // light continuous; only hide when the pointer really left it.
+                if (current == null || !current.Visible || current.IsDisposed)
+                {
+                    Track(null, Point.Empty);
+                }
+                else
+                {
+                    Point client = current.PointToClient(Control.MousePosition);
+                    if (!current.ClientRectangle.Contains(client)) Track(null, Point.Empty);
+                }
+            }
+            else if (message.Msg == Activate)
+            {
+                // Window deactivated (Alt+Tab, modal/popup taking focus): no stale edge light.
+                long wp = message.WParam.ToInt64();
+                if ((wp & 0xFFFF) == 0) Track(null, Point.Empty);
+            }
             return false;
         }
 
@@ -85,9 +105,14 @@ namespace BasaltLauncher
 
         internal void Move(Control card, Point point)
         {
+            if (SystemInformation.HighContrast)
+            {
+                Hide(card);
+                return;
+            }
             float zoom = UiScale.For(card);
-            int reach = Math.Max(1, Math.Min((int)(85 * zoom), card.Width / 3));
-            int height = Math.Max(1, Math.Min((int)(54 * zoom), card.Height));
+            int reach = Math.Max(1, Math.Min((int)(118 * zoom), card.Width / 2));
+            int height = Math.Max(1, Math.Min((int)(61 * zoom), card.Height));
             if (tracking && point == center && radius == reach && depth == height) return;
             InvalidateSpot(card);
             center = point;
@@ -146,10 +171,17 @@ namespace BasaltLauncher
             }
         }
 
+        internal bool B3Hue = true;
+
         internal void Paint(Graphics g, GraphicsPath outline, Rectangle clip)
         {
-            if (strength <= 0f || radius <= 0 || !clip.IntersectsWith(Area)) return;
-            Color hue = UiTheme.IsLight ? Color.FromArgb(93, 118, 144) : Color.FromArgb(244, 202, 154);
+            if (strength <= 0f || radius <= 0 || SystemInformation.HighContrast || !clip.IntersectsWith(Area)) return;
+            // Honey-amber pointer light: live palette read keeps theme switches honest.
+            Color hue = DashboardPalette.CardEdgeHover;
+            int peak = UiTheme.IsLight ? 185 : 181;
+            int alpha = (int)Math.Round(strength * peak);
+            if (alpha <= 0) return;
+            if (alpha > 255) alpha = 255;
             GraphicsState state = g.Save();
             try
             {
@@ -159,9 +191,17 @@ namespace BasaltLauncher
                     g.SetClip(spot, CombineMode.Intersect);
                     using (var light = new PathGradientBrush(spot))
                     {
-                        light.SurroundColors = new[] { Color.FromArgb(0, hue) };
-                        light.CenterColor = Color.FromArgb((int)(strength * 125), hue);
-                        using (var rim = new Pen(light, Math.Max(1.25f, 1.45f * scale)))
+                        // Path gradients run from the perimeter towards the pointer.
+                        Color crest = DashboardPalette.Mix(hue, Color.FromArgb(255, 214, 132),
+                            UiTheme.IsLight ? 0.96f : 0.72f);
+                        light.InterpolationColors = new ColorBlend
+                        {
+                            Positions = new[] { 0f, 0.22f, 0.58f, 0.84f, 1f },
+                            Colors = new[] { Color.FromArgb(0, hue), Color.FromArgb(alpha / 12, hue),
+                                Color.FromArgb(alpha * 2 / 5, hue), Color.FromArgb(alpha * 5 / 6, hue),
+                                Color.FromArgb(alpha, crest) }
+                        };
+                        using (var rim = new Pen(light, Math.Max(1f, 1.08f * scale)))
                             g.DrawPath(rim, outline);
                     }
                 }
