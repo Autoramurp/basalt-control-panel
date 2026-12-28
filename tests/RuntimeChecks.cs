@@ -3255,7 +3255,9 @@ internal static class RuntimeChecks
                 monitor.SelectNextCard();
                 Assert(monitor.SelectedGpuIndex != beforeSel, "B3: SelectNextCard cycles GPU selection");
 
-                // Verify ControlForm default 900x560, compact 800x500, MinimumSize, and themes.
+                // Verify ControlForm default 800x548, expanded 900x560, compact 800x500, MinimumSize, and themes.
+                Assert(ControlForm.DefaultWindowClientWidth == 800 && ControlForm.DefaultWindowClientHeight == 548,
+                    "B3-II: ControlForm default logical client size matches 800x548");
                 float cfScale = cf.EffectiveScale;
                 Size expectedMin = (Size)typeof(System.Windows.Forms.Control)
                     .GetMethod("SizeFromClientSize", instFlags, null, new[] { typeof(Size) }, null)
@@ -3265,7 +3267,7 @@ internal static class RuntimeChecks
                     "B3-II: ControlForm MinimumSize matches logical 800x500");
                 int origW = cf.ClientSize.Width;
                 int origH = cf.ClientSize.Height;
-                foreach (Size logicalTarget in new[] { new Size(900, 560), new Size(800, 500) })
+                foreach (Size logicalTarget in new[] { new Size(800, 548), new Size(900, 560), new Size(800, 500) })
                 {
                     cf.ClientSize = new Size((int)Math.Round(logicalTarget.Width * cfScale), (int)Math.Round(logicalTarget.Height * cfScale));
                     foreach (UiThemeMode tm in new[] { UiThemeMode.Light, UiThemeMode.Dark })

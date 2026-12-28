@@ -584,9 +584,11 @@ namespace BasaltLauncher
         private bool pageShellBoundsValid;
         private bool pageBackArrowVisible = true;
         private bool pageShellReady;
+        internal const int DefaultWindowClientWidth = 800;
+        internal const int DefaultWindowClientHeight = 548;
         private bool startMaximized;
-        private int lastNormalClientWidth = 1000;
-        private int lastNormalClientHeight = 640;
+        private int lastNormalClientWidth = DefaultWindowClientWidth;
+        private int lastNormalClientHeight = DefaultWindowClientHeight;
         private bool windowSizeDirty;
         private bool lastWindowMaximized;
         private System.Windows.Forms.Timer windowSizeSaveTimer;
@@ -798,7 +800,7 @@ namespace BasaltLauncher
 #if BASALT_GPU_SIMULATION
             Text = "Basalt 控制台 · GPU 模拟测试";
 #endif
-            ClientSize = new Size(1000, 640);
+            ClientSize = new Size(DefaultWindowClientWidth, DefaultWindowClientHeight);
             ApplySavedWindowSize();
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
@@ -1574,8 +1576,8 @@ namespace BasaltLauncher
             }
             else
             {
-                lastNormalClientWidth = 1000;
-                lastNormalClientHeight = 640;
+                lastNormalClientWidth = DefaultWindowClientWidth;
+                lastNormalClientHeight = DefaultWindowClientHeight;
             }
             string rawMax = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "window_start_maximized");
             startMaximized = rawMax == "1" || rawMax.Equals("true", StringComparison.OrdinalIgnoreCase);
@@ -2870,7 +2872,7 @@ namespace BasaltLauncher
             if (startMaximized) WindowState = FormWindowState.Maximized;
             if (startButton != null) ActiveControl = startButton;
             // Allow shrinking down to the compact 800x500 baseline even though
-            // the default window opens at 900x560.
+            // the default window opens at 800x548.
             MinimumSize = SizeFromClientSize(new Size(Px(800), Px(500)));
         }
 
