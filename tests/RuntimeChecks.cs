@@ -23206,7 +23206,8 @@ private static string[] BenchFixtureLines(string profile)
             {
                 host.Show();
                 Application.DoEvents();
-                Assert(UiMotion.CanAnimate(bar), "Hosted visible bar is animatable when system animations are on");
+                Assert(UiMotion.CanAnimate(bar) == UiMotion.Enabled,
+                    "Hosted visible bar animatability matches system animations setting");
                 if (UiMotion.Enabled)
                 {
                     bar.Value = 40;
