@@ -23515,7 +23515,14 @@ private static string[] BenchFixtureLines(string profile)
                         for (int y = 4; y < 12; y++)
                             for (int x = 10; x < (int)Math.Floor(killX); x++)
                                 if (withMotes.GetPixel(x, y).ToArgb() != noMotes.GetPixel(x, y).ToArgb()) bodyDiff++;
-                        Assert(bodyDiff > 0, "DrawMotes visibly renders particles inside the body");
+                        if (UiMotion.Enabled)
+                        {
+                            Assert(bodyDiff > 0, "DrawMotes visibly renders particles inside the body");
+                        }
+                        else
+                        {
+                            Assert(bodyDiff == 0, "DrawMotes stays static when system animations are disabled");
+                        }
 
                         int frontDiff = 0;
                         for (int x = (int)Math.Floor(killX) + 1; x <= Math.Min(withMotes.Width - 1, (int)Math.Ceiling(end) + 1); x++)
