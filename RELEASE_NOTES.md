@@ -5,4 +5,9 @@
 - **离线部署与自定义服务端口**：支持离线模式开关与离线部署包导入（含完整性/签名复验与离线环境构建）；设置页新增服务端口自动（8081–8089）与手动固定模式切换。
 - **休眠保留会话缓存与交互优化**：自动休眠前优先请求引擎 `POST /unload` 正常卸载以保留会话缓存；统一全应用下拉弹层开关交互，并优化启动进度动画与依赖升级链路。
 
-适配 Windows 10/11 x64 与 Windows ARM64，以及 NVIDIA RTX 50 系（Blackwell）、RTX 40 系 / RTX 30 系社区渠道。ARM64 设备上已安装 x64 版的用户，请手动改装 ARM64 版。
+适配 Windows 10/11 x64 与 Windows ARM64，以及 NVIDIA RTX 50 系（Blackwell）、RTX 40 系 / RTX 30 系社区渠道。
+
+## 安装包选择
+
+- **`BasaltControlPanel-Setup-3.1.31.exe`**：Windows 10 / Windows 11 **x64** 用户（绝大多数 Intel / AMD 处理器电脑）。
+- **`BasaltControlPanel-Install-3.1.31-arm64.exe`**：Windows 11 **ARM64** 用户（ARM 架构处理器设备，如 NVIDIA N1X / GB10 等）。
