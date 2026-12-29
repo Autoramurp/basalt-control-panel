@@ -106,6 +106,7 @@ namespace BasaltLauncher
                 {
                     result.State = EngineGpuRecommendationState.Recommended;
                     result.Recommended = EngineChannelKind.BasaltAmpere;
+                    result.Backup = EngineChannelKind.BasaltAmpereNext;
                 }
                 else
                 {
@@ -169,6 +170,7 @@ namespace BasaltLauncher
             {
                 result.State = EngineGpuRecommendationState.Recommended;
                 result.Recommended = EngineChannelKind.BasaltAmpere;
+                result.Backup = EngineChannelKind.BasaltAmpereNext;
                 result.Primary = firstSm86;
                 return result;
             }
@@ -214,10 +216,12 @@ namespace BasaltLauncher
         internal static bool IsCommunityBackup(IList<GpuReading> gpus,
             WindowsArchitectureKind architecture, string primaryUuid, EngineChannelKind kind)
         {
-            if (kind != EngineChannelKind.BasaltRtx40) return false;
+            if (kind != EngineChannelKind.BasaltRtx40 && kind != EngineChannelKind.BasaltAmpereNext)
+                return false;
             EngineGpuRecommendationResult result = Evaluate(gpus, architecture, primaryUuid);
-            return result.Recommended == EngineChannelKind.BasaltAda &&
-                result.Backup == EngineChannelKind.BasaltRtx40;
+            return result.Backup == kind &&
+                ((kind == EngineChannelKind.BasaltRtx40 && result.Recommended == EngineChannelKind.BasaltAda) ||
+                 (kind == EngineChannelKind.BasaltAmpereNext && result.Recommended == EngineChannelKind.BasaltAmpere));
         }
 
         internal static bool IsChannelCompatible(IList<GpuReading> gpus,
@@ -281,6 +285,7 @@ namespace BasaltLauncher
     {
         private readonly RadioButton officialRadio;
         private readonly RadioButton ampereRadio;
+        private readonly RadioButton ampereNextRadio;
         private readonly RadioButton adaRadio;
         private readonly RadioButton rtxRadio;
         private readonly Label detail;
@@ -306,7 +311,7 @@ namespace BasaltLauncher
             this.primaryUuid = primaryUuid ?? "";
             Choice = EngineChannelKind.Unknown;
             Text = UiLanguage.T("配置 Basalt · 选择引擎版本", "Basalt Setup · Choose an engine version");
-            ClientSize = new Size(540, 464);
+            ClientSize = new Size(540, 496);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -321,8 +326,8 @@ namespace BasaltLauncher
 
             var title = new Label();
             title.AutoSize = false;
-            title.Location = new Point(24, 16);
-            title.Size = new Size(492, 30);
+            title.Location = new Point(24, 14);
+            title.Size = new Size(492, 28);
             title.Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Point);
             title.ForeColor = DashboardPalette.Ink;
             title.BackColor = Color.Transparent;
@@ -331,7 +336,7 @@ namespace BasaltLauncher
 
             var subtitle = new Label();
             subtitle.AutoSize = false;
-            subtitle.Location = new Point(26, 399);
+            subtitle.Location = new Point(26, 434);
             subtitle.Size = new Size(270, 40);
             subtitle.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular, GraphicsUnit.Point);
             subtitle.ForeColor = DashboardPalette.Muted;
@@ -350,12 +355,14 @@ namespace BasaltLauncher
                 evaluation, UiLanguage.English);
             CommunityEngineRelease ada = CommunityEngineCatalog.Find(EngineChannelKind.BasaltAda);
             CommunityEngineRelease rtx = CommunityEngineCatalog.Find(EngineChannelKind.BasaltRtx40);
+            CommunityEngineRelease ampere = CommunityEngineCatalog.Find(EngineChannelKind.BasaltAmpere);
+            CommunityEngineRelease ampereNext = CommunityEngineCatalog.Find(EngineChannelKind.BasaltAmpereNext);
             bool arm64 = architecture != WindowsArchitectureKind.X64;
 
             var recommendationLabel = new Label();
             recommendationLabel.AutoSize = false;
-            recommendationLabel.Location = new Point(26, 52);
-            recommendationLabel.Size = new Size(490, 26);
+            recommendationLabel.Location = new Point(26, 48);
+            recommendationLabel.Size = new Size(490, 24);
             recommendationLabel.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Bold, GraphicsUnit.Point);
             recommendationLabel.ForeColor = recommended == EngineChannelKind.Unknown
                 ? DashboardPalette.Muted
@@ -369,18 +376,23 @@ namespace BasaltLauncher
             bool adaRecommended = recommended == EngineChannelKind.BasaltAda;
             bool rtxBackup = EngineGpuRecommendation.IsCommunityBackup(
                 gpus, architecture, primaryUuid, EngineChannelKind.BasaltRtx40);
-            officialRadio = AddOption(90, UiLanguage.T("Basalt 官方版", "Official Basalt"),
+            bool ampereNextBackup = EngineGpuRecommendation.IsCommunityBackup(
+                gpus, architecture, primaryUuid, EngineChannelKind.BasaltAmpereNext);
+            officialRadio = AddOption(82, UiLanguage.T("Basalt 官方版", "Official Basalt"),
                 UiLanguage.T("适合 RTX 50 系等 Blackwell 显卡", "For RTX 50 series and other Blackwell GPUs"),
                 recommended == EngineChannelKind.OfficialBlackwell, false);
-            adaRadio = AddOption(158, "Basalt-Ada",
+            adaRadio = AddOption(144, "Basalt-Ada",
                 CommunityNote(ada, arm64), adaRecommended, false);
-            rtxRadio = AddOption(226, "Basalt-RTX40",
+            rtxRadio = AddOption(206, "Basalt-RTX40",
                 CommunityNote(rtx, arm64), false, rtxBackup);
-            var ampere = CommunityEngineCatalog.Find(EngineChannelKind.BasaltAmpere);
-            ampereRadio = AddOption(294, "Basalt-Ampere", CommunityNote(ampere, arm64),
+            ampereRadio = AddOption(268, "Basalt-Ampere", CommunityNote(ampere, arm64),
                 recommended == EngineChannelKind.BasaltAmpere, false);
+            ampereNextRadio = AddOption(330, "Basalt-Ampere-Next", CommunityNote(ampereNext, arm64),
+                recommended == EngineChannelKind.BasaltAmpereNext, ampereNextBackup);
             ampereRadio.Enabled = !arm64 && ampere != null;
+            ampereNextRadio.Enabled = !arm64 && ampereNext != null;
             ampereRadio.Checked = recommended == EngineChannelKind.BasaltAmpere;
+            ampereNextRadio.Checked = recommended == EngineChannelKind.BasaltAmpereNext;
             officialRadio.Checked = recommended == EngineChannelKind.OfficialBlackwell;
             adaRadio.Checked = recommended == EngineChannelKind.BasaltAda;
             rtxRadio.Checked = recommended == EngineChannelKind.BasaltRtx40;
@@ -394,8 +406,8 @@ namespace BasaltLauncher
 
             detail = new Label();
             detail.AutoSize = false;
-            detail.Location = new Point(26, 361);
-            detail.Size = new Size(490, 25);
+            detail.Location = new Point(26, 396);
+            detail.Size = new Size(490, 26);
             detail.Font = new Font("Microsoft YaHei UI", 8.3F, FontStyle.Regular, GraphicsUnit.Point);
             detail.ForeColor = UiTheme.Ink(Color.FromArgb(168, 180, 194));
             detail.BackColor = Color.Transparent;
@@ -407,7 +419,7 @@ namespace BasaltLauncher
 
             var ok = new FlatButton();
             ok.Text = UiLanguage.T("下载并安装", "Download");
-            ok.Location = new Point(304, 402);
+            ok.Location = new Point(304, 438);
             ok.Size = new Size(120, 32);
             ok.B3Variant = B3ButtonVariant.Primary;
             ok.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Bold, GraphicsUnit.Point);
@@ -428,12 +440,13 @@ namespace BasaltLauncher
             };
             officialRadio.CheckedChanged += optionChanged;
             ampereRadio.CheckedChanged += optionChanged;
+            ampereNextRadio.CheckedChanged += optionChanged;
             adaRadio.CheckedChanged += optionChanged;
             rtxRadio.CheckedChanged += optionChanged;
 
             var cancel = new FlatButton();
             cancel.Text = UiLanguage.T("取消", "Cancel");
-            cancel.Location = new Point(448, 402);
+            cancel.Location = new Point(448, 438);
             cancel.Size = new Size(68, 32);
             cancel.B3Variant = B3ButtonVariant.Secondary;
             cancel.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Regular, GraphicsUnit.Point);
@@ -447,7 +460,7 @@ namespace BasaltLauncher
         {
             var radio = new EngineOption(title, note, recommended, backup);
             radio.Location = new Point(24, y);
-            radio.Size = new Size(492, 60);
+            radio.Size = new Size(492, 56);
             Controls.Add(radio);
             return radio;
         }
@@ -527,6 +540,7 @@ namespace BasaltLauncher
         {
             if (officialRadio != null && officialRadio.Checked) return EngineChannelKind.OfficialBlackwell;
             if (ampereRadio != null && ampereRadio.Checked) return EngineChannelKind.BasaltAmpere;
+            if (ampereNextRadio != null && ampereNextRadio.Checked) return EngineChannelKind.BasaltAmpereNext;
             if (adaRadio != null && adaRadio.Checked) return EngineChannelKind.BasaltAda;
             if (rtxRadio != null && rtxRadio.Checked) return EngineChannelKind.BasaltRtx40;
             return EngineChannelKind.Unknown;
@@ -537,7 +551,9 @@ namespace BasaltLauncher
             if (arm64) return UiLanguage.T("此版本仅支持 Windows x64。", "Windows x64 only.");
             if (release == null) return UiLanguage.T("暂无可下载的版本。", "No download available.");
             if (release.Channel == EngineChannelKind.BasaltAmpere)
-                return UiLanguage.T("社区版  ·  适合 RTX 30 系（sm_86）", "Community build  ·  RTX 30 series (sm_86)");
+                return UiLanguage.T("社区版  ·  适合 RTX 30 系（sm_86），同步上游 v0.11", "Community build  ·  RTX 30 series (sm_86), upstream v0.11");
+            if (release.Channel == EngineChannelKind.BasaltAmpereNext)
+                return UiLanguage.T("社区版  ·  RTX 30/40 系（独立分支，内置 CUDA 13）", "Community build  ·  RTX 30/40 series (independent fork, CUDA 13)");
             return UiLanguage.T("社区版  ·  适合 RTX 40 系", "Community build  ·  RTX 40 series");
         }
 
@@ -549,9 +565,9 @@ namespace BasaltLauncher
                 return UiLanguage.T("如果显卡与此版本不兼容，安装后也无法启动。",
                     "This version won’t run on an incompatible GPU.");
             return kind == EngineChannelKind.OfficialBlackwell
-                ? UiLanguage.T("官方版支持自动更新和在线修复。", "The official version supports automatic updates and online repair.")
-                : UiLanguage.T("社区版由第三方提供，配置后支持自动检查并在线更新该版本。",
-                    "Provided by a third party; supports automatic update checks and online updates for this channel.");
+                ? UiLanguage.T("官方版支持自动更新和在线修复；配置后模型库将按引擎版本校验模型兼容性。", "Official build supports auto-updates and repair; Model Library validates compatibility against it.")
+                : UiLanguage.T("社区版由第三方提供，支持在线更新该版本；配置后模型库将结合引擎版本校验兼容性。",
+                    "Third-party community build with online updates; Model Library validates compatibility against it.");
         }
 
         internal static EngineChannelKind Ask(IWin32Window owner, string targetRoot,
@@ -580,6 +596,7 @@ namespace BasaltLauncher
     {
         private readonly RadioButton officialRadio;
         private readonly RadioButton ampereRadio;
+        private readonly RadioButton ampereNextRadio;
         private readonly RadioButton adaRadio;
         private readonly RadioButton rtxRadio;
         internal EngineChannelKind Choice { get; private set; }
@@ -588,7 +605,7 @@ namespace BasaltLauncher
         {
             Choice = EngineChannelKind.Unknown;
             Text = UiLanguage.T("确认本地引擎渠道", "Confirm local engine channel");
-            ClientSize = new Size(560, 382);
+            ClientSize = new Size(560, 416);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -622,20 +639,22 @@ namespace BasaltLauncher
                     "Choose the channel once. This choice is bound to this folder and exe digest, only drives compatibility and preflight, is not signature authentication, and never grants official in-place updates. Switching folders or replacing the exe invalidates it.");
             Controls.Add(note);
 
-            officialRadio = AddRadio(128, UiLanguage.T("官方 Basalt（Blackwell）", "Official Basalt (Blackwell)"));
-            adaRadio = AddRadio(170, "Basalt-Ada");
-            rtxRadio = AddRadio(212, "Basalt-RTX40");
-            ampereRadio = AddRadio(254, "Basalt-Ampere (RTX 30)");
+            officialRadio = AddRadio(124, UiLanguage.T("官方 Basalt（Blackwell）", "Official Basalt (Blackwell)"));
+            adaRadio = AddRadio(160, "Basalt-Ada");
+            rtxRadio = AddRadio(196, "Basalt-RTX40");
+            ampereRadio = AddRadio(232, "Basalt-Ampere (RTX 30)");
+            ampereNextRadio = AddRadio(268, "Basalt-Ampere-Next (RTX 30/40)");
 
             var ok = new FlatButton();
             ok.Text = UiLanguage.T("确认渠道", "Confirm");
-            ok.Location = new Point(330, 328);
+            ok.Location = new Point(330, 362);
             ok.Size = new Size(110, 32);
             ok.B3Variant = B3ButtonVariant.Primary;
             ok.Click += delegate
             {
                 if (officialRadio.Checked) Choice = EngineChannelKind.OfficialBlackwell;
                 else if (ampereRadio.Checked) Choice = EngineChannelKind.BasaltAmpere;
+                else if (ampereNextRadio.Checked) Choice = EngineChannelKind.BasaltAmpereNext;
                 else if (adaRadio.Checked) Choice = EngineChannelKind.BasaltAda;
                 else if (rtxRadio.Checked) Choice = EngineChannelKind.BasaltRtx40;
                 if (Choice == EngineChannelKind.Unknown) return;
@@ -646,7 +665,7 @@ namespace BasaltLauncher
 
             var cancel = new FlatButton();
             cancel.Text = UiLanguage.T("取消", "Cancel");
-            cancel.Location = new Point(452, 328);
+            cancel.Location = new Point(452, 362);
             cancel.Size = new Size(72, 32);
             cancel.B3Variant = B3ButtonVariant.Secondary;
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };

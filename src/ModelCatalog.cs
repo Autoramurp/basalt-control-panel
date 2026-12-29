@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 using System.Text;
@@ -64,11 +65,66 @@ namespace BasaltLauncher
         internal string ContextLimitDigest;
         internal long ContextLimitLength;
         internal string ContextLimitSignature;
+
+        // Extended audited metadata (populated for grouping, fit advisor, and details).
+        internal string FamilyId = "";
+        internal string FamilyDisplayName = "";
+        internal string VariantId = "";
+        internal string VariantLabel = "";
+        internal bool IsCommunity;
+        internal string DescriptionEn = "";
+        internal string Publisher = "";
+        internal string BaseModel = "";
+        internal string FineTuneSource = "";
+        internal string LicenseName = "";
+        internal string LicenseUrl = "";
+        internal string Architecture = "";
+        internal string Quantization = "";
+        internal string ExpertFormat = "";
+        internal int ContainerVersion = 2;
+        internal long ExpertBytes;
+        internal long GgufBytes;
+        internal bool HasVision;
+        internal bool HasDrafter;
+        internal bool HasMtp;
+        internal bool HasDflash2;
+        internal bool HasExperts;
+        internal string MinEngineVersion = "";
+        // Independent release series. The nine-adapter Windows build is documented at rc2.
+        internal string AmpereNextVerifiedFrom
+        {
+            get
+            {
+                if (Architecture == "museglimmer") return "v0.3.0-beta.2";
+                if (FamilyId == "qwen4-35b-a3b" && VariantId == "nvfp4") return "v0.2.0-rc1";
+                if (Architecture == "inkling2") return "v0.2.0-rc1";
+                return "v0.2.0-rc2";
+            }
+        }
+        internal string[] SupportedChannels = new string[0];
+        internal ModelEvidenceLevel EvidenceLevel = ModelEvidenceLevel.MetadataOnly;
+        internal string EvidenceNote = "";
+        internal string AuditDate = "";
+        internal string Changelog = "";
+        internal string SupersededBy = "";
+        internal bool Deprecated;
+        internal int RecommendedOrder = 100;
+        internal ModelBenchmarkReference[] Benchmarks = new ModelBenchmarkReference[0];
+
+        // Remote scan state (isolated from the pinned download target).
         internal bool UpdateAvailable;
         internal bool CheckFailed;
         internal bool MirrorOnly;
         internal string CheckedFolder;
         internal bool[] ScanMatched;
+        internal string UpdatedAt;
+        internal string LastCommitId;
+        internal bool RemoteCandidateAvailable;
+        internal string RemoteCandidateUpdatedAt;
+        internal string RemoteCandidateCommitId;
+        internal long RemoteCandidateLength;
+        internal string RemoteCandidateDigest;
+
         internal ModelCatalogEntry Snapshot()
         {
             var copy = (ModelCatalogEntry)MemberwiseClone();
@@ -77,6 +133,16 @@ namespace BasaltLauncher
                 copy.ExtraParts = new ModelCatalogPart[ExtraParts.Length];
                 for (int i = 0; i < ExtraParts.Length; i++)
                     copy.ExtraParts[i] = ExtraParts[i].Clone();
+            }
+            if (SupportedChannels != null)
+            {
+                copy.SupportedChannels = (string[])SupportedChannels.Clone();
+            }
+            if (Benchmarks != null)
+            {
+                copy.Benchmarks = new ModelBenchmarkReference[Benchmarks.Length];
+                for (int i = 0; i < Benchmarks.Length; i++)
+                    copy.Benchmarks[i] = Benchmarks[i] != null ? Benchmarks[i].Clone() : null;
             }
             copy.ScanMatched = new bool[FileCount];
             copy.CheckedFolder = CheckedFolder;
@@ -87,8 +153,6 @@ namespace BasaltLauncher
         {
             return UpdateAvailable && string.Equals(CheckedFolder, folder, StringComparison.OrdinalIgnoreCase);
         }
-        internal string UpdatedAt;
-        internal string LastCommitId;
 
         internal ModelCatalogEntry(
             string key, string displayName, string fileName, string repository,
@@ -109,6 +173,10 @@ namespace BasaltLauncher
             ExtraParts = extraParts ?? new ModelCatalogPart[0];
             ModelScopeMaster = modelScopeMaster;
             ScanMatched = new bool[1 + ExtraParts.Length];
+            int slash = (repository ?? "").IndexOf('/');
+            Publisher = slash > 0 ? repository.Substring(0, slash) : (repository ?? "");
+            FamilyId = key;
+            FamilyDisplayName = displayName;
         }
 
         internal int FileCount
@@ -180,9 +248,32 @@ namespace BasaltLauncher
             return builder.ToString();
         }
 
+        internal string EffectiveDescription
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(DescriptionEn))
+                    return UiLanguage.T(Description ?? "", DescriptionEn);
+                return Description ?? "";
+            }
+        }
+
         internal string SourceUrl
         {
             get { return DownloadMirrors.HfMirror + Repository; }
+        }
+
+        internal string UpstreamCandidateUrl
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(RemoteCandidateCommitId))
+                {
+                    return (MirrorOnly ? SourceUrl : DownloadMirrors.HfOfficial + Repository) +
+                        "/commit/" + RemoteCandidateCommitId;
+                }
+                return NotesUrl;
+            }
         }
 
         /// <summary>
@@ -206,6 +297,16 @@ namespace BasaltLauncher
         internal string SizeText
         {
             get { return ModelCatalog.FormatSize(Length); }
+        }
+
+        internal string EffectiveVariantLabel
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(VariantLabel)) return VariantLabel;
+                if (!string.IsNullOrWhiteSpace(Quantization)) return Quantization;
+                return DisplayName;
+            }
         }
 
         internal string FullPath(string modelsFolder)
@@ -288,10 +389,54 @@ namespace BasaltLauncher
                 return false;
             }
         }
+
+        internal BasaltModelInfo ToSyntheticModelInfo()
+        {
+            return new BasaltModelInfo
+            {
+                Path = FileName,
+                Name = DisplayName,
+                Valid = !string.IsNullOrWhiteSpace(Architecture),
+                Version = ContainerVersion > 0 ? ContainerVersion : 2,
+                PartCount = FileCount,
+                Architecture = Architecture ?? "",
+                ContextLength = ContextLimit,
+                HasVision = HasVision,
+                HasExperts = HasExperts,
+                HasDrafter = HasDrafter,
+                HasMtp = HasMtp,
+                HasDflash2 = HasDflash2,
+                ExpertFormat = ExpertFormat ?? "",
+                ExpertBytes = ExpertBytes,
+                GgufBytes = GgufBytes,
+                Length = Length
+            };
+        }
+
+        internal void ApplyScanStateFrom(ModelCatalogEntry other)
+        {
+            if (other == null) return;
+            CheckFailed = other.CheckFailed;
+            MirrorOnly = other.MirrorOnly;
+            LastCommitId = other.LastCommitId;
+            UpdatedAt = other.UpdatedAt;
+            CheckedFolder = other.CheckedFolder;
+            UpdateAvailable = other.UpdateAvailable;
+            RemoteCandidateAvailable = other.RemoteCandidateAvailable;
+            RemoteCandidateUpdatedAt = other.RemoteCandidateUpdatedAt;
+            RemoteCandidateCommitId = other.RemoteCandidateCommitId;
+            RemoteCandidateLength = other.RemoteCandidateLength;
+            RemoteCandidateDigest = other.RemoteCandidateDigest;
+        }
     }
 
     internal static class ModelCatalog
     {
+        private static readonly string[] OfficialAdaAmpereChannels = { "official", "ada", "ampere" };
+        private static readonly string[] OfficialAdaAmpereNextChannels = { "official", "ada", "ampere", "ampere-next" };
+        private static readonly string[] StandardWithoutAmpereNextChannels = { "official", "ada", "ampere", "rtx40" };
+        private static readonly string[] AllStandardChannels = { "official", "ada", "ampere", "ampere-next", "rtx40" };
+
         // Length and Digest always describe the exact pinned Basalt file.
         // PublishedAt is the first public weight release of the upstream
         // model or the community variant. Use null if unverified.
@@ -425,9 +570,74 @@ namespace BasaltLauncher
                 "ba4f945556ceab750076bdbea8b1b3a7b8bf34a8",
                 131681979197L,
                 "177f9b70c63ecd7efd17fc705ad85a8c8253d59e4f04dd10a001b556d15fad33",
-                "Qwen3.8 Flash-Next · 长上下文 MoE · NVFP4",
+                "Qwen3.8 Flash-Next · 长上下文 MoE · NVFP4-DQ6_K",
                 "MoE · 长上下文",
                 "2026-08-26",
+                null,
+                true),
+            new ModelCatalogEntry(
+                "qwen3.8-flash-next-nvfp4-dq8",
+                "Qwen3.8 Flash-Next · NVFP4-DQ8",
+                "Qwen3.8-FN-NVFP4-DQ8.basalt",
+                "jesdga/Qwen3.8-Flash-Next-Basalt",
+                "b6a694483e1b7b5608b573830874ebaac1134359",
+                132367747589L,
+                "c96e8f301df7156d0ee7cf6158dd210bbeec4ef8a80418a427826955d0e3fe69",
+                "Qwen3.8 Flash-Next · 长上下文 MoE · NVFP4-DQ8",
+                "MoE · NVFP4-DQ8",
+                "2026-11-02",
+                null,
+                true),
+            new ModelCatalogEntry(
+                "qwen3.8-flash-next-ud-iq4-xs",
+                "Qwen3.8 Flash-Next · UD-IQ4_XS",
+                "Qwen3.8-FN-UD-IQ4_XS.basalt",
+                "jesdga/Qwen3.8-Flash-Next-Basalt",
+                "b6a694483e1b7b5608b573830874ebaac1134359",
+                97645345884L,
+                "e277c4326319f578b4095aecef2eb3c18efa58e01d7249af63570835ba8a9850",
+                "Qwen3.8 Flash-Next · 长上下文 MoE · UD-IQ4_XS",
+                "MoE · UD-IQ4_XS",
+                "2026-11-07",
+                null,
+                true),
+            new ModelCatalogEntry(
+                "qwen3.8-flash-next-ud-iq3-xxs",
+                "Qwen3.8 Flash-Next · UD-IQ3_XXS",
+                "Qwen3.8-FN-UD-IQ3_XXS.basalt",
+                "jesdga/Qwen3.8-Flash-Next-Basalt",
+                "b6a694483e1b7b5608b573830874ebaac1134359",
+                87602085467L,
+                "b59b35000409e7a0f1ecaaae2d6c1cbbd4a933697183cffa4724f5dcf1dd9a11",
+                "Qwen3.8 Flash-Next · 长上下文 MoE · UD-IQ3_XXS",
+                "MoE · UD-IQ3_XXS",
+                "2026-11-07",
+                null,
+                true),
+            new ModelCatalogEntry(
+                "qwen3.8-flash-next-ud-iq2-xs",
+                "Qwen3.8 Flash-Next · UD-IQ2_XS",
+                "Qwen3.8-FN-UD-IQ2_XS.basalt",
+                "jesdga/Qwen3.8-Flash-Next-Basalt",
+                "b6a694483e1b7b5608b573830874ebaac1134359",
+                79859347594L,
+                "ae1b92ab1380088be37f2c0b9a436b4249fe93dce4a7978529d59da549bd8a8e",
+                "Qwen3.8 Flash-Next · 长上下文 MoE · UD-IQ2_XS",
+                "MoE · UD-IQ2_XS",
+                "2026-11-07",
+                null,
+                true),
+            new ModelCatalogEntry(
+                "qwen3.8-flash-next-ud-iq1-m",
+                "Qwen3.8 Flash-Next · UD-IQ1_M",
+                "Qwen3.8-FN-UD-IQ1_M.basalt",
+                "jesdga/Qwen3.8-Flash-Next-Basalt",
+                "b6a694483e1b7b5608b573830874ebaac1134359",
+                72032776054L,
+                "0294ab379c96aa64c89b2c304e4c2069d3804976a30344d17549fdf1520debf9",
+                "Qwen3.8 Flash-Next · 长上下文 MoE · UD-IQ1_M",
+                "MoE · UD-IQ1_M",
+                "2026-11-07",
                 null,
                 true),
             new ModelCatalogEntry(
@@ -474,6 +684,19 @@ namespace BasaltLauncher
                         221954725700L,
                         "4ec246e59ccaec4e13e7825b71a477fcd34aeac5be2af86850e11d5b912b82e9")
                 },
+                true),
+            new ModelCatalogEntry(
+                "hy4.1-flash",
+                "Hy4.1-flash",
+                "Hy4.1-flash-NVFP4.basalt",
+                "jesdga/Hy4.1-flash-Basalt",
+                "1386b3f246767544392aa8f3c6ee0312dfd8689a",
+                158758767345L,
+                "42674d2f959a6d58eefc5b0c3e20f8ebad08a1a5c901623c761bf328befe44eb",
+                "Hy4.1-flash · MoE · NVFP4 · 带视觉与 DFly2.1",
+                "MoE · NVFP4 · v0.12+",
+                "2026-12-25",
+                null,
                 true),
             new ModelCatalogEntry(
                 "hy4-flash",
@@ -528,6 +751,61 @@ namespace BasaltLauncher
                 "社区 Qwen4 35B · 非官方 uncensored 版本",
                 "NVFP4 · 社区包",
                 "2026-12-04"),
+            new ModelCatalogEntry(
+                "community-qwen4-35b-stq-4.000bpw",
+                "Qwen4-35B-A3B STQ · 4.000bpw",
+                "Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt",
+                "florian862-art/Qwen4-35B-A3B-STQ-Basalt",
+                "58b1cbd6553fa2e92d0413e93529b7b99fc0d3e2",
+                32537724296L,
+                "c9ae003c1aac2af2afe771a63830e9cc8651805addd3cf2baf85a521e4a517cd",
+                "社区 STQ-Trellis 量化 · 4.000bpw · 定位 24GB 显存",
+                "STQ · 24GB",
+                "2026-12-20"),
+            new ModelCatalogEntry(
+                "community-qwen4-35b-stq-3.000bpw",
+                "Qwen4-35B-A3B STQ · 3.000bpw",
+                "Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt",
+                "florian862-art/Qwen4-35B-A3B-STQ-Basalt",
+                "58b1cbd6553fa2e92d0413e93529b7b99fc0d3e2",
+                28511192485L,
+                "14b16ffb561d76d23ea2adb5700294f5392e88f6ac3ac967667fb97207a6457b",
+                "社区 STQ-Trellis 量化 · 3.000bpw · 定位 16GB 显存",
+                "STQ · 16GB",
+                "2026-12-20"),
+            new ModelCatalogEntry(
+                "community-qwen4-35b-stq-2.750bpw",
+                "Qwen4-35B-A3B STQ · 2.750bpw",
+                "Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt",
+                "florian862-art/Qwen4-35B-A3B-STQ-Basalt",
+                "58b1cbd6553fa2e92d0413e93529b7b99fc0d3e2",
+                27504559555L,
+                "59da9b6fe58703615bb3c912536e3465d3b95000a357cabf30a267a2c9f8cfbf",
+                "社区 STQ-Trellis 量化 · 2.750bpw · 定位 12GB 显存",
+                "STQ · 12GB",
+                "2026-12-20"),
+            new ModelCatalogEntry(
+                "community-qwen4-35b-stq-2.500bpw",
+                "Qwen4-35B-A3B STQ · 2.500bpw",
+                "Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt",
+                "florian862-art/Qwen4-35B-A3B-STQ-Basalt",
+                "58b1cbd6553fa2e92d0413e93529b7b99fc0d3e2",
+                26497926593L,
+                "2b43b76944a5e5f2f2403db5a8868b5981d1a39c7733f8aa27f47525dae49d87",
+                "社区 STQ-Trellis 量化 · 2.500bpw · 定位 8GB 显存",
+                "STQ · 8GB",
+                "2026-12-20"),
+            new ModelCatalogEntry(
+                "community-qwen4-35b-stq-2.000bpw",
+                "Qwen4-35B-A3B STQ · 2.000bpw",
+                "Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt",
+                "florian862-art/Qwen4-35B-A3B-STQ-Basalt",
+                "58b1cbd6553fa2e92d0413e93529b7b99fc0d3e2",
+                24484660676L,
+                "41ad456ae5041dcb445e7176f10ad5f04c5b05e569d8eaa1a2ee0eee07662985",
+                "社区 STQ-Trellis 量化 · 2.000bpw · 定位 6–8GB 显存",
+                "STQ · 6-8GB",
+                "2026-12-20"),
             new ModelCatalogEntry(
                 "community-qwen38-fn-uncensored-dq6",
                 "Qwen3.8 Flash-Next Uncensored · DQ6_K",
@@ -585,9 +863,76 @@ namespace BasaltLauncher
                 "2026-10-17")
         };
 
+        private static readonly object snapshotLock = new object();
+        private static ModelCatalogSnapshot currentSnapshot;
+
+        internal static ModelCatalogSnapshot CurrentSnapshot
+        {
+            get
+            {
+                lock (snapshotLock)
+                {
+                    if (currentSnapshot == null)
+                    {
+                        currentSnapshot = ModelCatalogStore.LoadEffectiveSnapshot(All, Community);
+                    }
+                    return currentSnapshot;
+                }
+            }
+        }
+
+        internal static ModelCatalogSnapshot ReloadSnapshot()
+        {
+            ModelCatalogSnapshot previous;
+            lock (snapshotLock)
+            {
+                previous = currentSnapshot;
+            }
+            ModelCatalogSnapshot next = ModelCatalogStore.LoadEffectiveSnapshot(All, Community);
+            PreserveScanState(previous, next);
+            lock (snapshotLock)
+            {
+                currentSnapshot = next;
+            }
+            return next;
+        }
+
+        internal static async Task<ModelCatalogRefreshResult> RefreshManifestAsync(CancellationToken cancel)
+        {
+            ModelCatalogSnapshot previous = CurrentSnapshot;
+            ModelCatalogRefreshResult result = await ModelCatalogStore.TryRefreshManifestAsync(
+                All, Community, cancel);
+            if (result != null && result.Snapshot != null)
+            {
+                PreserveScanState(previous, result.Snapshot);
+                lock (snapshotLock)
+                {
+                    currentSnapshot = result.Snapshot;
+                }
+            }
+            return result;
+        }
+
+        private static void PreserveScanState(ModelCatalogSnapshot previous, ModelCatalogSnapshot next)
+        {
+            if (previous == null || next == null) return;
+            for (int i = 0; i < next.AllEntries.Length; i++)
+            {
+                ModelCatalogEntry target = next.AllEntries[i];
+                ModelCatalogEntry old = previous.Find(target.Key);
+                if (old == null) continue;
+                if (string.Equals(old.PackageSignature(), target.PackageSignature(),
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    target.ApplyScanStateFrom(old);
+                }
+            }
+        }
+
         internal static ModelCatalogEntry[] ForPage(bool community)
         {
-            return community ? Community : All;
+            ModelCatalogSnapshot snap = CurrentSnapshot;
+            return community ? snap.Community : snap.Official;
         }
 
         internal static string FormatSize(long bytes)
@@ -597,21 +942,16 @@ namespace BasaltLauncher
             return gb.ToString("0.0", CultureInfo.InvariantCulture) + " GB";
         }
 
+        /// <summary>Finds an entry by stable package key across both official and community catalogs.</summary>
         internal static ModelCatalogEntry Find(string key)
         {
-            for (int i = 0; i < All.Length; i++)
-            {
-                if (string.Equals(All[i].Key, key, StringComparison.OrdinalIgnoreCase))
-                {
-                    return All[i];
-                }
-            }
-            return null;
+            if (string.IsNullOrWhiteSpace(key)) return null;
+            return CurrentSnapshot.Find(key);
         }
 
         internal static IEnumerable<ModelCatalogEntry> Entries
         {
-            get { return All.Concat(Community); }
+            get { return CurrentSnapshot.AllEntries; }
         }
 
         /// <summary>
@@ -636,13 +976,24 @@ namespace BasaltLauncher
             { "qwen4-35b-a3b-mxfp8", 1048576 },
             { "qwen3.8-27b", 262144 },
             { "qwen3.8-flash-next", 262144 },
+            { "qwen3.8-flash-next-nvfp4-dq8", 262144 },
+            { "qwen3.8-flash-next-ud-iq4-xs", 262144 },
+            { "qwen3.8-flash-next-ud-iq3-xxs", 262144 },
+            { "qwen3.8-flash-next-ud-iq2-xs", 262144 },
+            { "qwen3.8-flash-next-ud-iq1-m", 262144 },
             { "deepseek-v4.1-flash", 1048576 },
             { "deepseek-v4.1-flash-1214-iq1-m", 1048576 },
             { "deepseek-v4.1-flash-1214-mxfp4", 1048576 },
+            { "hy4.1-flash", 1048576 },
             { "hy4-flash", 1048576 },
             { "ernie-5.5-flash", 1048576 },
             { "community-qwen4-35b-abliterated", 1048576 },
             { "community-qwen4-35b-uncensored", 1048576 },
+            { "community-qwen4-35b-stq-4.000bpw", 1048576 },
+            { "community-qwen4-35b-stq-3.000bpw", 1048576 },
+            { "community-qwen4-35b-stq-2.750bpw", 1048576 },
+            { "community-qwen4-35b-stq-2.500bpw", 1048576 },
+            { "community-qwen4-35b-stq-2.000bpw", 1048576 },
             { "community-qwen38-fn-uncensored-dq6", 262144 },
             { "community-qwen38-fn-uncensored-dq8", 262144 },
             { "community-gemma4-26b-heretic", 262144 },
@@ -652,22 +1003,287 @@ namespace BasaltLauncher
 
         static ModelCatalog()
         {
-            foreach (ModelCatalogEntry entry in Entries)
+            foreach (ModelCatalogEntry entry in All)
             {
-                long limit;
-                if (VerifiedContextLimits.TryGetValue(entry.Key, out limit) && limit > 0)
-                {
-                    entry.ContextLimit = limit;
-                    entry.ContextLimitDigest = entry.Digest;
-                    entry.ContextLimitLength = entry.Length;
-                    entry.ContextLimitSignature = entry.PackageSignature();
-                }
+                entry.IsCommunity = false;
+                ApplyBuiltInMetadata(entry);
+                ApplyVerifiedLimit(entry);
             }
+            foreach (ModelCatalogEntry entry in Community)
+            {
+                entry.IsCommunity = true;
+                ApplyBuiltInMetadata(entry);
+                ApplyVerifiedLimit(entry);
+            }
+        }
+
+        private static void ApplyVerifiedLimit(ModelCatalogEntry entry)
+        {
+            long limit;
+            if (VerifiedContextLimits.TryGetValue(entry.Key, out limit) && limit > 0)
+            {
+                entry.ContextLimit = limit;
+                entry.ContextLimitDigest = entry.Digest;
+                entry.ContextLimitLength = entry.Length;
+                entry.ContextLimitSignature = entry.PackageSignature();
+            }
+        }
+
+        private static void ApplyBuiltInMetadata(ModelCatalogEntry e)
+        {
+            switch (e.Key)
+            {
+                case "gemma-4-12b":
+                    SetMeta(e, "gemma-4-12b", "Gemma 4 12B", "f8", "F8", "google/gemma-4-12b-it", "", "Gemma Terms", "", "gemma4", "", 2, 0, 0, false, false, false, false, false, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "12B · F8 · Single-file Basalt model", 1);
+                    break;
+                case "gemma-4-26b-a4b":
+                    SetMeta(e, "gemma-4-26b-a4b", "Gemma 4 26B A4B", "nvfp4-f8", "NVFP4-F8", "google/gemma-4-26b-a4b-it", "", "Gemma Terms", "", "gemma4", "nvfp4", 2, 0, 0, true, false, false, false, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "26B MoE · 4B active · NVFP4-F8 · Vision", 1);
+                    break;
+                case "gemma-4-31b":
+                    SetMeta(e, "gemma-4-31b", "Gemma 4 31B", "nvfp4-f8", "NVFP4-F8", "google/gemma-4-31b-it", "", "Gemma Terms", "", "gemma4", "nvfp4", 2, 0, 0, true, false, false, false, false, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "31B dense · NVFP4-F8 · Vision", 1);
+                    break;
+                case "muse-glimmer-1.5-30b":
+                    SetMeta(e, "muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B", "nvfp4", "NVFP4", "Meta Muse Glimmer 1.5 30B", "", "", "", "museglimmer", "nvfp4", 2, 0, 0, true, true, false, true, false, "0.10.0", AllStandardChannels, ModelEvidenceLevel.PublisherReported, "Muse Glimmer 1.5 30B · NVFP4 · DFlash 2", 1);
+                    e.AuditDate = "2026-12-29";
+                    break;
+                case "mistral-5-nano":
+                    SetMeta(e, "mistral-5-nano", "Mistral 5 Nano Preview", "mxfp4", "MXFP4", "Mistral 5 Nano Preview", "", "", "", "mistral5", "mxfp4", 2, 0, 0, true, true, true, false, true, "0.10.0", StandardWithoutAmpereNextChannels, ModelEvidenceLevel.PublisherReported, "Mistral 5 Nano Preview · MXFP4 · MTP", 1);
+                    e.AuditDate = "2026-12-29";
+                    break;
+                case "inkling-2-mini":
+                    SetMeta(e, "inkling-2-mini", "Inkling 2 Mini", "nvfp4-mx8", "NVFP4-MX8", "Inkling 2 Mini", "", "", "", "inkling2", "nvfp4", 2, 0, 0, true, true, false, true, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Inkling 2 Mini · NVFP4-MX8", 1);
+                    break;
+                case "qwen3.6-35b-a3b":
+                    SetMeta(e, "qwen3.6-35b-a3b", "Qwen3.6-35B-A3B", "nvfp4", "NVFP4", "Qwen/Qwen3.6-35B-A3B", "", "Apache-2.0", "https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt/blob/main/LICENSE", "qwen35moe", "nvfp4", 2, 0, 0, true, true, true, false, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "35B MoE · 3B active · NVFP4", 1);
+                    e.Deprecated = true;
+                    e.SupersededBy = "qwen4-35b-a3b";
+                    e.Changelog = "Basalt v0.12.0 默认构建已移除 qwen35moe，官方建议迁移到 Qwen4-35B-A3B。";
+                    break;
+                case "qwen4-35b-a3b":
+                    SetMeta(e, "qwen4-35b-a3b", "Qwen4-35B-A3B", "nvfp4", "NVFP4", "Qwen/Qwen4-35B-A3B", "", "Apache-2.0", "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/blob/main/LICENSE", "qwen4exp", "nvfp4", 2, 0, 0, true, true, true, true, true, "0.7.0", AllStandardChannels, ModelEvidenceLevel.LocalVerified, "35B MoE · 3B active · NVFP4 · Speed", 1);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已在本机 RTX 5070 Ti 16GB + 47.8GB RAM 实测三档基准；2026-12-29 核对官方仓库摘要未变更，暂无新官方权重。";
+                    e.Benchmarks = new[]
+                    {
+                        new ModelBenchmarkReference
+                        {
+                            Gpu = "RTX 5070 Ti 16GB",
+                            Ram = "47.8 GB",
+                            EngineVersion = "Basalt (2026-12 本地实测)",
+                            WeightDigest = "09bc931b1a7b",
+                            ContextTokens = 524288,
+                            Kv = "fp16 (驻留 128K)",
+                            Workload = "DSH 单次主请求 · 质量档",
+                            PrefillTokS = 10133.8,
+                            DecodeTokS = 239.1,
+                            SourceLabel = "知识图谱 §6.3 第一轮三档实测"
+                        },
+                        new ModelBenchmarkReference
+                        {
+                            Gpu = "RTX 5070 Ti 16GB",
+                            Ram = "47.8 GB",
+                            EngineVersion = "Basalt (2026-12 本地实测)",
+                            WeightDigest = "09bc931b1a7b",
+                            ContextTokens = 524288,
+                            Kv = "int8 (驻留 128K)",
+                            Workload = "DSH 单次主请求 · 平衡档",
+                            PrefillTokS = 11751.2,
+                            DecodeTokS = 254.8,
+                            SourceLabel = "知识图谱 §6.3 第一轮三档实测"
+                        },
+                        new ModelBenchmarkReference
+                        {
+                            Gpu = "RTX 5070 Ti 16GB",
+                            Ram = "47.8 GB",
+                            EngineVersion = "Basalt (2026-12 本地实测)",
+                            WeightDigest = "09bc931b1a7b",
+                            ContextTokens = 524288,
+                            Kv = "nvfp4 (驻留 32K)",
+                            Workload = "DSH 单次主请求 · 速度档",
+                            PrefillTokS = 10224.7,
+                            DecodeTokS = 303.8,
+                            SourceLabel = "知识图谱 §6.3 第一轮三档实测"
+                        }
+                    };
+                    break;
+                case "qwen4-35b-a3b-mxfp8":
+                    SetMeta(e, "qwen4-35b-a3b", "Qwen4-35B-A3B", "mxfp8", "MXFP8", "Qwen/Qwen4-35B-A3B", "", "Apache-2.0", "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/blob/main/LICENSE", "qwen4exp", "mxfp8", 2, 0, 0, true, true, true, true, true, "0.7.2", AllStandardChannels, ModelEvidenceLevel.PublisherReported, "35B MoE · 3B active · MXFP8 · Quality", 2);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "官方定位 96GB 级显卡或大内存主机，较 BF16 更接近，速度低于 NVFP4；尚未在本机 16GB 实测。";
+                    break;
+                case "qwen3.8-27b":
+                    SetMeta(e, "qwen3.8-27b", "Qwen3.8-27B", "quasar-nvfp4", "QUASAR-NVFP4", "Qwen/Qwen3.8-27B", "", "", "", "qwen35", "nvfp4", 2, 0, 0, true, true, true, false, false, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "27B dense · QUASAR NVFP4 · Vision", 1);
+                    break;
+                case "qwen3.8-flash-next":
+                    SetMeta(e, "qwen3.8-flash-next", "Qwen3.8 Flash-Next", "nvfp4-dq6_k", "NVFP4-DQ6_K", "Qwen/Qwen3.8-Flash-Next", "", "Qwen Community 1.0", "https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/LICENSE", "qwen4exp", "nvfp4", 2, 67948118016L, 59696258048L, true, true, true, false, true, "0.2.0", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Qwen3.8 Flash-Next · Long-ctx MoE · NVFP4-DQ6_K", 1);
+                    e.AuditDate = "2026-12-29";
+                    break;
+                case "qwen3.8-flash-next-nvfp4-dq8":
+                    SetMeta(e, "qwen3.8-flash-next", "Qwen3.8 Flash-Next", "nvfp4-dq8", "NVFP4-DQ8", "Qwen/Qwen3.8-Flash-Next", "", "Qwen Community 1.0", "https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/LICENSE", "qwen4exp", "nvfp4", 2, 67948118016L, 60381535232L, true, true, true, false, true, "0.2.0", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Qwen3.8 Flash-Next · Long-ctx MoE · NVFP4-DQ8", 2);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已分段核对 BASALTMF v2 文件头及魔搭 LFS 大小/SHA-256；未完整下载实测。";
+                    break;
+                case "qwen3.8-flash-next-ud-iq4-xs":
+                    SetMeta(e, "qwen3.8-flash-next", "Qwen3.8 Flash-Next", "ud-iq4_xs", "UD-IQ4_XS", "Qwen/Qwen3.8-Flash-Next", "Unsloth UD", "Qwen Community 1.0", "https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/LICENSE", "qwen4exp", "", 2, 60384870400L, 33277520896L, true, true, true, false, true, "0.2.0", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Qwen3.8 Flash-Next · Long-ctx MoE · UD-IQ4_XS", 3);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已分段核对 BASALTMF v2 文件头及魔搭 LFS 大小/SHA-256；未完整下载实测。";
+                    break;
+                case "qwen3.8-flash-next-ud-iq3-xxs":
+                    SetMeta(e, "qwen3.8-flash-next", "Qwen3.8 Flash-Next", "ud-iq3_xxs", "UD-IQ3_XXS", "Qwen/Qwen3.8-Flash-Next", "Unsloth UD", "Qwen Community 1.0", "https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/LICENSE", "qwen4exp", "", 2, 50292326400L, 33324145664L, true, true, true, false, true, "0.2.0", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Qwen3.8 Flash-Next · Long-ctx MoE · UD-IQ3_XXS", 4);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已分段核对 BASALTMF v2 文件头及魔搭 LFS 大小/SHA-256；未完整下载实测。";
+                    break;
+                case "qwen3.8-flash-next-ud-iq2-xs":
+                    SetMeta(e, "qwen3.8-flash-next", "Qwen3.8 Flash-Next", "ud-iq2_xs", "UD-IQ2_XS", "Qwen/Qwen3.8-Flash-Next", "Unsloth UD", "Qwen Community 1.0", "https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/LICENSE", "qwen4exp", "", 2, 42283827200L, 33537960960L, true, true, true, false, true, "0.2.0", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Qwen3.8 Flash-Next · Long-ctx MoE · UD-IQ2_XS", 5);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已分段核对 BASALTMF v2 文件头及魔搭 LFS 大小/SHA-256；未完整下载实测。";
+                    break;
+                case "qwen3.8-flash-next-ud-iq1-m":
+                    SetMeta(e, "qwen3.8-flash-next", "Qwen3.8 Flash-Next", "ud-iq1_m", "UD-IQ1_M", "Qwen/Qwen3.8-Flash-Next", "Unsloth UD", "Qwen Community 1.0", "https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/LICENSE", "qwen4exp", "", 2, 34812723200L, 33184066560L, true, true, true, false, true, "0.2.0", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Qwen3.8 Flash-Next · Long-ctx MoE · UD-IQ1_M", 6);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已分段核对 BASALTMF v2 文件头及魔搭 LFS 大小/SHA-256；未完整下载实测。";
+                    break;
+                case "deepseek-v4.1-flash":
+                    SetMeta(e, "deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash (1017)", "ud-iq1_m", "UD-IQ1_M", "DeepSeek V4.1 Flash 1017", "", "", "", "deepseek41", "", 2, 0, 0, true, true, false, false, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "DeepSeek V4.1 Flash · Long-ctx MoE · IQ1_M", 1);
+                    break;
+                case "deepseek-v4.1-flash-1214-iq1-m":
+                    SetMeta(e, "deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214", "ud-iq1_m", "UD-IQ1_M", "DeepSeek V4.1 Flash 1214", "", "", "", "deepseek41", "", 2, 0, 0, true, true, false, false, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "DeepSeek V4.1 Flash 1214 · Long-ctx MoE · UD-IQ1_M", 1);
+                    break;
+                case "deepseek-v4.1-flash-1214-mxfp4":
+                    SetMeta(e, "deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214", "mxfp4-split", "原生 MXFP4 (双分片)", "DeepSeek V4.1 Flash 1214", "", "", "", "deepseek41", "mxfp4", 3, 0, 0, true, true, false, false, true, "0.8.0", OfficialAdaAmpereNextChannels, ModelEvidenceLevel.MetadataOnly, "DeepSeek V4.1 Flash 1214 · Native MXFP4 split pack", 2);
+                    break;
+                case "hy4.1-flash":
+                    SetMeta(e, "hy4.1-flash", "Hy4.1-flash", "nvfp4", "NVFP4", "tencent/Hy4.1-flash", "", "Tencent HY License 1.0", "https://huggingface.co/jesdga/Hy4.1-flash-Basalt/blob/main/LICENSE", "hy4flash", "nvfp4", 2, 83576037376L, 8003248128L, true, true, false, true, true, "0.12.0", OfficialAdaAmpereChannels, ModelEvidenceLevel.PublisherReported, "Hy4.1-flash · MoE · NVFP4 · Vision & DFly2.1", 1);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "Basalt v0.12.0+（含 Basalt-Ada v0.12.0-ada.1）正式支持，v0.11.0 及更早版本不支持；已核对 BASALTMF v2 文件头与魔搭 LFS 摘要；未完整下载实测。官方建议 32GB 卡 + 128GB 内存。";
+                    break;
+                case "hy4-flash":
+                    SetMeta(e, "hy4-flash", "Hy4-flash", "nvfp4", "NVFP4", "tencent/Hy4-flash", "", "", "", "hy4flash", "nvfp4", 2, 0, 0, true, true, false, false, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Hy4-flash · MoE · NVFP4 · Vision", 1);
+                    break;
+                case "ernie-5.5-flash":
+                    SetMeta(e, "ernie-5.5-flash", "ERNIE 5.5 Flash", "mxfp4", "MXFP4", "ERNIE 5.5 Flash Preview", "", "", "", "ernie55", "mxfp4", 2, 0, 0, false, true, false, false, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "ERNIE 5.5 Flash Preview · MXFP4 · Text", 1);
+                    break;
+                case "community-qwen4-35b-abliterated":
+                    SetMeta(e, "community-qwen4-35b-abliterated", "Qwen4-35B-A3B Abliterated", "nvfp4", "NVFP4", "Qwen/Qwen4-35B-A3B", "Abliterated", "", "", "qwen4exp", "nvfp4", 2, 0, 0, true, true, true, true, true, "0.7.0", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Community Qwen4 35B · Unofficial abliterated", 1);
+                    break;
+                case "community-qwen4-35b-uncensored":
+                    SetMeta(e, "community-qwen4-35b-uncensored", "Qwen4-35B-A3B Uncensored", "nvfp4", "NVFP4", "Qwen/Qwen4-35B-A3B", "Uncensored", "", "", "qwen4exp", "nvfp4", 2, 0, 0, true, true, true, true, true, "0.7.0", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Community Qwen4 35B · Unofficial uncensored", 1);
+                    break;
+                case "community-qwen4-35b-stq-4.000bpw":
+                    SetMeta(e, "community-qwen4-35b-stq", "Qwen4-35B-A3B STQ", "4.000bpw", "4.000bpw (24GB)", "Qwen/Qwen4-35B-A3B", "STQ-Trellis PAIR1 v3", "Apache-2.0", "https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt/blob/main/LICENSE", "qwen4exp", "stq", 2, 16263413760L, 12060602368L, true, true, true, true, true, "0.7.3", new[] { "official", "ada", "ampere" }, ModelEvidenceLevel.PublisherReported, "Community STQ-Trellis · 4.000bpw · 24GB target", 1);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已分段核对 BASALTMF v2 文件头（含 dflash2/mtp/vision，ctx=1M）；需 Basalt v0.7.3+。未完整下载实测；发布者定位 24GB+ 全显存 / 16GB+32GB RAM 可运行。";
+                    break;
+                case "community-qwen4-35b-stq-3.000bpw":
+                    SetMeta(e, "community-qwen4-35b-stq", "Qwen4-35B-A3B STQ", "3.000bpw", "3.000bpw (16GB)", "Qwen/Qwen4-35B-A3B", "STQ-Trellis PAIR1 v3", "Apache-2.0", "https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt/blob/main/LICENSE", "qwen4exp", "stq", 2, 12236881920L, 12060602368L, true, true, true, true, true, "0.7.3", new[] { "official", "ada", "ampere" }, ModelEvidenceLevel.PublisherReported, "Community STQ-Trellis · 3.000bpw · 16GB target", 2);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已分段核对 BASALTMF v2 文件头；需 Basalt v0.7.3+。未完整下载实测；发布者定位 16GB 显存。";
+                    break;
+                case "community-qwen4-35b-stq-2.750bpw":
+                    SetMeta(e, "community-qwen4-35b-stq", "Qwen4-35B-A3B STQ", "2.750bpw", "2.750bpw (12GB)", "Qwen/Qwen4-35B-A3B", "STQ-Trellis PAIR1 v3", "Apache-2.0", "https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt/blob/main/LICENSE", "qwen4exp", "stq", 2, 11230248960L, 12060602368L, true, true, true, true, true, "0.7.3", new[] { "official", "ada", "ampere" }, ModelEvidenceLevel.PublisherReported, "Community STQ-Trellis · 2.750bpw · 12GB target", 3);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已分段核对 BASALTMF v2 文件头；需 Basalt v0.7.3+。未完整下载实测；发布者定位 12GB 显存。";
+                    break;
+                case "community-qwen4-35b-stq-2.500bpw":
+                    SetMeta(e, "community-qwen4-35b-stq", "Qwen4-35B-A3B STQ", "2.500bpw", "2.500bpw (8GB)", "Qwen/Qwen4-35B-A3B", "STQ-Trellis PAIR1 v3", "Apache-2.0", "https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt/blob/main/LICENSE", "qwen4exp", "stq", 2, 10223616000L, 12060602368L, true, true, true, true, true, "0.7.3", new[] { "official", "ada", "ampere" }, ModelEvidenceLevel.PublisherReported, "Community STQ-Trellis · 2.500bpw · 8GB target", 4);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已分段核对 BASALTMF v2 文件头；需 Basalt v0.7.3+。未完整下载实测；发布者定位 8GB 显存。";
+                    break;
+                case "community-qwen4-35b-stq-2.000bpw":
+                    SetMeta(e, "community-qwen4-35b-stq", "Qwen4-35B-A3B STQ", "2.000bpw", "2.000bpw (6–8GB)", "Qwen/Qwen4-35B-A3B", "STQ-Trellis PAIR1 v3", "Apache-2.0", "https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt/blob/main/LICENSE", "qwen4exp", "stq", 2, 8210350080L, 12060602368L, true, true, true, true, true, "0.7.3", new[] { "official", "ada", "ampere" }, ModelEvidenceLevel.PublisherReported, "Community STQ-Trellis · 2.000bpw · 6–8GB target", 5);
+                    e.AuditDate = "2026-12-29";
+                    e.EvidenceNote = "已分段核对 BASALTMF v2 文件头；需 Basalt v0.7.3+。未完整下载实测；发布者定位 6–8GB 显存。";
+                    break;
+                case "community-qwen38-fn-uncensored-dq6":
+                    SetMeta(e, "community-qwen38-fn-uncensored", "Qwen3.8 Flash-Next Uncensored", "dq6_k", "DQ6_K", "Qwen/Qwen3.8-Flash-Next", "Uncensored", "", "", "qwen4exp", "nvfp4", 2, 0, 0, true, true, true, false, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Community Flash-Next · Unofficial uncensored · DQ6_K", 1);
+                    break;
+                case "community-qwen38-fn-uncensored-dq8":
+                    SetMeta(e, "community-qwen38-fn-uncensored", "Qwen3.8 Flash-Next Uncensored", "dq8", "DQ8", "Qwen/Qwen3.8-Flash-Next", "Uncensored", "", "", "qwen4exp", "nvfp4", 2, 0, 0, true, true, true, false, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Community Flash-Next · Unofficial uncensored · DQ8", 2);
+                    break;
+                case "community-gemma4-26b-heretic":
+                    SetMeta(e, "community-gemma4-26b-heretic", "Gemma 4 26B A4B Uncensored (Heretic)", "nvfp4-f8", "NVFP4-F8", "google/gemma-4-26b-a4b-it", "Heretic Uncensored", "", "", "gemma4", "nvfp4", 2, 0, 0, true, false, false, false, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Community Gemma 4 26B A4B · Heretic uncensored", 1);
+                    break;
+                case "community-inkling2-mini-uncensored":
+                    SetMeta(e, "community-inkling2-mini-uncensored", "Inkling 2 Mini Uncensored", "nvfp4-mx8", "NVFP4-MX8", "Inkling 2 Mini", "Uncensored", "", "", "inkling2", "nvfp4", 2, 0, 0, true, true, false, true, true, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Community Inkling 2 Mini · Uncensored · DFlash2", 1);
+                    break;
+                case "community-gemma4-31b-heretic":
+                    SetMeta(e, "community-gemma4-31b-heretic", "Gemma 4 31B Uncensored (Heretic v2)", "nvfp4-f8", "NVFP4-F8", "google/gemma-4-31b-it", "Heretic v2 Uncensored", "", "", "gemma4", "nvfp4", 2, 0, 0, true, false, false, false, false, "", AllStandardChannels, ModelEvidenceLevel.MetadataOnly, "Community Gemma 4 31B · Heretic v2 uncensored", 1);
+                    break;
+            }
+        }
+
+        private static void SetMeta(
+            ModelCatalogEntry e,
+            string familyId,
+            string familyDisplayName,
+            string variantId,
+            string variantLabel,
+            string baseModel,
+            string fineTuneSource,
+            string licenseName,
+            string licenseUrl,
+            string architecture,
+            string expertFormat,
+            int containerVersion,
+            long expertBytes,
+            long ggufBytes,
+            bool hasVision,
+            bool hasDrafter,
+            bool hasMtp,
+            bool hasDflash2,
+            bool hasExperts,
+            string minEngineVersion,
+            string[] channels,
+            ModelEvidenceLevel evidenceLevel,
+            string descriptionEn,
+            int recommendedOrder)
+        {
+            e.FamilyId = familyId;
+            e.FamilyDisplayName = familyDisplayName;
+            e.VariantId = variantId;
+            e.VariantLabel = variantLabel;
+            e.Quantization = variantLabel;
+            e.BaseModel = baseModel;
+            e.FineTuneSource = fineTuneSource;
+            e.LicenseName = licenseName;
+            e.LicenseUrl = licenseUrl;
+            e.Architecture = architecture;
+            e.ExpertFormat = expertFormat;
+            e.ContainerVersion = containerVersion;
+            e.ExpertBytes = expertBytes;
+            e.GgufBytes = ggufBytes;
+            e.HasVision = hasVision;
+            e.HasDrafter = hasDrafter;
+            e.HasMtp = hasMtp;
+            e.HasDflash2 = hasDflash2;
+            e.HasExperts = hasExperts;
+            e.MinEngineVersion = minEngineVersion;
+            e.SupportedChannels = channels ?? new string[0];
+            e.EvidenceLevel = evidenceLevel;
+            e.DescriptionEn = descriptionEn;
+            e.RecommendedOrder = recommendedOrder;
         }
 
         internal static string FormatContext(long tokens)
         {
             return ContextPresets.FormatTokens(tokens);
+        }
+
+        internal static string FormatChannels(string[] channels)
+        {
+            if (channels == null || channels.Length == 0) return "";
+            var labels = new List<string>(channels.Length);
+            for (int i = 0; i < channels.Length; i++)
+            {
+                EngineChannelKind kind = EngineChannelSnapshot.ParseKey(channels[i]);
+                if (kind == EngineChannelKind.OfficialBlackwell)
+                    labels.Add(UiLanguage.T("官方 Basalt", "Official Basalt"));
+                else if (kind != EngineChannelKind.Unknown)
+                    labels.Add(EngineChannelSnapshot.KindLabel(kind));
+                else if (!string.IsNullOrWhiteSpace(channels[i]))
+                    labels.Add(channels[i].Trim());
+            }
+            return string.Join(UiLanguage.English ? ", " : "、", labels.ToArray());
         }
 
         private static Task pending;
@@ -676,6 +1292,11 @@ namespace BasaltLauncher
         // UI callers share one check. Only detached copies are touched by workers.
         internal static async Task CheckAsync(string folder, bool force)
         {
+            if (OfflineMode.IsEnabled)
+            {
+                pendingFolder = folder;
+                return;
+            }
             if (pending != null && !pending.IsCompleted)
             {
                 bool same = pendingFolder == folder;
@@ -692,7 +1313,9 @@ namespace BasaltLauncher
 
         private static async Task ScanAsync(string folder)
         {
-            var items = Entries.Select(e => e.Snapshot()).ToArray();
+            if (OfflineMode.IsEnabled) return;
+            ModelCatalogSnapshot snapshot = CurrentSnapshot;
+            var items = snapshot.AllEntries.Select(e => e.Snapshot()).ToArray();
             await Task.Run(delegate
             {
                 ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
@@ -730,32 +1353,9 @@ namespace BasaltLauncher
                     catch (Exception) { e.CheckFailed = true; }
                 }
             });
-            int index = 0;
-            foreach (var entry in Entries)
+            for (int i = 0; i < items.Length && i < snapshot.AllEntries.Length; i++)
             {
-                var e = items[index++];
-                entry.CheckFailed = e.CheckFailed;
-                entry.MirrorOnly = e.MirrorOnly;
-                entry.LastCommitId = e.LastCommitId;
-                entry.UpdatedAt = e.UpdatedAt;
-                entry.Digest = e.Digest;
-                entry.Length = e.Length;
-                entry.Revision = e.Revision;
-                for (int part = 0; part < entry.ExtraParts.Length && part < e.ExtraParts.Length; part++)
-                {
-                    entry.ExtraParts[part].Length = e.ExtraParts[part].Length;
-                    entry.ExtraParts[part].Digest = e.ExtraParts[part].Digest;
-                    entry.ExtraParts[part].LastCommitId = e.ExtraParts[part].LastCommitId;
-                    entry.ExtraParts[part].UpdatedAt = e.ExtraParts[part].UpdatedAt;
-                }
-                entry.PrimaryLength = e.PrimaryLength;
-                entry.RecalculateLength();
-                entry.ContextLimit = e.ContextLimit;
-                entry.ContextLimitDigest = e.ContextLimitDigest;
-                entry.ContextLimitLength = e.ContextLimitLength;
-                entry.ContextLimitSignature = e.ContextLimitSignature;
-                entry.CheckedFolder = folder;
-                entry.UpdateAvailable = e.UpdateAvailable;
+                snapshot.AllEntries[i].ApplyScanStateFrom(items[i]);
             }
             lastCheck = DateTime.UtcNow;
         }
@@ -820,7 +1420,7 @@ namespace BasaltLauncher
                         var entry = missing[i];
                         int index = entry.FindFileName(path);
                         if (index < 0) continue;
-                        if (ApplyFile(entry, file, revision, host == DownloadMirrors.HfMirror) &&
+                        if (ObserveRemoteFile(entry, file, revision, host == DownloadMirrors.HfMirror) &&
                             entry.AllScanMatched)
                         {
                             missing.RemoveAt(i);
@@ -828,6 +1428,51 @@ namespace BasaltLauncher
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// Records remote repository observation without mutating the audited
+        /// download target (Revision/Length/Digest). When upstream bytes differ
+        /// from the audited package, flags RemoteCandidateAvailable instead.
+        /// </summary>
+        internal static bool ObserveRemoteFile(ModelCatalogEntry entry, Dictionary<string, object> file,
+            string revision, bool mirror)
+        {
+            int partIndex = entry.FindFileName(StringValue(file, "path"));
+            if (partIndex < 0) return false;
+            object lfs, commit;
+            if (!file.TryGetValue("lfs", out lfs) || !file.TryGetValue("lastCommit", out commit)) return false;
+            string digest = StringValue(lfs as Dictionary<string, object>, "oid");
+            var last = commit as Dictionary<string, object>;
+            string id = StringValue(last, "id");
+            string date = FormatModelDate(StringValue(last, "date"));
+            long length = LongValue(file, "size");
+            if (length <= 0 || !Regex.IsMatch(digest ?? "", "^[0-9a-f]{64}$") ||
+                !Regex.IsMatch(id ?? "", "^[0-9a-f]{40}$") || date == null) return false;
+
+            long pinnedLength = entry.LengthAt(partIndex);
+            string pinnedDigest = entry.DigestAt(partIndex);
+            bool matchesPinned = length == pinnedLength &&
+                string.Equals(digest, pinnedDigest, StringComparison.OrdinalIgnoreCase);
+
+            if (partIndex == 0)
+            {
+                entry.LastCommitId = matchesPinned ? id : entry.LastCommitId;
+                entry.UpdatedAt = matchesPinned ? date : entry.UpdatedAt;
+            }
+            if (!matchesPinned)
+            {
+                entry.RemoteCandidateAvailable = true;
+                entry.RemoteCandidateCommitId = id;
+                entry.RemoteCandidateUpdatedAt = date;
+                entry.RemoteCandidateLength = length;
+                entry.RemoteCandidateDigest = digest;
+            }
+            if (entry.ScanMatched != null && partIndex < entry.ScanMatched.Length)
+                entry.ScanMatched[partIndex] = true;
+            entry.CheckFailed = false;
+            entry.MirrorOnly = mirror;
+            return true;
         }
 
         internal static bool ApplyFile(ModelCatalogEntry entry, Dictionary<string, object> file,
@@ -891,6 +1536,7 @@ namespace BasaltLauncher
 
         private static string GetText(string url, out string next)
         {
+            OfflineMode.AssertOutboundAllowed("检查模型仓库信息", url);
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/3.1";
             request.Accept = "application/json";
@@ -939,6 +1585,3 @@ namespace BasaltLauncher
         }
     }
 }
-
-
-

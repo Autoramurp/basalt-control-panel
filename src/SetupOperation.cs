@@ -13,6 +13,11 @@ namespace BasaltLauncher
     {
         private readonly CancellationTokenSource source = new CancellationTokenSource();
 
+        internal CancellationTokenSource TokenSource
+        {
+            get { return source; }
+        }
+
         internal CancellationToken Token
         {
             get { return source.Token; }

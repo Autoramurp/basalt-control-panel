@@ -24,6 +24,26 @@ namespace BasaltLauncher
 
         internal static Version VersionOf(EngineChannelKind kind, string text)
         {
+            if (kind == EngineChannelKind.BasaltAmpereNext)
+            {
+                Match nm = Regex.Match((text ?? "").Trim(),
+                    @"^(?:Basalt[\s_-]*Ampere[\s_-]*Next[\s_-]+)?v?(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)(?:\.|(?<=rc))(\d+))?$",
+                    RegexOptions.IgnoreCase);
+                if (!nm.Success) throw new InvalidDataException("无法识别社区版本号：" + text);
+                int rev = 9999;
+                if (nm.Groups[2].Success && nm.Groups[3].Success)
+                {
+                    int preNum;
+                    if (!int.TryParse(nm.Groups[3].Value, out preNum) || preNum < 0 || preNum > 999)
+                        throw new InvalidDataException("无法识别社区版本号：" + text);
+                    string stage = nm.Groups[2].Value.ToLowerInvariant();
+                    rev = stage == "alpha" ? preNum : (stage == "beta" ? 1000 + preNum : 5000 + preNum);
+                }
+                Version nextResult;
+                if (!Version.TryParse(nm.Groups[1].Value + "." + rev, out nextResult))
+                    throw new InvalidDataException("无法识别社区版本号：" + text);
+                return nextResult;
+            }
             string pattern = kind == EngineChannelKind.BasaltAmpere
                 ? @"^(?:Basalt[\s_-]*Ampere[\s_-]+)?v?(\d+\.\d+\.\d+)(?:-ampere\.(\d+))?$"
                 : kind == EngineChannelKind.BasaltAda
@@ -58,6 +78,10 @@ namespace BasaltLauncher
             {
                 value = Regex.Replace(value, @"^Basalt[\s_-]*RTX[\s_-]?40[\s_-]+", "", RegexOptions.IgnoreCase).Trim();
             }
+            else if (kind == EngineChannelKind.BasaltAmpereNext)
+            {
+                value = Regex.Replace(value, @"^Basalt[\s_-]*Ampere[\s_-]*Next[\s_-]+", "", RegexOptions.IgnoreCase).Trim();
+            }
             else if (kind == EngineChannelKind.BasaltAmpere)
             {
                 value = Regex.Replace(value, @"^Basalt[\s_-]*Ampere[\s_-]+", "", RegexOptions.IgnoreCase).Trim();
@@ -88,6 +112,7 @@ namespace BasaltLauncher
 
         internal static CommunityEngineRelease Latest(EngineChannelKind kind, CancellationToken cancel)
         {
+            OfflineMode.AssertOutboundAllowed("检查社区引擎更新", Repository(kind));
             string repo = Repository(kind);
             BasaltUpdateChecker.ConfigureTls();
             return DownloadRetry.Run(delegate { return LatestOnce(kind, repo, cancel); }, cancel);
@@ -111,6 +136,7 @@ namespace BasaltLauncher
             CancellationToken cancel)
         {
             string url = "https://api.github.com/repos/" + repo.Substring("https://github.com/".Length) + "/releases/latest";
+            OfflineMode.AssertOutboundAllowed("检查社区引擎更新", url);
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.UserAgent = "Basalt-Control-Panel";
             req.AllowAutoRedirect = false;
@@ -128,6 +154,7 @@ namespace BasaltLauncher
             string repoPath = repo.Substring("https://github.com".Length);
             string tagPrefix = repo + "/releases/tag/";
             string relTagPrefix = repoPath + "/releases/tag/";
+            OfflineMode.AssertOutboundAllowed("检查社区引擎发布页", repo + "/releases/latest");
             var req = (HttpWebRequest)WebRequest.Create(repo + "/releases/latest");
             req.UserAgent = "Basalt-Control-Panel";
             req.AllowAutoRedirect = false;
@@ -165,15 +192,22 @@ namespace BasaltLauncher
 
         private static string ExpectedAssetName(EngineChannelKind kind, string tag)
         {
+            if (kind == EngineChannelKind.BasaltAmpereNext)
+                return "Basalt-Ampere-Next-" + tag + "-windows-x64.zip";
             return "basalt-" + (kind == EngineChannelKind.BasaltAda || kind == EngineChannelKind.BasaltAmpere
                 ? tag : "rtx40-" + tag.Substring("Basalt-RTX40-".Length)) + "-windows-x64.zip";
         }
 
         private static void ValidateTag(EngineChannelKind kind, string tag)
         {
-            if (!Regex.IsMatch(tag ?? "", kind == EngineChannelKind.BasaltAmpere
-                ? @"\Av\d+\.\d+\.\d+-ampere\.\d+\z" : kind == EngineChannelKind.BasaltAda
-                ? @"\Av\d+\.\d+\.\d+-ada\.\d+\z" : @"\ABasalt-RTX40-v\d+\.\d+\.\d+\z"))
+            string pattern = kind == EngineChannelKind.BasaltAmpereNext
+                ? @"\Av\d+\.\d+\.\d+(?:-(?:alpha\.|beta\.|rc\.?)\d+)?\z"
+                : kind == EngineChannelKind.BasaltAmpere
+                ? @"\Av\d+\.\d+\.\d+-ampere\.\d+\z"
+                : kind == EngineChannelKind.BasaltAda
+                ? @"\Av\d+\.\d+\.\d+-ada\.\d+\z"
+                : @"\ABasalt-RTX40-v\d+\.\d+\.\d+\z";
+            if (!Regex.IsMatch(tag ?? "", pattern))
                 throw new InvalidDataException("发布版本与当前社区引擎不匹配。");
             VersionOf(kind, tag);
         }

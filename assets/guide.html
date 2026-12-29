@@ -148,10 +148,10 @@
     white-space: nowrap;
   }
 
-  /* Interactive 3-way selector tabs */
+  /* Interactive 2x2 selector tabs */
   .ways {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
     margin-bottom: 14px;
   }
@@ -160,13 +160,13 @@
     font: inherit;
     text-align: left;
     cursor: pointer;
-    padding: 13px 14px;
+    padding: 12px 14px;
     background: var(--surface);
     border: 1.5px solid var(--line);
     border-radius: 10px;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 4px;
     transition: border-color .15s ease, background-color .15s ease, transform .12s ease;
   }
   .way-btn:hover {
@@ -179,14 +179,14 @@
   }
   .way-btn[aria-selected="true"] {
     border-color: var(--action);
-    background: linear-gradient(180deg, var(--action-soft) 0%, var(--surface) 75%);
+    background: linear-gradient(180deg, var(--action-soft) 0%, var(--surface) 78%);
     box-shadow: 0 0 0 1px var(--action);
   }
   .way-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
+    gap: 8px;
     width: 100%;
   }
   .way-title {
@@ -197,18 +197,22 @@
   .way-tag {
     font-size: 11px;
     font-weight: 700;
-    padding: 2px 7px;
+    padding: 2px 8px;
     border-radius: 999px;
     background: var(--surface-2);
     color: var(--muted);
     white-space: nowrap;
+  }
+  .way-tag.offline {
+    background: var(--good-bg);
+    color: var(--good);
   }
   .way-btn[aria-selected="true"] .way-tag {
     background: var(--action);
     color: var(--on);
   }
   .way-desc {
-    font-size: 12.2px;
+    font-size: 12.4px;
     color: var(--muted);
     line-height: 1.45;
   }
@@ -234,7 +238,8 @@
     font-size: 12.6px;
     color: var(--text);
   }
-  .cap span { display: inline-flex; align-items: center; gap: 6px; }
+  .cap span { display: inline-flex; align-items: baseline; gap: 6px; }
+  .cap span > span { display: inline; }
   .pin {
     display: inline-flex;
     align-items: center;
@@ -419,7 +424,7 @@
   <header class="hero">
     <span class="eyebrow">BASALT 控制台 · 新手图解</span>
     <h1>4 步装好 Basalt</h1>
-    <p class="lead">看图操作，不用输命令 · 首次配置约 5–10 分钟</p>
+    <p class="lead">按顺序 4 步点完即可，不用输命令</p>
     <div class="flow">
       <span><b>1</b>配环境</span><i>→</i>
       <span><b>2</b>放模型</span><i>→</i>
@@ -434,7 +439,7 @@
       <span class="num">1</span>
       <div class="step-title">
         <h2>配置运行环境</h2>
-        <p class="sub">左侧打开「配置向导」，点击下方对应方案查看操作图：</p>
+        <p class="sub">左侧打开「配置向导」，按你的情况选一种方案：</p>
       </div>
     </div>
 
@@ -444,33 +449,39 @@
           <span class="way-title">方案 A · 在线配置</span>
           <span class="way-tag">推荐</span>
         </div>
-        <span class="way-desc">还没有 Basalt，选空目录自动下载并配好环境</span>
+        <span class="way-desc">联网自动下载并配好环境</span>
       </button>
       <button type="button" class="way-btn" id="tab-b" role="tab" aria-selected="false" aria-controls="panel-b" data-plan="b">
         <div class="way-top">
-          <span class="way-title">方案 B · 导入本地 Basalt.zip</span>
-          <span class="way-tag">已有包</span>
+          <span class="way-title">方案 B · 离线部署包</span>
+          <span class="way-tag offline">零联网</span>
         </div>
-        <span class="way-desc">已下载好官方或社区版 Basalt 压缩包，直接导入解压</span>
+        <span class="way-desc">断网电脑，导入离线包（.zip）免联网</span>
       </button>
       <button type="button" class="way-btn" id="tab-c" role="tab" aria-selected="false" aria-controls="panel-c" data-plan="c">
         <div class="way-top">
-          <span class="way-title">方案 C · 已有 Basalt 目录</span>
+          <span class="way-title">方案 C · 导入本地 Basalt.zip</span>
+          <span class="way-tag">已有引擎包</span>
+        </div>
+        <span class="way-desc">已下好引擎压缩包，导入后自动补依赖</span>
+      </button>
+      <button type="button" class="way-btn" id="tab-d" role="tab" aria-selected="false" aria-controls="panel-d" data-plan="d">
+        <div class="way-top">
+          <span class="way-title">方案 D · 已有 Basalt 目录</span>
           <span class="way-tag">免重装</span>
         </div>
-        <span class="way-desc">电脑里已经装好或解压好 Basalt 文件夹</span>
+        <span class="way-desc">已有装好的 Basalt 文件夹，直接选用</span>
       </button>
     </div>
 
-    <!-- PLAN A PANEL -->
+    <!-- PLAN A: ONLINE -->
     <div class="plan-panel" id="panel-a" role="tabpanel" aria-labelledby="tab-a">
       <div class="diagram">
         <svg viewBox="0 0 780 226" role="img" aria-label="方案 A 在线配置操作示意">
           <rect x="2" y="2" width="776" height="222" rx="10" fill="var(--card)" stroke="var(--edge)" stroke-width="1.2"/>
           <text x="22" y="34" fill="var(--ink)" font-size="14.5" font-weight="700">运行环境</text>
-          <text x="94" y="34" fill="var(--muted)" font-size="12">方案 A：选一个空目录 → 点击「立即在线配置」</text>
+          <text x="94" y="34" fill="var(--muted)" font-size="12">方案 A：选空目录 → 点击「立即在线配置」</text>
 
-          <!-- Path input + highlighted Choose folder -->
           <rect x="22" y="54" width="602" height="34" rx="6" fill="var(--surface)" stroke="var(--edge)"/>
           <text x="34" y="76" fill="var(--ink)" font-size="12.5" font-family="Consolas, monospace">D:\Basalt</text>
           <text x="122" y="76" fill="var(--muted)" font-size="11.5">（新建空目录即可）</text>
@@ -479,7 +490,6 @@
           <circle cx="634" cy="56" r="10" fill="var(--action)"/>
           <text x="634" y="60" text-anchor="middle" fill="var(--on)" font-size="11" font-weight="800">1</text>
 
-          <!-- Green status bar -->
           <rect x="22" y="104" width="736" height="42" rx="8" fill="var(--good-bg)" stroke="var(--good-line)"/>
           <text x="42" y="130" fill="var(--good)" font-size="12.5" font-weight="700">✓ 引擎核心</text>
           <text x="196" y="130" fill="var(--good)" font-size="12.5" font-weight="700">✓ serve</text>
@@ -488,7 +498,6 @@
           <circle cx="22" cy="106" r="10" fill="var(--good)"/>
           <text x="22" y="110" text-anchor="middle" fill="#fff" font-size="11" font-weight="800">3</text>
 
-          <!-- Highlighted Install button -->
           <rect x="22" y="166" width="152" height="36" rx="7" fill="var(--action)"/>
           <text x="98" y="189" text-anchor="middle" fill="var(--on)" font-size="13" font-weight="800">立即在线配置</text>
           <circle cx="22" cy="168" r="10" fill="var(--action)" stroke="var(--card)" stroke-width="2"/>
@@ -500,9 +509,9 @@
           <text x="326" y="189" text-anchor="middle" fill="var(--muted)" font-size="12">打开目录</text>
         </svg>
         <div class="cap">
-          <span><i class="pin">1</i>选一个空目录（如 <code>D:\Basalt</code>）</span>
-          <span><i class="pin">2</i>点「立即在线配置」，弹窗按主卡选渠道</span>
-          <span><i class="pin ok">3</i>等待各项全部变绿</span>
+          <span><i class="pin">1</i><span>选一个空目录（如 <code>D:\Basalt</code>）</span></span>
+          <span><i class="pin">2</i><span>点「立即在线配置」，按推荐选渠道</span></span>
+          <span><i class="pin ok">3</i><span>等待各项全部变绿</span></span>
         </div>
       </div>
 
@@ -537,62 +546,123 @@
       </div>
     </div>
 
-    <!-- PLAN B PANEL -->
+    <!-- PLAN B: OFFLINE BUNDLE -->
     <div class="plan-panel" id="panel-b" role="tabpanel" aria-labelledby="tab-b" hidden>
       <div class="diagram">
-        <svg viewBox="0 0 780 226" role="img" aria-label="方案 B 导入本地 Basalt.zip 操作示意">
+        <svg viewBox="0 0 780 310" role="img" aria-label="方案 B 导入离线部署包操作示意">
+          <!-- Top entry bar (Setup Wizard bottom bar) -->
+          <rect x="2" y="2" width="776" height="54" rx="10" fill="var(--card)" stroke="var(--edge)" stroke-width="1.2"/>
+          <text x="20" y="34" fill="var(--muted)" font-size="12" font-weight="600">配置向导底栏</text>
+          <rect x="114" y="14" width="76" height="30" rx="6" fill="var(--surface-2)" stroke="var(--line)" opacity=".65"/>
+          <text x="152" y="33" text-anchor="middle" fill="var(--muted)" font-size="11.5">运行日志</text>
+          <rect x="202" y="14" width="142" height="30" rx="6" fill="var(--action-soft)" stroke="var(--action)" stroke-width="1.8"/>
+          <text x="273" y="33" text-anchor="middle" fill="var(--ink)" font-size="12" font-weight="700">导入离线部署包</text>
+          <circle cx="202" cy="16" r="10" fill="var(--action)"/>
+          <text x="202" y="20" text-anchor="middle" fill="var(--on)" font-size="11" font-weight="800">1</text>
+          <text x="360" y="33" fill="var(--muted)" font-size="11.5">还没装控制台？解压离线包后双击 <tspan fill="var(--ink)" font-family="Consolas, monospace" font-weight="600">launcher\离线启动.bat</tspan></text>
+
+          <!-- Arrow down -->
+          <path d="M273 58 L273 72 M268 67 L273 72 L278 67" fill="none" stroke="var(--action)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+          <!-- Import dialog -->
+          <rect x="2" y="76" width="776" height="232" rx="10" fill="var(--card)" stroke="var(--edge)" stroke-width="1.2"/>
+          <text x="22" y="106" fill="var(--ink)" font-size="14.5" font-weight="700">导入离线部署包</text>
+          <text x="142" y="106" fill="var(--muted)" font-size="11.8">全程免联网，自动校验并配好环境</text>
+
+          <!-- Row 1: Offline bundle ZIP -->
+          <text x="22" y="140" fill="var(--ink)" font-size="12.5" font-weight="600">离线部署包</text>
+          <rect x="108" y="120" width="516" height="32" rx="6" fill="var(--surface)" stroke="var(--edge)"/>
+          <text x="120" y="140" fill="var(--ink)" font-size="12" font-family="Consolas, monospace">Basalt-Offline-x64-v0.12.0.zip</text>
+          <text x="356" y="140" fill="var(--muted)" font-size="11.2">（支持直接拖入）</text>
+          <rect x="634" y="120" width="124" height="32" rx="6" fill="var(--action-soft)" stroke="var(--action)" stroke-width="1.8"/>
+          <text x="696" y="140" text-anchor="middle" fill="var(--ink)" font-size="12" font-weight="700">选择压缩包…</text>
+          <circle cx="634" cy="122" r="10" fill="var(--action)"/>
+          <text x="634" y="126" text-anchor="middle" fill="var(--on)" font-size="11" font-weight="800">2</text>
+
+          <!-- Row 2: Install dir & Model source -->
+          <text x="22" y="180" fill="var(--ink)" font-size="12.5" font-weight="600">安装目录</text>
+          <rect x="108" y="160" width="214" height="30" rx="6" fill="var(--surface)" stroke="var(--edge)"/>
+          <text x="120" y="179" fill="var(--ink)" font-size="12" font-family="Consolas, monospace">D:\Basalt</text>
+
+          <text x="342" y="180" fill="var(--ink)" font-size="12.5" font-weight="600">模型来源</text>
+          <rect x="410" y="160" width="348" height="30" rx="6" fill="var(--surface-2)" stroke="var(--line)"/>
+          <rect x="413" y="163" width="104" height="24" rx="4" fill="var(--surface)" stroke="var(--edge)"/>
+          <text x="465" y="179" text-anchor="middle" fill="var(--ink)" font-size="11.5" font-weight="700">暂不配置</text>
+          <text x="580" y="179" text-anchor="middle" fill="var(--muted)" font-size="11.5">使用已有目录</text>
+          <text x="700" y="179" text-anchor="middle" fill="var(--muted)" font-size="11.5">复制随包模型</text>
+
+          <!-- Row 3: Green preflight status -->
+          <rect x="22" y="204" width="736" height="38" rx="8" fill="var(--good-bg)" stroke="var(--good-line)"/>
+          <text x="40" y="227" fill="var(--good)" font-size="12.2" font-weight="700">✓ 预检通过：完整性、显卡与磁盘空间均正常</text>
+
+          <!-- Bottom action bar -->
+          <text x="22" y="278" fill="var(--muted)" font-size="11.8">点击右侧开始导入，等待完成即可</text>
+          <rect x="556" y="256" width="80" height="34" rx="7" fill="var(--surface-2)" stroke="var(--line)" opacity=".6"/>
+          <text x="596" y="277" text-anchor="middle" fill="var(--muted)" font-size="12">关闭</text>
+          <rect x="646" y="256" width="112" height="34" rx="7" fill="var(--action)"/>
+          <text x="702" y="277" text-anchor="middle" fill="var(--on)" font-size="12.5" font-weight="800">开始导入</text>
+          <circle cx="646" cy="258" r="10" fill="var(--action)" stroke="var(--card)" stroke-width="2"/>
+          <text x="646" y="262" text-anchor="middle" fill="var(--on)" font-size="11" font-weight="800">3</text>
+        </svg>
+        <div class="cap">
+          <span><i class="pin">1</i><span>点配置向导左下角「导入离线部署包」（未装控制台可双击 <code>launcher\离线启动.bat</code>）</span></span>
+          <span><i class="pin">2</i><span>选入 <code>Basalt-Offline-*.zip</code>，设好安装目录与模型来源</span></span>
+          <span><i class="pin ok">3</i><span>预检通过后点「开始导入」</span></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- PLAN C: LOCAL BASALT.ZIP -->
+    <div class="plan-panel" id="panel-c" role="tabpanel" aria-labelledby="tab-c" hidden>
+      <div class="diagram">
+        <svg viewBox="0 0 780 226" role="img" aria-label="方案 C 导入本地 Basalt.zip 操作示意">
           <rect x="2" y="2" width="776" height="222" rx="10" fill="var(--card)" stroke="var(--edge)" stroke-width="1.2"/>
           <text x="22" y="34" fill="var(--ink)" font-size="14.5" font-weight="700">运行环境</text>
-          <text x="94" y="34" fill="var(--muted)" font-size="12">方案 B：先选目标目录 → 点右上角导入压缩包</text>
+          <text x="94" y="34" fill="var(--muted)" font-size="12">方案 C：先选目标目录 → 点右上角导入引擎压缩包</text>
 
-          <!-- Highlighted Import Basalt.zip link -->
           <rect x="448" y="14" width="174" height="28" rx="6" fill="var(--action-soft)" stroke="var(--action)" stroke-width="1.8"/>
           <text x="535" y="32" text-anchor="middle" fill="var(--link)" font-size="12.2" font-weight="700">导入本地 Basalt.zip  ›</text>
           <circle cx="448" cy="16" r="10" fill="var(--action)"/>
           <text x="448" y="20" text-anchor="middle" fill="var(--on)" font-size="11" font-weight="800">2</text>
           <text x="696" y="32" text-anchor="middle" fill="var(--muted)" font-size="11.5" opacity=".6">手动配置说明 ↗</text>
 
-          <!-- Path input + highlighted Choose folder -->
           <rect x="22" y="54" width="602" height="34" rx="6" fill="var(--surface)" stroke="var(--edge)"/>
           <text x="34" y="76" fill="var(--ink)" font-size="12.5" font-family="Consolas, monospace">D:\Basalt</text>
-          <text x="122" y="76" fill="var(--muted)" font-size="11.5">（压缩包会解压到这里）</text>
+          <text x="122" y="76" fill="var(--muted)" font-size="11.5">（引擎压缩包会解压到这里）</text>
           <rect x="634" y="54" width="124" height="34" rx="6" fill="var(--action-soft)" stroke="var(--action)" stroke-width="1.8"/>
           <text x="696" y="76" text-anchor="middle" fill="var(--ink)" font-size="12.5" font-weight="700">选择目录…</text>
           <circle cx="634" cy="56" r="10" fill="var(--action)"/>
           <text x="634" y="60" text-anchor="middle" fill="var(--on)" font-size="11" font-weight="800">1</text>
 
-          <!-- Green status bar -->
           <rect x="22" y="104" width="736" height="42" rx="8" fill="var(--good-bg)" stroke="var(--good-line)"/>
           <text x="42" y="130" fill="var(--good)" font-size="12.5" font-weight="700">✓ 自动解压 Basalt.zip</text>
-          <text x="234" y="130" fill="var(--good)" font-size="12.5" font-weight="700">✓ 自动配好 Python / CUDA</text>
-          <text x="454" y="130" fill="var(--good)" font-size="12.5" font-weight="700">✓ 全部变绿即完成</text>
+          <text x="234" y="130" fill="var(--good)" font-size="12.5" font-weight="700">✓ 自动联网补齐 Python / CUDA</text>
+          <text x="494" y="130" fill="var(--good)" font-size="12.5" font-weight="700">✓ 全部变绿即完成</text>
           <circle cx="22" cy="106" r="10" fill="var(--good)"/>
           <text x="22" y="110" text-anchor="middle" fill="#fff" font-size="11" font-weight="800">3</text>
 
-          <!-- Bottom bar highlighting Basalt GitHub Releases -->
           <rect x="22" y="166" width="152" height="36" rx="7" fill="var(--surface-2)" stroke="var(--line)" opacity=".5"/>
           <text x="98" y="189" text-anchor="middle" fill="var(--muted)" font-size="12">立即在线配置</text>
           <rect x="576" y="170" width="182" height="28" rx="6" fill="var(--surface-2)" stroke="var(--edge)"/>
           <text x="667" y="188" text-anchor="middle" fill="var(--link)" font-size="12" font-weight="600">Basalt GitHub 发布页 ↗</text>
-          <text x="564" y="188" text-anchor="end" fill="var(--muted)" font-size="11.5">还没下载 ZIP？点这里前往 →</text>
+          <text x="564" y="188" text-anchor="end" fill="var(--muted)" font-size="11.5">还没下载引擎 ZIP？点这里前往 →</text>
         </svg>
         <div class="cap">
-          <span><i class="pin">1</i>先点「选择目录…」选好解压安装位置</span>
-          <span><i class="pin">2</i>点右上角「导入本地 Basalt.zip ›」选中压缩包</span>
-          <span><i class="pin ok">3</i>等待自动解压与环境配置变绿</span>
+          <span><i class="pin">1</i><span>先点「选择目录…」选安装位置</span></span>
+          <span><i class="pin">2</i><span>点右上角「导入本地 Basalt.zip ›」选压缩包</span></span>
+          <span><i class="pin ok">3</i><span>等待全部变绿</span></span>
         </div>
       </div>
     </div>
 
-    <!-- PLAN C PANEL -->
-    <div class="plan-panel" id="panel-c" role="tabpanel" aria-labelledby="tab-c" hidden>
+    <!-- PLAN D: EXISTING DIR -->
+    <div class="plan-panel" id="panel-d" role="tabpanel" aria-labelledby="tab-d" hidden>
       <div class="diagram">
-        <svg viewBox="0 0 780 226" role="img" aria-label="方案 C 选择已有 Basalt 目录操作示意">
+        <svg viewBox="0 0 780 226" role="img" aria-label="方案 D 选择已有 Basalt 目录操作示意">
           <rect x="2" y="2" width="776" height="222" rx="10" fill="var(--card)" stroke="var(--edge)" stroke-width="1.2"/>
           <text x="22" y="34" fill="var(--ink)" font-size="14.5" font-weight="700">运行环境</text>
-          <text x="94" y="34" fill="var(--muted)" font-size="12">方案 C：直接选中已有的 Basalt 根目录</text>
+          <text x="94" y="34" fill="var(--muted)" font-size="12">方案 D：直接选中已有的 Basalt 根目录</text>
 
-          <!-- Path input + highlighted Choose folder -->
           <rect x="22" y="54" width="602" height="34" rx="6" fill="var(--surface)" stroke="var(--edge)"/>
           <text x="34" y="76" fill="var(--ink)" font-size="12.5" font-family="Consolas, monospace">D:\Basalt</text>
           <text x="122" y="76" fill="var(--muted)" font-size="11.5">（目录内已有 bin\basalt.exe 与 serve\）</text>
@@ -601,7 +671,6 @@
           <circle cx="634" cy="56" r="10" fill="var(--action)"/>
           <text x="634" y="60" text-anchor="middle" fill="var(--on)" font-size="11" font-weight="800">1</text>
 
-          <!-- Green status bar -->
           <rect x="22" y="104" width="736" height="42" rx="8" fill="var(--good-bg)" stroke="var(--good-line)"/>
           <text x="42" y="130" fill="var(--good)" font-size="12.5" font-weight="700">✓ 引擎核心</text>
           <text x="196" y="130" fill="var(--good)" font-size="12.5" font-weight="700">✓ serve</text>
@@ -610,7 +679,6 @@
           <circle cx="22" cy="106" r="10" fill="var(--good)"/>
           <text x="22" y="110" text-anchor="middle" fill="#fff" font-size="11" font-weight="800">2</text>
 
-          <!-- Bottom buttons -->
           <rect x="22" y="166" width="152" height="36" rx="7" fill="var(--surface-2)" stroke="var(--line)"/>
           <text x="98" y="189" text-anchor="middle" fill="var(--ink)" font-size="12">修复 / 更新环境</text>
           <rect x="184" y="166" width="88" height="36" rx="7" fill="var(--surface-2)" stroke="var(--line)"/>
@@ -618,8 +686,8 @@
           <text x="288" y="189" fill="var(--muted)" font-size="11.8">若缺少 Python 或依赖，点左侧「修复 / 更新环境」补齐</text>
         </svg>
         <div class="cap">
-          <span><i class="pin">1</i>点「选择目录…」选中含 <code>bin\basalt.exe</code> 的目录</span>
-          <span><i class="pin ok">2</i>确认各项变绿即可进入下一步</span>
+          <span><i class="pin">1</i><span>点「选择目录…」选中含 <code>bin\basalt.exe</code> 的目录</span></span>
+          <span><i class="pin ok">2</i><span>确认各项变绿即可进入下一步</span></span>
         </div>
       </div>
     </div>
@@ -631,7 +699,7 @@
       <span class="num">2</span>
       <div class="step-title">
         <h2>放入并选择模型</h2>
-        <p class="sub">可在左侧「模型库」一键下载，或手动把 <code>.basalt</code>（含分片模型）放到 <code>models</code> 或自定义目录第一层</p>
+        <p class="sub">在「模型库」下载，或把 <code>.basalt</code> 放到 <code>models</code> 第一层（离线导入已选好模型可跳过）</p>
       </div>
     </div>
 
@@ -661,7 +729,7 @@
 
         <rect x="6" y="144" width="768" height="28" rx="7" fill="var(--card)" stroke="var(--line)"/>
         <text x="390" y="162" text-anchor="middle" fill="var(--text)" font-size="12">
-          放好模型（或从「模型库」下完） → 回到配置向导点 <tspan fill="var(--ink)" font-weight="700">「重新扫描」</tspan> → 下拉框选中模型
+          放好模型（含分片文件） → 回到配置向导点 <tspan fill="var(--ink)" font-weight="700">「重新扫描」</tspan> → 下拉框选中模型
         </text>
       </svg>
     </div>
@@ -673,7 +741,7 @@
       <span class="num">3</span>
       <div class="step-title">
         <h2>保存配置</h2>
-        <p class="sub">自动生成 64K–1M 八档上下文预设（默认 512K），不用手动改 JSON</p>
+        <p class="sub">确认下面两项完成，点击右下角「保存配置」</p>
       </div>
     </div>
 
@@ -722,13 +790,16 @@
         <rect x="12" y="239" width="128" height="22" rx="5" fill="var(--surface)" stroke="var(--line)"/>
         <text x="22" y="254" fill="var(--muted)" font-size="10.5">引擎版本 · 点此更新</text>
 
-        <!-- Top card -->
+        <!-- Top header -->
         <rect x="168" y="16" width="594" height="90" rx="10" fill="var(--card)" stroke="var(--line)"/>
-        <text x="186" y="42" fill="var(--ink)" font-size="14" font-weight="700">Qwen4-35B-A3B-NVFP4  ▾</text>
-        <text x="186" y="59" fill="var(--muted)" font-size="11.2">点模型名旁箭头可快速切换模型，右侧胶囊切换上下文</text>
+        <text x="186" y="41" fill="var(--ink)" font-size="15" font-weight="800">Qwen4-35B-A3B  ▾</text>
+        <rect x="338" y="27" width="48" height="18" rx="4" fill="var(--surface-2)" stroke="var(--line)"/>
+        <text x="362" y="40" text-anchor="middle" fill="var(--muted)" font-size="10.5" font-weight="700">NVFP4</text>
 
-        <rect x="556" y="25" width="78" height="32" rx="7" fill="var(--surface)" stroke="var(--edge)"/>
-        <text x="595" y="45" text-anchor="middle" fill="var(--ink)" font-size="12" font-weight="600">512K  ▾</text>
+        <text x="186" y="61" fill="var(--good)" font-size="11.2" font-weight="700">● 运行中</text>
+        <text x="242" y="61" fill="var(--muted)" font-size="11.2">上下文 512K ▾</text>
+        <rect x="338" y="48" width="90" height="19" rx="4" fill="var(--surface)" stroke="var(--line)"/>
+        <text x="383" y="61" text-anchor="middle" fill="var(--ink)" font-size="10.8">思考 原配置 ▾</text>
 
         <rect x="646" y="25" width="100" height="32" rx="7" fill="var(--action)"/>
         <text x="696" y="45" text-anchor="middle" fill="var(--on)" font-size="12.5" font-weight="700">启动服务</text>
@@ -757,15 +828,15 @@
         <circle cx="744" cy="174" r="3.5" fill="var(--muted)"/>
 
         <!-- Bottom bar -->
-        <text x="170" y="244" fill="var(--muted)" font-size="11.5">本地地址：127.0.0.1:8081（开启局域网共享时本机点此自动免密）</text>
+        <text x="170" y="244" fill="var(--muted)" font-size="11.5">http://127.0.0.1:8081/v1</text>
         <rect x="634" y="224" width="128" height="32" rx="7" fill="var(--surface)" stroke="var(--action)" stroke-width="1.6"/>
-        <text x="698" y="244" text-anchor="middle" fill="var(--ink)" font-size="12.5" font-weight="700">打开 Web UI ↗</text>
+        <text x="698" y="244" text-anchor="middle" fill="var(--ink)" font-size="12.5" font-weight="700">打开 Web UI</text>
         <circle cx="634" cy="226" r="10" fill="var(--action)" stroke="var(--bg)" stroke-width="2"/>
         <text x="634" y="230" text-anchor="middle" fill="var(--on)" font-size="11" font-weight="800">2</text>
       </svg>
       <div class="cap">
-        <span><i class="pin">1</i>点右上角「启动服务」，等进度条变绿</span>
-        <span><i class="pin">2</i>点右下角「打开 Web UI」开始对话</span>
+        <span><i class="pin">1</i><span>点右上角「启动服务」，等状态变成运行中</span></span>
+        <span><i class="pin">2</i><span>点右下角「打开 Web UI」即可对话</span></span>
       </div>
     </div>
   </section>
@@ -774,31 +845,32 @@
   <section class="tips-grid" aria-label="常见提醒">
     <div class="tip">
       <h3>安装提示“未知发布者”</h3>
-      <p>安装包暂无代码签名，点「更多信息 → 仍要运行」即可，不是安装失败。</p>
+      <p>点「更多信息 → 仍要运行」即可，不是安装失败。</p>
     </div>
     <div class="tip">
-      <h3>下载慢或连接超时</h3>
-      <p>首次在线配置与下载模型需要联网，访问不畅时切换网络或开启代理后重试。</p>
+      <h3>完全断网 / 离线模式</h3>
+      <p>导入离线包即可断网用；也可在「设置」里开关「离线模式」。</p>
     </div>
     <div class="tip">
-      <h3>模型太大不想放 C 盘</h3>
-      <p>在配置向导的「模型」卡片里点「选择目录…」，即可把模型放到空间充足的硬盘（点「恢复默认」可还原）。</p>
+      <h3>模型不想放 C 盘</h3>
+      <p>在配置向导「模型」卡片点「选择目录…」，即可改放到其他盘。</p>
     </div>
     <div class="tip">
       <h3>软件与引擎更新</h3>
-      <p>点击主界面左下角「控制台版本 / 引擎版本」即可原地检查并更新；有新版本时右上角也会显示一键更新入口。</p>
+      <p>联网时点左下角「控制台 / 引擎」版本卡即可检查更新。</p>
     </div>
   </section>
 
   <!-- PRACTICAL FAQ -->
   <details class="more">
-    <summary>更多实用技巧（局域网访问、提速省显存、按需唤醒、接入第三方工具）</summary>
+    <summary>更多实用功能（局域网访问、思考强度、提速省显存、按需唤醒、故障排查）</summary>
     <ul>
-      <li><strong>手机或同局域网设备访问</strong>：左侧打开「局域网共享」，开启开关并设置 API Key。本机从控制台点「打开 Web UI」依然免密；其他设备可用页面里的「扫码连接」、局域网地址 + API Key 连接，Kaelo 手机端也支持局域网自动发现与一键免密配对。</li>
-      <li><strong>想更快或显存偏紧</strong>：左侧打开「性能调优」切换「速度 / 平衡 / 质量」三档，或在首页把上下文档位调低（例如从 512K 切到 128K）。</li>
-      <li><strong>不用时自动释放显存 / 按需唤醒</strong>：在「设置 → 服务与关闭」里打开「空闲自动停止」并设置秒数或分钟数；开启「请求自动唤醒（实验性功能）」后，空闲会自动休眠释放显存与内存，收到浏览器、API、Agent 或 Kaelo 请求时自动唤醒。</li>
-      <li><strong>接入其他 AI 客户端 / Agent</strong>：左侧打开「Agent 配置」可直接套用预设；手动接入时填写地址 <code>http://127.0.0.1:8081/v1</code>（OpenAI 兼容接口）。</li>
-      <li><strong>启动失败怎么排查</strong>：点配置向导左下角（或报错弹窗中）的「运行日志」查看具体报错，必要时可一键导出诊断信息。</li>
+      <li><strong>手机或同局域网访问</strong>：左侧打开「局域网共享」并设置 API Key，即可扫码连接或用地址 + Key 接入；Kaelo 手机端支持自动发现与一键配对，本机点「打开 Web UI」依然免密。</li>
+      <li><strong>调节思考强度与窗口置顶</strong>：概览页「上下文」旁可按模型设置默认思考强度（关闭 / 低 / 中 / 高等）；左上角「置顶」按钮可让控制台常驻最前。</li>
+      <li><strong>想更快或显存偏紧</strong>：左侧「性能调优」可切「速度 / 平衡 / 质量」三档，或在首页降低上下文档位（如 512K → 128K）。</li>
+      <li><strong>空闲自动释放显存与按需唤醒</strong>：在「设置」里打开「空闲自动停止」和「请求自动唤醒」，不用时自动休眠释放显存，收到请求时自动唤醒。</li>
+      <li><strong>自定义端口与接入 Agent</strong>：停止服务后可在「设置 → 服务端口」固定端口；左侧「Agent 配置」可一键接入常见客户端，手动配置复制首页 API 地址（如 <code>http://127.0.0.1:8081/v1</code>）即可。</li>
+      <li><strong>下载慢或启动失败</strong>：在线下载卡住可换网络或代理重试；启动报错可点「配置向导」左下角「运行日志」查看原因或导出诊断包。</li>
     </ul>
   </details>
 
@@ -814,7 +886,8 @@
   var panels = {
     a: document.getElementById('panel-a'),
     b: document.getElementById('panel-b'),
-    c: document.getElementById('panel-c')
+    c: document.getElementById('panel-c'),
+    d: document.getElementById('panel-d')
   };
   function selectPlan(plan) {
     tabs.forEach(function (tab) {
@@ -831,9 +904,10 @@
       selectPlan(tab.getAttribute('data-plan'));
     });
     tab.addEventListener('keydown', function (e) {
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        var next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+        var delta = (e.key === 'ArrowRight' || e.key === 'ArrowDown') ? 1 : -1;
+        var next = tabs[(idx + delta + tabs.length) % tabs.length];
         selectPlan(next.getAttribute('data-plan'));
         next.focus();
       }

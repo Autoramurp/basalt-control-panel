@@ -1063,29 +1063,17 @@ namespace BasaltLauncher
         private void ShowChoice(SetupSelect anchor, string[] labels, int selected,
             Action<int> chosen)
         {
-            if (activePopup != null && !activePopup.IsDisposed)
-            {
-                OptionPopup open = activePopup;
-                bool sameAnchor = ReferenceEquals(open.AnchorControl, anchor);
-                activePopup = null;
-                try { open.Close(); } catch { }
-                if (sameAnchor) return;
-            }
             var details = new string[labels.Length];
             for (int i = 0; i < details.Length; i++)
             {
                 details[i] = "";
             }
-            var popup = new OptionPopup(anchor, labels, details, selected, chosen);
-            popup.FormClosed += delegate
+            activePopup = OptionPopup.ShowToggle(anchor, labels, details, selected, chosen, this);
+            if (activePopup != null)
             {
-                if (activePopup == popup)
-                {
-                    activePopup = null;
-                }
-            };
-            activePopup = popup;
-            popup.Show(this);
+                OptionPopup opened = activePopup;
+                opened.FormClosed += delegate { if (activePopup == opened) activePopup = null; };
+            }
         }
 
         private string DraftExpertsLabel(int value)

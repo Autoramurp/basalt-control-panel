@@ -251,9 +251,10 @@ namespace BasaltLauncher
         }
 
         internal static string ForLaunch(string root, string preset, string model, string alias,
-            int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0, IList<int> physicalCards = null, bool bindLocalOnly = false)
+            int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0, IList<int> physicalCards = null, bool bindLocalOnly = false,
+            string reasoningEffortOverride = null)
         {
-            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards, useYarn, peerReserveMib, null, physicalCards, bindLocalOnly);
+            var doc = DocumentForLaunch(root, preset, model, alias, port, lanShare, gpuCards, useYarn, peerReserveMib, null, physicalCards, bindLocalOnly, reasoningEffortOverride);
             string file = Path.Combine(root, ".basalt-launch.json");
             Write(file, Serialize(doc));
             return file;
@@ -265,7 +266,8 @@ namespace BasaltLauncher
         /// </summary>
         internal static Dictionary<string, object> DocumentForLaunch(string root, string preset, string model,
             string alias, int port, bool lanShare = false, IList<int> gpuCards = null, bool useYarn = false, int peerReserveMib = 0,
-            AutoTuningEnvironment environment = null, IList<int> physicalCards = null, bool bindLocalOnly = false)
+            AutoTuningEnvironment environment = null, IList<int> physicalCards = null, bool bindLocalOnly = false,
+            string reasoningEffortOverride = null)
         {
             if (port < 1 || port > 65535)
             {
@@ -349,6 +351,8 @@ namespace BasaltLauncher
             // (or main-card selection) differs, without touching stored presets.
             RecomputeAutoProfileForLaunch(root, preset, selected, engine, tunedInfo,
                 physicalCards ?? gpuCards, useYarn, environment, launchChannel);
+            ReasoningEffort.ApplyToLaunchDocument(root, selected, engine, tunedInfo,
+                Convert.ToString(selected["alias"]), reasoningEffortOverride);
             doc["models"] = new[] { selected };
             // Defaults are chosen when creating presets. An existing 1024 MiB value
             // may have been chosen explicitly, so preserve it on launch.

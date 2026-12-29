@@ -1582,6 +1582,7 @@ namespace BasaltLauncher
         private string onLabel = "开启";
         private string offLabel = "关闭";
         internal bool ShowStateLabel = true;
+        internal bool UseFullSizeTrack;
 
         public event EventHandler CheckedChanged;
 
@@ -1666,7 +1667,7 @@ namespace BasaltLauncher
                 int offW = UiText.Measure(offLabel, font, new Size(500, Height),
                     TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
                 int labelW = Math.Max(onW, offW);
-                return (int)Math.Round((30f + 9f + 6f) * scale) + labelW;
+                return (int)Math.Round(((UseFullSizeTrack ? 38f : 30f) + 9f + 6f) * scale) + labelW;
             }
             finally
             {
@@ -1761,33 +1762,52 @@ namespace BasaltLauncher
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
             float scale = UiScale.For(this);
-            float trackW = (ShowStateLabel ? 30f : 38f) * scale;
-            float trackH = (ShowStateLabel ? 18f : 21f) * scale;
+            bool compactTrack = ShowStateLabel && !UseFullSizeTrack;
+            float trackW = (compactTrack ? 30f : 38f) * scale;
+            float trackH = (compactTrack ? 18f : 21f) * scale;
             float gap = 9f * scale;
             float padX = 2f * scale;
             float trackX = ShowStateLabel ? padX : (Width - trackW) / 2f;
             float trackY = (Height - trackH) / 2f;
 
             float t = UiMotion.Clamp01(toggleT);
+            float h = Enabled ? UiMotion.Clamp01(hoverT) : 0f;
             Color offTrack = Enabled
-                ? (ShowStateLabel ? DashboardPalette.Track : DashboardPalette.ToggleOffTrack)
+                ? UiMotion.Blend(DashboardPalette.ToggleOffTrack, DashboardPalette.ToggleOffTrackHover, h)
                 : DashboardPalette.DisabledTrack;
-            Color onTrack = Enabled ? DashboardPalette.PrimaryFill : DashboardPalette.DisabledAccent;
+            Color onTrack = Enabled
+                ? UiMotion.Blend(DashboardPalette.PrimaryFill, DashboardPalette.PrimaryHoverBack, h * 0.55f)
+                : DashboardPalette.DisabledAccent;
             Color trackColor = UiMotion.Blend(offTrack, onTrack, t);
 
             RectangleF track = new RectangleF(trackX, trackY, trackW, trackH);
             using (GraphicsPath tp = CardPanel.RoundRectF(track, trackH / 2f))
-            using (var tf = new SolidBrush(trackColor))
-                g.FillPath(tf, tp);
+            {
+                using (var tf = new SolidBrush(trackColor))
+                    g.FillPath(tf, tp);
+                if (t < 0.99f)
+                {
+                    Color baseEdge = Enabled
+                        ? UiMotion.Blend(DashboardPalette.ToggleOffEdge, DashboardPalette.ToggleOffEdgeHover, h)
+                        : DashboardPalette.Line;
+                    int edgeAlpha = (int)Math.Round(255f * (1f - t));
+                    if (edgeAlpha > 4)
+                    {
+                        using (var pen = new Pen(Color.FromArgb(edgeAlpha, baseEdge), Math.Max(1f, scale)))
+                            g.DrawPath(pen, tp);
+                    }
+                }
+            }
 
-            float knobD = (ShowStateLabel ? 14f : 15f) * scale;
+            float knobD = (compactTrack ? 13f : 15f) * scale;
             float knobInset = (trackH - knobD) / 2f;
             float knobX = trackX + knobInset + (trackW - knobD - knobInset * 2f) * t;
             float knobY = trackY + knobInset;
-            Color knobColor = UiMotion.Blend(
-                UiTheme.IsLight ? DashboardPalette.ButtonBack : DashboardPalette.CardBack,
-                DashboardPalette.OnPrimary, t);
-            if (!Enabled) knobColor = ShowStateLabel ? DashboardPalette.DisabledFore : DashboardPalette.Mix(DashboardPalette.Muted, DashboardPalette.CardBack, 0.62f);
+            Color offKnob = Enabled
+                ? UiMotion.Blend(DashboardPalette.ToggleOffKnob, DashboardPalette.ToggleOffKnobHover, h)
+                : (ShowStateLabel ? DashboardPalette.DisabledFore : DashboardPalette.Mix(DashboardPalette.Muted, DashboardPalette.CardBack, 0.55f));
+            Color onKnob = Enabled ? DashboardPalette.ToggleOnKnob : DashboardPalette.Mix(DashboardPalette.Ink, DashboardPalette.CardBack, 0.55f);
+            Color knobColor = UiMotion.Blend(offKnob, onKnob, t);
             using (var kb = new SolidBrush(knobColor))
                 g.FillEllipse(kb, knobX, knobY, knobD, knobD);
 
@@ -2323,13 +2343,13 @@ namespace BasaltLauncher
                 ? DashboardPalette.DisabledFore
                 : (hover > 0.01f ? UiMotion.Blend(DashboardPalette.Text, DashboardPalette.Ink, hover) : DashboardPalette.Text);
 
-            // 18x15 logical sidebar glyph centered in the 32x32 hit target.
-            float gw = 18f * scale;
-            float gh = 15f * scale;
+            // 15x13 logical sidebar glyph centered in the 32x32 hit target.
+            float gw = 15f * scale;
+            float gh = 13f * scale;
             float gx = (Width - gw) / 2f;
             float gy = (Height - gh) / 2f;
             RectangleF glyph = new RectangleF(gx, gy, gw, gh);
-            float radius = 3.2f * scale;
+            float radius = 2.5f * scale;
             float dividerX = gx + gw * 0.355f;
             using (GraphicsPath outline = CardPanel.RoundRectF(glyph, radius))
             {
@@ -2341,14 +2361,14 @@ namespace BasaltLauncher
                         g.SetClip(new RectangleF(gx, gy, dividerX - gx, gh), CombineMode.Intersect);
                         using (GraphicsPath inner = CardPanel.RoundRectF(new RectangleF(gx + 1.5f * scale, gy + 1.5f * scale,
                             Math.Max(1f, gw - 3f * scale), Math.Max(1f, gh - 3f * scale)), Math.Max(1f, radius - 1.2f * scale)))
-                        using (var fill = new SolidBrush(fg))
+                        using (var fill = new SolidBrush(Color.FromArgb(70, fg)))
                         {
                             g.FillPath(fill, inner);
                         }
                     }
                     finally { g.Restore(state); }
                 }
-                using (var pen = new Pen(fg, Math.Max(1.3f, 1.55f * scale)))
+                using (var pen = new Pen(fg, Math.Max(1f, 1.25f * scale)))
                 {
                     pen.LineJoin = LineJoin.Round;
                     g.DrawPath(pen, outline);
@@ -2356,6 +2376,318 @@ namespace BasaltLauncher
                         dividerX, gy + 0.8f * scale,
                         dividerX, gy + gh - 0.8f * scale);
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Sidebar or compact header thumbtack button toggling main-window always-on-top.
+    /// Does not steal focus on mouse click; supports Space/Enter via keyboard.
+    /// </summary>
+    internal sealed class B3PinButton : Control, IButtonControl
+    {
+        private bool pinned;
+        private bool onSidebar;
+        private bool pressed;
+        private bool pointerDown;
+        private float hoverT;
+        private float pressT;
+
+        public DialogResult DialogResult { get; set; }
+
+        internal bool OnSidebar
+        {
+            get { return onSidebar; }
+            set
+            {
+                if (onSidebar == value) return;
+                onSidebar = value;
+                Invalidate();
+            }
+        }
+
+        internal bool Pinned
+        {
+            get { return pinned; }
+            set
+            {
+                if (pinned == value) return;
+                pinned = value;
+                Invalidate();
+            }
+        }
+
+        public B3PinButton()
+        {
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.ResizeRedraw |
+                     ControlStyles.Selectable |
+                     ControlStyles.SupportsTransparentBackColor, true);
+            SetStyle(ControlStyles.StandardClick | ControlStyles.StandardDoubleClick, false);
+            TabStop = true;
+            AccessibleRole = AccessibleRole.CheckButton;
+            BackColor = Color.Transparent;
+            Cursor = Cursors.Hand;
+            Size = new Size(32, 32);
+        }
+
+        public void NotifyDefault(bool value)
+        {
+        }
+
+        public void PerformClick()
+        {
+            if (Enabled) OnClick(EventArgs.Empty);
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            if (Enabled)
+            {
+                UiMotion.Animate(this, "b3pin-hover", hoverT, 1f, UiMotion.HoverInMs, delegate(float v)
+                {
+                    hoverT = v;
+                    Invalidate();
+                });
+            }
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Enabled)
+            {
+                // Intentionally do not call Focus() so clicking the pin button
+                // never steals keyboard focus from an active editor or control.
+                pointerDown = true;
+                SetPressed(true);
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (pointerDown) SetPressed(ClientRectangle.Contains(e.Location));
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            bool trigger = e.Button == MouseButtons.Left && Enabled && pointerDown &&
+                ClientRectangle.Contains(e.Location);
+            pointerDown = false;
+            SetPressed(false);
+            Capture = false;
+            if (trigger)
+            {
+                OnClick(EventArgs.Empty);
+            }
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            if (!Capture)
+            {
+                pointerDown = false;
+                SetPressed(false);
+            }
+            base.OnMouseCaptureChanged(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            pointerDown = false;
+            SetPressed(false);
+            UiMotion.Animate(this, "b3pin-hover", hoverT, 0f, UiMotion.HoverOutMs, delegate(float v)
+            {
+                hoverT = v;
+                Invalidate();
+            });
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                UiMotion.WithKeyboardTrigger(PerformClick);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            if (!Enabled)
+            {
+                pointerDown = false;
+                pressed = false;
+                UiMotion.Stop(this, "b3pin-hover");
+                UiMotion.Stop(this, "b3pin-press");
+                hoverT = 0f;
+                pressT = 0f;
+            }
+            Invalidate();
+            base.OnEnabledChanged(e);
+        }
+
+        private void SetPressed(bool next)
+        {
+            if (pressed == next) return;
+            pressed = next;
+            UiMotion.Animate(this, "b3pin-press", pressT, next ? 1f : 0f,
+                next ? UiMotion.PressDownMs : UiMotion.PressUpMs,
+                delegate(float v)
+                {
+                    pressT = UiMotion.Clamp01(v);
+                    Invalidate();
+                });
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            B3Backdrop.PaintSurface(e.Graphics, this,
+                onSidebar ? DashboardPalette.SidebarBack : DashboardPalette.WorkspaceBack);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+            float scale = UiScale.For(this);
+            RectangleF rect = new RectangleF(0.5f, 0.5f, Math.Max(1f, Width - 1.5f), Math.Max(1f, Height - 1.5f));
+            float radius = 6f * scale;
+            float hover = Enabled ? hoverT : 0f;
+            float press = Enabled ? pressT : 0f;
+
+            // Keep the full hit target around a shallower sidebar button.
+            if (onSidebar) rect.Inflate(0f, -3f * scale);
+            if (onSidebar && !pinned)
+            {
+                using (GraphicsPath hp = CardPanel.RoundRectF(rect, radius))
+                using (var fill = new SolidBrush(Color.FromArgb(18, DashboardPalette.Muted)))
+                using (var edge = new Pen(Color.FromArgb(115, DashboardPalette.Line), 1f))
+                {
+                    g.FillPath(fill, hp);
+                    g.DrawPath(edge, hp);
+                }
+            }
+            if (pinned)
+            {
+                int baseAlpha = UiTheme.IsLight ? 26 : 36;
+                int fillAlpha = Math.Min(255, baseAlpha + (int)Math.Round(hover * 18f + press * 14f));
+                int borderAlpha = UiTheme.IsLight ? 80 : 96;
+                using (GraphicsPath hp = CardPanel.RoundRectF(rect, radius))
+                using (var fill = new SolidBrush(Color.FromArgb(fillAlpha, DashboardPalette.Accent)))
+                using (var border = new Pen(Color.FromArgb(borderAlpha, DashboardPalette.Accent), 1f))
+                {
+                    g.FillPath(fill, hp);
+                    g.DrawPath(border, hp);
+                }
+            }
+            else if (hover > 0.01f || press > 0.01f)
+            {
+                Color neutral = DashboardPalette.NavHoverBack;
+                int alpha = (int)Math.Round(255 * Math.Min(1f, hover * 0.92f + press * 0.12f));
+                if (alpha > 0)
+                {
+                    using (GraphicsPath hp = CardPanel.RoundRectF(rect, radius))
+                    using (var fill = new SolidBrush(Color.FromArgb(Math.Min(255, alpha), neutral)))
+                    {
+                        g.FillPath(fill, hp);
+                    }
+                }
+            }
+
+            if (Focused && ShowFocusCues)
+            {
+                RectangleF focusRect = RectangleF.Inflate(rect, -1.0f * scale, -1.0f * scale);
+                using (GraphicsPath fp = CardPanel.RoundRectF(focusRect, Math.Max(2f, radius - 1f * scale)))
+                using (var fpen = new Pen(DashboardPalette.Accent, Math.Max(1.0f, 1.2f * scale)))
+                {
+                    g.DrawPath(fpen, fp);
+                }
+            }
+
+            Color fg = !Enabled
+                ? DashboardPalette.DisabledFore
+                : (pinned
+                    ? DashboardPalette.Accent
+                    : (hover > 0.01f
+                        ? UiMotion.Blend(DashboardPalette.Text, DashboardPalette.Ink, hover)
+                        : DashboardPalette.Text));
+
+            float iconCenter = Width / 2f;
+            if (onSidebar)
+            {
+                string caption = pinned ? UiLanguage.T("已置顶", "Pinned") : UiLanguage.T("置顶", "Pin");
+                const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter;
+                using (Font font = B3Fonts.ScaledTextPx(11.5f, FontStyle.Regular, scale))
+                {
+                    int textWidth = TextRenderer.MeasureText(g, caption, font, new Size(Width, Height), flags).Width;
+                    float captionGap = 4f * scale;
+                    iconCenter = (Width - textWidth - captionGap) / 2f;
+                    int x = (int)Math.Round(iconCenter + 7f * scale + captionGap);
+                    TextRenderer.DrawText(g, caption, font, new Rectangle(x, 0, textWidth, Height), fg, flags);
+                }
+                scale *= 0.9f;
+            }
+
+            float stroke = Math.Max(1.25f, 1.45f * scale);
+            GraphicsState state = g.Save();
+            try
+            {
+                g.TranslateTransform(iconCenter, Height / 2f);
+                g.RotateTransform(pinned ? 0f : 42f);
+                float u = scale;
+                // Cap (top bar), waisted barrel, flange collar, and needle.
+                using (var path = new GraphicsPath())
+                {
+                    path.AddPolygon(new[]
+                    {
+                        new PointF(-3.2f * u, -6.6f * u),
+                        new PointF(3.2f * u, -6.6f * u),
+                        new PointF(2.8f * u, -5.0f * u),
+                        new PointF(2.1f * u, -4.6f * u),
+                        new PointF(2.4f * u, -0.8f * u),
+                        new PointF(4.6f * u, 1.2f * u),
+                        new PointF(4.6f * u, 2.2f * u),
+                        new PointF(-4.6f * u, 2.2f * u),
+                        new PointF(-4.6f * u, 1.2f * u),
+                        new PointF(-2.4f * u, -0.8f * u),
+                        new PointF(-2.1f * u, -4.6f * u),
+                        new PointF(-2.8f * u, -5.0f * u)
+                    });
+                    if (pinned)
+                    {
+                        using (var fill = new SolidBrush(fg))
+                        {
+                            g.FillPath(fill, path);
+                        }
+                    }
+                    using (var pen = new Pen(fg, stroke))
+                    {
+                        pen.LineJoin = LineJoin.Round;
+                        pen.StartCap = LineCap.Round;
+                        pen.EndCap = LineCap.Round;
+                        g.DrawPath(pen, path);
+                        g.DrawLine(pen, 0f, 2.2f * u, 0f, 6.8f * u);
+                    }
+                }
+            }
+            finally
+            {
+                g.Restore(state);
             }
         }
     }

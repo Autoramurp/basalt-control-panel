@@ -63,7 +63,10 @@ namespace BasaltLauncher
         private readonly Label hfLink;
         private readonly Label scopeLink;
         private readonly FlatButton logButton;
+        private readonly FlatButton importOfflineButton;
+        private readonly FlatButton buildOfflineButton;
         private readonly FlatButton cancelButton;
+        private IDisposable offlineOperationRegistration;
         private readonly Dictionary<Control, Rectangle> layoutBaseBounds = new Dictionary<Control, Rectangle>();
         private bool responsiveLayoutBusy;
         private readonly Label serveStatus;
@@ -366,6 +369,24 @@ namespace BasaltLauncher
             logButton.Click += delegate { OpenLog(); };
             Controls.Add(logButton);
 
+            importOfflineButton = MakeButton(
+                UiLanguage.T("导入离线部署包", "Import offline bundle"),
+                122, 502, 136, 30, false);
+            importOfflineButton.Name = "importOfflineButton";
+            importOfflineButton.B3Variant = B3ButtonVariant.SubtleCard;
+            importOfflineButton.Click += async delegate { await OpenImportOfflineBundleAsync(); };
+            Controls.Add(importOfflineButton);
+
+#if ENABLE_OFFLINE_BUNDLE_BUILDER
+            buildOfflineButton = MakeButton(
+                UiLanguage.T("制作离线部署包", "Build offline bundle"),
+                268, 502, 136, 30, false);
+            buildOfflineButton.Name = "buildOfflineButton";
+            buildOfflineButton.B3Variant = B3ButtonVariant.SubtleCard;
+            buildOfflineButton.Click += delegate { OpenBuildOfflineBundle(); };
+            Controls.Add(buildOfflineButton);
+#endif
+
             cancelButton = MakeButton("取消", 576, 502, 68, 30, false);
             cancelButton.Click += delegate { Close(); };
             Controls.Add(cancelButton);
@@ -394,6 +415,8 @@ namespace BasaltLauncher
 
             RefreshEnvironment();
             RefreshModelChoices();
+            ApplyOfflineButtonsState(OfflineMode.IsEnabled);
+            OfflineMode.ModeChanged += OnWizardOfflineModeChanged;
             SyncButtonBackgrounds(this);
             UiLanguage.Apply(this);
             AutoScroll = true;
@@ -595,8 +618,26 @@ namespace BasaltLauncher
                     ? Math.Max(minBottomY, logicalH - btnH - 4)
                     : minBottomY;
                 int finishX = margin + cardW - 86;
-                PlaceControl(logButton, margin, bottomY, 92, btnH, s);
-                PlaceControl(cancelButton, finishX - 10 - 68, bottomY, 68, btnH, s);
+                int cancelX = finishX - 10 - 68;
+                PlaceControl(logButton, margin, bottomY, 84, btnH, s);
+                int offlineGap = 8;
+                int availOfflineW = cancelX - (margin + 84 + offlineGap) - offlineGap;
+                int importW = Math.Min(138, Math.Max(92, (availOfflineW - offlineGap) / 2));
+                int buildW = Math.Min(138, Math.Max(92, availOfflineW - importW - offlineGap));
+                bool showBuild = OfflineMode.OfflineBundleBuilderEnabled && buildOfflineButton != null && availOfflineW >= 196;
+                PlaceControl(importOfflineButton, margin + 84 + offlineGap, bottomY,
+                    showBuild ? importW : Math.Min(138, Math.Max(88, availOfflineW)), btnH, s);
+                if (buildOfflineButton != null)
+                {
+                    buildOfflineButton.Visible = showBuild;
+                    buildOfflineButton.TabStop = showBuild;
+                    if (showBuild)
+                    {
+                        PlaceControl(buildOfflineButton, margin + 84 + offlineGap + importW + offlineGap, bottomY,
+                            buildW, btnH, s);
+                    }
+                }
+                PlaceControl(cancelButton, cancelX, bottomY, 68, btnH, s);
                 PlaceControl(finishButton, finishX, bottomY, 86, btnH, s);
                 SetWizardScrollHeight(IsHostedInWindow && bottomY + btnH + 2 <= logicalH ? 0 : minBottomY + btnH, s);
             }
@@ -1488,14 +1529,24 @@ namespace BasaltLauncher
             else
             {
                 installButton.Text = valid && !basic.HasRequirements
-                    ? UiLanguage.T("在线补齐运行包", "Repair online")
+                    ? (OfflineMode.IsEnabled
+                        ? UiLanguage.T("离线需导入部署包", "Import bundle offline")
+                        : UiLanguage.T("在线补齐运行包", "Repair online"))
                     : valid
                     ? (hasServe && !hasVenv
-                        ? UiLanguage.T("安装 Python 环境", "Install Python runtime")
+                        ? (OfflineMode.IsEnabled
+                            ? UiLanguage.T("离线需导入部署包", "Import bundle offline")
+                            : UiLanguage.T("安装 Python 环境", "Install Python runtime"))
                         : UiLanguage.T("修复 / 更新环境", "Repair / update runtime"))
                     : (localPackage != null
                         ? UiLanguage.T("解压本地包并配置", "Extract local ZIP")
-                        : UiLanguage.T("立即在线配置", "Install online"));
+                        : (OfflineMode.IsEnabled
+                            ? UiLanguage.T("离线模式（不可联网）", "Offline (no download)")
+                            : UiLanguage.T("立即在线配置", "Install online")));
+                if (OfflineMode.IsEnabled && !valid && localPackage == null && !hasImported)
+                {
+                    installButton.Enabled = false;
+                }
             }
             // The first refresh runs before Show. File presence is sufficient
             // for saving a directory even without a previous diagnostic result.
@@ -1732,13 +1783,6 @@ namespace BasaltLauncher
             {
                 return;
             }
-            if (modelMenu != null && !modelMenu.IsDisposed)
-            {
-                modelMenu.Close();
-                modelMenu = null;
-                return;
-            }
-
             string[] labels;
             string[] details;
             int selectedIndex = -1;
@@ -1762,7 +1806,7 @@ namespace BasaltLauncher
                 }
             }
 
-            var popup = new OptionPopup(modelSelect, labels, details, selectedIndex,
+            modelMenu = OptionPopup.ShowToggle(modelSelect, labels, details, selectedIndex,
                 delegate(int index)
                 {
                     if (index >= 0 && index < models.Count)
@@ -1772,18 +1816,12 @@ namespace BasaltLauncher
                         preferredAlias = selectedModel.Alias;
                         modelSelect.Text = models[index].ToString();
                     }
-                });
-            popup.FormClosed += delegate
+                }, this);
+            if (modelMenu != null)
             {
-                if (modelMenu == popup)
-                {
-                    modelMenu = null;
-                }
-            };
-            modelMenu = popup;
-            popup.Show(this);
-            popup.BringToFront();
-            popup.Activate();
+                OptionPopup opened = modelMenu;
+                opened.FormClosed += delegate { if (modelMenu == opened) modelMenu = null; };
+            }
         }
 
         private void BrowseRoot()
@@ -3091,6 +3129,16 @@ namespace BasaltLauncher
             {
                 return;
             }
+            if (OfflineMode.IsEnabled)
+            {
+                UiPrompt.Show(this,
+                    UiLanguage.T(
+                        "当前已开启离线模式，无法在线下载引擎或运行环境。\n请使用“导入离线部署包”，或选择已包含完整环境的本地目录。",
+                        "Offline mode is enabled; online engine/runtime installation is disabled.\nUse Import offline bundle or select an existing local runtime directory."),
+                    UiLanguage.T("离线模式", "Offline mode"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
 
             string target = ResolveInstallTarget();
             if (string.IsNullOrWhiteSpace(target))
@@ -3923,11 +3971,18 @@ namespace BasaltLauncher
             installCompleted = false;
             installPaused = false;
             installCanceled = false;
+            if (offlineOperationRegistration != null)
+            {
+                offlineOperationRegistration.Dispose();
+                offlineOperationRegistration = null;
+            }
             if (setupOperation != null)
             {
                 setupOperation.Dispose();
             }
             setupOperation = new SetupOperation();
+            offlineOperationRegistration = OfflineMode.RegisterActiveTask(
+                "setup-wizard-install", setupOperation.TokenSource, null, true);
             SetInstalling(true);
             resultTimer.Stop();
             tracker = new SetupProgressTracker();
@@ -4503,6 +4558,11 @@ namespace BasaltLauncher
                     target.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
                 if (web)
                 {
+                    if (OfflineMode.IsEnabled)
+                    {
+                        error = OfflineMode.DisabledNoticeText();
+                        return false;
+                    }
                     try
                     {
                         Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
@@ -4892,10 +4952,106 @@ namespace BasaltLauncher
             }
         }
 
+        private void OnWizardOfflineModeChanged(bool isOffline)
+        {
+            if (IsDisposed || Disposing) return;
+            try
+            {
+                if (InvokeRequired)
+                {
+                    BeginInvoke(new Action(delegate { ApplyOfflineButtonsState(isOffline); }));
+                }
+                else
+                {
+                    ApplyOfflineButtonsState(isOffline);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void ApplyOfflineButtonsState(bool isOffline)
+        {
+            if (IsDisposed) return;
+            if (importOfflineButton != null)
+            {
+                importOfflineButton.Text = UiLanguage.T("导入离线部署包", "Import offline bundle");
+                importOfflineButton.Enabled = !installing;
+            }
+            if (buildOfflineButton != null)
+            {
+                buildOfflineButton.Visible = OfflineMode.OfflineBundleBuilderEnabled;
+                buildOfflineButton.TabStop = OfflineMode.OfflineBundleBuilderEnabled;
+                buildOfflineButton.Text = UiLanguage.T("制作离线部署包", "Build offline bundle");
+                buildOfflineButton.Enabled = OfflineMode.OfflineBundleBuilderEnabled && !installing;
+            }
+            if (installButton != null && !installing)
+            {
+                RefreshEnvironmentCore(false, false, false);
+            }
+        }
+
+        private Task OpenImportOfflineBundleAsync()
+        {
+            if (installing) return Task.CompletedTask;
+            string bundleDir = OfflineMode.StartupOptions != null
+                ? OfflineMode.StartupOptions.AutoImportBundleDir : "";
+            using (var dlg = new OfflineBundleImportDialog(bundleDir, EffectiveRootDirectory(rootBox.Text.Trim())))
+            {
+                dlg.ShowDialog(UiPrompt.TopOwner(this));
+                if (dlg.ImportSucceeded)
+                {
+                    resolvingRootFolder = true;
+                    try
+                    {
+                        if (!string.IsNullOrWhiteSpace(dlg.ImportedTargetDirectory))
+                            rootBox.Text = dlg.ImportedTargetDirectory;
+                    }
+                    finally
+                    {
+                        resolvingRootFolder = false;
+                    }
+                    if (!string.IsNullOrWhiteSpace(dlg.ImportedModelsDirectory))
+                        SetCustomModelsDir(dlg.ImportedModelsDirectory);
+                    InvalidateRuntimeStatusCache();
+                    RefreshEnvironmentCore(true, true, false);
+                    RefreshModelChoices(true);
+                }
+            }
+            return Task.CompletedTask;
+        }
+
+        private void OpenBuildOfflineBundle()
+        {
+            if (!OfflineMode.OfflineBundleBuilderEnabled || installing) return;
+            if (OfflineMode.IsEnabled)
+            {
+                UiPrompt.Show(this,
+                    UiLanguage.T(
+                        "当前已开启离线模式。请先前往「设置」关闭离线模式后，再制作离线部署包。",
+                        "Offline mode is enabled. Turn off offline mode in Settings on an online PC before building an offline bundle."),
+                    UiLanguage.T("离线模式", "Offline mode"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            using (var dlg = new OfflineBundleBuildDialog(
+                EffectiveRootDirectory(rootBox.Text.Trim()), customModelsDir))
+            {
+                dlg.ShowDialog(UiPrompt.TopOwner(this));
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                OfflineMode.ModeChanged -= OnWizardOfflineModeChanged;
+                if (offlineOperationRegistration != null)
+                {
+                    offlineOperationRegistration.Dispose();
+                    offlineOperationRegistration = null;
+                }
                 if (resultTimer != null)
                 {
                     resultTimer.Stop();
@@ -5543,6 +5699,31 @@ namespace BasaltLauncher
         public void RefreshLayout()
         {
             LayoutTextBox();
+        }
+
+        private string placeholderText = "";
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern IntPtr SendMessageW(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        public void SetPlaceholder(string text)
+        {
+            placeholderText = text ?? "";
+            if (textBox != null)
+            {
+                if (textBox.IsHandleCreated)
+                {
+                    SendMessageW(textBox.Handle, 0x1501, (IntPtr)1, placeholderText);
+                }
+                else
+                {
+                    textBox.HandleCreated += delegate
+                    {
+                        try { SendMessageW(textBox.Handle, 0x1501, (IntPtr)1, placeholderText); }
+                        catch { }
+                    };
+                }
+            }
         }
 
         protected override void OnFontChanged(EventArgs e)

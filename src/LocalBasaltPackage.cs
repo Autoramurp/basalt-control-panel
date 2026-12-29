@@ -223,6 +223,7 @@ namespace BasaltLauncher
                             name.Equals(serve + "server/__main__.py", StringComparison.OrdinalIgnoreCase))
                             hasServe = true;
                         if (name.Equals(folder + "requirements.txt", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals(folder + "requirements-windows.txt", StringComparison.OrdinalIgnoreCase) ||
                             name.Equals(folder + "pyproject.toml", StringComparison.OrdinalIgnoreCase))
                             hasRequirements = true;
                     }
@@ -276,7 +277,7 @@ namespace BasaltLauncher
         private static readonly string[] StaleRootMetadata =
         {
             EngineChannelDetector.SourceRecordName,
-            "basalt-channel.txt", ".basalt-channel", "ENGINE_CHANNEL", "version-rtx40.txt"
+            "basalt-channel.txt", ".basalt-channel", "ENGINE_CHANNEL", "version-rtx40.txt", "version-rtx30.txt"
         };
 
         private string stagingDirectory;

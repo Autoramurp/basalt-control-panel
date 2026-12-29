@@ -40,9 +40,14 @@ namespace BasaltLauncher
         private bool originalOnDemandWake;
 
         private readonly Label headerTitle;
+        private readonly CardPanel overlayCard;
+        private readonly CardPanel sleepCard;
         private readonly CardPanel startupCard;
         private readonly CardPanel uiCard;
-        private readonly CardPanel overlayCard;
+        private int[] overlayDividers = new int[0];
+        private int[] sleepDividers = new int[0];
+        private int[] startupDividers = new int[0];
+        private int[] uiDividers = new int[0];
 
         private readonly Label openWebHeading;
         private readonly B3ToggleSwitch openWebSwitch;
@@ -52,6 +57,13 @@ namespace BasaltLauncher
         private readonly SetupSelect autoStopUnitSelect;
         private readonly Label autoStopUnit;
         private readonly Label onDemandWakeHeading;
+        private readonly Label portHeading;
+        private readonly SetupInput portInput;
+        private readonly B3ToggleSwitch portMode;
+        private string manualPortDraft;
+        private string originalPortText;
+        internal Func<bool> PortLocked;
+        internal int PreviousPort { get; private set; }
         private readonly Label onDemandWakeTag;
         private readonly B3ToggleSwitch onDemandWakeSwitch;
         private readonly Label closeHeading;
@@ -219,8 +231,12 @@ namespace BasaltLauncher
             headerTitle.Text = UiLanguage.T("设置", "Settings");
             Controls.Add(headerTitle);
 
-            // Card 1: Startup & close
-            startupCard = MakeCard("startupCard");
+            // Card 2: Idle auto-stop & wake-on-request (dedicated card between overlay and service)
+            sleepCard = MakeCard("sleepCard", delegate { return sleepDividers; });
+            Controls.Add(sleepCard);
+
+            // Card 3: Service & window behavior
+            startupCard = MakeCard("startupCard", delegate { return startupDividers; });
             Controls.Add(startupCard);
 
             openWebHeading = MakeRowLabel("openWebHeading", UiLanguage.T("服务启动时打开 Web UI", "Open Web UI on start"), false);
@@ -270,8 +286,8 @@ namespace BasaltLauncher
                     autoStopInput.SelectionLength = autoStopInput.Text.Length;
                 }
             };
-            startupCard.Controls.Add(autoStopHeading);
-            startupCard.Controls.Add(autoStopSwitch);
+            sleepCard.Controls.Add(autoStopHeading);
+            sleepCard.Controls.Add(autoStopSwitch);
 
             autoStopInput = new SetupInput();
             autoStopInput.Name = "autoStopInput";
@@ -294,7 +310,7 @@ namespace BasaltLauncher
                     statusLabel.ForeColor = DashboardPalette.Muted;
                 }
             };
-            startupCard.Controls.Add(autoStopInput);
+            sleepCard.Controls.Add(autoStopInput);
 
             autoStopUnitSelect = new SetupSelect();
             autoStopUnitSelect.Name = "autoStopUnitSelect";
@@ -303,19 +319,20 @@ namespace BasaltLauncher
             autoStopUnitSelect.Text = AutoStopUnitChoiceText();
             autoStopUnitSelect.AccessibleName = UiLanguage.T("空闲时长单位", "Idle duration unit");
             autoStopUnitSelect.Click += delegate { ShowAutoStopUnitMenu(); };
-            startupCard.Controls.Add(autoStopUnitSelect);
+            sleepCard.Controls.Add(autoStopUnitSelect);
 
             autoStopUnit = MakeRowLabel("autoStopUnit", AutoStopUnitText(), false);
             autoStopUnit.Font = B3Fonts.TextPx(11.5f, FontStyle.Regular);
             autoStopUnit.ForeColor = DashboardPalette.Muted;
-            startupCard.Controls.Add(autoStopUnit);
+            autoStopUnit.TextAlign = ContentAlignment.MiddleRight;
+            sleepCard.Controls.Add(autoStopUnit);
 
             onDemandWakeHeading = MakeRowLabel("onDemandWakeHeading", UiLanguage.T("请求自动唤醒", "Wake on request"), false);
             onDemandWakeTag = MakeRowLabel("onDemandWakeTag", WakeExperimentalTagText(), false);
             onDemandWakeTag.Font = B3Fonts.TextPx(11f, FontStyle.Regular);
             onDemandWakeTag.ForeColor = DashboardPalette.Muted;
             onDemandWakeTag.AccessibleName = onDemandWakeTag.Text;
-            startupCard.Controls.Add(onDemandWakeTag);
+            sleepCard.Controls.Add(onDemandWakeTag);
             onDemandWakeSwitch = new B3ToggleSwitch();
             onDemandWakeSwitch.Name = "onDemandWakeSwitch";
             onDemandWakeSwitch.ShowStateLabel = false;
@@ -350,8 +367,32 @@ namespace BasaltLauncher
                 UpdateAutoStopControls();
                 LayoutSettingsRows(false);
             };
-            startupCard.Controls.Add(onDemandWakeHeading);
-            startupCard.Controls.Add(onDemandWakeSwitch);
+            sleepCard.Controls.Add(onDemandWakeHeading);
+            sleepCard.Controls.Add(onDemandWakeSwitch);
+            portHeading = MakeRowLabel("portHeading", PortLabel(), false);
+            originalPortText = ServerEndpoint.FixedPort == 0 ? "" :
+                ServerEndpoint.FixedPort.ToString(CultureInfo.InvariantCulture);
+            portInput = new SetupInput { Name = "portInput",
+                Font = B3Fonts.NumericPx(12.5f, FontStyle.Regular), AccessibleName = portHeading.Text };
+            portMode = new B3ToggleSwitch { UseFullSizeTrack = true };
+            portMode.SetLabels(UiLanguage.T("手动", "Manual"), UiLanguage.T("自动", "Auto"));
+            portMode.Name = "portMode";
+            portMode.AccessibleName = UiLanguage.T("手动指定服务端口", "Use a manual API port");
+            portMode.CheckedChanged += delegate
+            {
+                if (!portMode.Checked) manualPortDraft = portInput.Text;
+                SyncPortInput();
+                if (portMode.Checked && portInput.CanFocus)
+                {
+                    portInput.Focus();
+                    portInput.SelectionStart = 0;
+                    portInput.SelectionLength = portInput.Text.Length;
+                }
+            };
+            ResetPortChoice();
+            startupCard.Controls.Add(portHeading);
+            startupCard.Controls.Add(portMode);
+            startupCard.Controls.Add(portInput);
 
             closeHeading = MakeRowLabel("closeHeading", UiLanguage.T("关闭主窗口时", "When closed (×)"), false);
             closePicker = new B3SegmentedPicker(
@@ -366,8 +407,8 @@ namespace BasaltLauncher
             startupCard.Controls.Add(closeHeading);
             startupCard.Controls.Add(closePicker);
 
-            // Card 2: Appearance
-            uiCard = MakeCard("uiCard");
+            // Card 4: Appearance
+            uiCard = MakeCard("uiCard", delegate { return uiDividers; });
             Controls.Add(uiCard);
 
             languageHeading = MakeRowLabel("languageHeading", UiLanguage.T("语言", "Language"), false);
@@ -408,11 +449,11 @@ namespace BasaltLauncher
             uiCard.Controls.Add(themeHeading);
             uiCard.Controls.Add(themePicker);
 
-            // Card 3: Collapsible performance overlay
-            overlayCard = MakeCard("overlayCard");
+            // Card 1: Performance overlay (always expanded)
+            overlayCard = MakeCard("overlayCard", delegate { return overlayDividers; });
             Controls.Add(overlayCard);
 
-            overlayHeading = MakeRowLabel("overlayHeading", UiLanguage.T("性能悬浮窗", "Performance overlay"), true);
+            overlayHeading = MakeRowLabel("overlayHeading", UiLanguage.T("性能悬浮窗", "Performance overlay"), false);
             overlaySwitch = new B3ToggleSwitch();
             overlaySwitch.Name = "overlaySwitch";
             overlaySwitch.ShowStateLabel = false;
@@ -494,26 +535,28 @@ namespace BasaltLauncher
             AcceptButton = saveButton;
             CancelButton = closeButton;
 
-            // B3-III tab order across the visually ordered groups:
-            // performance overlay (toggle -> show -> opacity, disabled sub-rows skipped)
-            // -> startup & close -> appearance -> footer actions.
+            // Tab order across the 4 visually ordered cards:
+            // performance overlay -> idle stop & wake -> service & close -> appearance -> footer actions.
             overlayCard.TabIndex = 0;
             overlaySwitch.TabIndex = 0;
             overlayModePicker.TabIndex = 1;
             overlayOpacitySlider.TabIndex = 2;
-            startupCard.TabIndex = 1;
+            sleepCard.TabIndex = 1;
+            autoStopSwitch.TabIndex = 0;
+            autoStopInput.TabIndex = 1;
+            autoStopUnitSelect.TabIndex = 2;
+            onDemandWakeSwitch.TabIndex = 3;
+            startupCard.TabIndex = 2;
             openWebSwitch.TabIndex = 0;
-            autoStopSwitch.TabIndex = 1;
-            autoStopInput.TabIndex = 2;
-            autoStopUnitSelect.TabIndex = 3;
-            onDemandWakeSwitch.TabIndex = 4;
-            closePicker.TabIndex = 5;
-            uiCard.TabIndex = 2;
+            portMode.TabIndex = 1;
+            portInput.TabIndex = 2;
+            closePicker.TabIndex = 3;
+            uiCard.TabIndex = 3;
             languageSelect.TabIndex = 0;
             zoomSelect.TabIndex = 1;
             themePicker.TabIndex = 2;
-            closeButton.TabIndex = 3;
-            saveButton.TabIndex = 4;
+            closeButton.TabIndex = 4;
+            saveButton.TabIndex = 5;
 
             openWebSwitch.SetCheckedSilent(openWebOnStart);
             autoStopSwitch.SetCheckedSilent(autoStopEnabled);
@@ -545,13 +588,31 @@ namespace BasaltLauncher
             };
         }
 
-        private static CardPanel MakeCard(string name)
+        private CardPanel MakeCard(string name, Func<int[]> dividerProvider)
         {
             var card = new CardPanel();
             card.Name = name;
             card.B3Style = true;
             card.Radius = 9;
             card.BackColor = Color.Transparent;
+            card.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                int[] ys = dividerProvider != null ? dividerProvider() : null;
+                if (ys == null || ys.Length == 0) return;
+                int inset = S(17f);
+                if (card.Width <= inset * 2 + 4) return;
+                using (var pen = new Pen(DashboardPalette.InnerLine, 1f))
+                {
+                    for (int i = 0; i < ys.Length; i++)
+                    {
+                        int y = ys[i];
+                        if (y > 2 && y < card.Height - 2)
+                        {
+                            e.Graphics.DrawLine(pen, inset, y, card.Width - inset, y);
+                        }
+                    }
+                }
+            };
             return card;
         }
 
@@ -582,18 +643,13 @@ namespace BasaltLauncher
             return button;
         }
 
-        private bool ToggleActivePopup(Control anchor)
+        private void TrackActivePopup(OptionPopup popup)
         {
-            if (activePopup == null || activePopup.IsDisposed)
+            activePopup = popup;
+            if (popup != null)
             {
-                activePopup = null;
-                return false;
+                popup.FormClosed += delegate { if (activePopup == popup) activePopup = null; };
             }
-            OptionPopup open = activePopup;
-            bool sameAnchor = ReferenceEquals(open.AnchorControl, anchor);
-            activePopup = null;
-            try { open.Close(); } catch { }
-            return sameAnchor;
         }
 
         private void CloseActivePopup()
@@ -608,20 +664,16 @@ namespace BasaltLauncher
         private void ShowAutoStopUnitMenu()
         {
             if (autoStopPolicyLocked || !autoStopEnabled) return;
-            if (ToggleActivePopup(autoStopUnitSelect)) return;
             string[] labels = new[]
             {
                 UiLanguage.T("秒", "sec"),
                 UiLanguage.T("分钟", "min")
             };
             int current = autoStopInSeconds ? 0 : 1;
-            var popup = new OptionPopup(autoStopUnitSelect, labels, null, current, delegate(int idx)
+            TrackActivePopup(OptionPopup.ShowToggle(autoStopUnitSelect, labels, null, current, delegate(int idx)
             {
                 SetAutoStopUnitChoice(idx == 0);
-            });
-            activePopup = popup;
-            popup.FormClosed += delegate { if (activePopup == popup) activePopup = null; };
-            popup.Show(this);
+            }, this));
         }
 
         private void SetAutoStopUnitChoice(bool inSeconds)
@@ -652,21 +704,16 @@ namespace BasaltLauncher
 
         private void ShowLanguageMenu()
         {
-            if (ToggleActivePopup(languageSelect)) return;
             string[] labels = new[] { "中文", "English" };
             int current = english ? 1 : 0;
-            var popup = new OptionPopup(languageSelect, labels, null, current, delegate(int idx)
+            TrackActivePopup(OptionPopup.ShowToggle(languageSelect, labels, null, current, delegate(int idx)
             {
                 SetLanguageChoice(idx == 1);
-            });
-            activePopup = popup;
-            popup.FormClosed += delegate { if (activePopup == popup) activePopup = null; };
-            popup.Show(this);
+            }, this));
         }
 
         private void ShowZoomMenu()
         {
-            if (ToggleActivePopup(zoomSelect)) return;
             int[] steps = UiZoom.Steps;
             string[] labels = new string[steps.Length];
             int current = 0;
@@ -675,16 +722,13 @@ namespace BasaltLauncher
                 labels[i] = steps[i].ToString(CultureInfo.InvariantCulture) + "%";
                 if (steps[i] == zoomPercent) current = i;
             }
-            var popup = new OptionPopup(zoomSelect, labels, null, current, delegate(int idx)
+            TrackActivePopup(OptionPopup.ShowToggle(zoomSelect, labels, null, current, delegate(int idx)
             {
                 if (idx >= 0 && idx < steps.Length)
                 {
                     SetZoomChoice(steps[idx]);
                 }
-            });
-            activePopup = popup;
-            popup.FormClosed += delegate { if (activePopup == popup) activePopup = null; };
-            popup.Show(this);
+            }, this));
         }
 
         private static string[] OverlayModeLabels(bool isEnglish)
@@ -728,30 +772,36 @@ namespace BasaltLauncher
                 Size sz = TextRenderer.MeasureText(text ?? "", label.Font,
                     new Size(2000, 200),
                     TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                return sz.Width + Math.Max(6, (int)Math.Ceiling(6f * scale));
+                return sz.Width + 1;
             }
             return MeasureTextPx(text, fallbackPx, false, scale);
         }
 
-        private void LayoutWakeToggleRow(int padX, int y, int rightEdge, int rowH, float scale)
+        private void LayoutLabeledToggleRow(Label heading, Label tag, B3ToggleSwitch toggle,
+            int padX, int y, int rightEdge, int rowH, float scale)
         {
-            LayoutToggleRow(onDemandWakeHeading, onDemandWakeSwitch, padX, y, rightEdge, rowH, scale);
-            if (onDemandWakeTag == null) return;
-            int availW = Math.Max(S(24f), onDemandWakeSwitch.Left - padX - S(10f));
-            int headingW = MeasureLabelTextPx(onDemandWakeHeading, onDemandWakeHeading.Text, 12.5f, scale);
-            int tagW = MeasureLabelTextPx(onDemandWakeTag, onDemandWakeTag.Text, 11f, scale);
-            int gap = S(6f);
+            LayoutToggleRow(heading, toggle, padX, y, rightEdge, rowH, scale);
+            if (tag == null) return;
+            int availW = Math.Max(S(24f), toggle.Left - padX - S(10f));
+            int headingW = MeasureLabelTextPx(heading, heading.Text, 12.5f, scale);
+            int tagW = MeasureLabelTextPx(tag, tag.Text, 11f, scale);
+            int gap = UiLanguage.English ? S(5f) : 0;
             if (headingW + gap + tagW > availW)
             {
-                // Extremely narrow fallback: never let the annotation crowd the switch.
-                onDemandWakeHeading.SetBounds(padX, y, availW, rowH);
-                onDemandWakeTag.Visible = false;
+                heading.SetBounds(padX, y, availW, rowH);
+                tag.Visible = false;
                 return;
             }
-            onDemandWakeHeading.SetBounds(padX, y, headingW, rowH);
+            heading.SetBounds(padX, y, headingW, rowH);
             int tagH = Math.Min(rowH, S(18f));
-            onDemandWakeTag.SetBounds(padX + headingW + gap, y + (rowH - tagH) / 2, tagW, tagH);
-            onDemandWakeTag.Visible = true;
+            tag.SetBounds(padX + headingW + gap, y + (rowH - tagH) / 2, tagW, tagH);
+            tag.Visible = true;
+        }
+
+        private void LayoutWakeToggleRow(int padX, int y, int rightEdge, int rowH, float scale)
+        {
+            LayoutLabeledToggleRow(onDemandWakeHeading, onDemandWakeTag, onDemandWakeSwitch,
+                padX, y, rightEdge, rowH, scale);
         }
 
         private int S(float logical)
@@ -787,7 +837,8 @@ namespace BasaltLauncher
 
         private void LayoutSettingsRows(bool updateWindowHeight)
         {
-            if (headerTitle == null || startupCard == null || uiCard == null || overlayCard == null || saveButton == null ||
+            if (headerTitle == null || overlayCard == null || sleepCard == null ||
+                startupCard == null || uiCard == null || saveButton == null ||
                 WindowState == FormWindowState.Minimized)
             {
                 return;
@@ -798,147 +849,111 @@ namespace BasaltLauncher
             int cardPadX = S(17f);
             int innerW = Math.Max(S(240f), cardW - cardPadX * 2);
             int innerRight = cardPadX + innerW;
-            int pickH = S(28f);
 
-            // B3-IV: overlay first, then service & close (open-web, auto-stop,
-            // close behaviour) and appearance. Updates live in the sidebar.
-            const int logicalHeight = 536;
+            // 4 balanced cards:
+            // 1. Performance overlay (3 rows)
+            // 2. Idle auto-stop & wake-on-request (2 rows)
+            // 3. Service & close behavior (3 rows)
+            // 4. Appearance (3 rows)
+            const int logicalHeight = 528;
             if (updateWindowHeight)
             {
                 UpdateDesignHeight(logicalHeight);
             }
             float logicalClientHeight = scale > 0.05f ? ClientSize.Height / scale : logicalHeight;
             headerTitle.Visible = !IsHostedInWindow;
-            bool compact = logicalClientHeight > 0 && logicalClientHeight < (IsHostedInWindow ? 482f : 532f);
-            int firstY = IsHostedInWindow ? S(2f) : S(compact ? 28f : 46f);
+            bool compact = logicalClientHeight > 0 && logicalClientHeight < (IsHostedInWindow ? 468f : 520f);
+            int firstY = IsHostedInWindow ? S(2f) : S(compact ? 28f : 44f);
+
+            int cardGap = S(compact ? 6f : 7f);
+            int vPad = S(2f);
+            int rowH = S(compact ? 29f : 35f);
+            int subRowH = S(compact ? 28f : 33f);
+            int pickH = S(compact ? 24f : 27f);
+            int inputH = S(compact ? 23f : 26f);
+            int dropH = S(compact ? 24f : 27f);
 
             SuspendLayout();
+            overlayCard.SuspendLayout();
+            sleepCard.SuspendLayout();
             startupCard.SuspendLayout();
             uiCard.SuspendLayout();
-            overlayCard.SuspendLayout();
             try
             {
-                if (!compact)
-                {
-                    headerTitle.SetBounds(padX, S(4f), cardW, S(36f));
+                headerTitle.SetBounds(padX, S(compact ? 0f : 4f), cardW, S(compact ? 26f : 36f));
 
-                    // Group 1: Performance overlay (118px, always expanded)
-                    overlayCard.SetBounds(padX, firstY, cardW, S(118f));
-                    LayoutToggleRow(overlayHeading, overlaySwitch, cardPadX, S(4f), innerRight, S(38f), scale);
-                    int subPad = cardPadX + S(14f);
-                    LayoutPickerRow(modeHeading, overlayModePicker, subPad, S(42f), innerRight, S(38f), pickH, scale);
-                    int opY = S(80f);
-                    int opH = S(32f);
-                    int valW = S(38f);
-                    int sliderMaxW = S(180f);
-                    int opCapW = MeasureTextPx(opacityHeading.Text, 12f, false, scale);
-                    int sliderW = Math.Max(S(100f), Math.Min(sliderMaxW, (innerRight - subPad) - opCapW - valW - S(18f)));
-                    overlayOpacityValue.SetBounds(innerRight - valW, opY, valW, opH);
-                    int sliderX = overlayOpacityValue.Left - S(8f) - sliderW;
-                    overlayOpacitySlider.SetBounds(sliderX, opY + (opH - S(22f)) / 2, sliderW, S(22f));
-                    opacityHeading.SetBounds(subPad, opY, Math.Max(S(36f), sliderX - subPad - S(8f)), opH);
+                // Card 1: Performance overlay (always expanded)
+                int overlayH = vPad * 2 + rowH + subRowH * 2;
+                overlayCard.SetBounds(padX, firstY, cardW, overlayH);
+                int ovR1 = vPad;
+                int ovR2 = ovR1 + rowH;
+                int ovR3 = ovR2 + subRowH;
+                overlayDividers = new[] { ovR2 };
+                LayoutToggleRow(overlayHeading, overlaySwitch, cardPadX, ovR1, innerRight, rowH, scale);
+                int subPad = cardPadX + S(12f);
+                LayoutPickerRow(modeHeading, overlayModePicker, subPad, ovR2, innerRight, subRowH, pickH, scale);
+                int valW = S(38f);
+                int sliderMaxW = S(180f);
+                int opCapW = MeasureTextPx(opacityHeading.Text, 12f, false, scale);
+                int sliderW = Math.Max(S(96f), Math.Min(sliderMaxW, (innerRight - subPad) - opCapW - valW - S(18f)));
+                overlayOpacityValue.SetBounds(innerRight - valW, ovR3, valW, subRowH);
+                int sliderX = overlayOpacityValue.Left - S(8f) - sliderW;
+                overlayOpacitySlider.SetBounds(sliderX, ovR3 + (subRowH - S(22f)) / 2, sliderW, S(22f));
+                opacityHeading.SetBounds(subPad, ovR3, Math.Max(S(36f), sliderX - subPad - S(8f)), subRowH);
 
-                    // Group 2: Service & close (172px): open Web UI, idle auto-stop, on-demand wake, close action
-                    startupCard.SetBounds(padX, firstY + S(126f), cardW, S(172f));
-                    LayoutToggleRow(openWebHeading, openWebSwitch, cardPadX, S(4f), innerRight, S(40f), scale);
+                // Card 2: Idle auto-stop / sleep & wake-on-request
+                int sleepH = vPad * 2 + rowH * 2;
+                sleepCard.SetBounds(padX, overlayCard.Bottom + cardGap, cardW, sleepH);
+                int slR1 = vPad;
+                int slR2 = slR1 + rowH;
+                sleepDividers = new[] { slR2 };
+                int unitW = MeasureTextPx(autoStopUnit.Text, 11.5f, false, scale);
+                int unitSelW = S(compact ? 58f : 62f);
+                int inputW = S(compact ? 50f : 54f);
+                int rowGap = S(compact ? 5f : 6f);
+                int swW = autoStopSwitch.MeasureIdealWidth(scale);
+                int swH = Math.Min(rowH, Math.Max(20, (int)Math.Round(24f * scale)));
+                // Keep autoStopSwitch before the duration input (consistent with portMode + portInput).
+                autoStopUnit.SetBounds(innerRight - unitW, slR1, unitW, rowH);
+                autoStopUnitSelect.SetBounds(autoStopUnit.Left - rowGap - unitSelW, slR1 + (rowH - inputH) / 2, unitSelW, inputH);
+                autoStopInput.SetBounds(autoStopUnitSelect.Left - rowGap - inputW, slR1 + (rowH - inputH) / 2, inputW, inputH);
+                autoStopSwitch.SetBounds(autoStopInput.Left - S(8f) - swW, slR1 + (rowH - swH) / 2, swW, swH);
+                autoStopHeading.SetBounds(cardPadX, slR1, Math.Max(S(40f), autoStopSwitch.Left - cardPadX - rowGap), rowH);
+                LayoutWakeToggleRow(cardPadX, slR2, innerRight, rowH, scale);
 
-                    int autoRowY = S(44f);
-                    int autoRowH = S(40f);
-                    int unitW = MeasureTextPx(autoStopUnit.Text, 11.5f, false, scale) + S(2f);
-                    int unitSelW = S(64f);
-                    int inputW = S(56f);
-                    int inputH = S(28f);
-                    int rowGap = S(6f);
-                    int swW = autoStopSwitch.MeasureIdealWidth(scale);
-                    int swH = Math.Max(20, (int)Math.Round(24f * scale));
-                    autoStopUnit.SetBounds(innerRight - unitW, autoRowY, unitW, autoRowH);
-                    autoStopUnitSelect.SetBounds(autoStopUnit.Left - rowGap - unitSelW, autoRowY + (autoRowH - inputH) / 2, unitSelW, inputH);
-                    autoStopInput.SetBounds(autoStopUnitSelect.Left - rowGap - inputW, autoRowY + (autoRowH - inputH) / 2, inputW, inputH);
-                    autoStopSwitch.SetBounds(autoStopInput.Left - rowGap - swW, autoRowY + (autoRowH - swH) / 2, swW, swH);
-                    autoStopHeading.SetBounds(cardPadX, autoRowY, Math.Max(S(40f), autoStopSwitch.Left - cardPadX - rowGap), autoRowH);
+                // Card 3: Service & window close behavior
+                int startupH = vPad * 2 + rowH * 3;
+                startupCard.SetBounds(padX, sleepCard.Bottom + cardGap, cardW, startupH);
+                int stR1 = vPad;
+                int stR2 = stR1 + rowH;
+                int stR3 = stR2 + rowH;
+                startupDividers = new[] { stR2, stR3 };
+                LayoutToggleRow(openWebHeading, openWebSwitch, cardPadX, stR1, innerRight, rowH, scale);
+                LayoutPortRow(cardPadX, stR2, innerRight, rowH, inputH);
+                LayoutPickerRow(closeHeading, closePicker, cardPadX, stR3, innerRight, rowH, pickH, scale);
 
-                    LayoutWakeToggleRow(cardPadX, S(84f), innerRight, S(40f), scale);
-                    LayoutPickerRow(closeHeading, closePicker, cardPadX, S(124f), innerRight, S(42f), pickH, scale);
+                // Card 4: Appearance (language, zoom, theme aligned cleanly on the right column)
+                int uiH = vPad * 2 + rowH * 3;
+                uiCard.SetBounds(padX, startupCard.Bottom + cardGap, cardW, uiH);
+                int uiR1 = vPad;
+                int uiR2 = uiR1 + rowH;
+                int uiR3 = uiR2 + rowH;
+                uiDividers = new[] { uiR2, uiR3 };
+                LayoutPickerRow(themeHeading, themePicker, cardPadX, uiR3, innerRight, rowH, pickH, scale);
+                int dropW = Math.Max(S(compact ? 116f : 132f),
+                    Math.Min(innerW / 2, Math.Max(themePicker.Width, S(compact ? 140f : 156f))));
 
-                    // Group 3: Appearance (128px): language, zoom, and theme on separate rows
-                    uiCard.SetBounds(padX, firstY + S(306f), cardW, S(128f));
-                    int row1Y = S(4f);
-                    int row2Y = S(44f);
-                    int rowH = S(40f);
-                    int dropH = S(28f);
-                    int dropW = Math.Min(S(148f), Math.Max(S(108f), innerW / 3));
+                languageSelect.SetBounds(innerRight - dropW, uiR1 + (rowH - dropH) / 2, dropW, dropH);
+                languageHeading.SetBounds(cardPadX, uiR1, Math.Max(S(40f), languageSelect.Left - cardPadX - S(10f)), rowH);
 
-                    languageSelect.SetBounds(innerRight - dropW, row1Y + (rowH - dropH) / 2, dropW, dropH);
-                    languageHeading.SetBounds(cardPadX, row1Y, Math.Max(S(40f), languageSelect.Left - cardPadX - S(10f)), rowH);
-
-                    zoomSelect.SetBounds(innerRight - dropW, row2Y + (rowH - dropH) / 2, dropW, dropH);
-                    zoomHeading.SetBounds(cardPadX, row2Y, Math.Max(S(40f), zoomSelect.Left - cardPadX - S(10f)), rowH);
-
-                    LayoutPickerRow(themeHeading, themePicker, cardPadX, S(84f), innerRight, rowH, pickH, scale);
-
-                }
-                else
-                {
-                    // Compact vertical rhythm for short workspaces:
-                    // every grouped row and the sticky footer stay
-                    // inside the visible page without scrolling.
-                    headerTitle.SetBounds(padX, S(0f), cardW, S(26f));
-
-                    overlayCard.SetBounds(padX, firstY, cardW, S(96f));
-                    LayoutToggleRow(overlayHeading, overlaySwitch, cardPadX, S(2f), innerRight, S(31f), scale);
-                    int subPad = cardPadX + S(14f);
-                    int compactPickH = S(25f);
-                    LayoutPickerRow(modeHeading, overlayModePicker, subPad, S(33f), innerRight, S(31f), compactPickH, scale);
-                    int opY = S(64f);
-                    int opH = S(28f);
-                    int valW = S(38f);
-                    int opCapW = MeasureTextPx(opacityHeading.Text, 12f, false, scale);
-                    int sliderW = Math.Max(S(96f), Math.Min(S(180f), (innerRight - subPad) - opCapW - valW - S(18f)));
-                    overlayOpacityValue.SetBounds(innerRight - valW, opY, valW, opH);
-                    int sliderX = overlayOpacityValue.Left - S(8f) - sliderW;
-                    overlayOpacitySlider.SetBounds(sliderX, opY + (opH - S(22f)) / 2, sliderW, S(22f));
-                    opacityHeading.SetBounds(subPad, opY, Math.Max(S(36f), sliderX - subPad - S(8f)), opH);
-
-                    startupCard.SetBounds(padX, firstY + S(102f), cardW, S(140f));
-                    LayoutToggleRow(openWebHeading, openWebSwitch, cardPadX, S(2f), innerRight, S(34f), scale);
-
-                    int autoRowY = S(36f);
-                    int autoRowH = S(34f);
-                    int unitW = MeasureTextPx(autoStopUnit.Text, 11.5f, false, scale) + S(2f);
-                    int unitSelW = S(60f);
-                    int inputW = S(54f);
-                    int inputH = S(26f);
-                    int rowGap = S(5f);
-                    int swW = autoStopSwitch.MeasureIdealWidth(scale);
-                    int swH = Math.Max(20, (int)Math.Round(24f * scale));
-                    autoStopUnit.SetBounds(innerRight - unitW, autoRowY, unitW, autoRowH);
-                    autoStopUnitSelect.SetBounds(autoStopUnit.Left - rowGap - unitSelW, autoRowY + (autoRowH - inputH) / 2, unitSelW, inputH);
-                    autoStopInput.SetBounds(autoStopUnitSelect.Left - rowGap - inputW, autoRowY + (autoRowH - inputH) / 2, inputW, inputH);
-                    autoStopSwitch.SetBounds(autoStopInput.Left - rowGap - swW, autoRowY + (autoRowH - swH) / 2, swW, swH);
-                    autoStopHeading.SetBounds(cardPadX, autoRowY, Math.Max(S(40f), autoStopSwitch.Left - cardPadX - rowGap), autoRowH);
-
-                    LayoutWakeToggleRow(cardPadX, S(70f), innerRight, S(34f), scale);
-                    LayoutPickerRow(closeHeading, closePicker, cardPadX, S(104f), innerRight, S(34f), compactPickH, scale);
-
-                    uiCard.SetBounds(padX, firstY + S(248f), cardW, S(104f));
-                    int row1Y = S(2f);
-                    int row2Y = S(35f);
-                    int rowH = S(33f);
-                    int dropH = S(26f);
-                    int dropW = Math.Min(S(140f), Math.Max(S(100f), innerW / 3));
-                    languageSelect.SetBounds(innerRight - dropW, row1Y + (rowH - dropH) / 2, dropW, dropH);
-                    languageHeading.SetBounds(cardPadX, row1Y, Math.Max(S(40f), languageSelect.Left - cardPadX - S(8f)), rowH);
-                    zoomSelect.SetBounds(innerRight - dropW, row2Y + (rowH - dropH) / 2, dropW, dropH);
-                    zoomHeading.SetBounds(cardPadX, row2Y, Math.Max(S(40f), zoomSelect.Left - cardPadX - S(8f)), rowH);
-                    LayoutPickerRow(themeHeading, themePicker, cardPadX, S(68f), innerRight, S(33f), compactPickH, scale);
-
-                }
+                zoomSelect.SetBounds(innerRight - dropW, uiR2 + (rowH - dropH) / 2, dropW, dropH);
+                zoomHeading.SetBounds(cardPadX, uiR2, Math.Max(S(40f), zoomSelect.Left - cardPadX - S(10f)), rowH);
 
                 int footerTop = uiCard.Bottom;
-                int btnH = S(IsHostedInWindow ? 32f : 30f);
+                int btnH = S(IsHostedInWindow ? (compact ? 30f : 32f) : 30f);
                 int btnW = S(76f);
                 int btnGap = S(9f);
-                int minBtnY = footerTop + S(compact ? 10f : 14f);
+                int minBtnY = footerTop + S(compact ? 8f : 12f);
                 int btnY = IsHostedInWindow
                     ? Math.Max(minBtnY, ClientSize.Height - btnH - S(4f))
                     : minBtnY;
@@ -947,13 +962,18 @@ namespace BasaltLauncher
                 int statusW = Math.Max(S(60f), closeButton.Left - padX - S(10f));
                 statusLabel.SetBounds(padX, btnY - S(2f), statusW, btnH + S(4f));
 
+                overlayCard.Invalidate(false);
+                sleepCard.Invalidate(false);
+                startupCard.Invalidate(false);
+                uiCard.Invalidate(false);
                 Invalidate(false);
             }
             finally
             {
-                overlayCard.ResumeLayout(false);
                 uiCard.ResumeLayout(false);
                 startupCard.ResumeLayout(false);
+                sleepCard.ResumeLayout(false);
+                overlayCard.ResumeLayout(false);
                 ResumeLayout(false);
             }
         }
@@ -961,11 +981,49 @@ namespace BasaltLauncher
         private static void LayoutToggleRow(Label heading, B3ToggleSwitch toggle,
             int padX, int y, int rightEdge, int rowH, float scale)
         {
-            int toggleH = Math.Max(20, (int)Math.Round(24f * scale));
+            int toggleH = Math.Min(rowH, Math.Max(20, (int)Math.Round(24f * scale)));
             int toggleW = toggle.MeasureIdealWidth(scale);
             int tx = rightEdge - toggleW;
             toggle.SetBounds(tx, y + (rowH - toggleH) / 2, toggleW, toggleH);
             heading.SetBounds(padX, y, Math.Max(40, tx - padX - (int)Math.Round(10f * scale)), rowH);
+        }
+
+        private static string PortLabel()
+        {
+            return UiLanguage.T("服务端口", "API port");
+        }
+
+        private void ResetPortChoice()
+        {
+            manualPortDraft = originalPortText.Length == 0 ? null : originalPortText;
+            portMode.SetCheckedSilent(originalPortText.Length != 0);
+            SyncPortInput();
+        }
+
+        internal void RefreshAutomaticPort()
+        {
+            if (!portMode.Checked)
+                portInput.Text = (ServerEndpoint.InPool(ServerEndpoint.Port) ? ServerEndpoint.Port :
+                    ServerEndpoint.DefaultPort).ToString(CultureInfo.InvariantCulture);
+        }
+
+        private void SyncPortInput()
+        {
+            bool manual = portMode.Checked;
+            portInput.ReadOnly = !manual;
+            portInput.TabStop = portInput.Enabled = manual;
+            if (manual) portInput.Text = manualPortDraft ?? ServerEndpoint.Port.ToString(CultureInfo.InvariantCulture);
+            else RefreshAutomaticPort();
+        }
+
+        private void LayoutPortRow(int left, int top, int right, int height, int inputHeight)
+        {
+            int inputWidth = S(76f);
+            int switchWidth = portMode.MeasureIdealWidth(IsHandleCreated ? EffectiveScale : 1f);
+            int y = top + (height - inputHeight) / 2;
+            portInput.SetBounds(right - inputWidth, y, inputWidth, inputHeight);
+            portMode.SetBounds(portInput.Left - S(6f) - switchWidth, y, switchWidth, inputHeight);
+            portHeading.SetBounds(left, top, Math.Max(1, portMode.Left - left - S(6f)), height);
         }
 
         private static void LayoutPickerRow(Label heading, B3SegmentedPicker picker,
@@ -1004,6 +1062,7 @@ namespace BasaltLauncher
             if (headerTitle != null) headerTitle.ForeColor = DashboardPalette.Ink;
             Color ink = DashboardPalette.Ink;
             if (openWebHeading != null) openWebHeading.ForeColor = ink;
+            if (portHeading != null) portHeading.ForeColor = ink;
             if (closeHeading != null) closeHeading.ForeColor = ink;
             if (languageHeading != null) languageHeading.ForeColor = ink;
             if (zoomHeading != null) zoomHeading.ForeColor = ink;
@@ -1069,6 +1128,11 @@ namespace BasaltLauncher
                 "Open the Web UI in your default browser after the service starts");
             tip.SetToolTip(openWebHeading, webTip);
             tip.SetToolTip(openWebSwitch, webTip);
+            string portTip = UiLanguage.T("停止服务后可修改。自动选择 8081–8089，手动可指定 1–65535。",
+                "Stop the service to change ports. Auto selects 8081–8089. Manual accepts 1–65535.");
+            tip.SetToolTip(portMode, portTip);
+            tip.SetToolTip(portHeading, portTip);
+            tip.SetToolTip(portInput, portTip);
             string autoStopTip = autoStopPolicyLocked
                 ? UiLanguage.T("服务启动或停止期间暂不可修改空闲自动停止策略",
                     "Idle auto-stop cannot be changed while the service is starting or stopping")
@@ -1301,6 +1365,14 @@ namespace BasaltLauncher
             return EngineTuning.TryParseAutoStopValue(autoStopDraftText, autoStopInSeconds, out parsed);
         }
 
+        private bool ShowPortError(string message)
+        {
+            statusLabel.ForeColor = DashboardPalette.Red;
+            statusLabel.Text = message;
+            portInput.Focus();
+            return false;
+        }
+
         private void ShowAutoStopError()
         {
             if (statusLabel != null)
@@ -1335,7 +1407,9 @@ namespace BasaltLauncher
 
         private bool HasUnsavedChanges()
         {
-            return openWebOnStart != originalOpenWebOnStart ||
+            return portMode.Checked != (originalPortText.Length != 0) ||
+                (portMode.Checked && portInput.Text.Trim() != originalPortText) ||
+                openWebOnStart != originalOpenWebOnStart ||
                 english != originalEnglish ||
                 closeToTray != originalCloseToTray ||
                 zoomPercent != originalZoomPercent ||
@@ -1353,6 +1427,7 @@ namespace BasaltLauncher
             try
             {
                 openWebOnStart = originalOpenWebOnStart;
+                ResetPortChoice();
                 openWebSwitch.SetCheckedSilent(originalOpenWebOnStart);
                 UiLanguage.English = originalEnglish;
                 SetLanguageChoice(originalEnglish);
@@ -1399,6 +1474,10 @@ namespace BasaltLauncher
             Text = UiLanguage.T("设置", "Settings");
             headerTitle.Text = Text;
             openWebHeading.Text = UiLanguage.T("服务启动时打开 Web UI", "Open Web UI on start");
+            portHeading.Text = PortLabel();
+            portMode.SetLabels(UiLanguage.T("手动", "Manual"), UiLanguage.T("自动", "Auto"));
+            portMode.AccessibleName = UiLanguage.T("手动指定服务端口", "Use a manual API port");
+            portInput.AccessibleName = portHeading.Text;
             openWebSwitch.SetLabels(UiLanguage.T("开启", "On"), UiLanguage.T("关闭", "Off"));
             openWebSwitch.AccessibleName = openWebHeading.Text;
             autoStopHeading.Text = AutoStopHeadingText();
@@ -1451,6 +1530,17 @@ namespace BasaltLauncher
 
         private bool SaveSettings()
         {
+            int fixedPort = 0;
+            if (portMode.Checked && !ServerEndpoint.TryParsePort(portInput.Text, out fixedPort))
+                return ShowPortError(UiLanguage.T("请输入 1–65535 的端口号。", "Enter a port from 1 to 65535."));
+            bool portChanged = fixedPort != ServerEndpoint.FixedPort;
+            if (portChanged && (autoStopPolicyLocked || (PortLocked != null && PortLocked())))
+                return ShowPortError(UiLanguage.T("请先停止服务，再修改端口。", "Stop the service before changing ports."));
+            if (portChanged && fixedPort != 0 && !ServerEndpoint.IsFree(fixedPort))
+                return ShowPortError(UiLanguage.T("端口 " + fixedPort + " 已占用或不可用。", "Port " + fixedPort + " is unavailable."));
+            int previousPort = ServerEndpoint.Port;
+            int nextPort = fixedPort != 0 ? fixedPort :
+                ServerEndpoint.InPool(previousPort) ? previousPort : ServerEndpoint.DefaultPort;
             int selectedAutoStopSec = autoStopPolicyLocked ? originalAutoStopSeconds : 0;
             if (!autoStopPolicyLocked && autoStopEnabled)
             {
@@ -1470,6 +1560,11 @@ namespace BasaltLauncher
                 closeToTray != originalCloseToTray;
 
             var updates = new List<KeyValuePair<string, string>>();
+            if (portChanged)
+            {
+                updates.Add(new KeyValuePair<string, string>("fixed_server_port", fixedPort.ToString(CultureInfo.InvariantCulture)));
+                updates.Add(new KeyValuePair<string, string>("server_port", nextPort.ToString(CultureInfo.InvariantCulture)));
+            }
             updates.Add(new KeyValuePair<string, string>("open_web_on_start", openWebOnStart ? "1" : "0"));
             updates.Add(new KeyValuePair<string, string>("auto_stop_minutes",
                 selectedAutoStopMin.ToString(CultureInfo.InvariantCulture)));
@@ -1509,6 +1604,10 @@ namespace BasaltLauncher
                 return false;
             }
 
+            PreviousPort = previousPort;
+            if (portChanged) ServerEndpoint.Configure(fixedPort, nextPort);
+            originalPortText = fixedPort == 0 ? "" : fixedPort.ToString(CultureInfo.InvariantCulture);
+            ResetPortChoice();
             zoomPercent = normalizedZoom;
             overlayOpacity = clampedOpacity;
             UiLanguage.SetCommitted(english);

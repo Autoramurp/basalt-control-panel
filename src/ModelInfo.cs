@@ -1272,14 +1272,28 @@ namespace BasaltLauncher
             return info != null && info.KvAttentionLayers == 10 && info.HasDflash2 &&
                 string.Equals(info.Architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(info.ExpertFormat, "nvfp4", StringComparison.OrdinalIgnoreCase) &&
-                !IsFlashNext(info);
+                !IsFlashNext(info) &&
+                !IsStqOrExl3(info);
         }
 
         internal static int MaxMtpWindowTokens(BasaltModelInfo info)
         {
             // The 0.8.0 block drafter can load a larger verification window but
             // fails on the first request ("a window of 12 rows" or 16 rows).
-            return IsQwen4Nvfp4BlockDrafter(info) ? 8 : 16;
+            // Protect both NVFP4 and STQ packs that share the qwen4exp DFlash2 drafter
+            // without altering generic/other qwen4exp packs.
+            if (IsQwen4Nvfp4BlockDrafter(info))
+            {
+                return 8;
+            }
+            if (info != null && IsStqOrExl3(info) &&
+                info.KvAttentionLayers == 10 && info.HasDflash2 &&
+                string.Equals(info.Architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase) &&
+                !IsFlashNext(info))
+            {
+                return 8;
+            }
+            return 16;
         }
 
         internal static int MaxSpec(BasaltModelInfo info)

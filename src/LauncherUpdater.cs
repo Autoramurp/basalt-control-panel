@@ -63,6 +63,7 @@ namespace BasaltLauncher
             Action<string> status,
             CancellationToken cancel = default(CancellationToken))
         {
+            OfflineMode.AssertOutboundAllowed("下载控制台更新", release == null ? "" : release.Tag);
             if (release == null || string.IsNullOrWhiteSpace(release.Tag))
             {
                 throw new InvalidOperationException("更新信息不完整");
@@ -474,6 +475,7 @@ namespace BasaltLauncher
             Action<int, long, long> progress,
             CancellationToken cancel)
         {
+            OfflineMode.AssertOutboundAllowed("下载控制台更新包", url);
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/" + LauncherUpdateChecker.CurrentVersion;

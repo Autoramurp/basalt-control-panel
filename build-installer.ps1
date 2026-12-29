@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 param(
-    [string]$Version = '3.1.30',
-    [string]$FileVersion = '3.1.30.0',
+    [string]$Version = '3.1.31',
+    [string]$FileVersion = '3.1.31.0',
     [string[]]$Architectures = @('x64', 'arm64'),
     [switch]$SkipBuild,
     [string]$LauncherSha256 = ''
@@ -112,7 +112,15 @@ $launcherVersion = Get-VersionQuad $launcherVersionText 'Basalt控制台.exe Fil
 if ($launcherVersion -ne $expectedFileVersion) {
     throw "Basalt控制台.exe 文件版本 $launcherVersionText 与要求 $FileVersion 不一致；请重新构建或修正版本标签。"
 }
-Write-Host "启动器 SHA-256：$launcherHash（文件版本 $FileVersion）"
+$launcherAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($launcher))
+$offlineModeType = $launcherAsm.GetType('BasaltLauncher.OfflineMode', $false)
+if ($null -ne $offlineModeType) {
+    $builderField = $offlineModeType.GetField('OfflineBundleBuilderEnabled', [System.Reflection.BindingFlags]'Static,NonPublic,Public')
+    if ($null -ne $builderField -and [bool]$builderField.GetValue($null)) {
+        throw 'Basalt控制台.exe 启用了离线包制作入口（ENABLE_OFFLINE_BUNDLE_BUILDER），严禁用于正式发布。请使用默认 .\build.ps1 重新编译正式版。'
+    }
+}
+Write-Host "启动器 SHA-256：$launcherHash（文件版本 $FileVersion，正式发布版校验通过）"
 
 $candidates = @(
     (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),

@@ -93,6 +93,7 @@ namespace BasaltLauncher
         /// <summary>Drop cached help for one runtime root after repair/commit.</summary>
         internal static void Invalidate(string root)
         {
+            ReasoningEffort.InvalidateEngineCache(root);
             string exe = null;
             try
             {

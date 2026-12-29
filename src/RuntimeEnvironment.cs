@@ -250,7 +250,11 @@ namespace BasaltLauncher
         internal static string RequirementsPath(string package)
         {
             string project = Path.Combine(package, "pyproject.toml");
-            return File.Exists(project) ? project : Path.Combine(package, "requirements.txt");
+            if (File.Exists(project)) return project;
+            string req = Path.Combine(package, "requirements.txt");
+            if (File.Exists(req)) return req;
+            string winReq = Path.Combine(package, "requirements-windows.txt");
+            return File.Exists(winReq) ? winReq : req;
         }
 
         private static string ManagedPython(string env)
@@ -428,6 +432,230 @@ namespace BasaltLauncher
             CancellationToken cancel)
         {
             return PrepareForUpdate(root, package, progress, cancel, null);
+        }
+
+        internal static string PrepareOffline(string root, string uvWheelPath,
+            string pythonArchivePath, string wheelsDirectory, WindowsArchitectureKind arch,
+            Action<SetupProgressUpdate> progress, CancellationToken cancel,
+            out string createdEnvDir)
+        {
+            createdEnvDir = null;
+            cancel.ThrowIfCancellationRequested();
+            string requirements = RequirementsPath(root);
+            if (!File.Exists(requirements))
+            {
+                throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Check,
+                    "运行目录缺少 pyproject.toml 或 requirements.txt，无法离线创建 Python 环境。", null,
+                    requirements, null, 0, 0);
+            }
+            if (string.IsNullOrWhiteSpace(uvWheelPath) || !File.Exists(uvWheelPath))
+            {
+                throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Tool,
+                    "离线包缺少 uv 安装工具 wheel。", null, uvWheelPath, null, 0, 0);
+            }
+            if (string.IsNullOrWhiteSpace(pythonArchivePath) || !File.Exists(pythonArchivePath))
+            {
+                throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Python,
+                    "离线包缺少 Python 独立归档包。", null, pythonArchivePath, null, 0, 0);
+            }
+            if (string.IsNullOrWhiteSpace(wheelsDirectory) || !Directory.Exists(wheelsDirectory))
+            {
+                throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Dependencies,
+                    "离线包缺少 wheels 依赖目录。", null, wheelsDirectory, null, 0, 0);
+            }
+
+            EnsureWritable(root);
+            string home = RuntimeRoot(root);
+            Directory.CreateDirectory(home);
+            string cacheDir = Path.Combine(home, "cache");
+            string toolsDir = Path.Combine(home, "tools", "uv-" + UvVersion + "-offline");
+            string pythonExtractDir = Path.Combine(home, "python", "cpython-offline-" + Guid.NewGuid().ToString("N"));
+            string envDir = Path.Combine(home, ManagedPrefix(requirements) + "-" + Guid.NewGuid().ToString("N"));
+            createdEnvDir = envDir;
+
+            var offlineEnvVars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "UV_OFFLINE", "1" },
+                { "UV_NO_INDEX", "1" },
+                { "UV_PYTHON_DOWNLOADS", "never" },
+                { "UV_NO_CONFIG", "1" },
+                { "UV_CACHE_DIR", cacheDir },
+                { "PIP_NO_INDEX", "1" },
+                { "PIP_DISABLE_PIP_VERSION_CHECK", "1" },
+                { "HF_HUB_OFFLINE", "1" },
+                { "TRANSFORMERS_OFFLINE", "1" }
+            };
+
+            try
+            {
+                Step(progress, 3, "正在解压并校验离线安装工具（uv）", 0.2, null, "uv " + UvVersion);
+                cancel.ThrowIfCancellationRequested();
+                string uvExe = ExtractUvFromWheel(uvWheelPath, toolsDir, arch);
+                Step(progress, 3, "离线安装工具已就绪", 1);
+
+                Step(progress, 4, "正在解压离线 Python 归档包", 0.2, null, "Python 3.13");
+                cancel.ThrowIfCancellationRequested();
+                Directory.CreateDirectory(pythonExtractDir);
+                OfflineTarGzExtractor.ExtractSafely(pythonArchivePath, pythonExtractDir,
+                    OfflineTarGzExtractor.DefaultMaxTotalBytes, cancel);
+                string bundledPython = FindBundledPythonExe(pythonExtractDir);
+                if (string.IsNullOrWhiteSpace(bundledPython))
+                {
+                    throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Python,
+                        "离线 Python 归档包内未找到 python.exe。", null, pythonExtractDir, null, 0, 0);
+                }
+                if (WindowsArchitecture.PeArchitecture(bundledPython) != arch)
+                {
+                    throw new SetupException(InstallFailureKind.CorruptEnvironment, SetupStage.Python,
+                        "离线 Python 解释器架构与目标系统不匹配。", null, bundledPython, null, 0, 0);
+                }
+
+                Step(progress, 4, "正在最终路径创建离线 Python 环境", 0.7, null, "Python 3.13");
+                Directory.CreateDirectory(Path.GetDirectoryName(envDir));
+                CommandResult venvRes = RunCommand(uvExe,
+                    "venv --no-config --offline --no-index --no-python-downloads --python " +
+                    Quote(bundledPython) + " " + Quote(envDir),
+                    root, offlineEnvVars, 5 * 60 * 1000, null, cancel);
+                if (venvRes.TimedOut || venvRes.ExitCode != 0)
+                {
+                    throw new SetupException(InstallFailureKind.ProcessExit, SetupStage.Python,
+                        "离线创建 Python 环境失败：" + Tail(venvRes.AllText, 800), null,
+                        venvRes.AllText, null, 0, venvRes.ExitCode);
+                }
+                string python = ManagedPython(envDir);
+                if (!File.Exists(python) || !File.Exists(Path.Combine(envDir, "pyvenv.cfg")))
+                {
+                    throw new SetupException(InstallFailureKind.CorruptEnvironment, SetupStage.Python,
+                        "离线创建 venv 后缺少 python.exe 或 pyvenv.cfg。", null, venvRes.AllText, null, 0, 0);
+                }
+
+                Step(progress, 5, "正在离线安装 Python 依赖（禁用联网索引与源码构建）", 0.25, null, Path.GetFileName(requirements));
+                cancel.ThrowIfCancellationRequested();
+                CommandResult depsRes = RunCommand(uvExe,
+                    "pip install --no-config --offline --no-index --no-build --no-python-downloads" +
+                    " --find-links " + Quote(wheelsDirectory) +
+                    " --python " + Quote(python) +
+                    " -r " + Quote(requirements),
+                    root, offlineEnvVars, 30 * 60 * 1000, null, cancel);
+                if (depsRes.TimedOut || depsRes.ExitCode != 0)
+                {
+                    string missingInfo = DescribeOfflineMissingWheel(depsRes.AllText);
+                    throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Dependencies,
+                        "离线安装依赖失败" + (string.IsNullOrWhiteSpace(missingInfo) ? "" : "（" + missingInfo + "）") +
+                        "：" + Tail(depsRes.AllText, 900),
+                        null, depsRes.AllText, null, 0, depsRes.ExitCode);
+                }
+                Step(progress, 5, "离线 Python 依赖已安装", 1);
+
+                Step(progress, 6, "正在离线安装 CUDA 运行库", 0.3, null, "cudart / cuBLAS");
+                cancel.ThrowIfCancellationRequested();
+                string cudaArgs;
+                if (arch == WindowsArchitectureKind.Arm64)
+                {
+                    string rtWhl = Path.Combine(wheelsDirectory, "nvidia_cuda_runtime-13.5.76-py3-none-win_arm64.whl");
+                    string blasWhl = Path.Combine(wheelsDirectory, "nvidia_cublas-13.7.0.27-py3-none-win_arm64.whl");
+                    string nvrtcWhl = Path.Combine(wheelsDirectory, "nvidia_cuda_nvrtc-13.5.79-py3-none-win_arm64.whl");
+                    if (!File.Exists(rtWhl) || !File.Exists(blasWhl) || !File.Exists(nvrtcWhl))
+                    {
+                        throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Cuda,
+                            "离线包缺少 ARM64 CUDA 13.5 运行库 wheel。", null, wheelsDirectory, null, 0, 0);
+                    }
+                    cudaArgs = "pip install --no-config --offline --no-index --no-deps --no-build --no-python-downloads" +
+                        " --python " + Quote(python) + " " + Quote(rtWhl) + " " + Quote(blasWhl) + " " + Quote(nvrtcWhl);
+                }
+                else
+                {
+                    cudaArgs = "pip install --no-config --offline --no-index --no-build --no-python-downloads" +
+                        " --find-links " + Quote(wheelsDirectory) +
+                        " --python " + Quote(python) +
+                        " nvidia-cuda-runtime==" + CudaRuntimeVersion + " nvidia-cublas==" + CublasVersion;
+                }
+                CommandResult cudaRes = RunCommand(uvExe, cudaArgs, root, offlineEnvVars,
+                    30 * 60 * 1000, null, cancel);
+                if (cudaRes.TimedOut || cudaRes.ExitCode != 0)
+                {
+                    string missingInfo = DescribeOfflineMissingWheel(cudaRes.AllText);
+                    throw new SetupException(InstallFailureKind.CudaLoad, SetupStage.Cuda,
+                        "离线安装 CUDA 运行库失败" + (string.IsNullOrWhiteSpace(missingInfo) ? "" : "（" + missingInfo + "）") +
+                        "：" + Tail(cudaRes.AllText, 900),
+                        null, cudaRes.AllText, null, 0, cudaRes.ExitCode);
+                }
+
+                Step(progress, 7, "正在执行离线环境深度自检", 0.25, null, "Python / 模块 / CUDA / 引擎");
+                cancel.ThrowIfCancellationRequested();
+                string installedVersion, interpreterDetail;
+                bool installedCompatible;
+                if (!ProbeInterpreter(python, root, out installedVersion, out installedCompatible, out interpreterDetail) ||
+                    !installedCompatible)
+                {
+                    throw new SetupException(InstallFailureKind.CorruptEnvironment, SetupStage.Verify,
+                        "离线 Python 解释器自检失败：" + interpreterDetail, null, interpreterDetail, null, 0, 0);
+                }
+                string probeText;
+                if (!ProbeModules(python, root, out probeText))
+                {
+                    throw new SetupException(InstallFailureKind.ImportValidation, SetupStage.Verify,
+                        "离线依赖导入自检失败：" + Tail(probeText, 900), null, probeText, null, 0, 0);
+                }
+                CudaLoadResult cuda = CheckCuda(python, root);
+                if (!cuda.Ready)
+                {
+                    throw new SetupException(InstallFailureKind.CudaLoad, SetupStage.Verify,
+                        "离线 CUDA 运行库加载失败：" + cuda.Detail, null, cuda.Detail, null, 0, 0);
+                }
+                using (var check = new EngineRuntimeCheck(root))
+                {
+                    check.Validate(python, true);
+                    WriteState(envDir, requirements, installedVersion, uvExe, cuda, "offline-bundle");
+                    LauncherConfig.Write(Path.Combine(envDir, "ready"), "1");
+                    check.Commit();
+                }
+
+                return python;
+            }
+            catch
+            {
+                DeleteDirectoryQuiet(envDir);
+                DeleteDirectoryQuiet(pythonExtractDir);
+                createdEnvDir = null;
+                throw;
+            }
+        }
+
+        private static string FindBundledPythonExe(string extractDir)
+        {
+            string direct = Path.Combine(extractDir, "python", "python.exe");
+            if (File.Exists(direct)) return direct;
+            string top = Path.Combine(extractDir, "python.exe");
+            if (File.Exists(top)) return top;
+            try
+            {
+                string[] found = Directory.GetFiles(extractDir, "python.exe", SearchOption.AllDirectories);
+                if (found.Length > 0) return found[0];
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        internal static string DescribeOfflineMissingWheel(string uvOutput)
+        {
+            if (string.IsNullOrWhiteSpace(uvOutput)) return "";
+            string[] lines = uvOutput.Replace("\r\n", "\n").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string l = (lines[i] ?? "").Trim();
+                if (l.IndexOf("was not found", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    l.IndexOf("no solution found", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    l.IndexOf("not found in the package registry", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    l.IndexOf("there is no version of", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    l.IndexOf("no matching distribution", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return l.Length > 140 ? l.Substring(0, 140) : l;
+                }
+            }
+            return "";
         }
 
         internal static string PrepareForUpdate(string root, string package, Action<SetupProgressUpdate> progress,
@@ -698,7 +926,7 @@ namespace BasaltLauncher
         // -----------------------------------------------------------------
         // VC++
         // -----------------------------------------------------------------
-        private static bool VisualCppInstalled()
+        internal static bool VisualCppInstalled()
         {
             try
             {
@@ -721,6 +949,7 @@ namespace BasaltLauncher
         private static void EnsureVisualCpp(string root, Action<SetupProgressUpdate> progress,
             CancellationToken cancel)
         {
+            OfflineMode.AssertOutboundAllowed("下载 VC++ 运行库", DownloadMirrors.VcRedistPrimary);
             string temp = Path.Combine(Path.GetTempPath(), "basalt-vc-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(temp);
             string installerName = TargetArchitecture == WindowsArchitectureKind.Arm64
@@ -825,7 +1054,7 @@ namespace BasaltLauncher
             }
         }
 
-        private static bool IsPlausibleVcRedist(string installer)
+        internal static bool IsPlausibleVcRedist(string installer)
         {
             try
             {
@@ -838,7 +1067,7 @@ namespace BasaltLauncher
             }
         }
 
-        private static bool VerifyMicrosoftInstaller(string installer)
+        internal static bool VerifyMicrosoftInstaller(string installer)
         {
             try
             {
@@ -934,6 +1163,40 @@ namespace BasaltLauncher
             return WindowsArchitecture.PeArchitecture(exe) == architecture;
         }
 
+        internal static string EnsureHostUv(Action<SetupProgressUpdate> progress, CancellationToken cancel)
+        {
+            bool reused;
+            string cached = FindCachedUv(out reused);
+            if (reused && !string.IsNullOrWhiteSpace(cached)) return cached;
+            return InstallUv(progress, "", cancel);
+        }
+
+        internal static string ExtractUvFromWheel(string wheelPath, string destFolder,
+            WindowsArchitectureKind architecture)
+        {
+            if (string.IsNullOrWhiteSpace(wheelPath) || !File.Exists(wheelPath))
+                throw new FileNotFoundException("找不到随包 uv wheel。", wheelPath);
+            if (!string.Equals(Hash(wheelPath), UvWheelHashFor(architecture),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException("随包 uv wheel 校验失败（SHA-256 不匹配）。");
+            }
+            if (Directory.Exists(destFolder)) DeleteDirectoryQuiet(destFolder);
+            Directory.CreateDirectory(destFolder);
+            ZipFile.ExtractToDirectory(wheelPath, destFolder);
+            string exe = EnsureUvExecutable(destFolder);
+            if (!ValidUv(exe, architecture))
+            {
+                throw new InvalidDataException("随包 uv wheel 内不包含与目标架构匹配的 uv.exe。");
+            }
+            return exe;
+        }
+
+        internal static string FindCachedUvForTests(out bool reused)
+        {
+            return FindCachedUv(out reused);
+        }
+
         private static string FindCachedUv(out bool reused)
         {
             reused = false;
@@ -974,6 +1237,7 @@ namespace BasaltLauncher
         private static string InstallUv(Action<SetupProgressUpdate> progress, string operationId,
             CancellationToken cancel)
         {
+            OfflineMode.AssertOutboundAllowed("下载环境安装工具（uv）", UvWheelUrlFor(TargetArchitecture));
             WindowsArchitectureKind architecture = TargetArchitecture;
             string folder = ToolCacheDirectory;
             Directory.CreateDirectory(folder);
@@ -1229,8 +1493,8 @@ namespace BasaltLauncher
         private static string CreatePythonEnvironment(string uvExe, string env, string home,
             string root, Action<SetupProgressUpdate> progress, CancellationToken cancel, bool forceManaged)
         {
-            bool offline = IsTruthy(Environment.GetEnvironmentVariable("UV_OFFLINE"));
-            string downloads = Environment.GetEnvironmentVariable("UV_PYTHON_DOWNLOADS");
+            bool offline = OfflineMode.IsEnabled || IsTruthy(Environment.GetEnvironmentVariable("UV_OFFLINE"));
+            string downloads = OfflineMode.IsEnabled ? "never" : Environment.GetEnvironmentVariable("UV_PYTHON_DOWNLOADS");
 
             string architectureLabel = WindowsArchitecture.Label(TargetArchitecture);
             string systemVersion = "";
@@ -1463,13 +1727,64 @@ namespace BasaltLauncher
         {
             string manifest = Path.GetFileName(requirements);
             Step(progress, 5, "正在读取 Python 依赖列表", 0.1, null, manifest);
-            int count = manifest == "requirements.txt" ? CountRequirements(requirements) : 0;
+            bool isReqTxt = string.Equals(manifest, "requirements.txt", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(manifest, "requirements-windows.txt", StringComparison.OrdinalIgnoreCase);
+            int count = isReqTxt ? CountRequirements(requirements) : 0;
             Step(progress, 5, "正在准备 Python 依赖", 0.25, null,
                 count > 0 ? count + " 个依赖" : manifest);
-            InstallPackages(uvExe, python, root, "-r " + Quote(requirements), progress, 5,
-                "Python 依赖", operationId, 0.35, 0.95, cancel);
+            string installFile = requirements;
+            string strippedTemp = null;
+            try
+            {
+                if (isReqTxt && TryStripRequirementHashes(requirements, out strippedTemp))
+                {
+                    installFile = strippedTemp;
+                }
+                InstallPackages(uvExe, python, root, "-r " + Quote(installFile), progress, 5,
+                    "Python 依赖", operationId, 0.35, 0.95, cancel);
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(strippedTemp))
+                {
+                    try { File.Delete(strippedTemp); } catch { }
+                }
+            }
             Step(progress, 5, "Python 依赖已安装", 1, "Python 依赖已安装",
                 count > 0 ? count + " 个依赖" : null);
+        }
+
+        private static bool TryStripRequirementHashes(string requirements, out string tempPath)
+        {
+            tempPath = null;
+            try
+            {
+                string rawText = File.ReadAllText(requirements, Encoding.UTF8);
+                if (rawText.IndexOf("--hash=", StringComparison.OrdinalIgnoreCase) < 0)
+                    return false;
+                var lines = new List<string>();
+                foreach (string raw in rawText.Split('\n'))
+                {
+                    string line = (raw ?? "").Trim();
+                    if (line.Length == 0 || line[0] == '#') continue;
+                    int hashIdx = line.IndexOf("--hash=", StringComparison.OrdinalIgnoreCase);
+                    if (hashIdx >= 0) line = line.Substring(0, hashIdx).Trim();
+                    if (line.EndsWith("\\", StringComparison.Ordinal))
+                        line = line.TrimEnd('\\').Trim();
+                    if (line.Length > 0 && !line.StartsWith("--", StringComparison.Ordinal))
+                        lines.Add(line);
+                }
+                if (lines.Count == 0) return false;
+                tempPath = Path.Combine(Path.GetTempPath(),
+                    "basalt-req-" + Guid.NewGuid().ToString("N") + ".txt");
+                File.WriteAllLines(tempPath, lines.ToArray(), new UTF8Encoding(false));
+                return true;
+            }
+            catch
+            {
+                tempPath = null;
+                return false;
+            }
         }
 
         private static int CountRequirements(string requirements)
@@ -1551,6 +1866,7 @@ namespace BasaltLauncher
             {
                 return destination;
             }
+            OfflineMode.AssertOutboundAllowed("下载 CUDA 运行库", url);
             var monitor = new DownloadSpeedMonitor();
             try
             {
@@ -1597,7 +1913,16 @@ namespace BasaltLauncher
             {
                 forcedIndex = Environment.GetEnvironmentVariable("UV_INDEX");
             }
-            bool noIndex = IsTruthy(Environment.GetEnvironmentVariable("UV_NO_INDEX"));
+            bool noIndex = OfflineMode.IsEnabled || IsTruthy(Environment.GetEnvironmentVariable("UV_NO_INDEX"));
+            if (!noIndex)
+            {
+                bool localOnly = packageArgs != null &&
+                    packageArgs.IndexOf("--no-index", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!localOnly)
+                {
+                    OfflineMode.AssertOutboundAllowed("安装 " + component, packageArgs);
+                }
+            }
             var attempts = new List<string>();
             CommandResult last = null;
             string lastIndexName = "";
@@ -1946,16 +2271,18 @@ namespace BasaltLauncher
             const string pinPattern = @"^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*==\s*([^,\s;]+)$";
             string script =
                 "import importlib.metadata as md, pathlib, re, sys, tomllib; " +
-                "project=pathlib.Path('pyproject.toml'); req=pathlib.Path('requirements.txt'); " +
-                "lines=tomllib.loads(project.read_text(encoding='utf-8-sig')).get('project',{}).get('dependencies',[]) if project.is_file() else " +
-                "(req.read_text(encoding='utf-8-sig').splitlines() if req.is_file() else []); " +
+                "project=pathlib.Path('pyproject.toml'); req=pathlib.Path('requirements.txt'); wreq=pathlib.Path('requirements-windows.txt'); " +
+                "src='pyproject' if project.is_file() else ('req' if req.is_file() else ('wreq' if wreq.is_file() else '')); " +
+                "lines=tomllib.loads(project.read_text(encoding='utf-8-sig')).get('project',{}).get('dependencies',[]) if src=='pyproject' else " +
+                "(req.read_text(encoding='utf-8-sig').splitlines() if src=='req' else (wreq.read_text(encoding='utf-8-sig').splitlines() if src=='wreq' else [])); " +
                 "pat=re.compile(r'" + pinPattern + "'); " +
-                "pins=[m.groups() for s in [raw.split('#',1)[0].strip() for raw in lines] if s and ';' not in s for m in [pat.match(s)] if m]; " +
+                "pins=[m.groups() for s in [raw.split('#',1)[0].split('--',1)[0].strip() for raw in lines] if s and ';' not in s for m in [pat.match(s)] if m]; " +
                 "norm=lambda n: re.sub(r'[-_.]+','-',n).lower(); " +
                 "vers={norm(d.metadata.get('Name')): d.version for d in md.distributions() if d.metadata and d.metadata.get('Name')}; " +
                 "bad=[n+'=='+v+' ('+('found '+vers[k] if k in vers else 'not installed')+')' for n,v in pins for k in [norm(n)] if vers.get(k)!=v]; " +
                 "bad and sys.exit('Version mismatch: '+', '.join(bad)); " +
-                "import jinja2, numpy, PIL, pypdf, psutil, regex, yaml, serve.server; " +
+                "import jinja2, numpy, PIL, pypdf, psutil, regex, serve.server; " +
+                "(src!='wreq' or any(norm(n)=='pyyaml' for n,_ in pins)) and __import__('yaml'); " +
                 "pathlib.Path('serve/engine/modelfile.py').is_file() and __import__('serve.engine.modelfile')";
             CommandResult result = RunCommand(python,
                 "-B -c \"" + script + "\"",
@@ -2225,6 +2552,7 @@ namespace BasaltLauncher
                     psi.EnvironmentVariables[pair.Key] = pair.Value;
                 }
             }
+            OfflineMode.ApplyChildProcessEnvironment(psi);
 
             var gate = new object();
             using (var process = new Process())

@@ -758,7 +758,8 @@ namespace BasaltLauncher
 
             double vramReserveGib = vramReserveMib / 1024.0;
             bool flashPack = IsFlashNvfp4(info);
-            double experts = (IsQwen4Pack(info) || flashPack || architecture == "mistral5") && info.ExpertBytes > 0
+            double experts = info != null && info.ExpertBytes > 0 &&
+                (architecture == "qwen4exp" || architecture == "mistral5" || architecture == "hy4flash")
                 ? info.ExpertBytes / 1073741824.0 : Math.Max(0, weightGib - pleTableGib - baseVramGib);
             double spillGib;
             double vramForExperts;
@@ -1236,7 +1237,7 @@ namespace BasaltLauncher
             }
         }
 
-        private static List<GpuReading> SelectCards(BasaltModelInfo info,
+        internal static List<GpuReading> SelectCards(BasaltModelInfo info,
             IList<GpuReading> gpus, IList<int> preferredCards,
             EngineChannelSnapshot channel = null)
         {
@@ -1588,6 +1589,7 @@ namespace BasaltLauncher
             return info != null && info.Valid && info.HasExperts &&
                 string.Equals(info.Architecture, "qwen4exp", StringComparison.OrdinalIgnoreCase) &&
                 !BasaltModelInspector.IsFlashNext(info) &&
+                !BasaltModelInspector.IsStqOrExl3(info) &&
                 (BasaltModelInspector.HasMxfp8Experts(info) ||
                  string.Equals(info.ExpertFormat, "nvfp4", StringComparison.OrdinalIgnoreCase));
         }

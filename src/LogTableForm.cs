@@ -29,6 +29,7 @@ namespace BasaltLauncher
         private readonly SetupInput searchBox;
         private readonly SetupSelect dateSelect;
         private readonly ContextMenuStrip dateMenu;
+        private bool dateMenuSuppressNextOpen;
         private readonly FlatButton allButton;
         private readonly FlatButton infoButton;
         private readonly FlatButton warnButton;
@@ -110,6 +111,7 @@ namespace BasaltLauncher
             dateMenu.Renderer = new ToolStripProfessionalRenderer(new DarkMenuColors());
             dateMenu.Opening += delegate
             {
+                dateMenuSuppressNextOpen = false;
                 dateMenu.BackColor = DashboardPalette.CardBack;
                 dateMenu.ForeColor = DashboardPalette.Ink;
                 // B3-III: date items are rebuilt dynamically; always sync their
@@ -118,6 +120,26 @@ namespace BasaltLauncher
                 {
                     entry.ForeColor = DashboardPalette.Ink;
                     entry.BackColor = DashboardPalette.CardBack;
+                }
+            };
+            dateMenu.Closed += delegate(object sender, ToolStripDropDownClosedEventArgs e)
+            {
+                // ContextMenuStrip dismisses on WM_LBUTTONDOWN (via its message filter)
+                // before dateSelect raises Click on mouse-up. When that dismissing
+                // click landed on dateSelect itself, remember it so ShowDateMenu
+                // treats the following Click as "collapse" instead of reopening.
+                if (e.CloseReason != ToolStripDropDownCloseReason.AppClicked &&
+                    e.CloseReason != ToolStripDropDownCloseReason.AppFocusChange)
+                {
+                    return;
+                }
+                if (dateSelect == null || dateSelect.IsDisposed || !dateSelect.IsHandleCreated) return;
+                Point cursor = OptionPopup.CursorPositionOverrideForTests != null
+                    ? OptionPopup.CursorPositionOverrideForTests()
+                    : Cursor.Position;
+                if (dateSelect.RectangleToScreen(dateSelect.ClientRectangle).Contains(cursor))
+                {
+                    dateMenuSuppressNextOpen = true;
                 }
             };
 
@@ -776,6 +798,17 @@ namespace BasaltLauncher
 
         private void ShowDateMenu()
         {
+            if (dateMenu.Visible)
+            {
+                dateMenuSuppressNextOpen = false;
+                dateMenu.Close(ToolStripDropDownCloseReason.CloseCalled);
+                return;
+            }
+            if (dateMenuSuppressNextOpen)
+            {
+                dateMenuSuppressNextOpen = false;
+                return;
+            }
             if (dateMenu.Items.Count == 0) return;
             dateMenu.Show(dateSelect, new Point(0, dateSelect.Height + 2));
         }

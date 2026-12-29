@@ -6,9 +6,7 @@ using System.Net.Sockets;
 namespace BasaltLauncher
 {
     /// <summary>
-    /// One place for the console's local API address. The port is chosen from a
-    /// small pool, remembered in prefs, and reused on the next launch so agent
-    /// configs keep pointing at the same address.
+    /// Public API address. Only automatic mode may fall back to another port.
     /// </summary>
     internal static class ServerEndpoint
     {
@@ -16,6 +14,27 @@ namespace BasaltLauncher
         internal const int LastPort = 8089;
 
         private static int port = DefaultPort;
+        internal static int FixedPort { get; private set; }
+
+        internal static bool TryParsePort(string text, out int value)
+        {
+            value = 0;
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            return int.TryParse(text.Trim(), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out value) &&
+                value >= 1 && value <= 65535;
+        }
+
+        internal static void Configure(int fixedPort, int remembered)
+        {
+            Use(fixedPort != 0 ? fixedPort : InPool(remembered) ? remembered : DefaultPort);
+            FixedPort = fixedPort;
+        }
+
+        internal static int AvailablePort()
+        {
+            return FixedPort == 0 ? FirstFree(Port) : IsFree(FixedPort) ? FixedPort : 0;
+        }
 
         internal static int Port
         {

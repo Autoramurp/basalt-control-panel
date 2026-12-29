@@ -24,8 +24,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.30.0")]
-[assembly: AssemblyFileVersion("3.1.30.0")]
+[assembly: AssemblyVersion("3.1.31.0")]
+[assembly: AssemblyFileVersion("3.1.31.0")]
 
 namespace BasaltLauncher
 {
@@ -92,13 +92,17 @@ namespace BasaltLauncher
             {
                 if (!created)
                 {
-                    BringExistingToFront();
+                    OfflineStartupOptions incoming = OfflineStartupOptions.Parse(args, Application.ExecutablePath);
+                    BringExistingToFront(incoming.ForceOffline);
                     return 0;
                 }
 
                 // Migrate legacy data before language, theme, paths or history
                 // are read for the first time.
                 LauncherStorage.PrepareAtStartup();
+                // Initialize offline policy before any prefetch, update check,
+                // or form construction can touch the network.
+                OfflineMode.InitializeAtStartup(args, Application.ExecutablePath);
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 UiTheme.Load();
@@ -307,7 +311,7 @@ namespace BasaltLauncher
             Task.Run(delegate { OpenBrowser(); });
         }
 
-        private static void BringExistingToFront()
+        private static void BringExistingToFront(bool forceOffline = false)
         {
 #if BASALT_GPU_SIMULATION
             IntPtr hwnd = FindWindow(null, "Basalt 控制台 · GPU 模拟测试");
@@ -321,6 +325,11 @@ namespace BasaltLauncher
 #endif
             if (hwnd != IntPtr.Zero)
             {
+                if (forceOffline && TrayHost.EnableOfflineMessage != 0 &&
+                    TrayHost.PostMessage(hwnd, TrayHost.EnableOfflineMessage, IntPtr.Zero, IntPtr.Zero))
+                {
+                    return;
+                }
                 if (TrayHost.RestoreMessage != 0 && TrayHost.PostMessage(hwnd, TrayHost.RestoreMessage, IntPtr.Zero, IntPtr.Zero)) return;
                 ShowWindow(hwnd, 9);
                 SetForegroundWindow(hwnd);
@@ -384,6 +393,8 @@ namespace BasaltLauncher
         private readonly PictureBox logoBox;
         private readonly Label titleLabel;
         private readonly B3SidebarToggle sidebarToggle;
+        private readonly B3PinButton pinButton;
+        private bool mainWindowTopMost;
         private bool sidebarCollapsed;
         private bool sidebarLayoutInitialized;
         private readonly B3NavButton overviewButton;
@@ -448,9 +459,21 @@ namespace BasaltLauncher
         internal Func<string, bool> SwitchConfirmOverride;
         internal static Func<CancellationToken, LauncherReleaseInfo> LauncherUpdateFetchOverride;
         private readonly ContextChip contextChip;
+        private readonly ReasoningChip reasoningChip;
         private readonly B3ModelButton modelButton;
         private readonly B3QuantBadge quantChip;
         private ContextSelectorPopup contextPopup;
+        private ReasoningEffortPopup reasoningPopup;
+        private string selectedReasoningEffort = "";
+        private string pendingLaunchReasoningEffort;
+        private string appliedReasoningEffort;
+        private bool appliedReasoningManagedByConsole;
+        private long reasoningServerStarted;
+        private Process reasoningOwner;
+        private string liveServerDefaultEffort = "";
+        private bool reasoningPendingRestart;
+        private string reasoningFallbackNoticeScope = "";
+        private bool hasPendingLaunchReasoning;
         private readonly System.Windows.Forms.Timer pollTimer;
         private string localBasaltVersion;
         private EngineChannelSnapshot engineChannel;
@@ -488,7 +511,7 @@ namespace BasaltLauncher
         protected internal override bool AllowCloseToTray { get { return !allowImmediateClose; } }
 
         private bool refreshing;
-        private bool busy;
+        private volatile bool busy;
         private bool running;
         private bool loaded;
         private bool requestBusy;
@@ -820,6 +843,7 @@ namespace BasaltLauncher
             logoBox.Size = new Size(29, 29);
             logoBox.SizeMode = PictureBoxSizeMode.Zoom;
             logoBox.BackColor = Color.Transparent;
+            logoBox.Visible = false;
             Controls.Add(logoBox);
 
             try
@@ -847,6 +871,7 @@ namespace BasaltLauncher
             titleLabel.BackColor = Color.Transparent;
             titleLabel.TextAlign = ContentAlignment.MiddleLeft;
             titleLabel.Text = "Basalt";
+            titleLabel.Visible = false;
             Controls.Add(titleLabel);
 
             // B3-III sidebar collapse toggle: independent 32x32 hit target at
@@ -1057,6 +1082,14 @@ namespace BasaltLauncher
             contextChip.Click += delegate { ShowContextMenu(); };
             Controls.Add(contextChip);
 
+            reasoningChip = new ReasoningChip();
+            reasoningChip.Name = "reasoningChip";
+            reasoningChip.Location = new Point(502, 49);
+            reasoningChip.Size = new Size(92, 20);
+            reasoningChip.Cursor = Cursors.Hand;
+            reasoningChip.Click += delegate { ShowReasoningMenu(); };
+            Controls.Add(reasoningChip);
+
             startButton = MakeButton(UiLanguage.T("启动服务", "Start service"), 657, 24, 122, Color.Empty, Color.Empty);
             startButton.Name = "startButton";
             startButton.Height = 34;
@@ -1064,6 +1097,16 @@ namespace BasaltLauncher
             startButton.B3VectorIcon = B3Icon.Play;
             startButton.Click += async delegate { await ToggleServiceAsync(); };
             Controls.Add(startButton);
+
+            pinButton = new B3PinButton();
+            pinButton.Name = "pinButton";
+            pinButton.Size = new Size(32, 32);
+            pinButton.Location = new Point(81, 20);
+            pinButton.Pinned = mainWindowTopMost;
+            pinButton.Click += delegate { ToggleMainWindowTopMost(); };
+            Controls.Add(pinButton);
+            if (mainWindowTopMost) TopMost = true;
+            UpdatePinButtonText();
 
             mainCard = new CardPanel();
             mainCard.Name = "mainCard";
@@ -1347,22 +1390,24 @@ namespace BasaltLauncher
             sidebarToggle.TabIndex = 0;
             modelButton.TabIndex = 1;
             contextChip.TabIndex = 2;
-            startButton.TabIndex = 3;
-            gpuMonitor.TabIndex = 4;
-            addressLabel.TabIndex = 5;
-            openButton.TabIndex = 6;
-            overviewButton.TabIndex = 7;
-            historyButton.TabIndex = 8;
-            modelLibraryButton.TabIndex = 9;
-            gpuButton.TabIndex = 10;
-            agentButton.TabIndex = 11;
-            lanShareButton.TabIndex = 12;
-            tuningButton.TabIndex = 13;
-            autoStopButton.TabIndex = 18;
-            setupButton.TabIndex = 14;
-            settingsButton.TabIndex = 15;
-            launcherUpdateButton.TabIndex = 16;
-            updateButton.TabIndex = 17;
+            reasoningChip.TabIndex = 3;
+            startButton.TabIndex = 4;
+            pinButton.TabIndex = 5;
+            gpuMonitor.TabIndex = 6;
+            addressLabel.TabIndex = 7;
+            openButton.TabIndex = 8;
+            overviewButton.TabIndex = 9;
+            historyButton.TabIndex = 10;
+            modelLibraryButton.TabIndex = 11;
+            gpuButton.TabIndex = 12;
+            agentButton.TabIndex = 13;
+            lanShareButton.TabIndex = 14;
+            tuningButton.TabIndex = 15;
+            autoStopButton.TabIndex = 20;
+            setupButton.TabIndex = 16;
+            settingsButton.TabIndex = 17;
+            launcherUpdateButton.TabIndex = 18;
+            updateButton.TabIndex = 19;
 
             pollTimer = new System.Windows.Forms.Timer();
             // Match the web UI's cadence: about one refreshed frame a second.
@@ -1371,7 +1416,7 @@ namespace BasaltLauncher
             pollTimer.Tick += async delegate
             {
                 PollLanPairingPrompt();
-                if (initialRefreshComplete && !checkingModels && !IsSetupBlocking && !busy &&
+                if (!OfflineMode.IsEnabled && initialRefreshComplete && !checkingModels && !IsSetupBlocking && !busy &&
                     DateTime.UtcNow >= nextModelCheckUtc)
                     CheckCatalogOnTimer();
                 if (!busy && !refreshing)
@@ -1498,6 +1543,33 @@ namespace BasaltLauncher
                                 "Could not save the corrected context preference.");
                         }
                     }
+                    string autoBundle = OfflineMode.StartupOptions != null
+                        ? OfflineMode.StartupOptions.AutoImportBundleDir : "";
+                    bool explicitBundle = OfflineMode.StartupOptions != null &&
+                        !string.IsNullOrWhiteSpace(OfflineMode.StartupOptions.ExplicitBundleDir);
+                    if (!string.IsNullOrWhiteSpace(autoBundle) && (NeedsSetup() || explicitBundle))
+                    {
+                        using (var importDlg = new OfflineBundleImportDialog(autoBundle, root))
+                        {
+                            importDlg.ShowDialog(this);
+                            if (importDlg.ImportSucceeded)
+                            {
+                                if (!string.IsNullOrWhiteSpace(importDlg.ImportedTargetDirectory))
+                                {
+                                    root = Path.GetFullPath(importDlg.ImportedTargetDirectory);
+                                    SaveLauncherRoot(pathsPath, root);
+                                }
+                                if (!string.IsNullOrWhiteSpace(importDlg.ImportedModelsDirectory))
+                                {
+                                    LauncherStorage.WriteValue(LauncherStorage.PathsWritePath,
+                                        "models_dir", importDlg.ImportedModelsDirectory);
+                                }
+                                EnsureModelFallback();
+                                RefreshModelHeaderText();
+                                ApplyBasaltVersionLabel();
+                            }
+                        }
+                    }
                     if (NeedsSetup())
                     {
                         await ShowSetupWizardAsync();
@@ -1556,8 +1628,26 @@ namespace BasaltLauncher
                     initialRefreshComplete = true;
                 }
                 StartBackgroundCacheWarmup();
-                await CheckForUpdatesAsync(false);
-                await CheckLauncherUpdateAsync(false);
+                if (!OfflineMode.IsEnabled)
+                {
+                    await CheckForUpdatesAsync(false);
+                    await CheckLauncherUpdateAsync(false);
+                }
+                else
+                {
+                    ApplyOfflineModeUiState(true);
+                }
+            };
+            TrayHost.OfflineSignalHandler = delegate
+            {
+                if (IsDisposed || Disposing) return;
+                BeginInvoke(new Action(async delegate { await ActivateOfflineModeFromSignalAsync(); }));
+            };
+            OfflineMode.ModeChanged += OnOfflineModeChanged;
+            FormClosed += delegate
+            {
+                OfflineMode.ModeChanged -= OnOfflineModeChanged;
+                TrayHost.OfflineSignalHandler = null;
             };
         }
 
@@ -1727,10 +1817,12 @@ namespace BasaltLauncher
             Controls.Add(pageHost);
             Controls.Add(pageHeaderPanel);
             pageHeaderPanel.BringToFront();
+            if (pinButton != null) pinButton.BringToFront();
 
             foreach (Control child in Controls)
             {
-                if (child == null || IsSidebarControl(child) || child == pageHost || child == pageHeaderPanel)
+                if (child == null || IsSidebarControl(child) || child == pageHost ||
+                    child == pageHeaderPanel || child == pinButton)
                     continue;
                 overviewControls.Add(child);
             }
@@ -1776,10 +1868,11 @@ namespace BasaltLauncher
             pageShellBoundsValid = true;
             int padTop = Px(10);
             int headerH = Px(52);
-            pageHeaderPanel.SetBounds(left, padTop, Math.Max(1, contentWidth), headerH);
+            int headerW = Math.Max(Px(160), contentWidth);
+            pageHeaderPanel.SetBounds(left, padTop, headerW, headerH);
             pageBackButton.SetBounds(0, Px(8), Px(34), Px(32));
-            int statusW = Math.Min(Px(172), Math.Max(Px(96), contentWidth / 3));
-            pageStatusButton.SetBounds(Math.Max(0, contentWidth - statusW), Px(8), statusW, Px(32));
+            int statusW = Math.Min(Px(172), Math.Max(Px(96), headerW / 3));
+            pageStatusButton.SetBounds(Math.Max(0, headerW - statusW), Px(8), statusW, Px(32));
             int titleLeft = pageBackArrowVisible ? pageBackButton.Right + Px(8) : 0;
             int titleW = Math.Max(Px(40), pageStatusButton.Left - titleLeft - Px(8));
             pageTitleLabel.SetBounds(titleLeft, Px(6), titleW, Px(36));
@@ -1913,6 +2006,7 @@ namespace BasaltLauncher
                 }
                 activeBranchKey = branch.Key;
                 activePageEntry = entry;
+                CloseReasoningPopup();
                 // Every page hosted in pageHost obeys one visibility rule: only the
                 // active entry may be visible, even if another branch left its pages
                 // marked Visible=true earlier.
@@ -1940,6 +2034,7 @@ namespace BasaltLauncher
                 entry.Page.Visible = true;
                 pageHost.BringToFront();
                 pageHeaderPanel.BringToFront();
+                if (pinButton != null) pinButton.BringToFront();
                 entry.Page.BringToFront();
                 pageHost.PerformLayout();
                 entry.Page.PerformLayout();
@@ -2391,7 +2486,7 @@ namespace BasaltLauncher
         internal DialogResult RunModalPage(B3PageControl page)
         {
             if (page == null || page.IsDisposed) return DialogResult.Cancel;
-            if (!pageShellReady) return page.ShowDialog(null);
+            if (!pageShellReady) return page.ShowDialog(IsHandleCreated && !IsDisposed ? this : null);
             bool createdBranch = false;
             PageBranch branch = ActiveBranch;
             if (branch == null || string.IsNullOrEmpty(activeBranchKey))
@@ -2618,7 +2713,8 @@ namespace BasaltLauncher
             NavigateToPrimary("modelLibrary", delegate
             {
                 string folder = SetupWizardForm.FindModelsFolder(root, false);
-                var library = ModelLibraryForm.CreateHosted(folder, null);
+                var library = ModelLibraryForm.CreateHosted(folder, null, root,
+                    engineChannel, localBasaltVersion);
                 library.FormClosed += delegate
                 {
                     RefreshUpdateNotice();
@@ -2626,6 +2722,26 @@ namespace BasaltLauncher
                 };
                 return library;
             }, UiLanguage.T("模型库", "Model library"), modelLibraryButton);
+        }
+
+        internal void OpenSetupWizardFromChild()
+        {
+            if (IsDisposed || Disposing) return;
+            Task _ = ShowSetupWizardAsync();
+        }
+
+        private void NotifyModelLibraryEngineChanged()
+        {
+            ModelLibraryForm library = ModelLibraryForm.Current;
+            if (library == null || library.IsDisposed || library.Disposing) return;
+            try
+            {
+                string folder = SetupWizardForm.FindModelsFolder(root, false);
+                library.RefreshForEngineChange(root, folder, engineChannel, localBasaltVersion);
+            }
+            catch
+            {
+            }
         }
 
         internal bool BringExistingPage(B3PageControl page)
@@ -2725,7 +2841,8 @@ namespace BasaltLauncher
                 }
                 return true;
             }
-            var library = ModelLibraryForm.CreateHosted(folder, onClosed);
+            var library = ModelLibraryForm.CreateHosted(folder, onClosed, root,
+                engineChannel, localBasaltVersion);
             library.FormClosed += delegate { RefreshUpdateNotice(); };
             bool opened = NavigateToPrimary("modelLibrary", delegate { return library; },
                 UiLanguage.T("模型库", "Model library"), modelLibraryButton);
@@ -2826,6 +2943,7 @@ namespace BasaltLauncher
             const int WmAppCommand = 0x0319;
             const int WmXButtonUp = 0x020C;
             const int AppCommandBrowserBack = 1;
+
             if (message.Msg == WmSysCommand &&
                 (message.WParam.ToInt64() & 0xFFF0) == ScMinimize &&
                 WindowState != FormWindowState.Minimized)
@@ -2865,14 +2983,14 @@ namespace BasaltLauncher
         {
             base.OnLoad(e);
             mainLayoutReady = true;
+            if (TopMost != mainWindowTopMost) TopMost = mainWindowTopMost;
             MinimumSize = SizeFromClientSize(new Size(Px(800), Px(500)));
             ConstrainWindowToWorkingArea();
             ApplyResponsiveLayout();
             TryApplyStartupPrefetch();
             if (startMaximized) WindowState = FormWindowState.Maximized;
             if (startButton != null) ActiveControl = startButton;
-            // Allow shrinking down to the compact 800x500 baseline even though
-            // the default window opens at 800x548.
+            // Allow shrinking down to the compact 800x500 baseline.
             MinimumSize = SizeFromClientSize(new Size(Px(800), Px(500)));
         }
 
@@ -2890,6 +3008,7 @@ namespace BasaltLauncher
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
+            CloseReasoningPopup();
             if (mainLayoutReady && IsHandleCreated)
             {
                 ApplyResponsiveLayout();
@@ -2972,21 +3091,14 @@ namespace BasaltLauncher
             resourcesCard.SuspendLayout();
             try
             {
-                // Top-left collapse toggle + brand lockup. The 32x32 toggle sits at x=12
-            // and keeps its hit target in both states; logo/title start at x>=48
-            // so they never overlap it. Title width is measured against the real
-            // expanded sidebar width so 151px mode never truncates "Basalt".
-            int titleY = Px(Lerp(17f, 20f, v));
+            // Top-left sidebar utility row: collapse toggle on the left, pin button
+            // symmetrically on the right when expanded (brand lockup removed).
+            int toolbarCenter = Px(navTopLog / 2f);
             int toggleSize = Px(32);
-            sidebarToggle.SetBounds(Px(12), titleY + Px(16) - toggleSize / 2, toggleSize, toggleSize);
-            float brandU = UiMotion.Clamp01((expandedSideW / scale - 151f) / 14f);
-            int logoX = Px(Lerp(48f, 50f, brandU));
-            int logoSize = Px(Lerp(20f, 22f, brandU));
-            logoBox.SetBounds(logoX, titleY + Px(16) - logoSize / 2, logoSize, logoSize);
-            int titleX = logoBox.Right + Px(Lerp(5f, 6f, brandU));
-            // Compact 151px rail gives the 70px "Basalt" wordmark two spare pixels.
-            int titleRightPad = Px(Lerp(7f, 8f, brandU));
-            titleLabel.SetBounds(titleX, titleY + Px(1), Math.Max(Px(50), expandedSideW - titleX - titleRightPad), Px(30));
+            int toggleTop = toolbarCenter - toggleSize / 2;
+            sidebarToggle.SetBounds(Px(12), toggleTop, toggleSize, toggleSize);
+            if (logoBox != null) logoBox.Visible = false;
+            if (titleLabel != null) titleLabel.Visible = false;
 
                 B3NavButton[] navButtons = { overviewButton, historyButton, modelLibraryButton, gpuButton, agentButton, lanShareButton, tuningButton, setupButton, settingsButton };
                 for (int i = 0; i < navButtons.Length; i++)
@@ -3021,9 +3133,21 @@ namespace BasaltLauncher
 
                 // Header
                 int headerH = Px(headerHLog);
+                int pinSize = Px(32);
                 int startW = Px(122);
                 int startH = Px(btnHLog);
                 startButton.SetBounds(rightEdge - startW, (headerH - startH) / 2, startW, startH);
+                if (pinButton != null)
+                {
+                    pinButton.OnSidebar = true;
+                    pinButton.Visible = !sidebarCollapsed;
+                    pinButton.TabStop = !sidebarCollapsed;
+                    if (!sidebarCollapsed)
+                    {
+                        int pinWidth = Px(72);
+                        pinButton.SetBounds(navX + navW - pinWidth, toggleTop, pinWidth, pinSize);
+                    }
+                }
 
                 bool showUpdatePill = launcherUpdateNotice != null &&
                     activePageEntry == null &&
@@ -3088,6 +3212,30 @@ namespace BasaltLauncher
                 int ctxMaxW = Math.Max(Px(60), maxHeaderRight - ctxX);
                 int ctxW = Math.Min(ctxMaxW, contextChip.MeasureB3Width(scale));
                 contextChip.SetBounds(ctxX, subY, ctxW, subH);
+                if (reasoningChip != null)
+                {
+                    int row2Gap = Px(10);
+                    int rFullW = reasoningChip.MeasureB3Width(scale, false);
+                    int rCompactW = reasoningChip.MeasureB3Width(scale, true);
+                    int rAvail = Math.Max(0, maxHeaderRight - (contextChip.Right + row2Gap));
+                    bool rCompact = rAvail < rFullW;
+                    if (rAvail < rCompactW)
+                    {
+                        int totalAvail = Math.Max(Px(60), maxHeaderRight - ctxX);
+                        int ctxMin = Math.Min(ctxW, Px(76));
+                        int targetCtxW = Math.Max(ctxMin, totalAvail - row2Gap - rCompactW);
+                        if (targetCtxW < ctxW)
+                        {
+                            ctxW = targetCtxW;
+                            contextChip.SetBounds(ctxX, subY, ctxW, subH);
+                        }
+                        rAvail = Math.Max(0, maxHeaderRight - (contextChip.Right + row2Gap));
+                    }
+                    int rW = Math.Min(rAvail, rCompact ? rCompactW : rFullW);
+                    reasoningChip.Compact = rCompact;
+                    reasoningChip.Visible = rW >= Px(28);
+                    reasoningChip.SetBounds(contextChip.Right + row2Gap, subY, Math.Max(0, rW), subH);
+                }
 
                 // Speed card
                 int speedTop = headerH;
@@ -3434,7 +3582,8 @@ namespace BasaltLauncher
 
             if (!running && !ServerEndpoint.IsFree(ServerEndpoint.Port))
             {
-                int free = ServerEndpoint.FirstFree(ServerEndpoint.Port);
+                int free = ServerEndpoint.AvailablePort();
+                if (free == 0 && ServerEndpoint.FixedPort != 0) return false;
                 if (free > 0 && free != ServerEndpoint.Port)
                 {
                     int prev = ServerEndpoint.Port;
@@ -3624,6 +3773,12 @@ namespace BasaltLauncher
                         {
                             await Task.Delay(150);
                             spin++;
+                        }
+                        if (busy && stoppingToStandby)
+                        {
+                            tcs.TrySetResult(new OnDemandWakeResult { Ready = false,
+                                ErrorMessage = UiLanguage.T("正在休眠，请稍后重试。", "Standby in progress. Please retry shortly.") });
+                            return;
                         }
                         if (running && engineInternalPort > 0)
                         {
@@ -4216,6 +4371,7 @@ namespace BasaltLauncher
             if (!SavePreferences()) throw new IOException("无法保存控制台配置，请检查目录写入权限。");
 
             UpdateContextSelection();
+            NotifyModelLibraryEngineChanged();
             if (running || (restart && wizard.HasModel)) return;
             SetStopped();
             if (wizard.GeneratedConfigCount > 0)
@@ -4456,7 +4612,7 @@ namespace BasaltLauncher
                 footerLabel.Text = "默认目录已设置 · 点“配置向导”";
                 footerLabel.ForeColor = DashboardPalette.Warning;
             }
-            else if (wizardSaved)
+            else if (wizardSaved && !OfflineMode.IsEnabled)
             {
                 Task _ = CheckForUpdatesAsync(false);
             }
@@ -4535,6 +4691,7 @@ namespace BasaltLauncher
                 pageHeaderPanel.Invalidate(true);
             }
             ApplyThemeToCachedPages();
+            if (pinButton != null) pinButton.Invalidate();
             ApplyWindowTheme(true);
             Invalidate(true);
         }
@@ -4564,9 +4721,16 @@ namespace BasaltLauncher
                         PerformanceOverlayPreference.Enabled,
                         openWebOnStart);
                     settingsPage = dialog;
+                    dialog.PortLocked = delegate { return busy || running || IsOnDemandProxyActive(); };
                     dialog.AutoStopPolicyLocked = busy;
                     dialog.SettingsSaved += delegate(SettingsForm saved)
                     {
+                        if (saved.PreviousPort != ServerEndpoint.Port)
+                        {
+                            UpdateEndpointText();
+                            SetStopped();
+                            try { AgentPresets.Retarget(saved.PreviousPort, ServerEndpoint.Port); } catch { }
+                        }
                         int previousAutoStopSec = EffectiveAutoStopSeconds();
                         bool previousWake = onDemandWakeEnabled;
                         openWebOnStart = saved.SelectedOpenWebOnStart;
@@ -5083,6 +5247,66 @@ namespace BasaltLauncher
 
         internal bool SidebarCollapsed { get { return sidebarCollapsed; } }
         internal B3SidebarToggle SidebarToggleButton { get { return sidebarToggle; } }
+        internal bool MainWindowTopMost { get { return mainWindowTopMost; } }
+        internal B3PinButton PinWindowButton { get { return pinButton; } }
+
+        internal void ToggleMainWindowTopMost()
+        {
+            SetMainWindowTopMost(!mainWindowTopMost, true);
+        }
+
+        internal bool SetMainWindowTopMost(bool enabled, bool persist)
+        {
+            mainWindowTopMost = enabled;
+            if (TopMost != enabled)
+            {
+                TopMost = enabled;
+            }
+            if (pinButton != null)
+            {
+                pinButton.Pinned = enabled;
+            }
+            UpdatePinButtonText();
+            if (!persist) return true;
+            try
+            {
+                bool saved = LauncherStorage.UpdateValues(prefsPath, new[]
+                {
+                    new KeyValuePair<string, string>("main_window_topmost", enabled ? "1" : "0")
+                });
+                if (!saved && footerLabel != null && !footerLabel.IsDisposed)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                    footerLabel.Text = UiLanguage.T(
+                        "已临时切换窗口置顶，但未能保存设置，请检查写入权限。",
+                        "Window pin updated for this session, but failed to save preference.");
+                }
+                return saved;
+            }
+            catch
+            {
+                if (footerLabel != null && !footerLabel.IsDisposed)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                    footerLabel.Text = UiLanguage.T(
+                        "已临时切换窗口置顶，但未能保存设置，请检查写入权限。",
+                        "Window pin updated for this session, but failed to save preference.");
+                }
+                return false;
+            }
+        }
+
+        private void UpdatePinButtonText()
+        {
+            if (pinButton == null) return;
+            string label = mainWindowTopMost
+                ? UiLanguage.T("取消置顶", "Unpin window")
+                : UiLanguage.T("窗口置顶", "Pin window on top");
+            pinButton.AccessibleName = label;
+            pinButton.AccessibleDescription = label;
+            pinButton.Invalidate();
+            if (footerTip != null) footerTip.SetToolTip(pinButton, label);
+        }
 
         /// <summary>
         /// B3-III sidebar collapse. Instant, single-pass relayout (no frame-by-frame
@@ -5099,6 +5323,7 @@ namespace BasaltLauncher
                 contextPopup = null;
                 openPopup.Close();
             }
+            CloseReasoningPopup();
             Control focused = FindDeepFocused(this);
             bool focusWasInSidebar = IsSidebarControl(focused);
             sidebarCollapsed = collapsed;
@@ -5137,7 +5362,7 @@ namespace BasaltLauncher
                    control == gpuButton || control == agentButton || control == lanShareButton ||
                    control == tuningButton || control == setupButton || control == settingsButton ||
                    control == launcherUpdateButton || control == updateButton ||
-                   control == sidebarToggle || control == logoBox || control == titleLabel;
+                   control == sidebarToggle || control == pinButton || control == logoBox || control == titleLabel;
         }
 
         /// <summary>
@@ -5148,9 +5373,14 @@ namespace BasaltLauncher
         /// </summary>
         private void ApplySidebarVisibility()
         {
-            bool showBrand = !sidebarCollapsed;
-            if (logoBox != null) logoBox.Visible = showBrand;
-            if (titleLabel != null) titleLabel.Visible = showBrand;
+            if (logoBox != null) logoBox.Visible = false;
+            if (titleLabel != null) titleLabel.Visible = false;
+            if (pinButton != null)
+            {
+                pinButton.Visible = !sidebarCollapsed;
+                pinButton.TabStop = !sidebarCollapsed;
+                pinButton.Invalidate();
+            }
             B3NavButton[] navs = { overviewButton, historyButton, modelLibraryButton, gpuButton, agentButton,
                 lanShareButton, tuningButton, setupButton, settingsButton };
             for (int i = 0; i < navs.Length; i++)
@@ -5210,16 +5440,19 @@ namespace BasaltLauncher
                 }
             }
             B3Backdrop.PaintMainWindowGlow(e.Graphics, sideW, rect.Width, rect.Height, EffectiveScale);
-            if (sideW <= 0) return;
+
             using (var lineBrush = new SolidBrush(DashboardPalette.Line))
             {
-                int divX = currentSideDivX > 0 ? currentSideDivX : Px(21);
-                int divW = Math.Max(1, sideW - divX * 2);
-                e.Graphics.FillRectangle(lineBrush, sideW - 1, 0, 1, rect.Height);
-                if (sidebarDividerTopY > 0)
-                    e.Graphics.FillRectangle(lineBrush, divX, sidebarDividerTopY, divW, 1);
-                if (sidebarDividerBottomY > 0)
-                    e.Graphics.FillRectangle(lineBrush, divX, sidebarDividerBottomY, divW, 1);
+                if (sideW > 0)
+                {
+                    int divX = currentSideDivX > 0 ? currentSideDivX : Px(21);
+                    int divW = Math.Max(1, sideW - divX * 2);
+                    e.Graphics.FillRectangle(lineBrush, sideW - 1, 0, 1, rect.Height);
+                    if (sidebarDividerTopY > 0)
+                        e.Graphics.FillRectangle(lineBrush, divX, sidebarDividerTopY, divW, 1);
+                    if (sidebarDividerBottomY > 0)
+                        e.Graphics.FillRectangle(lineBrush, divX, sidebarDividerBottomY, divW, 1);
+                }
             }
         }
 
@@ -5330,6 +5563,405 @@ namespace BasaltLauncher
             contextChip.Text = ContextPresets.ChipText(contextChip.Yarn ? null : info,
                 selectedContext, liveContextTokens);
             contextChip.Invalidate();
+            UpdateReasoningSelection(false);
+        }
+
+        private void CloseReasoningPopup()
+        {
+            if (reasoningPopup != null && !reasoningPopup.IsDisposed && reasoningPopup.Visible)
+            {
+                ReasoningEffortPopup openPopup = reasoningPopup;
+                reasoningPopup = null;
+                openPopup.Close();
+            }
+        }
+
+        private bool OwnsReasoningService(ServerState state)
+        {
+            if (!appliedReasoningManagedByConsole || reasoningOwner == null ||
+                !ReferenceEquals(reasoningOwner, serverProcess) || state == null ||
+                !ReasoningEffort.SameService(selectedModelAlias, reasoningServerStarted,
+                    state.ModelId, state.ServerStarted)) return false;
+            try { return !reasoningOwner.HasExited; }
+            catch (InvalidOperationException) { return false; }
+            catch (System.ComponentModel.Win32Exception) { return false; }
+        }
+
+        private void ClearAppliedReasoningState()
+        {
+            if (appliedReasoningManagedByConsole) ReasoningEffort.InvalidateEngineCache(root);
+            reasoningOwner = null;
+            reasoningServerStarted = 0;
+            appliedReasoningEffort = null;
+            appliedReasoningManagedByConsole = false;
+            liveServerDefaultEffort = "";
+            reasoningPendingRestart = false;
+            hasPendingLaunchReasoning = false;
+            pendingLaunchReasoningEffort = null;
+            if (reasoningChip != null && !reasoningChip.IsDisposed)
+            {
+                reasoningChip.PendingRestart = false;
+                reasoningChip.Invalidate();
+            }
+        }
+
+        private string CurrentEffectiveReasoningDisplay(ReasoningCapabilities caps)
+        {
+            if (running && appliedReasoningManagedByConsole)
+            {
+                if (!string.IsNullOrEmpty(appliedReasoningEffort))
+                    return ReasoningEffort.DisplayLabel(appliedReasoningEffort);
+                if (!string.IsNullOrEmpty(liveServerDefaultEffort))
+                    return ReasoningEffort.DisplayLabel(liveServerDefaultEffort) +
+                        UiLanguage.T("（默认）", " (default)");
+                return UiLanguage.T("沿用原配置", "Use config");
+            }
+            if (!string.IsNullOrEmpty(selectedReasoningEffort))
+                return ReasoningEffort.DisplayLabel(selectedReasoningEffort);
+            return UiLanguage.T("沿用原配置", "Use config");
+        }
+
+        private void UpdateReasoningSelection(bool showFallbackNotice)
+        {
+            if (reasoningChip == null || reasoningChip.IsDisposed) return;
+            BasaltModelInfo info = ContextPresets.Inspect(selectedModelPath);
+            ReasoningCapabilities caps = ReasoningEffort.ResolveCapabilities(root, info, selectedModelAlias);
+            bool hasModel = info != null && info.Valid;
+            string saved = hasModel ? (selectedReasoningEffort ?? "") : "";
+            ReasoningLaunchResolution resolution = hasModel
+                ? ReasoningEffort.ResolveForLaunch(root, info, selectedModelAlias, saved)
+                : new ReasoningLaunchResolution { Capabilities = caps };
+
+            bool isPending = false;
+            if (running && appliedReasoningManagedByConsole && hasModel)
+            {
+                string nextEff = resolution.FallbackTriggered ? "" : (resolution.EffectiveOverride ?? "");
+                string curEff = appliedReasoningEffort ?? "";
+                isPending = !string.Equals(nextEff, curEff, StringComparison.Ordinal);
+            }
+            reasoningPendingRestart = isPending;
+
+            string displayVal = (!hasModel || caps.RuntimeMissing)
+                ? "—"
+                : (!caps.CanSelect
+                    ? UiLanguage.T("不支持", "N/A")
+                    : (resolution.FallbackTriggered
+                        ? ReasoningEffort.ShortValueLabel("")
+                        : ReasoningEffort.ShortValueLabel(saved)));
+            reasoningChip.ValueText = displayVal;
+            reasoningChip.OverrideActive = hasModel && caps.CanSelect && !resolution.FallbackTriggered &&
+                !string.IsNullOrEmpty(saved);
+            reasoningChip.PendingRestart = isPending;
+            reasoningChip.Enabled = !busy && hasModel && caps.CanSelect;
+            reasoningChip.Text = UiLanguage.T("思考 ", "Think ") + displayVal;
+
+            string tip;
+            if (!hasModel)
+            {
+                tip = UiLanguage.T("请先选择模型，再设置默认思考强度",
+                    "Select a model before choosing default reasoning effort");
+            }
+            else if (!caps.CanSelect)
+            {
+                tip = caps.UnavailableReason;
+            }
+            else if (resolution.FallbackTriggered)
+            {
+                tip = resolution.FallbackReason;
+            }
+            else if (isPending)
+            {
+                tip = UiLanguage.T(
+                    "当前：" + CurrentEffectiveReasoningDisplay(caps) + " · 下次启动：" +
+                        ReasoningEffort.DisplayLabel(saved) + "\n" + ReasoningEffort.DefaultHintText(),
+                    "Active: " + CurrentEffectiveReasoningDisplay(caps) + " · Next start: " +
+                        ReasoningEffort.DisplayLabel(saved) + "\n" + ReasoningEffort.DefaultHintText());
+            }
+            else
+            {
+                tip = UiLanguage.T("默认思考强度：", "Default reasoning effort: ") +
+                    ReasoningEffort.DisplayLabel(saved) +
+                    (string.IsNullOrEmpty(saved) && !string.IsNullOrEmpty(liveServerDefaultEffort)
+                        ? UiLanguage.T("（当前服务默认：" + ReasoningEffort.DisplayLabel(liveServerDefaultEffort) + "）",
+                            " (server default: " + ReasoningEffort.DisplayLabel(liveServerDefaultEffort) + ")")
+                        : "") +
+                    "\n" + ReasoningEffort.DefaultHintText();
+            }
+            reasoningChip.AccessibleName = UiLanguage.T("默认思考强度 ", "Default reasoning effort ") +
+                (hasModel && caps.CanSelect ? ReasoningEffort.DisplayLabel(resolution.FallbackTriggered ? "" : saved) : displayVal);
+            reasoningChip.AccessibleDescription = tip;
+            if (footerTip != null) footerTip.SetToolTip(reasoningChip, tip);
+
+            if (showFallbackNotice && hasModel && resolution.FallbackTriggered && footerLabel != null && !footerLabel.IsDisposed)
+            {
+                string scope = ReasoningEffort.ModelScopeKey(root, info, selectedModelAlias) + "|" + saved;
+                if (!string.Equals(reasoningFallbackNoticeScope, scope, StringComparison.Ordinal))
+                {
+                    reasoningFallbackNoticeScope = scope;
+                    footerLabel.Text = resolution.FallbackReason;
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                }
+            }
+            if (mainLayoutReady && IsHandleCreated && !busy)
+            {
+                // Keep header bounds tight when switching between labels like "原配置" / "低" / "不支持".
+                int oldW = reasoningChip.Width;
+                int desired = reasoningChip.MeasureB3Width(EffectiveScale, reasoningChip.Compact);
+                if (Math.Abs(desired - oldW) > 3)
+                    ApplyResponsiveLayout();
+            }
+            reasoningChip.Invalidate();
+        }
+
+        private ReasoningLaunchResolution ResolveCurrentReasoningLaunch(BasaltModelInfo info,
+            Dictionary<string, object> selected = null, Dictionary<string, object> engine = null)
+        {
+            string saved = selectedReasoningEffort ?? "";
+            if (info == null || !info.Valid)
+            {
+                return new ReasoningLaunchResolution
+                {
+                    SavedPreference = saved,
+                    Capabilities = ReasoningEffort.ResolveCapabilities(root, info, selectedModelAlias)
+                };
+            }
+            return ReasoningEffort.ResolveForLaunch(root, info, selectedModelAlias, saved, selected, engine);
+        }
+
+        private void ShowReasoningMenu()
+        {
+            if (busy || reasoningChip == null) return;
+            if (reasoningPopup != null && !reasoningPopup.IsDisposed && reasoningPopup.Visible)
+            {
+                CloseReasoningPopup();
+                return;
+            }
+            if (contextPopup != null && !contextPopup.IsDisposed && contextPopup.Visible)
+            {
+                ContextSelectorPopup openCtx = contextPopup;
+                contextPopup = null;
+                openCtx.Close();
+            }
+
+            BasaltModelInfo info = ContextPresets.Inspect(selectedModelPath);
+            if (info == null || !info.Valid)
+            {
+                UpdateReasoningSelection(false);
+                footerLabel.Text = UiLanguage.T("请先选择模型，再设置默认思考强度。",
+                    "Select a model before choosing default reasoning effort.");
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                return;
+            }
+            ReasoningCapabilities caps = ReasoningEffort.ResolveCapabilities(root, info, selectedModelAlias);
+            if (!caps.CanSelect)
+            {
+                UpdateReasoningSelection(false);
+                footerLabel.Text = caps.UnavailableReason;
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                return;
+            }
+
+            string manualEffort;
+            long manualBudget;
+            InspectActivePresetReasoning(out manualEffort, out manualBudget);
+
+            var options = new List<ReasoningSelectorItem>();
+            options.Add(new ReasoningSelectorItem("", ReasoningEffort.DisplayLabel("")));
+            for (int i = 0; i < caps.AllowedLevels.Length; i++)
+            {
+                string lvl = caps.AllowedLevels[i];
+                options.Add(new ReasoningSelectorItem(lvl, ReasoningEffort.DisplayLabel(lvl)));
+            }
+
+            string effectiveSelected = caps.SupportsLevel(selectedReasoningEffort) ? (selectedReasoningEffort ?? "") : "";
+            string pendingBanner = "";
+            if (reasoningPendingRestart && running && appliedReasoningManagedByConsole)
+            {
+                pendingBanner = UiLanguage.T(
+                    "当前：" + CurrentEffectiveReasoningDisplay(caps) + " · 下次启动：" +
+                        ReasoningEffort.DisplayLabel(effectiveSelected),
+                    "Active: " + CurrentEffectiveReasoningDisplay(caps) + " · Next: " +
+                        ReasoningEffort.DisplayLabel(effectiveSelected));
+            }
+            string hint = ReasoningEffort.DefaultHintText();
+            if (manualBudget > 0)
+            {
+                hint += "\n" + UiLanguage.T(
+                    "配置含手动思考预算，原字段将保留",
+                    "Manual reasoning budget in config will be preserved");
+            }
+
+            float scale = UiScale.For(reasoningChip);
+            Rectangle working = Screen.FromControl(this).WorkingArea;
+            Rectangle host = RectangleToScreen(ClientRectangle);
+            Rectangle bounds = Rectangle.Intersect(host, working);
+            if (bounds.Width <= 0 || bounds.Height <= 0) bounds = host;
+            int gap = (int)Math.Round(8 * scale);
+            Rectangle anchor = reasoningChip.RectangleToScreen(reasoningChip.ClientRectangle);
+
+            var popup = new ReasoningEffortPopup(
+                options, effectiveSelected, pendingBanner, reasoningPendingRestart && running && appliedReasoningManagedByConsole,
+                hint, scale, reasoningChip);
+            popup.OptionChosen += async delegate(string chosen)
+            {
+                await OnReasoningEffortChosenAsync(chosen);
+            };
+            popup.RestartRequested += async delegate
+            {
+                await RestartForReasoningEffortAsync();
+            };
+            popup.FormClosed += delegate
+            {
+                if (reasoningChip != null && !reasoningChip.IsDisposed)
+                    reasoningChip.Expanded = false;
+                if (reasoningPopup == popup) reasoningPopup = null;
+            };
+            reasoningPopup = popup;
+
+            popup.Location = PlaceContextPopup(anchor, popup.Size, bounds, gap);
+            reasoningChip.Expanded = true;
+            popup.Show(this);
+        }
+
+        private void InspectActivePresetReasoning(out string manualEffort, out long manualBudget)
+        {
+            manualEffort = "";
+            manualBudget = 0;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(selectedModelPath))
+                    return;
+                string presetPath = Path.Combine(root, Contexts[selectedContext].Config);
+                if (!File.Exists(presetPath)) return;
+                Dictionary<string, object> doc = LauncherConfig.Read(presetPath);
+                var models = doc.ContainsKey("models") ? doc["models"] as System.Collections.IList : null;
+                Dictionary<string, object> selected = models != null
+                    ? ModelIdentity.Find(models, root, selectedModelPath, selectedModelAlias)
+                    : null;
+                var engine = doc.ContainsKey("engine") ? doc["engine"] as Dictionary<string, object> : null;
+                ReasoningEffort.InspectPresetKeys(selected, engine, out manualEffort, out manualBudget);
+            }
+            catch { }
+        }
+
+        private async Task OnReasoningEffortChosenAsync(string value)
+        {
+            UiSyncContext.Ensure();
+            if (busy) return;
+            string norm = ReasoningEffort.NormalizeValue(value);
+            if (norm == null) return;
+            BasaltModelInfo info = ContextPresets.Inspect(selectedModelPath);
+            if (info == null || !info.Valid) return;
+
+            ReasoningCapabilities caps = ReasoningEffort.ResolveCapabilities(root, info, selectedModelAlias);
+            if (!caps.CanSelect || !caps.SupportsLevel(norm))
+            {
+                UpdateReasoningSelection(true);
+                return;
+            }
+
+            selectedReasoningEffort = norm;
+            reasoningFallbackNoticeScope = "";
+            bool saved = ReasoningEffort.SavePreference(root, info, selectedModelAlias, norm);
+            UpdateReasoningSelection(false);
+
+            string manualEffort;
+            long manualBudget;
+            InspectActivePresetReasoning(out manualEffort, out manualBudget);
+            bool budgetConflict = manualBudget > 0 && string.Equals(norm, "none", StringComparison.Ordinal);
+
+            if (!saved)
+            {
+                footerLabel.Text = UiLanguage.T(
+                    "已临时选择思考强度，但未能保存偏好。",
+                    "Reasoning effort updated for this session, but could not save preference.");
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                return;
+            }
+
+            if (running && appliedReasoningManagedByConsole)
+            {
+                if (reasoningPendingRestart)
+                {
+                    footerLabel.Text = UiLanguage.T(
+                        "默认思考强度：当前 " + CurrentEffectiveReasoningDisplay(caps) +
+                            " · 下次启动 " + ReasoningEffort.DisplayLabel(norm) +
+                            "（可在菜单中重启生效）",
+                        "Default effort: active " + CurrentEffectiveReasoningDisplay(caps) +
+                            " · next start " + ReasoningEffort.DisplayLabel(norm) +
+                            " (restart from menu to apply)");
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                }
+                else
+                {
+                    footerLabel.Text = budgetConflict
+                        ? UiLanguage.T("配置含手动思考预算，原字段已保留；关闭思考优先于预算。",
+                            "Manual reasoning budget preserved; thinking off takes precedence.")
+                        : UiLanguage.T("默认思考强度已恢复为当前运行值。",
+                            "Default reasoning effort matches the running service.");
+                    footerLabel.ForeColor = budgetConflict
+                        ? DashboardPalette.Warning
+                        : Color.FromArgb(78, 211, 154);
+                }
+            }
+            else if (budgetConflict)
+            {
+                footerLabel.Text = UiLanguage.T(
+                    "配置含手动思考预算，原字段已保留；关闭思考优先于预算。",
+                    "Manual reasoning budget preserved; thinking off takes precedence.");
+                footerLabel.ForeColor = DashboardPalette.Warning;
+            }
+            else
+            {
+                footerLabel.Text = UiLanguage.T(
+                    "默认思考强度已设为「" + ReasoningEffort.DisplayLabel(norm) + "」，下次启动生效。",
+                    "Default reasoning effort set to " + ReasoningEffort.DisplayLabel(norm) + " for next start.");
+                footerLabel.ForeColor = Color.FromArgb(78, 211, 154);
+            }
+            await Task.CompletedTask;
+        }
+
+        internal bool RestoreReasoningPreference(string previous)
+        {
+            selectedReasoningEffort = previous ?? "";
+            bool saved = ReasoningEffort.SavePreference(root,
+                ContextPresets.Inspect(selectedModelPath), selectedModelAlias, selectedReasoningEffort);
+            UpdateReasoningSelection(false);
+            return saved;
+        }
+
+        private async Task RestartForReasoningEffortAsync()
+        {
+            if (busy || !running || !appliedReasoningManagedByConsole || !reasoningPendingRestart)
+                return;
+            string prompt = UiLanguage.T(
+                "重启服务以应用新的默认思考强度（" + ReasoningEffort.DisplayLabel(selectedReasoningEffort) +
+                    "）？\n\n重启会中断当前请求。",
+                "Restart the service to apply default reasoning effort (" +
+                    ReasoningEffort.DisplayLabel(selectedReasoningEffort) +
+                    ")?\n\nRestarting interrupts active requests.");
+            if (UiPrompt.Show(this, prompt, UiLanguage.T("重启生效", "Restart to apply"),
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            {
+                return;
+            }
+            // The confirmation dialog runs a nested message loop. Recheck ownership
+            // before stopping anything, including after an external replacement.
+            if (busy || !running || !reasoningPendingRestart || !OwnsReasoningService(lastState)) return;
+            string previous = appliedReasoningEffort ?? "";
+            bool restoredPreference = true;
+            await ApplyServiceSettingsAsync(UiLanguage.T("默认思考强度", "Default reasoning effort"),
+                delegate { }, delegate
+                {
+                    restoredPreference = RestoreReasoningPreference(previous);
+                });
+            if (!restoredPreference)
+            {
+                footerLabel.Text = UiLanguage.T("已在本次会话恢复原思考强度，但偏好保存失败。",
+                    "Previous effort restored for this session only. Saving failed.");
+                footerLabel.ForeColor = DashboardPalette.Warning;
+            }
         }
 
         internal List<ContextSelectorItem> BuildContextItems(BasaltModelInfo info)
@@ -5358,6 +5990,7 @@ namespace BasaltLauncher
                 openPopup.Close();
                 return;
             }
+            CloseReasoningPopup();
 
             BasaltModelInfo info = ContextPresets.Inspect(selectedModelPath);
             if (info == null || !info.Valid)
@@ -5457,8 +6090,9 @@ namespace BasaltLauncher
                 if (initial && !serviceDiscoveryDone)
                 {
                     serviceDiscoveryDone = true;
+                    int beforeDiscovery = ServerEndpoint.Port;
                     int discovered = await Task.Run(() => DiscoverServicePort());
-                    if (discovered > 0)
+                    if (discovered > 0 && beforeDiscovery == ServerEndpoint.Port && ServerEndpoint.FixedPort == 0)
                     {
                         if (discovered != ServerEndpoint.Port)
                         {
@@ -5541,6 +6175,7 @@ namespace BasaltLauncher
                     requestBusy = false;
                     lastState = null;
                     engineInternalPort = 0;
+                    if (appliedReasoningManagedByConsole) ClearAppliedReasoningState();
                     if (runtimeStopped && IsOnDemandProxyActive())
                     {
                         StopOnDemandProxy();
@@ -5588,7 +6223,10 @@ namespace BasaltLauncher
                     return;
                 }
 
-                ServerState state = await Task.Run(() => FetchState());
+                // Avoid sending credentials to an unrelated listener on a fixed port.
+                ServerState state = await Task.Run(() =>
+                    ServerEndpoint.FixedPort != 0 && !running && !IsOnDemandProxyActive() && !HasBasaltListener()
+                        ? null : FetchState());
                 if (busy && !force)
                 {
                     return;
@@ -5632,7 +6270,10 @@ namespace BasaltLauncher
                     ClearActualLanState();
                     // No confirmed Basalt identity. Leave the listener alone.
                     SetStopped();
-                    detailLabel.Text = UiLanguage.T(
+                    detailLabel.Text = ServerEndpoint.FixedPort != 0
+                        ? UiLanguage.T("固定端口 " + ServerEndpoint.Port + " 已占用，请释放端口或在设置中更改。",
+                            "Port " + ServerEndpoint.Port + " is in use. Free it or change it in Settings.")
+                        : UiLanguage.T(
                         "无法确认服务 · " + ServerEndpoint.Port + " 已占用，启动时会自动换端口。",
                         "Unconfirmed service on port " + ServerEndpoint.Port + ". Starting will use another free port.");
                     return;
@@ -5680,6 +6321,19 @@ namespace BasaltLauncher
                 serviceTrace.State(state.Status, state.LiveState, state.Context, state.ContextUsed,
                     state.Queued, state.CompletedRequests, state.Gpus);
             loaded = state.Status == "loaded" && !state.Asleep;
+            if (appliedReasoningManagedByConsole && !OwnsReasoningService(state))
+                ClearAppliedReasoningState();
+            if (appliedReasoningManagedByConsole && state.SupportedReasoningEfforts != null &&
+                state.SupportedReasoningEfforts.Length > 0)
+            {
+                BasaltModelInfo obsInfo = ContextPresets.Inspect(selectedModelPath);
+                if (obsInfo != null && obsInfo.Valid)
+                {
+                    ReasoningEffort.RecordLiveObservation(root, obsInfo, selectedModelAlias,
+                        state.SupportedReasoningEfforts, state.DefaultReasoningEffort);
+                }
+                liveServerDefaultEffort = ReasoningEffort.NormalizeValue(state.DefaultReasoningEffort) ?? "";
+            }
             try { TryCapturePoolWorkerEvidence(state); } catch { }
             try { UpdateRunHistoryFromState(state); } catch { }
             requestBusy = state.LiveState == "reading" || state.LiveState == "generating" || state.Queued > 0;
@@ -6856,8 +7510,8 @@ namespace BasaltLauncher
                 ? UiLanguage.T("唤醒中", "Waking")
                 : UiLanguage.T("启动中", "Starting");
             detailLabel.Text = startupStage.Text + " · " + startupPercent.Text;
-            startupProgress.Value = rounded;
             SetStartupView(true);
+            startupProgress.Value = rounded;
             startupMilestones.SetProgress(phase, false, startupSubtitle.Text);
             TrayHost.Update(this, detailLabel.Text);
             ApplyResponsiveLayout();
@@ -7107,6 +7761,17 @@ namespace BasaltLauncher
             if (contextChip != null)
             {
                 contextChip.Enabled = enabled;
+            }
+            if (reasoningChip != null)
+            {
+                if (enabled && !busy)
+                {
+                    UpdateReasoningSelection(false);
+                }
+                else
+                {
+                    reasoningChip.Enabled = false;
+                }
             }
             if (modelButton != null)
             {
@@ -7631,7 +8296,8 @@ namespace BasaltLauncher
                                 Dictionary<string, object> launchDoc = LauncherConfig.DocumentForLaunch(
                                     root, Contexts[selectedContext].Config, selectedModelPath,
                                     selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards,
-                                    YarnSelected(info, selectedContext), LaunchPeerReserve(gpus, proposed));
+                                    YarnSelected(info, selectedContext), LaunchPeerReserve(gpus, proposed),
+                                    null, null, false, ResolveCurrentReasoningLaunch(info).EffectiveOverride);
                                 string message;
                                 bool ready = CheckGpuReady(info, proposed, launchCards, launchDoc, out message);
                                 return Tuple.Create(ready, message);
@@ -8439,6 +9105,16 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             lastStartupFailure = null;
             lastStartupCleanupFailed = false;
             exitReported = false;
+            ReasoningLaunchResolution frozenReasoning = ResolveCurrentReasoningLaunch(contextInfo);
+            pendingLaunchReasoningEffort = frozenReasoning.EffectiveOverride ?? "";
+            hasPendingLaunchReasoning = true;
+            if (serviceTrace != null)
+            {
+                serviceTrace.Step("思考强度",
+                    "saved=" + (string.IsNullOrEmpty(frozenReasoning.SavedPreference) ? "config" : frozenReasoning.SavedPreference) +
+                    " launch=" + (string.IsNullOrEmpty(pendingLaunchReasoningEffort) ? "config" : pendingLaunchReasoningEffort),
+                    frozenReasoning.FallbackTriggered ? frozenReasoning.FallbackReason : frozenReasoning.ConflictNote);
+            }
             var attempt = new StartupAttempt(allowCancel);
             activeStartupAttempt = attempt;
             attempt.RecordPortBeforeStart(previousPort);
@@ -8502,7 +9178,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                                     Dictionary<string, object> launchDoc = LauncherConfig.DocumentForLaunch(
                                         root, Contexts[selectedContext].Config, selectedModelPath,
                                         selectedModelAlias, ServerEndpoint.Port, lanShareEnabled, launchCards,
-                                        YarnSelected(launchInfo, selectedContext), peerReserve, null, cards);
+                                        YarnSelected(launchInfo, selectedContext), peerReserve, null, cards, false,
+                                        pendingLaunchReasoningEffort);
                                     ready = CheckGpuReady(launchInfo, cards, launchCards, launchDoc, out message, serviceTrace);
                                 }
                                 catch (Exception ex)
@@ -8572,11 +9249,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         }
                         else
                         {
-                            int startPort = ServerEndpoint.FirstFree(ServerEndpoint.Port);
+                            int startPort = ServerEndpoint.AvailablePort();
                             if (startPort == 0)
                             {
                                 throw new InvalidOperationException(
-                                    ServerEndpoint.PoolLabel + "端口都被占用");
+                                    ServerEndpoint.FixedPort != 0
+                                        ? UiLanguage.T("固定端口 " + ServerEndpoint.Port + " 已占用或不可用，请在设置中更改。",
+                                            "Port " + ServerEndpoint.Port + " is unavailable. Change it in Settings.")
+                                        : ServerEndpoint.PoolLabel + "端口都被占用");
                             }
                             if (startPort != ServerEndpoint.Port)
                             {
@@ -8791,6 +9471,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                                     ReportStartupFailure(false, readyExit);
                                     return StartupOutcome.Failed;
                                 }
+                                if (hasPendingLaunchReasoning)
+                                {
+                                    appliedReasoningEffort = pendingLaunchReasoningEffort ?? "";
+                                    reasoningOwner = serverProcess;
+                                    reasoningServerStarted = state.ServerStarted;
+                                    appliedReasoningManagedByConsole = true;
+                                    hasPendingLaunchReasoning = false;
+                                }
                                 ApplyServerState(state, false);
                                 int readyPort = ServerEndpoint.Port;
                                 serviceTrace.Step("服务就绪", "端口 " + readyPort, "status=" + state.Status + " context=" + state.Context);
@@ -8839,6 +9527,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             finally
             {
+                hasPendingLaunchReasoning = false;
+                pendingLaunchReasoningEffort = null;
                 attempt.Finish();
                 if (ReferenceEquals(activeStartupAttempt, attempt))
                 {
@@ -9188,8 +9878,28 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             SetOperationBusy(true);
             try
             {
+                if (stoppingToStandby && !requestBusy)
+                {
+                    OnDemandProxy proxy;
+                    lock (onDemandProxyGate) { proxy = onDemandProxy; }
+                    if (proxy != null && proxy.ActiveConnections > 0)
+                    {
+                        lastServiceActivityUtc = DateTime.UtcNow;
+                        stopReasonHint = "manual_stop";
+                        return;
+                    }
+                }
                 SetBusy(enterStandby ? UiLanguage.T("正在休眠释放显存", "Sleeping to free VRAM") : "正在停止服务");
                 startButton.Text = enterStandby ? UiLanguage.T("休眠中…", "Sleeping…") : UiLanguage.T("停止中…", "Stopping…");
+                if (stoppingToStandby && !requestBusy && engineInternalPort > 0 &&
+                    await PrepareStandbyAsync(engineInternalPort) == UnloadResult.Busy)
+                {
+                    stopReasonHint = "manual_stop";
+                    lastServiceActivityUtc = DateTime.UtcNow;
+                    SetOperationBusy(false);
+                    await RefreshAsync(false, true, true);
+                    return;
+                }
                 startButton.Icon = FlatIcon.Stop;
                 bool stopped = await StopServerInternalAsync(
                     stopReasonHint ?? "manual_stop", stoppingToStandby);
@@ -9203,6 +9913,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 running = false;
                 loaded = false;
                 requestBusy = false;
+                ClearAppliedReasoningState();
                 if (enterStandby && onDemandWakeEnabled && !NeedsSetup())
                 {
                     EnsureOnDemandProxyRunning();
@@ -9233,11 +9944,37 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             OfferRunHistory(stoppedRun);
         }
 
+        private async Task<UnloadResult> PrepareStandbyAsync(int port)
+        {
+            // Only contact our own loopback engine. The final stop independently
+            // verifies the listener again after this asynchronous operation.
+            try
+            {
+                int pid = FindPidByPort(port);
+                if (pid <= 0) return UnloadResult.Fallback;
+                using (var listener = Process.GetProcessById(pid))
+                {
+                    if (!ServiceIdentity.Matches(listener, root)) return UnloadResult.Fallback;
+                    var timer = Stopwatch.StartNew();
+                    var result = await StandbyUnload.RequestAsync(port, GetProxyLanApiKey());
+                    DiagnosticsLog.Info(DiagnosticsArea.Service, "休眠服务", "模型卸载",
+                        result + " / " + timer.ElapsedMilliseconds + " ms");
+                    return result;
+                }
+            }
+            catch (Exception ex)
+            {
+                DiagnosticsLog.Warn(DiagnosticsArea.Service, "休眠服务", "模型卸载回退", ex.GetType().Name, "");
+                return UnloadResult.Fallback;
+            }
+        }
+
         private void ClearActualLanState()
         {
             lanServiceStateKnown = false;
             lanServiceShareEnabled = false;
             lanServiceApiKey = null;
+            ClearAppliedReasoningState();
         }
 
         private void PreserveOrClearLanStateForStop(bool preserveLanStandby)
@@ -10283,6 +11020,15 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private async Task OnUpdateButtonClickAsync()
         {
             UiSyncContext.Ensure();
+            if (OfflineMode.IsEnabled)
+            {
+                if (footerLabel != null && !IsDisposed)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                    footerLabel.Text = OfflineMode.OfflineVersionStatusText(BasaltVersionLabel());
+                }
+                return;
+            }
             if (updateCheckRunning || updateInProgress || busy || IsSetupBlocking ||
                 launcherUpdateInProgress)
             {
@@ -10337,6 +11083,16 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private async Task OnLauncherUpdateButtonClickAsync()
         {
             UiSyncContext.Ensure();
+            if (OfflineMode.IsEnabled)
+            {
+                if (footerLabel != null && !IsDisposed)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                    footerLabel.Text = OfflineMode.OfflineVersionStatusText(
+                        "v" + LauncherUpdateChecker.CurrentVersion);
+                }
+                return;
+            }
             if (launcherUpdateCheckRunning || launcherUpdateInProgress || updateInProgress ||
                 busy || IsSetupBlocking)
             {
@@ -10395,6 +11151,16 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         /// </summary>
         private async Task<bool> CheckLauncherUpdateAsync(bool manual)
         {
+            if (OfflineMode.IsEnabled)
+            {
+                if (manual && footerLabel != null && !IsDisposed)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                    footerLabel.Text = OfflineMode.OfflineVersionStatusText(
+                        "v" + LauncherUpdateChecker.CurrentVersion);
+                }
+                return false;
+            }
             if (launcherUpdateCheckRunning)
             {
                 return false;
@@ -10471,6 +11237,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 return;
             }
+            if (OfflineMode.IsEnabled)
+            {
+                UiPrompt.Show(this,
+                    UiLanguage.T("已开启离线模式，已阻止打开外部网页。如需访问请关闭离线模式或手动记录地址：\n" + url,
+                        "Offline mode is enabled; external link blocked. Disable offline mode or open manually:\n" + url),
+                    UiLanguage.T("离线模式", "Offline mode"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             try
             {
                 Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
@@ -10485,6 +11259,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async void CheckCatalogOnTimer()
         {
+            if (OfflineMode.IsEnabled) return;
             checkingModels = true;
             nextModelCheckUtc = DateTime.UtcNow.AddMinutes(15);
             try
@@ -10696,6 +11471,15 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async Task RunLauncherUpdateAsync(LauncherReleaseInfo release)
         {
+            if (OfflineMode.IsEnabled)
+            {
+                if (footerLabel != null && !IsDisposed)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                    footerLabel.Text = OfflineMode.DisabledNoticeText();
+                }
+                return;
+            }
             if (release == null || launcherUpdateInProgress || updateInProgress || busy || IsSetupBlocking)
             {
                 return;
@@ -10999,6 +11783,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private void ApplyBasaltVersionLabel()
         {
+            if (!updateInProgress)
+            {
+                NotifyModelLibraryEngineChanged();
+            }
             if (updateButton == null || basaltUpdateAvailable || updateInProgress)
             {
                 return;
@@ -11595,8 +12383,108 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
         }
 
+        private void OnOfflineModeChanged(bool isOffline)
+        {
+            if (IsDisposed || Disposing) return;
+            try
+            {
+                if (InvokeRequired)
+                {
+                    BeginInvoke(new Action(delegate { ApplyOfflineModeUiState(isOffline); }));
+                }
+                else
+                {
+                    ApplyOfflineModeUiState(isOffline);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void ApplyOfflineModeUiState(bool isOffline)
+        {
+            if (IsDisposed) return;
+            if (isOffline)
+            {
+                basaltUpdateAvailable = false;
+                pendingLauncherUpdate = null;
+                pendingCommunity = null;
+                latestReleaseTag = null;
+                if (launcherUpdateButtonActive)
+                {
+                    launcherUpdateButtonActive = false;
+                }
+                RefreshUpdateNotice();
+                if (launcherUpdateButton != null && !launcherUpdateInProgress)
+                {
+                    launcherUpdateButton.Text = LauncherUpdateLabel() +
+                        UiLanguage.T(" · 离线", " · Offline");
+                    launcherUpdateButton.ForeColor = DashboardPalette.Muted;
+                    launcherUpdateButton.BorderColor = Color.Transparent;
+                    launcherUpdateButton.Invalidate();
+                }
+                ApplyBasaltVersionLabel();
+                if (footerLabel != null)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                    footerLabel.Text = OfflineMode.DisabledNoticeText();
+                }
+            }
+            else
+            {
+                if (launcherUpdateButton != null && !launcherUpdateInProgress && pendingLauncherUpdate == null)
+                {
+                    launcherUpdateButton.Text = LauncherUpdateLabel();
+                    launcherUpdateButton.ForeColor = Color.FromArgb(146, 158, 172);
+                    launcherUpdateButton.BorderColor = Color.Transparent;
+                    launcherUpdateButton.Invalidate();
+                }
+                ApplyBasaltVersionLabel();
+                if (footerLabel != null)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Muted;
+                    footerLabel.Text = UiLanguage.T(
+                        "已退出离线模式；此前暂停的下载不会自动恢复。",
+                        "Offline mode disabled; paused downloads will not resume automatically.");
+                }
+            }
+            if (maintenancePage != null && !maintenancePage.IsDisposed)
+            {
+                maintenancePage.RefreshData();
+            }
+        }
+
+        private async Task ActivateOfflineModeFromSignalAsync()
+        {
+            await EnterOfflineModeFromUiAsync(true);
+        }
+
+        private async Task EnterOfflineModeFromUiAsync(bool persist)
+        {
+            bool settled = await OfflineMode.EnterOfflineModeAsync(persist);
+            if (IsDisposed) return;
+            ApplyOfflineModeUiState(true);
+            if (!settled && footerLabel != null)
+            {
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                footerLabel.Text = UiLanguage.T(
+                    "已开启离线模式，正在等待活动任务安全退出…",
+                    "Offline mode enabled; waiting for active tasks to settle…");
+            }
+        }
+
         private async Task CheckForUpdatesAsync(bool manual = false, bool autoVerifyOfficial = false)
         {
+            if (OfflineMode.IsEnabled)
+            {
+                if (manual && footerLabel != null && !IsDisposed)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                    footerLabel.Text = OfflineMode.OfflineVersionStatusText(BasaltVersionLabel());
+                }
+                return;
+            }
             if (updateCheckRunning || updateInProgress || busy || IsSetupBlocking)
             {
                 return;
@@ -11942,6 +12830,15 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async Task RunOnlineUpdateAsync(string tag)
         {
+            if (OfflineMode.IsEnabled)
+            {
+                if (footerLabel != null && !IsDisposed)
+                {
+                    footerLabel.ForeColor = DashboardPalette.Warning;
+                    footerLabel.Text = OfflineMode.DisabledNoticeText();
+                }
+                return;
+            }
             if (updateInProgress || string.IsNullOrWhiteSpace(tag))
             {
                 return;
@@ -12895,7 +13792,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             // that same inherited environment before it narrows the child.
             string config = LauncherConfig.ForLaunch(root, Contexts[selectedContext].Config,
                 selectedModelPath, selectedModelAlias, targetPort, lanShareEnabled, launchCards,
-                YarnSelected(launchInfo, selectedContext), peerReserve, physicalCards, bindLocalOnly);
+                YarnSelected(launchInfo, selectedContext), peerReserve, physicalCards, bindLocalOnly,
+                hasPendingLaunchReasoning ? pendingLaunchReasoningEffort : ResolveCurrentReasoningLaunch(launchInfo).EffectiveOverride);
             FinishPreviousRunForNewLaunch();
             PrepareRunHistoryLaunch(config, launchInfo);
             PreparePoolWorkerObservation(config, physicalCards);
@@ -12933,6 +13831,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 psi.EnvironmentVariables["BASALT_CONSOLE_API_KEY_FILE"] = lanKeyFilePath;
             }
             RuntimeEnvironment.SetLibraryPath(psi, python);
+            OfflineMode.ApplyChildProcessEnvironment(psi);
             psi.WorkingDirectory = root;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
@@ -13161,6 +14060,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private int DiscoverServicePort()
         {
             int preferred = ServerEndpoint.Port;
+            if (ServerEndpoint.FixedPort != 0) return preferred;
             HashSet<int> listeners = null;
             try
             {
@@ -13909,6 +14809,23 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 state.LoadError = Str(Get(first, "status"), "error");
                 state.Asleep = Bool(first, "asleep");
                 state.Context = Long(Get(first, "meta"), "n_ctx");
+                var reasoningObj = Get(first, "reasoning");
+                if (reasoningObj != null)
+                {
+                    var effList = AsList(Get(reasoningObj, "supported_efforts"));
+                    if (effList != null && effList.Count > 0)
+                    {
+                        var parsedEff = new List<string>();
+                        foreach (object effItem in effList)
+                        {
+                            string s = effItem == null ? "" : Convert.ToString(effItem, CultureInfo.InvariantCulture).Trim();
+                            if (s.Length > 0) parsedEff.Add(s);
+                        }
+                        if (parsedEff.Count > 0)
+                            state.SupportedReasoningEfforts = parsedEff.ToArray();
+                    }
+                    state.DefaultReasoningEffort = Str(reasoningObj, "default_effort");
+                }
                 ReadRequestMetrics(state, metrics);
                 state.MaxRunningSlots = Math.Max(0, Long(Get(metrics, "live", "slots"), "total"));
                 state.ActiveSlots = Math.Max(0, Long(Get(metrics, "live", "slots"), "active"));
@@ -14624,7 +15541,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             gpuPreferenceWarning = "";
             UiLanguage.SetCommitted(false);
             UiZoom.Load();
-            ServerEndpoint.Use(ServerEndpoint.DefaultPort);
+            ServerEndpoint.Configure(0, ServerEndpoint.DefaultPort);
+            int fixedServerPort = 0;
             string savedModel = null;
             string savedModelAlias = null;
             int? rawSelectedContext = null;
@@ -14646,6 +15564,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         string value = line.Substring("open_web_on_start=".Length).Trim();
                         openWebOnStart = value == "1" ||
                             value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (line.StartsWith("main_window_topmost=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string value = line.Substring("main_window_topmost=".Length).Trim();
+                        mainWindowTopMost = value == "1";
                     }
                     else if (line.StartsWith("lan_share=", StringComparison.OrdinalIgnoreCase))
                     {
@@ -14698,6 +15621,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     {
                         string value = line.Substring("language=".Length).Trim();
                         UiLanguage.SetCommitted(value.Equals("en", StringComparison.OrdinalIgnoreCase));
+                    }
+                    else if (line.StartsWith("fixed_server_port=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!ServerEndpoint.TryParsePort(line.Substring("fixed_server_port=".Length), out fixedServerPort))
+                            fixedServerPort = 0;
                     }
                     else if (line.StartsWith("server_port=", StringComparison.OrdinalIgnoreCase))
                     {
@@ -14756,6 +15684,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     }
                 }
 
+                ServerEndpoint.Configure(fixedServerPort, ServerEndpoint.Port);
                 if (rawSelectedContext.HasValue)
                 {
                     int rawContext = rawSelectedContext.Value;
@@ -14826,6 +15755,15 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     "读取 control_prefs.ini 失败，已使用默认配置：" + ex.Message, ex);
             }
             EnsureModelFallback();
+            if (!string.IsNullOrWhiteSpace(selectedModelPath))
+            {
+                selectedReasoningEffort = ReasoningEffort.ReadSavedPreference(
+                    root, ContextPresets.Inspect(selectedModelPath), selectedModelAlias);
+            }
+            else
+            {
+                selectedReasoningEffort = "";
+            }
 
             // A preference written for a larger model is still legal input.
             // Keep the largest valid slot for the model that is actually
@@ -14898,7 +15836,18 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             modelId = string.IsNullOrWhiteSpace(selectedModelAlias)
                 ? modelDisplayName
                 : selectedModelAlias;
+            if (!string.IsNullOrWhiteSpace(selectedModelPath))
+            {
+                selectedReasoningEffort = ReasoningEffort.ReadSavedPreference(
+                    root, ContextPresets.Inspect(selectedModelPath), selectedModelAlias);
+            }
+            else
+            {
+                selectedReasoningEffort = "";
+            }
+            reasoningFallbackNoticeScope = "";
             RefreshModelHeaderText();
+            UpdateReasoningSelection(true);
         }
 
         private static void SplitModelNameAndQuant(string rawName, BasaltModelInfo info,
@@ -15155,6 +16104,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 var values = new List<KeyValuePair<string, string>>();
                 values.Add(new KeyValuePair<string, string>("open_web_on_start",
                     openWebOnStart ? "1" : "0"));
+                values.Add(new KeyValuePair<string, string>("main_window_topmost",
+                    mainWindowTopMost ? "1" : "0"));
                 values.Add(new KeyValuePair<string, string>("lan_share",
                     lanShareEnabled ? "1" : "0"));
                 // Never write the long-lived key in plaintext. lan_api_key is
@@ -15225,6 +16176,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private void UpdateEndpointText()
         {
+            if (settingsPage != null && !settingsPage.IsDisposed) settingsPage.RefreshAutomaticPort();
             if (addressLabel == null)
             {
                 return;
@@ -15281,6 +16233,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     : UiLanguage.T("收起侧栏", "Collapse sidebar");
                 footerTip.SetToolTip(sidebarToggle, toggleLabel);
             }
+            UpdatePinButtonText();
         }
 
         internal void ApplyLanguage()
@@ -15425,9 +16378,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             UpdateAutoStopButton();
             UpdateLanShareButton();
             UpdateSidebarToggleText();
+            UpdatePinButtonText();
             UpdateStaticToolTips();
             UpdateDeviceSummary();
             RefreshModelHeaderText();
+            UpdateReasoningSelection(false);
             if (startButton != null && !busy)
             {
                 bool active = running || IsStandbySleeping();
@@ -15438,6 +16393,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             ApplyBasaltVersionLabel();
             if (phaseReadout != null) phaseReadout.Invalidate();
             if (contextChip != null) contextChip.Invalidate();
+            if (reasoningChip != null) reasoningChip.Invalidate();
             if (mainLayoutReady && IsHandleCreated) ApplyResponsiveLayout();
             Invalidate(true);
         }
@@ -15600,6 +16556,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             public string EngineCommit = "";
             public string DriverVersion = "";
             public string CudaVersion = "";
+            public string[] SupportedReasoningEfforts;
+            public string DefaultReasoningEffort = "";
             public long SpillExperts;
             public long SpillBytes;
             public RunConversationStats Conversation;
@@ -15898,7 +16856,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             try
             {
                 return anchorControl.RectangleToScreen(anchorControl.ClientRectangle)
-                    .Contains(Cursor.Position);
+                    .Contains(OptionPopup.CursorPositionOverrideForTests != null
+                        ? OptionPopup.CursorPositionOverrideForTests()
+                        : Cursor.Position);
             }
             catch
             {
@@ -16270,6 +17230,765 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 footFont.Dispose();
             }
             base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class ReasoningSelectorItem
+    {
+        public readonly string Value;
+        public readonly string Label;
+
+        public ReasoningSelectorItem(string value, string label)
+        {
+            Value = value ?? "";
+            Label = label ?? "";
+        }
+    }
+
+    internal sealed class ReasoningEffortPopup : Form
+    {
+        public event Action<string> OptionChosen;
+        public event Action RestartRequested;
+
+        private readonly List<ReasoningSelectorItem> items;
+        private readonly string currentValue;
+        private readonly string pendingBanner;
+        private readonly bool showRestartRow;
+        private readonly string hintText;
+        private readonly Control anchorControl;
+        private readonly float scale;
+        private readonly Font itemFont;
+        private readonly Font itemBoldFont;
+        private readonly Font subFont;
+        private readonly Font hintFont;
+        private int hoverIndex = -1;
+        private int activeIndex = -1;
+        private bool readyToClose;
+        private bool cloakedForFirstFrame;
+        private bool windowShown;
+        private bool layeredEntrance;
+        private Point targetLocation;
+        private readonly int bannerHeightBase;
+        private readonly int restartHeightBase;
+        private readonly int hintHeightBase;
+        private readonly int popupWidth;
+
+        private const int BaseMinWidth = 148;
+        private const int BaseMaxWidth = 252;
+        private const int BaseBanner = 26;
+        private const int BaseListTop = 4;
+        private const int BaseRow = 28;
+        private const int BaseBottom = 4;
+        private const int BaseRestart = 30;
+
+        public ReasoningEffortPopup(IList<ReasoningSelectorItem> options, string current,
+            string pendingBannerText, bool canRestartNow, string hint, float dpiScale, Control anchor)
+        {
+            items = new List<ReasoningSelectorItem>(options);
+            currentValue = current ?? "";
+            pendingBanner = pendingBannerText ?? "";
+            showRestartRow = canRestartNow;
+            hintText = hint ?? "";
+            anchorControl = anchor;
+            scale = Math.Max(0.75f, dpiScale);
+
+            Text = UiLanguage.T("默认思考强度", "Default reasoning effort");
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = UiTheme.WindowBack;
+            DoubleBuffered = true;
+            KeyPreview = true;
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.ResizeRedraw, true);
+
+            itemFont = B3Fonts.ScaledTextPx(12.5f, FontStyle.Regular, scale);
+            itemBoldFont = B3Fonts.ScaledTextPx(12.5f, FontStyle.Bold, scale);
+            subFont = B3Fonts.ScaledTextPx(10.5f, FontStyle.Regular, scale);
+            hintFont = B3Fonts.ScaledTextPx(10.5f, FontStyle.Regular, scale);
+
+            bannerHeightBase = string.IsNullOrWhiteSpace(pendingBanner) ? 0 : BaseBanner;
+            restartHeightBase = showRestartRow ? BaseRestart : 0;
+
+            popupWidth = ComputePopupWidth();
+            hintHeightBase = ComputeHintHeightBase(popupWidth);
+
+            activeIndex = CurrentItemIndex();
+            if (activeIndex < 0 && items.Count > 0) activeIndex = 0;
+
+            int totalBase = bannerHeightBase + BaseListTop + BaseRow * Math.Max(1, items.Count) +
+                BaseBottom + restartHeightBase + hintHeightBase;
+            ClientSize = new Size(popupWidth, S(totalBase));
+            UpdateRegion();
+
+            Shown += delegate
+            {
+                readyToClose = true;
+                Activate();
+                Focus();
+            };
+        }
+
+        private int TotalSelectableCount
+        {
+            get { return items.Count + (showRestartRow ? 1 : 0); }
+        }
+
+        private static int MeasureSingleLine(string text, Font font)
+        {
+            if (string.IsNullOrEmpty(text)) return 0;
+            using (var probe = new Bitmap(1, 1))
+            using (Graphics g = Graphics.FromImage(probe))
+            {
+                return TextRenderer.MeasureText(g, text, font, new Size(10000, 1000),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width;
+            }
+        }
+
+        private int ComputePopupWidth()
+        {
+            int width = S(BaseMinWidth);
+            int maxWidth = Math.Max(width, S(BaseMaxWidth));
+            int pad = S(4 + 10 + 10 + 22 + 4);
+            for (int i = 0; i < items.Count; i++)
+            {
+                int w = Math.Max(MeasureSingleLine(items[i].Label, itemFont),
+                    MeasureSingleLine(items[i].Label, itemBoldFont)) + pad;
+                if (w > width) width = w;
+            }
+            if (!string.IsNullOrWhiteSpace(pendingBanner))
+            {
+                int w = MeasureSingleLine(pendingBanner, subFont) + S(22);
+                if (w > width) width = w;
+            }
+            if (showRestartRow)
+            {
+                string rt = UiLanguage.T("立即重启生效", "Restart to apply");
+                int w = MeasureSingleLine(rt, itemBoldFont) + S(44);
+                if (w > width) width = w;
+            }
+            if (!string.IsNullOrWhiteSpace(hintText))
+            {
+                // Encourage clean width for the compact hint without blowing past MaxWidth.
+                string firstLine = hintText.Split('\n')[0];
+                int w = MeasureSingleLine(firstLine, hintFont) + S(24);
+                if (w > width) width = w;
+            }
+            return Math.Min(maxWidth, width);
+        }
+
+        private int ComputeHintHeightBase(int w)
+        {
+            if (string.IsNullOrWhiteSpace(hintText)) return 0;
+            using (var probe = new Bitmap(1, 1))
+            using (Graphics g = Graphics.FromImage(probe))
+            {
+                int textW = Math.Max(40, w - S(20));
+                Size sz = TextRenderer.MeasureText(g, hintText, hintFont, new Size(textW, 200),
+                    TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int logical = (int)Math.Ceiling(sz.Height / scale) + 12;
+                return Math.Max(26, logical);
+            }
+        }
+
+        private int CurrentItemIndex()
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (string.Equals(items[i].Value, currentValue, StringComparison.Ordinal))
+                    return i;
+            }
+            return -1;
+        }
+
+        private Rectangle RowBounds(int index)
+        {
+            if (index >= 0 && index < items.Count)
+            {
+                return new Rectangle(S(4), S(bannerHeightBase + BaseListTop + BaseRow * index),
+                    Width - S(8), S(BaseRow));
+            }
+            if (showRestartRow && index == items.Count)
+            {
+                int y = S(bannerHeightBase + BaseListTop + BaseRow * Math.Max(1, items.Count) + BaseBottom);
+                return new Rectangle(S(4), y, Width - S(8), S(BaseRestart));
+            }
+            return Rectangle.Empty;
+        }
+
+        private int HitTest(Point point)
+        {
+            for (int i = 0; i < TotalSelectableCount; i++)
+            {
+                if (RowBounds(i).Contains(point)) return i;
+            }
+            return -1;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x00020000;
+                if (UiMotion.Enabled)
+                {
+                    cp.ExStyle |= 0x00080000;
+                    layeredEntrance = true;
+                }
+                return cp;
+            }
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            if (readyToClose && !IsCursorOverAnchor()) Close();
+        }
+
+        private bool IsCursorOverAnchor()
+        {
+            if (anchorControl == null || anchorControl.IsDisposed) return false;
+            try
+            {
+                return anchorControl.RectangleToScreen(anchorControl.ClientRectangle)
+                    .Contains(OptionPopup.CursorPositionOverrideForTests != null
+                        ? OptionPopup.CursorPositionOverrideForTests()
+                        : Cursor.Position);
+            }
+            catch { return false; }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            UiMotion.DisableWindowTransitions(Handle);
+            if (layeredEntrance)
+            {
+                UiMotion.SetWindowAlpha(Handle, 0);
+                cloakedForFirstFrame = false;
+            }
+            else if (!windowShown)
+            {
+                cloakedForFirstFrame = UiMotion.SetWindowCloaked(Handle, true);
+            }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            windowShown = true;
+            if (layeredEntrance)
+            {
+                targetLocation = Location;
+                int dropOffset = Math.Max(2, (int)Math.Round(4f * scale));
+                Rectangle work = Screen.FromControl(this).WorkingArea;
+                int startY = Math.Max(work.Top, targetLocation.Y - dropOffset);
+                Location = new Point(targetLocation.X, startY);
+                UiMotion.PaintWindowSynchronously(this);
+                UiMotion.Animate(this, "reasoning-popup-entrance", 0f, 1f, UiMotion.PopupEntranceMs,
+                    delegate(float t)
+                    {
+                        if (IsDisposed || !IsHandleCreated) return;
+                        byte alpha = (byte)Math.Round(255f * t);
+                        int y = (int)Math.Round(startY + (targetLocation.Y - startY) * t);
+                        if (Location.Y != y) Location = new Point(targetLocation.X, y);
+                        UiMotion.SetWindowAlpha(Handle, alpha);
+                    }, UiMotionCurve.Windows11Decelerate, true);
+            }
+            else
+            {
+                UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+            }
+            base.OnShown(e);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            UiMotion.Stop(this, "reasoning-popup-entrance");
+            UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            cloakedForFirstFrame = false;
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            UpdateRegion();
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.Escape)
+            {
+                Close();
+                return true;
+            }
+            if (keyData == Keys.Up)
+            {
+                MoveActive(-1);
+                return true;
+            }
+            if (keyData == Keys.Down)
+            {
+                MoveActive(1);
+                return true;
+            }
+            if (keyData == Keys.Home)
+            {
+                MoveActive(-TotalSelectableCount);
+                return true;
+            }
+            if (keyData == Keys.End)
+            {
+                MoveActive(TotalSelectableCount);
+                return true;
+            }
+            if (keyData == Keys.Enter)
+            {
+                Choose(activeIndex);
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void MoveActive(int delta)
+        {
+            int count = TotalSelectableCount;
+            if (count == 0) return;
+            int next = activeIndex < 0 ? 0 : activeIndex + delta;
+            next = Math.Max(0, Math.Min(count - 1, next));
+            if (next != activeIndex)
+            {
+                activeIndex = next;
+                hoverIndex = next;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int next = HitTest(e.Location);
+            if (next != hoverIndex)
+            {
+                hoverIndex = next;
+                if (next >= 0) activeIndex = next;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (hoverIndex != -1)
+            {
+                hoverIndex = -1;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left) return;
+            Choose(HitTest(e.Location));
+        }
+
+        private void Choose(int index)
+        {
+            if (index < 0 || index >= TotalSelectableCount) return;
+            if (showRestartRow && index == items.Count)
+            {
+                Close();
+                Action restart = RestartRequested;
+                if (restart != null) restart();
+                return;
+            }
+            string chosen = items[index].Value;
+            Close();
+            Action<string> handler = OptionChosen;
+            if (handler != null) handler(chosen);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e) { }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Color popBack = DashboardPalette.ButtonBack;
+            float penW = Math.Max(1f, 0.75f * scale);
+            using (GraphicsPath fillPath = CardPanel.RoundRectF(
+                       new RectangleF(0f, 0f, Math.Max(1f, Width), Math.Max(1f, Height)), Sf(6f)))
+            using (var fill = new SolidBrush(popBack))
+            {
+                g.FillPath(fill, fillPath);
+            }
+            RectangleF frame = new RectangleF(penW / 2f, penW / 2f,
+                Math.Max(1f, Width - penW), Math.Max(1f, Height - penW));
+            using (GraphicsPath strokePath = CardPanel.RoundRectF(frame, Math.Max(1f, Sf(6f) - penW / 2f)))
+            using (var pen = new Pen(DashboardPalette.Stroke, penW))
+            {
+                g.DrawPath(pen, strokePath);
+            }
+
+            if (bannerHeightBase > 0)
+            {
+                TextRenderer.DrawText(g, pendingBanner, subFont,
+                    new Rectangle(S(10), 0, Width - S(20), S(bannerHeightBase)), DashboardPalette.Warning,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                float divY = Sf(bannerHeightBase) - 0.5f * scale;
+                using (var divider = new Pen(
+                           DashboardPalette.Mix(DashboardPalette.Line, popBack, 0.65f),
+                           Math.Max(1f, 0.5f * scale)))
+                {
+                    g.DrawLine(divider, S(10), divY, Width - S(10), divY);
+                }
+            }
+
+            Color selFill = DashboardPalette.Mix(DashboardPalette.PrimaryFill, popBack, 0.18f);
+            Color selEdge = Color.FromArgb(UiTheme.IsLight ? 84 : 74, DashboardPalette.PrimaryFill);
+            Color hoverFill = DashboardPalette.Mix(DashboardPalette.Ink, popBack, 0.085f);
+            int current = CurrentItemIndex();
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                Rectangle row = RowBounds(i);
+                Rectangle paintRow = new Rectangle(row.X, row.Y + S(1), row.Width, Math.Max(1, row.Height - S(2)));
+                bool hover = i == hoverIndex;
+                bool active = i == activeIndex;
+                bool selected = i == current;
+
+                if (selected || hover || active)
+                {
+                    using (GraphicsPath rp = CardPanel.RoundRectF(paintRow, Sf(4f)))
+                    using (var rb = new SolidBrush(selected ? selFill : hoverFill))
+                    {
+                        g.FillPath(rb, rp);
+                        if (selected)
+                        {
+                            using (var sp = new Pen(selEdge, Math.Max(1f, 0.85f * scale)))
+                                g.DrawPath(sp, rp);
+                        }
+                    }
+                }
+
+                Color itemInk = selected
+                    ? DashboardPalette.Accent
+                    : ((hover || active) ? DashboardPalette.Ink : DashboardPalette.Text);
+                int padL = S(10);
+                int checkSpace = selected ? S(22) : S(8);
+                TextRenderer.DrawText(g, items[i].Label, selected ? itemBoldFont : itemFont,
+                    new Rectangle(row.X + padL, row.Y, Math.Max(1, row.Width - padL - checkSpace), row.Height), itemInk,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+
+                if (selected)
+                {
+                    float cx = row.Right - 13f * scale;
+                    float cy = row.Top + row.Height / 2f;
+                    using (var check = new Pen(DashboardPalette.Accent, Math.Max(1.2f, scale * 1.15f)))
+                    {
+                        check.StartCap = LineCap.Round;
+                        check.EndCap = LineCap.Round;
+                        check.LineJoin = LineJoin.Round;
+                        g.DrawLines(check, new[]
+                        {
+                            new PointF(cx - 3.8f * scale, cy),
+                            new PointF(cx - 1.0f * scale, cy + 2.8f * scale),
+                            new PointF(cx + 3.8f * scale, cy - 3.6f * scale)
+                        });
+                    }
+                }
+            }
+
+            if (showRestartRow)
+            {
+                Rectangle rRow = RowBounds(items.Count);
+                float divY = rRow.Top - 0.5f * scale;
+                using (var divider = new Pen(
+                           DashboardPalette.Mix(DashboardPalette.Line, popBack, 0.65f),
+                           Math.Max(1f, 0.5f * scale)))
+                {
+                    g.DrawLine(divider, S(10), divY, Width - S(10), divY);
+                }
+                bool hover = hoverIndex == items.Count;
+                bool active = activeIndex == items.Count;
+                Rectangle paintR = new Rectangle(rRow.X, rRow.Y + S(2), rRow.Width, Math.Max(1, rRow.Height - S(4)));
+                Color rBack = Color.FromArgb(hover || active ? (UiTheme.IsLight ? 44 : 58) : (UiTheme.IsLight ? 24 : 38),
+                    DashboardPalette.Accent);
+                Color rEdge = Color.FromArgb(UiTheme.IsLight ? 72 : 76, DashboardPalette.Accent);
+                using (GraphicsPath rp = CardPanel.RoundRectF(paintR, Sf(4f)))
+                using (var rb = new SolidBrush(rBack))
+                using (var re = new Pen(rEdge, Math.Max(1f, 0.8f * scale)))
+                {
+                    g.FillPath(rb, rp);
+                    g.DrawPath(re, rp);
+                }
+                string rt = UiLanguage.T("立即重启生效", "Restart to apply");
+                TextRenderer.DrawText(g, rt, itemBoldFont, rRow, DashboardPalette.Accent,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            }
+
+            if (hintHeightBase > 0)
+            {
+                int hintTop = S(bannerHeightBase + BaseListTop + BaseRow * Math.Max(1, items.Count) +
+                    BaseBottom + restartHeightBase);
+                float divY = hintTop - 0.5f * scale;
+                using (var divider = new Pen(
+                           DashboardPalette.Mix(DashboardPalette.Line, popBack, 0.65f),
+                           Math.Max(1f, 0.5f * scale)))
+                {
+                    g.DrawLine(divider, S(10), divY, Width - S(10), divY);
+                }
+                TextRenderer.DrawText(g, hintText, hintFont,
+                    new Rectangle(S(10), hintTop + S(4), Width - S(20), Math.Max(1, S(hintHeightBase) - S(8))),
+                    DashboardPalette.Muted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak |
+                    TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            }
+        }
+
+        private void UpdateRegion()
+        {
+            if (Width <= 0 || Height <= 0) return;
+            using (GraphicsPath path = CardPanel.RoundRect(new Rectangle(0, 0, Width, Height), S(6)))
+            {
+                Region old = Region;
+                Region = new Region(path);
+                if (old != null) old.Dispose();
+            }
+        }
+
+        private int S(int value) { return (int)Math.Round(value * scale); }
+        private float Sf(float value) { return value * scale; }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                UiMotion.Stop(this, "reasoning-popup-entrance");
+                UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
+                itemFont.Dispose();
+                itemBoldFont.Dispose();
+                subFont.Dispose();
+                hintFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class ReasoningChip : Control
+    {
+        internal string ValueText = "";
+        internal bool OverrideActive;
+        internal bool PendingRestart;
+        internal bool Compact;
+        private bool expanded;
+        private bool pressed;
+        private float hoverT;
+        private float pressT;
+
+        internal bool Expanded
+        {
+            get { return expanded; }
+            set
+            {
+                if (expanded == value) return;
+                expanded = value;
+                Invalidate();
+            }
+        }
+
+        internal int MeasureB3Width(float scale, bool compact)
+        {
+            string val = string.IsNullOrEmpty(ValueText) ? "—" : ValueText;
+            string label = compact ? val : (UiLanguage.T("思考 ", "Think ") + val);
+            using (Font f = B3Fonts.ScaledTextPx(11.5f, FontStyle.Regular, scale))
+            {
+                Size sz = UiText.Measure(label, f, new Size(400, 24),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                int dotExtra = PendingRestart ? (int)Math.Round(9f * scale) : 0;
+                return sz.Width + dotExtra + (int)Math.Round(24f * scale);
+            }
+        }
+
+        public ReasoningChip()
+        {
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.SupportsTransparentBackColor |
+                     ControlStyles.Selectable |
+                     ControlStyles.ResizeRedraw, true);
+            BackColor = Color.Transparent;
+            TabStop = true;
+            AccessibleRole = AccessibleRole.PushButton;
+            Cursor = Cursors.Hand;
+        }
+
+        private void AnimatePress(bool down)
+        {
+            UiMotion.Animate(this, "reasoning-press", pressT, down ? 1f : 0f,
+                down ? UiMotion.PressDownMs : UiMotion.PressUpMs,
+                delegate(float value)
+                {
+                    pressT = UiMotion.Clamp01(value);
+                    Invalidate();
+                });
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            if (Enabled)
+            {
+                UiMotion.Animate(this, "reasoning-hover", hoverT, 1f, UiMotion.HoverInMs, delegate(float value)
+                {
+                    hoverT = value;
+                    Invalidate();
+                });
+            }
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            pressed = false;
+            UiMotion.Animate(this, "reasoning-hover", hoverT, 0f, UiMotion.HoverOutMs, delegate(float value)
+            {
+                hoverT = value;
+                Invalidate();
+            });
+            AnimatePress(false);
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Enabled)
+            {
+                pressed = true;
+                AnimatePress(true);
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                pressed = false;
+                AnimatePress(false);
+            }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            if (!Capture && (pressed || pressT > 0.01f))
+            {
+                pressed = false;
+                AnimatePress(false);
+            }
+            base.OnMouseCaptureChanged(e);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            if (!Enabled)
+            {
+                UiMotion.Stop(this, "reasoning-hover");
+                UiMotion.Stop(this, "reasoning-press");
+                hoverT = 0f;
+                pressT = 0f;
+                pressed = false;
+            }
+            Invalidate();
+            base.OnEnabledChanged(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            float scale = UiScale.For(this);
+            RectangleF br = new RectangleF(0f, 0f, Math.Max(1f, Width - 0.5f), Math.Max(1f, Height - 0.5f));
+            float hoverLook = expanded ? 1f : hoverT;
+            if (Enabled && (hoverLook > 0.01f || pressT > 0.01f))
+            {
+                Color hbg = UiMotion.Blend(DashboardPalette.WorkspaceBack, DashboardPalette.GhostHoverBack, hoverLook);
+                if (pressT > 0.01f) hbg = UiMotion.Blend(hbg, DashboardPalette.GhostPressedBack, pressT);
+                using (GraphicsPath hp = CardPanel.RoundRectF(br, 4f * scale))
+                using (var hb = new SolidBrush(hbg))
+                {
+                    g.FillPath(hb, hp);
+                }
+            }
+
+            string val = string.IsNullOrEmpty(ValueText) ? "—" : ValueText;
+            string label = Compact ? val : (UiLanguage.T("思考 ", "Think ") + val);
+            Color fg = !Enabled
+                ? DashboardPalette.DisabledFore
+                : (PendingRestart || OverrideActive
+                    ? DashboardPalette.Accent
+                    : UiMotion.Blend(DashboardPalette.Muted, DashboardPalette.Ink, hoverLook * 0.7f));
+            using (Font bf = B3Fonts.ScaledTextPx(11.5f, FontStyle.Regular, scale))
+            {
+                int iconS = (int)Math.Round(12f * scale);
+                int dotSpace = PendingRestart ? (int)Math.Round(9f * scale) : 0;
+                int textPad = (int)Math.Round(4f * scale);
+                int maxTW = Math.Max(1, Width - iconS - dotSpace - textPad * 2 - 2);
+                Size tsz = TextRenderer.MeasureText(g, label, bf, new Size(maxTW, Height),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                int tw = Math.Min(maxTW, tsz.Width + 2);
+                TextRenderer.DrawText(g, label, bf,
+                    new Rectangle(textPad, 0, tw, Height), fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                float curX = textPad + tw;
+                if (PendingRestart)
+                {
+                    float ds = Math.Max(4f, 5f * scale);
+                    using (var dotBrush = new SolidBrush(DashboardPalette.Warning))
+                    {
+                        g.FillEllipse(dotBrush, curX + 2f * scale, (Height - ds) / 2f, ds, ds);
+                    }
+                    curX += dotSpace;
+                }
+                float ix = curX + (int)Math.Round(3f * scale);
+                B3Icons.Draw(g, expanded ? B3Icon.Up : B3Icon.Down,
+                    new RectangleF(ix, (Height - iconS) / 2f + 0.5f, iconS, iconS), fg);
+            }
         }
     }
 
@@ -16763,17 +18482,643 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         }
     }
 
+    /// <summary>
+    /// Pure time-stepped kinetic model for StartupProgressBar. Position, velocity
+    /// and drive energy are continuous states (never re-anchored from scratch on
+    /// each progress update), so changes in startup duration or update cadence
+    /// accelerate/decelerate smoothly without snapping. Fill position never
+    /// overshoots an increasing target and only reaches 100 on real readiness.
+    /// </summary>
+    internal sealed class StartupProgressMotion
+    {
+        internal const double ReadyDuration = 0.52;
+        private const double MaxStepSeconds = 0.05;
+
+        internal sealed class SurgeWave
+        {
+            public bool Active;
+            public float From;
+            public float Elapsed;
+            public float Duration;
+            public float Strength;
+            public float Position;
+            public float Opacity;
+            public float BandFactor;
+        }
+
+        private int targetPercent;
+        private float display;
+        private float velocity;
+        private float energy;
+        private float drive;
+        private float kick;
+        private float charge;
+        private float rateEma;
+        private float phase;
+        private float idlePhase;
+        private float pulsePhase;
+        private float arrivalGlow;
+        private float frontGlow;
+        private double elapsed;
+        private double lastAdvanceAt = -10.0;
+        private double lastWaveAt = -10.0;
+        private float pendingWave;
+        private double readyElapsed = -1;
+        private bool sprintActive;
+        private double sprintElapsed;
+        private double sprintDuration = 0.4;
+        private float sprintFrom;
+        private bool frozen;
+        private readonly SurgeWave[] waves = new SurgeWave[2];
+
+        internal sealed class Mote
+        {
+            public bool Active;
+            public float X;
+            public float Lane;
+            public float CurrentVx;
+            public float Age;
+            public float Life;
+            public float SpeedMul;
+            public float SizeMul;
+            public float Phase;
+            public float HeadD;
+        }
+
+        private readonly Mote[] motes = new Mote[24];
+        private int activeMoteCount;
+        private readonly Random moteRng = new Random(20261231);
+        private float viewportWidth;
+        private float viewportRailH = 8f;
+        private float emitRateSmooth;
+        private float emitBudget;
+
+        internal StartupProgressMotion()
+        {
+            for (int i = 0; i < waves.Length; i++) waves[i] = new SurgeWave();
+            for (int i = 0; i < motes.Length; i++) motes[i] = new Mote();
+        }
+
+        internal int Target { get { return targetPercent; } }
+        internal float Display { get { return display; } }
+        internal float Velocity { get { return velocity; } }
+        internal float Energy { get { return energy; } }
+        internal float Drive { get { return drive; } }
+        internal float Phase { get { return phase; } }
+        internal float IdlePhase { get { return idlePhase; } }
+        internal float PulsePhase { get { return pulsePhase; } }
+        internal float FrontGlow { get { return frontGlow; } }
+        internal float SurgeLevel { get { return kick; } }
+        internal double ReadyElapsed { get { return readyElapsed; } }
+        internal SurgeWave[] Waves { get { return waves; } }
+        internal int ActiveMoteCount { get { return activeMoteCount; } }
+        internal Mote[] Motes { get { return motes; } }
+        internal bool IsSprinting { get { return sprintActive; } }
+        internal bool ReadySequenceActive { get { return readyElapsed >= 0; } }
+
+        internal float SprintProgress
+        {
+            get { return (float)Clamp(sprintElapsed / sprintDuration, 0.0, 1.0); }
+        }
+
+        internal bool NeedsTick
+        {
+            get
+            {
+                if (frozen) return false;
+                if (targetPercent >= 100)
+                    return sprintActive || (readyElapsed >= 0 && readyElapsed < ReadyDuration);
+                return true;
+            }
+        }
+
+        internal void Reset()
+        {
+            frozen = false;
+            targetPercent = 0;
+            display = 0f;
+            velocity = 0f;
+            energy = 0f;
+            drive = 0f;
+            kick = 0f;
+            charge = 0f;
+            rateEma = 0f;
+            phase = 0f;
+            idlePhase = 0f;
+            pulsePhase = 0f;
+            arrivalGlow = 0f;
+            frontGlow = 0f;
+            elapsed = 0.0;
+            lastAdvanceAt = -10.0;
+            lastWaveAt = -10.0;
+            pendingWave = 0f;
+            readyElapsed = -1;
+            sprintActive = false;
+            sprintElapsed = 0.0;
+            sprintFrom = 0f;
+            ClearWaves();
+            ClearMotes();
+        }
+
+        internal void Resume(int nextTarget)
+        {
+            frozen = false;
+            targetPercent = Math.Max(0, Math.Min(100, nextTarget));
+            velocity = 0f;
+            sprintActive = false;
+            readyElapsed = -1;
+            ClearWaves();
+            ClearMotes();
+        }
+
+        internal void SyncDisplay(float value)
+        {
+            display = Clamp(value, 0f, 100f);
+        }
+
+        internal void SnapToTarget()
+        {
+            frozen = false;
+            display = targetPercent;
+            velocity = 0f;
+            sprintActive = false;
+            if (targetPercent >= 100) readyElapsed = ReadyDuration;
+            ClearWaves();
+            ClearMotes();
+        }
+
+        /// <summary>Freezes at the current visual position without jumping on cancel/failure.</summary>
+        internal void Freeze(float currentDisplay)
+        {
+            frozen = true;
+            display = Clamp(currentDisplay, 0f, 100f);
+            velocity = 0f;
+            sprintActive = false;
+            readyElapsed = ReadyDuration;
+            kick = 0f;
+            charge = 0f;
+            rateEma = 0f;
+            pendingWave = 0f;
+            arrivalGlow = 0f;
+            frontGlow = 0f;
+            ClearWaves();
+            ClearMotes();
+        }
+
+        internal void SetTargetImmediate(int next)
+        {
+            frozen = false;
+            next = Math.Max(0, Math.Min(100, next));
+            if (next == 0)
+            {
+                Reset();
+                return;
+            }
+            targetPercent = next;
+            display = next;
+            velocity = 0f;
+            drive = 0f;
+            kick = 0f;
+            charge = 0f;
+            rateEma = 0f;
+            pendingWave = 0f;
+            arrivalGlow = 0f;
+            frontGlow = 0f;
+            sprintActive = false;
+            readyElapsed = next >= 100 ? ReadyDuration : -1;
+            ClearWaves();
+            ClearMotes();
+        }
+
+        internal void SetTarget(int next)
+        {
+            frozen = false;
+            next = Math.Max(0, Math.Min(100, next));
+            int prev = targetPercent;
+            if (next == prev) return;
+            targetPercent = next;
+            readyElapsed = -1;
+            if (next == 0)
+            {
+                Reset();
+                return;
+            }
+            if (next == 100)
+            {
+                sprintActive = true;
+                sprintElapsed = 0.0;
+                sprintFrom = display;
+                float gap = Math.Max(0f, 100f - display);
+                sprintDuration = Clamp(0.20 + gap / 130.0, 0.22, 0.54);
+                kick = 1f;
+                return;
+            }
+            sprintActive = false;
+            int delta = next - prev;
+            if (delta < 0)
+            {
+                ClearWaves();
+                pendingWave = 0f;
+                return;
+            }
+
+            double since = elapsed - lastAdvanceAt;
+            float instantRate = (float)Math.Min(36.0, delta / Clamp(since, 0.05, 20.0));
+            rateEma = Lerp(rateEma, instantRate, since < 3.0 ? 0.30f : 0.60f);
+            lastAdvanceAt = elapsed;
+            charge = Math.Min(1f, charge + Math.Min(0.85f, 0.07f + 0.022f * delta));
+            kick = Math.Min(1f, kick + Math.Min(0.8f, 0.045f + delta / 34f) * (1f - 0.35f * kick));
+
+            // Coalesce very frequent updates into rhythmic surge waves instead of
+            // strobing on every callback; unused energy feeds the next wave.
+            float minWaveGap = Lerp(0.56f, 0.24f, energy);
+            if (elapsed - lastWaveAt >= minWaveGap)
+            {
+                for (int i = 0; i < waves.Length; i++)
+                {
+                    SurgeWave w = waves[i];
+                    if (w.Active) continue;
+                    w.Active = true;
+                    w.From = display;
+                    w.Elapsed = 0f;
+                    w.Duration = Lerp(0.66f, 0.36f, energy);
+                    w.Strength = Clamp(0.32f + 0.40f * Math.Min(1f, pendingWave) + 0.015f * delta, 0.3f, 1f);
+                    UpdateWaveVisual(w);
+                    pendingWave = 0f;
+                    lastWaveAt = elapsed;
+                    return;
+                }
+            }
+            pendingWave = Math.Min(1.5f, pendingWave + 0.07f + 0.013f * delta);
+        }
+
+        internal void Step(double dtSeconds)
+        {
+            if (frozen) return;
+            double dt = Clamp(dtSeconds, 0.0, MaxStepSeconds);
+            if (dt <= 0.0) return;
+            elapsed += dt;
+            charge *= (float)Math.Exp(-dt * 0.42);
+            kick *= (float)Math.Exp(-dt / 0.62);
+            rateEma *= (float)Math.Exp(-dt / 0.45);
+            pendingWave = Math.Max(0f, pendingWave - (float)(dt * 0.7));
+            arrivalGlow *= (float)Math.Exp(-dt * 9.5);
+            if (arrivalGlow < 0.003f) arrivalGlow = 0f;
+            StepKinematicsCore(dt);
+            // Step particles against the post-integration display so X < killX and
+            // the live soft cap hold for callers inspecting Motes after Step.
+            StepMotes((float)dt);
+        }
+
+        private void StepKinematicsCore(double dt)
+        {
+            bool finishing = targetPercent >= 100 && (sprintActive || readyElapsed >= 0);
+            if (finishing)
+            {
+                energy += (1f - energy) * (float)(1.0 - Math.Exp(-dt * 9.0));
+                drive += (1f - drive) * (float)(1.0 - Math.Exp(-dt * 10.0));
+            }
+            else
+            {
+                float uNorm = Clamp((targetPercent - 2f) / 97f, 0f, 1f);
+                float baseCurve = 0.24f * uNorm + 0.76f * uNorm * uNorm * uNorm;
+                float baseDrive = Lerp(0.06f, 0.40f, uNorm * uNorm);
+                float desiredDrive = Clamp(baseDrive + kick * 0.82f, 0f, 1f);
+                float driveTau = desiredDrive > drive ? 0.13f : 0.75f;
+                drive += (desiredDrive - drive) * (float)(1.0 - Math.Exp(-dt / driveTau));
+
+                float stageBase = Lerp(0.14f, 0.96f, baseCurve);
+                float targetEnergy = Clamp(stageBase * 0.92f + charge * 0.26f + kick * 0.12f, 0f, 1f);
+                float energyRate = targetEnergy > energy ? 3.4f : 1.35f;
+                energy += (targetEnergy - energy) * (float)(1.0 - Math.Exp(-dt * energyRate));
+            }
+
+            // Continuous phase accumulators: speed can rise smoothly without phase jumps.
+            phase = (float)((phase + dt / Lerp(2.55f, 0.72f, energy)) % 1.0);
+            idlePhase = (float)((idlePhase + dt / Lerp(1.6f, 1.05f, energy)) % 1.0);
+            pulsePhase = (pulsePhase + (float)(dt * Lerp(0.40f, 2.6f, energy))) % 1f;
+
+            if (finishing)
+            {
+                if (sprintActive)
+                {
+                    sprintElapsed += dt;
+                    StepWaves(dt);
+                    double t = Clamp(sprintElapsed / sprintDuration, 0.0, 1.0);
+                    // Late-peaking smooth curve: brief gather, strong drive, clean landing at 100.
+                    double u = t * t * (1.5 - 0.5 * t);
+                    double eased = u * u * (3.0 - 2.0 * u);
+                    display = (float)(sprintFrom + (100.0 - sprintFrom) * eased);
+                    if (t >= 1.0)
+                    {
+                        display = 100f;
+                        velocity = 0f;
+                        sprintActive = false;
+                        readyElapsed = 0.0;
+                        ClearWaves();
+                    }
+                }
+                else if (readyElapsed >= 0)
+                {
+                    readyElapsed = Math.Min(ReadyDuration, readyElapsed + dt);
+                    ClearWaves();
+                }
+                return;
+            }
+
+            StepWaves(dt);
+
+            float gap = targetPercent - display;
+            if (gap <= 0f)
+            {
+                if (Math.Abs(gap) < 0.025f && Math.Abs(velocity) < 3f)
+                {
+                    display = targetPercent;
+                    velocity = 0f;
+                    return;
+                }
+                float downDes = Math.Max(-18f, gap / 0.28f);
+                velocity += (downDes - velocity) * (float)(1.0 - Math.Exp(-dt / 0.10));
+                float backStep = velocity * (float)dt;
+                if (backStep <= gap)
+                {
+                    display = targetPercent;
+                    velocity = 0f;
+                }
+                else
+                {
+                    display += backStep;
+                }
+                return;
+            }
+
+            float gain = Lerp(2.0f, 6.4f, drive);
+            float decel = Lerp(140f, 300f, energy);
+            float vCruise = gap * gain + 0.62f * rateEma;
+            float vBrake = (float)Math.Sqrt(2.0 * decel * gap);
+            float vDes = Math.Min(vCruise, vBrake);
+            float v = velocity;
+            if (v < vDes)
+            {
+                float accelTau = Lerp(0.125f, 0.07f, drive);
+                v += (vDes - v) * (float)(1.0 - Math.Exp(-dt / accelTau));
+            }
+            else
+            {
+                v = Math.Max(vDes, v - decel * (float)dt);
+            }
+            v = Math.Max(0f, v);
+            float step = v * (float)dt;
+            if (step >= gap || (gap < 0.03f && v < 3f))
+            {
+                display = targetPercent;
+                velocity = 0f;
+            }
+            else
+            {
+                display += step;
+                velocity = v;
+            }
+        }
+
+        private void StepWaves(double dt)
+        {
+            float handoffSum = 0f;
+            for (int i = 0; i < waves.Length; i++)
+            {
+                SurgeWave w = waves[i];
+                if (!w.Active) continue;
+                w.Elapsed += (float)dt;
+                if (w.Elapsed >= w.Duration)
+                {
+                    // Wave has merged into the leading edge: hand its glow to the
+                    // decaying front envelope at the exact frame its own alpha hits 0.
+                    w.Active = false;
+                    arrivalGlow = Math.Min(1f, arrivalGlow + w.Strength);
+                    continue;
+                }
+                UpdateWaveVisual(w);
+                float u = w.Elapsed / w.Duration;
+                float handoff = Smooth01((u - 0.86f) / 0.14f);
+                handoffSum += w.Strength * Smooth01(u / 0.14f) * handoff;
+            }
+            frontGlow = Clamp(handoffSum + arrivalGlow, 0f, 1f);
+        }
+
+        private void UpdateWaveVisual(SurgeWave w)
+        {
+            float u = Clamp(w.Elapsed / w.Duration, 0f, 1f);
+            // Accelerating flight from its launch point onto the live front; at
+            // u=1 its alpha reaches 0 exactly as its glow merges into FrontGlow.
+            w.Position = w.From + (display - w.From) * (u * u);
+            w.Opacity = Smooth01(u / 0.14f) * (1f - Smooth01((u - 0.86f) / 0.14f)) * w.Strength;
+            w.BandFactor = Lerp(15f, 9f, u);
+        }
+
+        private void ClearWaves()
+        {
+            for (int i = 0; i < waves.Length; i++)
+            {
+                waves[i].Active = false;
+                waves[i].Position = 0f;
+                waves[i].Opacity = 0f;
+            }
+            frontGlow = 0f;
+        }
+
+        private static float Clamp(float v, float min, float max)
+        {
+            return v < min ? min : (v > max ? max : v);
+        }
+
+        private static double Clamp(double v, double min, double max)
+        {
+            return v < min ? min : (v > max ? max : v);
+        }
+
+        private static float Lerp(float a, float b, float t)
+        {
+            return a + (b - a) * t;
+        }
+
+        private static float Smooth01(float t)
+        {
+            t = Clamp(t, 0f, 1f);
+            return t * t * (3f - 2f * t);
+        }
+
+        internal void SetViewport(float width, float railH)
+        {
+            viewportWidth = Math.Max(0f, width);
+            viewportRailH = Math.Max(1f, railH);
+        }
+
+        internal static float MoteBaseSpeedRail(float displayValue)
+        {
+            float p = Clamp(displayValue / 100f, 0f, 1f);
+            float s = Smooth01(p);
+            return Lerp(3.2f, 15.0f, s);
+        }
+
+        internal int CurrentMoteCap()
+        {
+            float railH = viewportRailH;
+            float end = viewportWidth * Clamp(display, 0f, 100f) / 100f;
+            if (viewportWidth <= 0f || end < 3.5f * railH) return 0;
+            float p = Clamp(display / 100f, 0f, 1f);
+            float s = Smooth01(p);
+            float length = Math.Max(0f, end - 1.25f * railH);
+            float densityScale = Clamp(length / (44f * railH), 0f, 1f);
+            float capF = (sprintActive ? Lerp(10f, 22f, SprintProgress) : Lerp(5f, 22f, s)) * densityScale;
+            return Math.Min(22, (int)Math.Floor(capF + 0.5f));
+        }
+
+        internal void ClearMotes()
+        {
+            for (int i = 0; i < motes.Length; i++) motes[i].Active = false;
+            activeMoteCount = 0;
+            emitBudget = 0f;
+            emitRateSmooth = 0f;
+        }
+
+        // Ambient micro-motes only read kinematics; they never write motion state
+        // and live in a fixed preallocated pool owned by this model instance.
+        internal void StepMotes(float dt)
+        {
+            if (dt <= 0f) return;
+            float w = viewportWidth;
+            float railH = viewportRailH;
+            float end = w * Clamp(display, 0f, 100f) / 100f;
+            float p = Clamp(display / 100f, 0f, 1f);
+            float s = Smooth01(p);
+            float killX = end - 0.4f * railH;
+            float fadeZone = Math.Min(1.2f * railH, 0.25f * end);
+            int capInt = CurrentMoteCap();
+            bool readyActive = readyElapsed >= 0;
+
+            float targetRate;
+            if (readyActive)
+            {
+                targetRate = 0f;
+            }
+            else if (sprintActive)
+            {
+                float length = Math.Max(0f, end - 1.25f * railH);
+                float densityScale = Clamp(length / (44f * railH), 0f, 1f);
+                targetRate = Lerp(26f, 48f, SprintProgress) * densityScale;
+            }
+            else
+            {
+                float length = Math.Max(0f, end - 1.25f * railH);
+                float densityScale = Clamp(length / (44f * railH), 0f, 1f);
+                float vNorm = Smooth01(Clamp(velocity / 24f, 0f, 1f));
+                float motionActivity = Lerp(0.5f, 1f, vNorm);
+                targetRate = Lerp(8f, 28f, s) * densityScale * motionActivity;
+            }
+            if (w <= 0f || end < 3.5f * railH || capInt == 0) targetRate = 0f;
+
+            float tau = targetRate > emitRateSmooth ? 0.18f : 0.35f;
+            emitRateSmooth += (targetRate - emitRateSmooth) * (1f - (float)Math.Exp(-dt / tau));
+            if (targetRate == 0f && emitRateSmooth < 0.05f) emitRateSmooth = 0f;
+            emitBudget = Math.Min(emitBudget + emitRateSmooth * dt, 4f);
+            if (readyActive || capInt == 0) emitBudget = 0f;
+
+            bool clearForReady = readyActive && readyElapsed >= 0.24;
+            float sprintBoost = sprintActive ? (1f + 0.6f * SprintProgress) : 1f;
+            float phaseRate = (float)(dt * Math.PI * 2.0 * Lerp(0.7f, 1.4f, s));
+
+            int aliveCount = 0;
+            for (int i = 0; i < motes.Length; i++)
+            {
+                Mote m = motes[i];
+                if (!m.Active) continue;
+                if (clearForReady)
+                {
+                    m.Active = false;
+                    continue;
+                }
+                m.Age += dt;
+                float vx = MoteBaseSpeedRail(display) * railH * m.SpeedMul * sprintBoost;
+                m.CurrentVx = vx;
+                m.X += vx * dt;
+                m.Phase = (m.Phase + phaseRate) % (float)(Math.PI * 2.0);
+                if (m.Age >= m.Life || m.X >= killX || m.X < 0f)
+                {
+                    m.Active = false;
+                    continue;
+                }
+                aliveCount++;
+            }
+
+            // If available fill length shrinks mid-flight, trim excess gently so
+            // the live count never exceeds the current soft cap outside ready.
+            if (!readyActive && aliveCount > capInt)
+            {
+                for (int i = motes.Length - 1; i >= 0 && aliveCount > capInt; i--)
+                {
+                    if (!motes[i].Active) continue;
+                    motes[i].Active = false;
+                    aliveCount--;
+                }
+            }
+
+            if (!readyActive && capInt > 0)
+            {
+                float spawnMaxX = Math.Max(0f, killX - fadeZone);
+                for (int spawned = 0; spawned < 4 && emitBudget >= 1f; spawned++)
+                {
+                    if (aliveCount >= capInt)
+                    {
+                        emitBudget = Math.Min(emitBudget, 0.99f);
+                        break;
+                    }
+                    int slot = -1;
+                    for (int i = 0; i < motes.Length; i++)
+                    {
+                        if (!motes[i].Active) { slot = i; break; }
+                    }
+                    if (slot < 0)
+                    {
+                        emitBudget = Math.Min(emitBudget, 0.99f);
+                        break;
+                    }
+                    Mote m = motes[slot];
+                    m.Active = true;
+                    m.Age = 0f;
+                    m.X = (float)(moteRng.NextDouble() * spawnMaxX);
+                    m.SpeedMul = Lerp(0.88f, 1.12f, (float)moteRng.NextDouble());
+                    m.SizeMul = Lerp(0.92f, 1.08f, (float)moteRng.NextDouble());
+                    m.Lane = Lerp(-0.15f, 0.15f, (float)moteRng.NextDouble());
+                    m.Phase = (float)(moteRng.NextDouble() * Math.PI * 2.0);
+                    m.Life = sprintActive
+                        ? Lerp(0.28f, 0.50f, (float)moteRng.NextDouble())
+                        : Lerp(Lerp(0.85f, 0.48f, p), Lerp(1.30f, 0.78f, p), (float)moteRng.NextDouble());
+                    m.HeadD = Math.Max(1.5f, railH * Lerp(0.20f, 0.28f, s) * m.SizeMul);
+                    m.CurrentVx = MoteBaseSpeedRail(display) * railH * m.SpeedMul * sprintBoost;
+                    emitBudget -= 1f;
+                    aliveCount++;
+                }
+            }
+
+            int counted = 0;
+            for (int i = 0; i < motes.Length; i++)
+                if (motes[i].Active) counted++;
+            activeMoteCount = counted;
+        }
+    }
+
     internal sealed class StartupProgressBar : Control
     {
         private int value;
         private float displayValue;
         private bool viewActive = true;
         private bool terminal;
-        private double advanceStart = -1;
-        private double readyStart = -1;
-        private const double ReadyDuration = 0.52;
+        private const double ReadyDuration = StartupProgressMotion.ReadyDuration;
+        private readonly StartupProgressMotion motion = new StartupProgressMotion();
         private readonly System.Windows.Forms.Timer pulseTimer = new System.Windows.Forms.Timer { Interval = 16 };
-        private readonly System.Diagnostics.Stopwatch pulseClock = System.Diagnostics.Stopwatch.StartNew();
+        private readonly System.Diagnostics.Stopwatch tickClock = System.Diagnostics.Stopwatch.StartNew();
+        private readonly SolidBrush moteHeadBrush = new SolidBrush(Color.Black);
+        private readonly SolidBrush moteTailBrush = new SolidBrush(Color.Black);
         internal bool B3Style;
         private bool wakeStyle;
 
@@ -16795,6 +19140,17 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 if (terminal == value) return;
                 terminal = value;
+                if (terminal)
+                {
+                    UiMotion.Stop(this);
+                    motion.Freeze(displayValue);
+                    displayValue = motion.Display;
+                }
+                else
+                {
+                    // Resume from the frozen position even if Value itself did not change.
+                    motion.Resume(this.value);
+                }
                 SyncPulse();
             }
         }
@@ -16803,23 +19159,38 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             get
             {
-                return viewActive && Visible && !terminal && UiMotion.Enabled &&
-                    (readyStart < 0 || pulseClock.Elapsed.TotalSeconds - readyStart < ReadyDuration);
+                return viewActive && Visible && !terminal && UiMotion.Enabled && motion.NeedsTick;
             }
         }
 
         private void SyncPulse()
         {
             bool active = HasPulse;
-            if (pulseTimer.Enabled != active) pulseTimer.Enabled = active;
-            if (active && !pulseClock.IsRunning) pulseClock.Start();
+            if (active && !pulseTimer.Enabled)
+            {
+                // Restart delta clock on resume so hidden/paused wall time never
+                // enters the integrator as one large step.
+                tickClock.Restart();
+                pulseTimer.Enabled = true;
+            }
+            else if (!active && pulseTimer.Enabled)
+            {
+                pulseTimer.Enabled = false;
+            }
             Invalidate();
         }
 
         internal void SetActive(bool active)
         {
             viewActive = active;
+            motion.ClearMotes();
             SyncPulse();
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            motion.SetViewport(Width, Math.Max(1f, (float)Math.Round(Height * 0.5f)));
         }
 
         protected override void OnVisibleChanged(EventArgs e)
@@ -16833,6 +19204,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             if (disposing)
             {
                 pulseTimer.Dispose();
+                moteHeadBrush.Dispose();
+                moteTailBrush.Dispose();
                 UiMotion.Stop(this);
             }
             base.Dispose(disposing);
@@ -16845,15 +19218,27 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                      ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.SupportsTransparentBackColor |
                      ControlStyles.ResizeRedraw, true);
+            motion.SetViewport(Width, Math.Max(1f, (float)Math.Round(Height * 0.5f)));
             pulseTimer.Tick += delegate
             {
-                if (!HasPulse)
+                double dt = tickClock.Elapsed.TotalSeconds;
+                tickClock.Restart();
+                if (!viewActive || !Visible || terminal)
                 {
-                    pulseTimer.Enabled = false;
-                    Invalidate();
+                    SyncPulse();
                     return;
                 }
-                Invalidate();
+                if (!UiMotion.Enabled)
+                {
+                    motion.SnapToTarget();
+                    displayValue = motion.Display;
+                    SyncPulse();
+                    return;
+                }
+                motion.SetViewport(Width, Math.Max(1f, (float)Math.Round(Height * 0.5f)));
+                motion.Step(dt);
+                displayValue = motion.Display;
+                SyncPulse();
             };
             BackColor = Color.Transparent;
         }
@@ -16865,29 +19250,17 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 int next = Math.Max(0, Math.Min(100, value));
                 if (next == this.value) return;
-                bool surge = next - this.value >= 5;
                 this.value = next;
-                readyStart = -1;
-                if (next == 0 || terminal || !UiMotion.Enabled)
+                if (next == 0 || terminal || !UiMotion.Enabled || !UiMotion.CanAnimate(this))
                 {
                     UiMotion.Stop(this);
-                    displayValue = next;
-                    advanceStart = -1;
+                    motion.SetTargetImmediate(next);
+                    displayValue = motion.Display;
                     SyncPulse();
                     return;
                 }
-                if (surge) advanceStart = pulseClock.Elapsed.TotalSeconds;
-                // Finishing at 100% responds slightly faster so the completed
-                // frame lands promptly instead of trailing the readout.
-                float response = next >= 100 ? 0.24f : 0.34f;
-                UiMotion.Spring(this, "startup-progress", displayValue, next, response, 1.0f,
-                    delegate(float progress)
-                    {
-                        displayValue = Math.Max(0f, Math.Min(100f, progress));
-                        if (IsDisplayComplete && readyStart < 0)
-                            readyStart = pulseClock.Elapsed.TotalSeconds;
-                        Invalidate();
-                    }, 0.04f);
+                motion.SyncDisplay(displayValue);
+                motion.SetTarget(next);
                 SyncPulse();
             }
         }
@@ -16900,6 +19273,158 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         internal bool IsDisplayComplete
         {
             get { return value >= 100 && displayValue >= 99.95f; }
+        }
+
+        private static float Lerp(float a, float b, float t)
+        {
+            return a + (b - a) * t;
+        }
+
+        private static float Smooth01Local(float t)
+        {
+            t = Math.Max(0f, Math.Min(1f, t));
+            return t * t * (3f - 2f * t);
+        }
+
+        // Five-stop warm copper-to-gold ribbon temperature table (0/33/66/90/100%).
+        private static readonly Color[] DarkRibbonTails =
+        {
+            Color.FromArgb(255, 182, 82, 38), Color.FromArgb(255, 196, 92, 30),
+            Color.FromArgb(255, 212, 112, 26), Color.FromArgb(255, 220, 130, 32),
+            Color.FromArgb(255, 226, 142, 44)
+        };
+        private static readonly Color[] DarkRibbonMids =
+        {
+            Color.FromArgb(255, 206, 100, 42), Color.FromArgb(255, 228, 120, 34),
+            Color.FromArgb(255, 240, 142, 34), Color.FromArgb(255, 246, 164, 48),
+            Color.FromArgb(255, 250, 180, 66)
+        };
+        private static readonly Color[] DarkRibbonHeads =
+        {
+            Color.FromArgb(255, 230, 124, 50), Color.FromArgb(255, 246, 150, 48),
+            Color.FromArgb(255, 252, 176, 62), Color.FromArgb(255, 255, 196, 86),
+            Color.FromArgb(255, 255, 210, 112)
+        };
+        private static readonly Color[] LightRibbonTails =
+        {
+            Color.FromArgb(255, 176, 76, 26), Color.FromArgb(255, 188, 90, 20),
+            Color.FromArgb(255, 202, 106, 18), Color.FromArgb(255, 210, 118, 20),
+            Color.FromArgb(255, 216, 128, 24)
+        };
+        private static readonly Color[] LightRibbonMids =
+        {
+            Color.FromArgb(255, 198, 94, 24), Color.FromArgb(255, 214, 110, 20),
+            Color.FromArgb(255, 226, 128, 20), Color.FromArgb(255, 232, 142, 26),
+            Color.FromArgb(255, 238, 156, 32)
+        };
+        private static readonly Color[] LightRibbonHeads =
+        {
+            Color.FromArgb(255, 220, 116, 30), Color.FromArgb(255, 234, 134, 26),
+            Color.FromArgb(255, 242, 156, 34), Color.FromArgb(255, 246, 174, 44),
+            Color.FromArgb(255, 248, 184, 56)
+        };
+        private static readonly float[] RibbonStops = { 0f, 33f, 66f, 90f, 100f };
+
+        private static Color LerpRibbonColor(Color a, Color b, float t)
+        {
+            int r = (int)Math.Floor(a.R + (b.R - a.R) * t + 0.5f);
+            int g = (int)Math.Floor(a.G + (b.G - a.G) * t + 0.5f);
+            int bl = (int)Math.Floor(a.B + (b.B - a.B) * t + 0.5f);
+            return Color.FromArgb(255, Math.Max(0, Math.Min(255, r)),
+                Math.Max(0, Math.Min(255, g)), Math.Max(0, Math.Min(255, bl)));
+        }
+
+        internal static void ResolveRibbonColors(float displayValue, bool light,
+            out Color tail, out Color mid, out Color head)
+        {
+            float u = Math.Max(0f, Math.Min(100f, displayValue));
+            int seg = 0;
+            while (seg < 3 && u >= RibbonStops[seg + 1]) seg++;
+            float p0 = RibbonStops[seg];
+            float p1 = RibbonStops[seg + 1];
+            float t = Smooth01Local((u - p0) / (p1 - p0));
+            Color[] tails = light ? LightRibbonTails : DarkRibbonTails;
+            Color[] mids = light ? LightRibbonMids : DarkRibbonMids;
+            Color[] heads = light ? LightRibbonHeads : DarkRibbonHeads;
+            tail = LerpRibbonColor(tails[seg], tails[seg + 1], t);
+            mid = LerpRibbonColor(mids[seg], mids[seg + 1], t);
+            head = LerpRibbonColor(heads[seg], heads[seg + 1], t);
+        }
+
+        private void DrawMotes(Graphics g, RectangleF rail, float railH, float end,
+            float displayValue, bool light)
+        {
+            float p = Math.Max(0f, Math.Min(1f, displayValue / 100f));
+            float s = Smooth01Local(p);
+            float peakA = light ? Lerp(100f, 136f, s) : Lerp(110f, 156f, s);
+            float vNorm = Smooth01Local(Math.Max(0f, Math.Min(1f, motion.Velocity / 24f)));
+            float alphaMotion = motion.IsSprinting ? 1f : Lerp(0.85f, 1f, vNorm);
+            float wakeMul = wakeStyle ? (light ? 0.95f : 0.88f) : 1f;
+            float fadeZone = Math.Min(1.2f * railH, 0.25f * end);
+            float killX = end - 0.4f * railH;
+            float readyFade = motion.ReadySequenceActive
+                ? (1f - Smooth01Local(Math.Max(0f, Math.Min(1f, (float)(motion.ReadyElapsed / 0.24))))) : 1f;
+            float tailH = 0.16f * railH;
+            float railCenterY = rail.Y + railH * 0.5f;
+            Color headTint = light ? Color.FromArgb(255, 236, 188) : Color.FromArgb(255, 228, 170);
+            Color tailTint = light ? Color.FromArgb(250, 206, 118) : Color.FromArgb(255, 196, 96);
+            float clipRight = Math.Max(0f, (float)Math.Floor(killX));
+
+            // Motes fade out before the front edge and never touch the alignment column
+            // or the front absorption band [floor(killX)+1, ceil(end)+1].
+            GraphicsState moteState = g.Save();
+            try
+            {
+                if (clipRight <= 0f) return;
+                g.SetClip(new RectangleF(0f, rail.Y, clipRight, railH), CombineMode.Intersect);
+                var moteList = motion.Motes;
+                for (int i = 0; i < moteList.Length; i++)
+                {
+                    var m = moteList[i];
+                    if (!m.Active || m.Life <= 0f) continue;
+                    float u = Math.Max(0f, Math.Min(1f, m.Age / m.Life));
+                    float env = Smooth01Local(u / 0.18f) * (1f - Smooth01Local((u - 0.65f) / 0.35f));
+                    float frontFade = Smooth01Local((end - m.X - 0.4f * railH) / Math.Max(0.5f, fadeZone));
+                    int aH = (int)Math.Round(peakA * alphaMotion * wakeMul * env * frontFade * readyFade);
+                    if (aH <= 0) continue;
+                    int aT = (int)Math.Round(aH * 0.62f);
+                    float cy = railCenterY + railH * (m.Lane + 0.035f * (float)Math.Sin(m.Phase));
+                    float headD = Math.Max(1f, m.HeadD * (light ? 0.95f : 1f));
+                    float tailLen = Math.Max(railH * 0.35f, Math.Min(railH * 2.2f, m.CurrentVx * 0.085f));
+
+                    moteTailBrush.Color = WithAlpha(tailTint, aT);
+                    g.FillRectangle(moteTailBrush, m.X - tailLen, cy - tailH * 0.5f, tailLen, tailH);
+                    moteHeadBrush.Color = WithAlpha(headTint, aH);
+                    g.FillEllipse(moteHeadBrush, m.X - headD * 0.5f, cy - headD * 0.5f, headD, headD);
+                }
+            }
+            finally { g.Restore(moteState); }
+        }
+
+        private static void DrawEnergyAura(Graphics g, RectangleF rail, float end, float railH,
+            float energy, float pulsePhase, float kick, float arrival, float scale)
+        {
+            if (scale <= 0f) return;
+            float auraWidth = railH * (2.0f + 3.4f * energy);
+            float auraLeft = Math.Max(0f, end - auraWidth);
+            float pulse = 0.5f + 0.5f * (float)Math.Sin(pulsePhase * Math.PI * 2.0);
+            int auraAlpha = (int)Math.Round((Lerp(10f, 62f, energy) * (0.58f + 0.42f * pulse)
+                + kick * 20f + arrival * 24f) * scale);
+            auraAlpha = Math.Max(0, Math.Min(115, auraAlpha));
+            if (auraAlpha <= 0 || end - auraLeft <= 1f) return;
+            var auraRect = new RectangleF(auraLeft, rail.Y, end - auraLeft, rail.Height);
+            Color auraTint = Color.FromArgb(255, 238, 190);
+            using (var aura = new LinearGradientBrush(auraRect, WithAlpha(auraTint, 0),
+                WithAlpha(auraTint, auraAlpha), 0f))
+            {
+                aura.InterpolationColors = new ColorBlend
+                {
+                    Positions = new[] { 0f, 0.62f, 1f },
+                    Colors = new[] { WithAlpha(auraTint, 0), WithAlpha(auraTint, auraAlpha / 2),
+                        WithAlpha(auraTint, auraAlpha) }
+                };
+                g.FillRectangle(aura, auraRect);
+            }
         }
 
         private static Color WithAlpha(Color color, int alpha)
@@ -16960,9 +19485,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             bool animate = viewActive && !terminal && UiMotion.Enabled;
             float w = Width;
             float railH = Math.Max(1f, (float)Math.Round(Height * 0.50f));
+            motion.SetViewport(w, railH);
             var rail = new RectangleF(0, (float)Math.Floor((Height - railH) / 2f), w, railH);
-            double seconds = pulseClock.Elapsed.TotalSeconds;
-            float end = w * displayValue / 100f;
+            float end = w * Math.Max(0f, Math.Min(100f, displayValue)) / 100f;
             using (var trackPath = CardPanel.RoundRectF(rail, railH / 2f))
             {
                 using (var track = new SolidBrush(light ? Color.FromArgb(221, 226, 233)
@@ -16976,7 +19501,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         try
                         {
                             g.SetClip(trackPath, CombineMode.Intersect);
-                            float cycle = (float)(seconds % 1.6 / 1.6);
+                            float cycle = motion.IdlePhase;
                             DrawSheen(g, rail, w * (1.45f * cycle - 0.15f), w * 0.40f, 135);
                         }
                         finally { g.Restore(state); }
@@ -16992,9 +19517,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 {
                     // A single satin ribbon. Keep contrast along the direction of
                     // travel so the leading edge never reads as a slider thumb.
-                    Color copper = light ? Color.FromArgb(185, 85, 21) : Color.FromArgb(213, 99, 32);
-                    Color amber = light ? Color.FromArgb(229, 135, 18) : Color.FromArgb(248, 156, 41);
-                    Color gold = light ? Color.FromArgb(247, 177, 41) : Color.FromArgb(255, 204, 89);
+                    Color copper, amber, gold;
+                    ResolveRibbonColors(end / Math.Max(1f, w) * 100f, light, out copper, out amber, out gold);
                     using (var fill = new LinearGradientBrush(bounds, copper, gold, 0f))
                     {
                         fill.InterpolationColors = new ColorBlend
@@ -17018,25 +19542,85 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     GraphicsState state = g.Save();
                     try
                     {
+                        // All animated light stays clipped inside the 8px rail so
+                        // adjacent labels and milestone rows are never obscured.
                         g.SetClip(path, CombineMode.Intersect);
-                        if (readyStart >= 0)
+                        float energy = motion.Energy;
+                        if (motion.ReadySequenceActive)
                         {
-                            float t = (float)Math.Min(1, (seconds - readyStart) / ReadyDuration);
-                            DrawSheen(g, rail, w * (1.6f * t - 0.18f), w * 0.55f, 142);
-                        }
-                        else
-                        {
-                            float cycle = (float)(seconds % 2.35 / 2.35);
-                            float band = Math.Min(end * 0.76f, railH * 24f);
-                            float x = (end + band) * cycle - band * 0.28f;
-                            DrawSheen(g, rail, x, band, 79);
-                            // Reserve the stronger accent for real stage jumps.
-                            double age = seconds - advanceStart;
-                            if (age < 0.48)
+                            float readyT = (float)Math.Min(1.0, Math.Max(0.0, motion.ReadyElapsed / ReadyDuration));
+                            if (readyT >= 1f) return;
+                            // Impact aura and sprint streak carry over at full strength on the
+                            // first ready frame, then cross-fade into the finishing sweep.
+                            float impactFade = 1f - Smooth01Local(readyT / 0.24f);
+                            DrawEnergyAura(g, rail, end, railH, energy, motion.PulsePhase,
+                                motion.SurgeLevel, 0f, impactFade);
+                            if (impactFade > 0.01f)
+                                DrawSheen(g, rail, end, railH * 19f, (int)Math.Round(165f * impactFade));
+
+                            if (motion.ReadyElapsed < 0.24)
+                                DrawMotes(g, rail, railH, end, displayValue, light);
+
+                            // Signature finishing sweep retained, with a brief warm bloom
+                            // that returns to zero before the timer stops.
+                            DrawSheen(g, rail, w * (1.6f * readyT - 0.18f), w * 0.55f, 142);
+                            int bloomAlpha = (int)Math.Round(44.0 * Math.Sin(Math.PI * readyT));
+                            if (bloomAlpha > 0)
                             {
-                                float fade = 1f - (float)(age / 0.48);
-                                DrawSheen(g, rail, end, Math.Min(end, railH * 19f), (int)(135 * fade));
+                                using (var bloom = new SolidBrush(WithAlpha(
+                                    Color.FromArgb(255, 240, 200), bloomAlpha)))
+                                    g.FillRectangle(bloom, rail);
                             }
+                            return;
+                        }
+
+                        float ambientScale = 1f;
+                        float waveScale = 1f;
+                        float sprintIn = 0f;
+                        if (motion.IsSprinting)
+                        {
+                            float sp = motion.SprintProgress;
+                            ambientScale = 1f - Smooth01Local(sp * 3.2f);
+                            waveScale = ambientScale;
+                            sprintIn = Smooth01Local(sp * 4.5f);
+                        }
+
+                        float arrival = motion.FrontGlow * waveScale;
+                        DrawEnergyAura(g, rail, end, railH, energy, motion.PulsePhase,
+                            motion.SurgeLevel, arrival, 1f);
+
+                        float band = Math.Max(railH * 5f,
+                            Math.Min(end * 0.76f, railH * Lerp(24f, 13f, energy)));
+                        // Phase is accumulated, and both wrap endpoints sit outside the
+                        // clipped ribbon, so speed changes and wrap-around never pop.
+                        float x = (-0.30f * band) + (end + 1.04f * band) * motion.Phase;
+                        int ambientAlpha = (int)Math.Round(Lerp(64f, 108f, energy) * ambientScale);
+                        DrawSheen(g, rail, x, band, ambientAlpha);
+
+                        var waveList = motion.Waves;
+                        for (int i = 0; i < waveList.Length; i++)
+                        {
+                            var wave = waveList[i];
+                            if (!wave.Active || wave.Opacity <= 0.004f || waveScale <= 0f) continue;
+                            float waveCenter = w * wave.Position / 100f;
+                            int waveAlpha = (int)Math.Round(Lerp(95f, 145f, energy) * wave.Opacity * waveScale);
+                            DrawSheen(g, rail, waveCenter, railH * wave.BandFactor, waveAlpha);
+                        }
+
+                        DrawMotes(g, rail, railH, end, displayValue, light);
+
+                        if (arrival > 0.004f)
+                        {
+                            DrawSheen(g, rail, end, railH * 14f,
+                                (int)Math.Round(Lerp(110f, 160f, energy) * arrival));
+                        }
+
+                        if (motion.IsSprinting && sprintIn > 0.01f)
+                        {
+                            // Final sprint concentrates into one fast streak riding the front.
+                            float sp = motion.SprintProgress;
+                            DrawSheen(g, rail, end, railH * Lerp(13f, 19f, sp),
+                                (int)Math.Round(Lerp(132f, 165f, sp) * sprintIn));
                         }
                     }
                     finally { g.Restore(state); }
@@ -18386,12 +20970,30 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     : S(1);
                 int y = (Height - trackH) / 2;
                 RectangleF track = new RectangleF(trackLeft, y, trackW, trackH);
-                Color offTrack = Enabled ? DashboardPalette.ToggleOffTrack : DashboardPalette.DisabledTrack;
-                Color trackColor = UiMotion.Blend(offTrack, Enabled ? DashboardPalette.PrimaryFill : DashboardPalette.DisabledAccent, clampedT);
+                float h = Enabled ? UiMotion.Clamp01(hoverT) : 0f;
+                Color offTrack = Enabled
+                    ? UiMotion.Blend(DashboardPalette.ToggleOffTrack, DashboardPalette.ToggleOffTrackHover, h)
+                    : DashboardPalette.DisabledTrack;
+                Color onTrack = Enabled
+                    ? UiMotion.Blend(DashboardPalette.PrimaryFill, DashboardPalette.PrimaryHoverBack, h * 0.55f)
+                    : DashboardPalette.DisabledAccent;
+                Color trackColor = UiMotion.Blend(offTrack, onTrack, clampedT);
                 using (GraphicsPath path = CardPanel.RoundRectF(track, trackH / 2f))
-                using (var fill = new SolidBrush(trackColor))
                 {
-                    e.Graphics.FillPath(fill, path);
+                    using (var fill = new SolidBrush(trackColor))
+                        e.Graphics.FillPath(fill, path);
+                    if (clampedT < 0.99f)
+                    {
+                        Color baseEdge = Enabled
+                            ? UiMotion.Blend(DashboardPalette.ToggleOffEdge, DashboardPalette.ToggleOffEdgeHover, h)
+                            : DashboardPalette.Line;
+                        int edgeAlpha = (int)Math.Round(255f * (1f - clampedT));
+                        if (edgeAlpha > 4)
+                        {
+                            using (var pen = new Pen(Color.FromArgb(edgeAlpha, baseEdge), Math.Max(1f, UiScale.For(this))))
+                                e.Graphics.DrawPath(pen, path);
+                        }
+                    }
                 }
 
                 float inset = Math.Max(2f, 3f * UiScale.For(this));
@@ -18400,10 +21002,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 float thumbRight = track.Right - thumbD - inset;
                 float thumbX = thumbLeft + (thumbRight - thumbLeft) * toggleT;
                 thumbX = Math.Max(track.Left + inset * 0.6f, Math.Min(track.Right - thumbD - inset * 0.6f, thumbX));
-                // Off knob uses the card tone on dark (matches B3ToggleSwitch), white on light.
+                Color offKnob = Enabled
+                    ? UiMotion.Blend(DashboardPalette.ToggleOffKnob, DashboardPalette.ToggleOffKnobHover, h)
+                    : DashboardPalette.DisabledFore;
                 Color knobColor = Enabled
-                    ? UiMotion.Blend(UiTheme.IsLight ? DashboardPalette.ButtonBack : DashboardPalette.CardBack,
-                        DashboardPalette.OnAccent, clampedT)
+                    ? UiMotion.Blend(offKnob, DashboardPalette.ToggleOnKnob, clampedT)
                     : DashboardPalette.DisabledFore;
                 RectangleF knobRect = new RectangleF(thumbX, y + inset, thumbD, thumbD);
                 using (var knob = new SolidBrush(knobColor))
@@ -19312,6 +21915,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         public static BasaltReleaseInfo FetchLatestRelease(CancellationToken cancel = default(CancellationToken))
         {
+            OfflineMode.AssertOutboundAllowed("检查 Basalt 引擎更新", LatestReleaseApi);
             if (LatestReleaseFetcherOverrideForTests != null)
             {
                 return LatestReleaseFetcherOverrideForTests(cancel);
@@ -19364,18 +21968,22 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             return FetchWindowsAsset(tag, WindowsArchitecture.CurrentOs, CancellationToken.None);
         }
 
-        public static BasaltReleaseAsset FetchWindowsAsset(string tag,
+        internal sealed class SignedReleaseBundle
+        {
+            internal BasaltReleaseAsset Asset;
+            internal byte[] ManifestBytes;
+            internal string SignatureText;
+        }
+
+        internal static SignedReleaseBundle FetchSignedReleaseBundle(string tag,
             WindowsArchitectureKind architecture, CancellationToken cancel = default(CancellationToken))
         {
+            OfflineMode.AssertOutboundAllowed("获取 Basalt 引擎发布清单", tag);
             ConfigureTls();
             if (architecture != WindowsArchitectureKind.X64 &&
                 architecture != WindowsArchitectureKind.Arm64)
             {
-                throw new InvalidOperationException("无法识别 Windows 原生架构，无法更新 Basalt 引擎；已保留当前版本");
-            }
-            if (WindowsAssetFetcherOverrideForTests != null)
-            {
-                return WindowsAssetFetcherOverrideForTests(tag, architecture, cancel);
+                throw new InvalidOperationException("无法识别 Windows 原生架构，无法获取 Basalt 发布清单。");
             }
             string normalizedTag = NormalizeTag(tag);
             if (string.IsNullOrWhiteSpace(normalizedTag))
@@ -19418,16 +22026,38 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 throw new InvalidOperationException(selectError);
             }
-            return new BasaltReleaseAsset
+            return new SignedReleaseBundle
             {
-                FileName = selected.Name,
-                Url = BasaltReleaseManifestVerifier.AssetUrl(normalizedTag, selected.Name),
-                Sha256 = selected.Sha256.ToLowerInvariant(),
-                Size = selected.Size,
-                Architecture = architecture,
-                CudaVersion = selected.CudaVersion,
-                ManifestVerified = true
+                Asset = new BasaltReleaseAsset
+                {
+                    FileName = selected.Name,
+                    Url = BasaltReleaseManifestVerifier.AssetUrl(normalizedTag, selected.Name),
+                    Sha256 = selected.Sha256.ToLowerInvariant(),
+                    Size = selected.Size,
+                    Architecture = architecture,
+                    CudaVersion = selected.CudaVersion,
+                    ManifestVerified = true
+                },
+                ManifestBytes = manifestBytes,
+                SignatureText = signatureText
             };
+        }
+
+        public static BasaltReleaseAsset FetchWindowsAsset(string tag,
+            WindowsArchitectureKind architecture, CancellationToken cancel = default(CancellationToken))
+        {
+            OfflineMode.AssertOutboundAllowed("获取 Basalt 引擎发布清单", tag);
+            ConfigureTls();
+            if (architecture != WindowsArchitectureKind.X64 &&
+                architecture != WindowsArchitectureKind.Arm64)
+            {
+                throw new InvalidOperationException("无法识别 Windows 原生架构，无法更新 Basalt 引擎；已保留当前版本");
+            }
+            if (WindowsAssetFetcherOverrideForTests != null)
+            {
+                return WindowsAssetFetcherOverrideForTests(tag, architecture, cancel);
+            }
+            return FetchSignedReleaseBundle(tag, architecture, cancel).Asset;
         }
 
         private static byte[] FetchBytes(string url,
@@ -19439,6 +22069,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private static byte[] FetchBytesOnce(string url, CancellationToken cancel)
         {
+            OfflineMode.AssertOutboundAllowed("读取 Basalt 发布清单", url);
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/3.0";
             request.Accept = "application/octet-stream,*/*";
@@ -19468,6 +22099,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         public static DateTime? FetchRepositoryPushedAt()
         {
+            OfflineMode.AssertOutboundAllowed("检查 Basalt 仓库更新时间", RepositoryApi);
             ConfigureTls();
             Exception firstError = null;
             try
@@ -19571,6 +22203,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private static string FetchTextOnce(string url, CancellationToken cancel)
         {
+            OfflineMode.AssertOutboundAllowed("读取 Basalt 更新源", url);
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/3.0";
             request.Accept = "application/atom+xml,text/html,*/*";
@@ -19843,7 +22476,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private static readonly string[] PackageFiles =
         {
-            "README.md", "requirements.txt", "pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES"
+            "README.md", "requirements.txt", "requirements-windows.txt", "pyproject.toml", "uv.lock",
+            "LICENSE", "THIRD_PARTY_LICENSES", "manifest.json", "capabilities.json", "launch.py", "Start-Basalt-Next.cmd"
         };
 
         public static BasaltPreparedUpdate Prepare(
@@ -20172,7 +22806,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             throw new InvalidDataException("社区更新来源验证失败，已保留当前版本。");
                     }
                     // Archive superseded manifests so they cannot override a later downgrade.
-                    if (names.Contains("pyproject.toml") || names.Contains("requirements.txt"))
+                    if (names.Contains("pyproject.toml") || names.Contains("requirements.txt") ||
+                        names.Contains("requirements-windows.txt"))
                         foreach (string file in DependencyFiles)
                             if (!names.Contains(file) && File.Exists(Path.Combine(root, file)))
                                 MoveEntry(Path.Combine(root, file), Path.Combine(previous, file));
@@ -20270,7 +22905,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
         }
 
-        private static readonly string[] DependencyFiles = { "requirements.txt", "pyproject.toml", "uv.lock" };
+        private static readonly string[] DependencyFiles = { "requirements.txt", "requirements-windows.txt", "pyproject.toml", "uv.lock" };
 
         private static void RollBack(string root, string pending)
         {
@@ -20363,6 +22998,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private static void EnsureDownloadSpace(string url, params string[] paths)
         {
+            OfflineMode.AssertOutboundAllowed("检查更新包大小", url);
             long length;
             try
             {
@@ -20491,6 +23127,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             CancellationToken cancel, out HttpWebRequest request)
         {
             Uri current = new Uri(url);
+            OfflineMode.AssertOutboundAllowed("下载 Basalt 更新包", url);
             for (int hop = 0; hop <= 10; hop++)
             {
                 cancel.ThrowIfCancellationRequested();
@@ -20636,6 +23273,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             Action<int, long, long> progress,
             CancellationToken cancel)
         {
+            OfflineMode.AssertOutboundAllowed("下载 Basalt 更新包", url);
             Exception lastError = null;
             int attempts = 0;
             int stalled = 0;
@@ -21645,6 +24283,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         public FlatIcon Icon = FlatIcon.None;
         internal B3ButtonVariant B3Variant = B3ButtonVariant.None;
         internal B3Icon B3VectorIcon = B3Icon.None;
+        // Opt-in: treat Down arrow as an input key so a KeyDown handler can open a dropdown
+        // instead of WinForms consuming it for tab-order focus navigation.
+        internal bool OpenOnDownKey;
         private bool pressed;
         private bool pointerDown;
         private bool selected;
@@ -21842,9 +24483,16 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             base.OnMouseDown(mevent);
         }
 
+        protected override bool IsInputKey(Keys keyData)
+        {
+            if (OpenOnDownKey && (keyData & Keys.KeyCode) == Keys.Down) return true;
+            return base.IsInputKey(keyData);
+        }
+
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
+            if (e.Handled) return;
             if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
             {
                 UiMotion.WithKeyboardTrigger(PerformClick);

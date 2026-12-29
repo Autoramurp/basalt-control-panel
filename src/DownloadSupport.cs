@@ -527,6 +527,8 @@ namespace BasaltLauncher
             Action<DownloadTick> tick,
             Func<string, bool> validate)
         {
+            OfflineMode.AssertOutboundAllowed("文件下载",
+                endpoints != null && endpoints.Count > 0 ? endpoints[0].Url : targetPath);
             if (endpoints == null || endpoints.Count == 0)
             {
                 throw new InvalidOperationException("没有可用的下载来源。");
@@ -625,6 +627,7 @@ namespace BasaltLauncher
             out HttpWebRequest request)
         {
             Uri current = new Uri(url);
+            OfflineMode.AssertOutboundAllowed("文件下载", url);
             for (int hop = 0; hop <= 10; hop++)
             {
                 cancel.ThrowIfCancellationRequested();

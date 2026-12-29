@@ -386,5 +386,200 @@ namespace BasaltLauncher
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
         }
+
+        internal static List<ModelBackupRecord> FindVerifiedBackups(ModelCatalogEntry model, string folder)
+        {
+            var found = new List<ModelBackupRecord>();
+            if (model == null || string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+                return found;
+            try
+            {
+                string prefix = model.FileName + ".previous-";
+                string[] primaryCandidates = Directory.GetFiles(folder, prefix + "*");
+                foreach (string primaryBackup in primaryCandidates)
+                {
+                    string name = Path.GetFileName(primaryBackup);
+                    if (string.IsNullOrEmpty(name) || !name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string suffix = name.Substring(prefix.Length);
+                    if (suffix.Length == 0) continue;
+
+                    var partPaths = new string[model.FileCount];
+                    long totalBytes = 0;
+                    bool allPresent = true;
+                    for (int i = 0; i < model.FileCount; i++)
+                    {
+                        string candidate = Path.Combine(folder, model.FileNameAt(i) + ".previous-" + suffix);
+                        if (!File.Exists(candidate))
+                        {
+                            allPresent = false;
+                            break;
+                        }
+                        partPaths[i] = candidate;
+                        totalBytes += new FileInfo(candidate).Length;
+                    }
+                    if (!allPresent) continue;
+
+                    // Validate container header/sections before ever offering rollback.
+                    // For split packs, temporarily verify primary header + matching file sizes.
+                    BasaltModelInfo inspected = model.FileCount == 1
+                        ? BasaltModelInspector.InspectFile(primaryBackup, false)
+                        : InspectBackupPrimaryHeader(primaryBackup, model.FileCount);
+                    if (inspected == null || !inspected.Valid || inspected.PartCount != model.FileCount)
+                        continue;
+
+                    found.Add(new ModelBackupRecord
+                    {
+                        Suffix = suffix,
+                        CreatedUtc = File.GetLastWriteTimeUtc(primaryBackup),
+                        TotalBytes = totalBytes,
+                        PartPaths = partPaths,
+                        InspectInfo = inspected
+                    });
+                }
+                found.Sort(delegate(ModelBackupRecord a, ModelBackupRecord b)
+                {
+                    return b.CreatedUtc.CompareTo(a.CreatedUtc);
+                });
+            }
+            catch
+            {
+            }
+            return found;
+        }
+
+        private static BasaltModelInfo InspectBackupPrimaryHeader(string path, int expectedParts)
+        {
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    if (fs.Length < 64) return null;
+                    byte[] hdr = new byte[64];
+                    if (fs.Read(hdr, 0, 64) < 64) return null;
+                    if (System.Text.Encoding.ASCII.GetString(hdr, 0, 8) != "BASALTMF") return null;
+                    int ver = BitConverter.ToInt32(hdr, 8);
+                    if (ver != 3) return null;
+                    int partNumber = hdr[24];
+                    int extraParts = hdr[25];
+                    if (partNumber != 0 || extraParts + 1 != expectedParts) return null;
+                    return new BasaltModelInfo
+                    {
+                        Path = path,
+                        Valid = true,
+                        Version = ver,
+                        PartCount = expectedParts,
+                        Length = fs.Length
+                    };
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static bool RestoreBackup(ModelCatalogEntry model, string folder,
+            ModelBackupRecord backup, out string error)
+        {
+            error = "";
+            if (model == null || backup == null || string.IsNullOrWhiteSpace(folder))
+            {
+                error = "回退参数无效。";
+                return false;
+            }
+            if (backup.PartPaths == null || backup.PartPaths.Length != model.FileCount)
+            {
+                error = "备份分片数量不完整，已拒绝恢复。";
+                return false;
+            }
+            for (int i = 0; i < model.FileCount; i++)
+            {
+                if (!File.Exists(backup.PartPaths[i]))
+                {
+                    error = "备份文件已缺失：" + Path.GetFileName(backup.PartPaths[i]);
+                    return false;
+                }
+            }
+            if (model.FileCount == 1)
+            {
+                BasaltModelInfo check = BasaltModelInspector.InspectFile(backup.PartPaths[0], false);
+                if (check == null || !check.Valid)
+                {
+                    error = "备份文件未通过结构校验，已拒绝恢复。";
+                    return false;
+                }
+            }
+            else
+            {
+                BasaltModelInfo check = InspectBackupPrimaryHeader(backup.PartPaths[0], model.FileCount);
+                if (check == null || !check.Valid)
+                {
+                    error = "备份主分片未通过校验，已拒绝恢复。";
+                    return false;
+                }
+            }
+
+            string safetySuffix = Guid.NewGuid().ToString("N");
+            var displaced = new List<KeyValuePair<string, string>>();
+            var restored = new List<KeyValuePair<string, string>>();
+            try
+            {
+                for (int i = 0; i < model.FileCount; i++)
+                {
+                    string target = model.FullPath(folder, model.FileNameAt(i));
+                    string safetyPath = target + ".previous-before-restore-" + safetySuffix;
+                    if (File.Exists(target))
+                    {
+                        File.Move(target, safetyPath);
+                        displaced.Add(new KeyValuePair<string, string>(target, safetyPath));
+                    }
+                    File.Move(backup.PartPaths[i], target);
+                    restored.Add(new KeyValuePair<string, string>(target, backup.PartPaths[i]));
+                }
+
+                string primary = model.FullPath(folder);
+                BasaltModelInfo verified = BasaltModelInspector.InspectFile(primary, false);
+                if (verified == null || !verified.Valid || verified.PartCount != model.FileCount)
+                {
+                    throw new InvalidDataException("恢复后的模型未通过结构校验。");
+                }
+                BasaltModelInspector.InvalidateCache(primary);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // Roll back cleanly so the currently usable model is never destroyed.
+                for (int i = restored.Count - 1; i >= 0; i--)
+                {
+                    try
+                    {
+                        if (File.Exists(restored[i].Key))
+                            File.Move(restored[i].Key, restored[i].Value);
+                    }
+                    catch { }
+                }
+                for (int i = displaced.Count - 1; i >= 0; i--)
+                {
+                    try
+                    {
+                        if (File.Exists(displaced[i].Value) && !File.Exists(displaced[i].Key))
+                            File.Move(displaced[i].Value, displaced[i].Key);
+                    }
+                    catch { }
+                }
+                error = ex.Message;
+                return false;
+            }
+        }
+    }
+
+    internal sealed class ModelBackupRecord
+    {
+        internal string Suffix = "";
+        internal DateTime CreatedUtc;
+        internal long TotalBytes;
+        internal string[] PartPaths = new string[0];
+        internal BasaltModelInfo InspectInfo;
     }
 }

@@ -483,6 +483,11 @@ namespace BasaltLauncher
         {
             if (gpu == null || gpu.UnifiedMemory || architecture != WindowsArchitectureKind.X64 ||
                 !EngineChannelSnapshot.IsCommunityKind(kind)) return false;
+            if (kind == EngineChannelKind.BasaltAmpereNext)
+            {
+                return Math.Abs(gpu.ComputeCapability - 8.6) < 0.01 ||
+                    Math.Abs(gpu.ComputeCapability - 8.9) < 0.01;
+            }
             double required = kind == EngineChannelKind.BasaltAmpere ? 8.6 : 8.9;
             return Math.Abs(gpu.ComputeCapability - required) < 0.01;
         }

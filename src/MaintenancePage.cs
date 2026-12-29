@@ -215,9 +215,17 @@ namespace BasaltLauncher
         internal void RefreshData()
         {
             if (IsDisposed) return;
+            bool offline = OfflineMode.IsEnabled;
             bool ready = ConsoleUpdateReady != null && ConsoleUpdateReady();
-            checkConsoleButton.Text = ready ? UiLanguage.T("更新控制台", "Update console")
-                : UiLanguage.T("检查控制台更新", "Check console updates");
+            checkConsoleButton.Text = offline
+                ? UiLanguage.T("离线模式（已暂停）", "Offline (paused)")
+                : (ready ? UiLanguage.T("更新控制台", "Update console")
+                    : UiLanguage.T("检查控制台更新", "Check console updates"));
+            checkEngineButton.Text = offline
+                ? UiLanguage.T("离线模式（已暂停）", "Offline (paused)")
+                : UiLanguage.T("检查引擎更新", "Check engine updates");
+            checkConsoleButton.Enabled = !busy && !offline;
+            checkEngineButton.Enabled = !busy && !offline;
             string consoleText = ConsoleVersionProvider != null ? ConsoleVersionProvider() : "";
             string engineText = EngineVersionProvider != null ? EngineVersionProvider() : "";
             string channelText = ChannelProvider != null ? ChannelProvider() : "";
@@ -227,6 +235,13 @@ namespace BasaltLauncher
                 engineValue.Text = string.IsNullOrWhiteSpace(engineText) ? "—" : engineText;
             if (channelValue != null)
                 channelValue.Text = string.IsNullOrWhiteSpace(channelText) ? "—" : channelText;
+            if (offline && statusLabel != null && !busy)
+            {
+                statusLabel.ForeColor = DashboardPalette.Warning;
+                statusLabel.Text = UiLanguage.T(
+                    "已开启离线模式：不主动访问外网，可继续使用本机服务、本地日志与离线部署包。",
+                    "Offline mode is enabled: no outbound requests are made. Local service, logs, and offline bundles remain available.");
+            }
             RefreshRecovery();
         }
 
@@ -335,7 +350,7 @@ namespace BasaltLauncher
             if (checkEngineButton != null) checkEngineButton.Enabled = enabled;
             if (logButton != null) logButton.Enabled = enabled;
             if (recoveryZipButton != null) recoveryZipButton.Enabled = enabled;
-            if (recoveryDownloadButton != null) recoveryDownloadButton.Enabled = enabled;
+            recoveryDownloadButton.Enabled = enabled && !OfflineMode.IsEnabled;
             if (recoveryCancelButton != null) recoveryCancelButton.Enabled = false;
         }
 

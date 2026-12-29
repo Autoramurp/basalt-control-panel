@@ -76,7 +76,13 @@ namespace BasaltLauncher
         internal static Color Line { get { return Light ? Color.FromArgb(226, 224, 218) : Color.FromArgb(40, 50, 66); } }
         internal static Color Stroke { get { return Light ? Color.FromArgb(203, 200, 192) : Color.FromArgb(54, 67, 86); } }
         internal static Color Track { get { return Light ? Color.FromArgb(230, 228, 222) : Color.FromArgb(33, 42, 56); } }
-        internal static Color ToggleOffTrack { get { return Light ? Muted : Color.FromArgb(216, 224, 234); } }
+        internal static Color ToggleOffTrack { get { return Light ? Color.FromArgb(214, 211, 204) : Color.FromArgb(38, 48, 64); } }
+        internal static Color ToggleOffTrackHover { get { return Light ? Color.FromArgb(199, 195, 187) : Color.FromArgb(49, 61, 80); } }
+        internal static Color ToggleOffEdge { get { return Light ? Color.FromArgb(192, 188, 179) : Color.FromArgb(62, 76, 98); } }
+        internal static Color ToggleOffEdgeHover { get { return Light ? Color.FromArgb(169, 164, 154) : Color.FromArgb(84, 102, 128); } }
+        internal static Color ToggleOffKnob { get { return Light ? Color.FromArgb(255, 255, 255) : Color.FromArgb(156, 170, 190); } }
+        internal static Color ToggleOffKnobHover { get { return Light ? Color.FromArgb(255, 255, 255) : Color.FromArgb(196, 208, 224); } }
+        internal static Color ToggleOnKnob { get { return Light ? Color.FromArgb(255, 255, 255) : Color.FromArgb(255, 252, 246); } }
         internal static Color InnerLine { get { return Mix(Line, CardBack, 0.55f); } }
         // B3-IV obsidian-slate dark & porcelain-stone light surfaces paired with
         // rich burnished volcanic amber actions and warm-on-cool basalt contrast.

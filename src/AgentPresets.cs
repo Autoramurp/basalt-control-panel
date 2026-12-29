@@ -1048,8 +1048,8 @@ namespace BasaltLauncher
         internal static void Retarget(int oldPort, int newPort)
         {
             if (oldPort == newPort ||
-                !ServerEndpoint.InPool(oldPort) ||
-                !ServerEndpoint.InPool(newPort))
+                oldPort < 1 || oldPort > 65535 ||
+                (!ServerEndpoint.InPool(newPort) && newPort != ServerEndpoint.FixedPort) || newPort <= 0)
             {
                 return;
             }
@@ -2171,7 +2171,7 @@ namespace BasaltLauncher
             {
                 return 0;
             }
-            return ServerEndpoint.InPool(uri.Port) ? uri.Port : 0;
+            return ServerEndpoint.InPool(uri.Port) || uri.Port == ServerEndpoint.FixedPort ? uri.Port : 0;
         }
 
         private static bool IsBasaltUrl(string url)

@@ -448,6 +448,7 @@ namespace BasaltLauncher
         internal static BasaltReleaseAsset FetchVerifiedAssetForRecovery(string tag,
             WindowsArchitectureKind architecture, CancellationToken cancel)
         {
+            OfflineMode.AssertOutboundAllowed("获取官方发布清单", tag);
             string normalizedTag = NormalizeTag(tag);
             if (normalizedTag.Length == 0)
                 throw new InvalidOperationException("官方版本标签无效。");
@@ -467,6 +468,13 @@ namespace BasaltLauncher
             out BasaltReleaseAsset asset)
         {
             asset = null;
+            if (OfflineMode.IsEnabled)
+            {
+                return Fail("offline_mode",
+                    "已开启离线模式，无法在线获取官方发布清单。当前目录与设置未改动。",
+                    "Offline mode is enabled; cannot fetch official release manifest online. Nothing was changed.",
+                    false, false);
+            }
             if (cancel.IsCancellationRequested) return Cancelled();
             string normalizedRoot = EngineChannelDetector.NormalizeRoot(root);
             if (normalizedRoot.Length == 0 || !Directory.Exists(normalizedRoot))
@@ -750,7 +758,7 @@ namespace BasaltLauncher
                 return Fail("zip_missing", "所选官方 ZIP 不存在，请重新选择。",
                     "The selected official ZIP does not exist; choose it again.", true, false);
             }
-            if (!allowFetchFromOfficial) return NotCandidate();
+            if (!allowFetchFromOfficial || OfflineMode.IsEnabled) return NotCandidate();
             BasaltReleaseAsset asset;
             try
             {
@@ -795,6 +803,13 @@ namespace BasaltLauncher
         internal static OfficialRecoveryOutcome PrepareFromVerifiedAsset(string root, string tag,
             BasaltReleaseAsset asset, Action<int, long, long> progress, CancellationToken cancel)
         {
+            if (OfflineMode.IsEnabled)
+            {
+                return Fail("offline_mode",
+                    "已开启离线模式，无法下载官方同版完整包。当前目录与设置未改动。",
+                    "Offline mode is enabled; cannot download the official package. Nothing was changed.",
+                    false, false);
+            }
             if (cancel.IsCancellationRequested) return Cancelled();
             string normalizedRoot = EngineChannelDetector.NormalizeRoot(root);
             if (normalizedRoot.Length == 0 || !Directory.Exists(normalizedRoot))

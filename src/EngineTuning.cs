@@ -5215,14 +5215,6 @@ namespace BasaltLauncher
 
         private void ShowChoiceMenu(SetupSelect anchor, string[] labels, Action<int> chosen)
         {
-            if (activePopup != null && !activePopup.IsDisposed)
-            {
-                OptionPopup open = activePopup;
-                bool sameAnchor = ReferenceEquals(open.AnchorControl, anchor);
-                activePopup = null;
-                try { open.Close(); } catch { }
-                if (sameAnchor) return;
-            }
 
             int selected = anchor == kvSelect
                 ? kvIndex
@@ -5309,29 +5301,16 @@ namespace BasaltLauncher
                 }
             }
 
-            var popup = new OptionPopup(anchor, labels, details, selected, delegate(int index)
+            Form owner = anchor.FindForm() ?? Form.ActiveForm ?? ControlForm.ActiveInstance;
+            activePopup = OptionPopup.ShowToggle(anchor, labels, details, selected, delegate(int index)
             {
                 chosen(index);
-            });
-            popup.FormClosed += delegate
+            }, owner);
+            if (activePopup != null)
             {
-                if (activePopup == popup)
-                {
-                    activePopup = null;
-                }
-            };
-            activePopup = popup;
-            Form owner = anchor.FindForm();
-            if (owner != null)
-            {
-                popup.Show(owner);
+                OptionPopup opened = activePopup;
+                opened.FormClosed += delegate { if (activePopup == opened) activePopup = null; };
             }
-            else
-            {
-                popup.Show();
-            }
-            popup.BringToFront();
-            popup.Activate();
         }
 
         private Label AddLabel(Control parent, string text, int x, int y, int w, int h,
@@ -5814,6 +5793,78 @@ internal static class GpuMemory
         {
             get { return anchorControl; }
         }
+
+        private static readonly List<OptionPopup> openPopups = new List<OptionPopup>();
+
+        /// <summary>
+        /// Shared dropdown toggle for all option-list popups:
+        /// click a closed trigger to expand, click the same trigger again to collapse,
+        /// or click another trigger to switch directly to its menu. Always closes
+        /// other open option popups so overlapping dropdowns can never stack up or
+        /// leave orphaned zombies behind. Returns the newly opened popup, or null
+        /// when this click collapsed an already-open popup.
+        /// </summary>
+        internal static OptionPopup ShowToggle(Control anchor, string[] labels, string[] details,
+            int selected, Action<int> chosen, IWin32Window owner)
+        {
+            bool sameAnchorOpen = false;
+            for (int i = openPopups.Count - 1; i >= 0; i--)
+            {
+                OptionPopup open = openPopups[i];
+                if (open == null || open.IsDisposed || !open.Visible)
+                {
+                    openPopups.RemoveAt(i);
+                    continue;
+                }
+                if (ReferenceEquals(open.AnchorControl, anchor)) sameAnchorOpen = true;
+            }
+
+            if (openPopups.Count > 0)
+            {
+                OptionPopup[] toClose = openPopups.ToArray();
+                openPopups.Clear();
+                foreach (OptionPopup open in toClose)
+                {
+                    try { if (!open.IsDisposed) open.Close(); } catch { }
+                }
+            }
+
+            if (sameAnchorOpen) return null;
+
+            var popup = new OptionPopup(anchor, labels, details, selected, chosen);
+            popup.FormClosed += delegate { UnregisterOpen(popup); };
+            IWin32Window showOwner = owner;
+            if (showOwner == null && anchor != null) showOwner = anchor.FindForm();
+            if (showOwner != null) popup.Show(showOwner);
+            else popup.Show();
+            popup.BringToFront();
+            popup.Activate();
+            return popup;
+        }
+
+        private static void RegisterOpen(OptionPopup popup)
+        {
+            if (popup == null) return;
+            if (!openPopups.Contains(popup)) openPopups.Add(popup);
+        }
+
+        private static void UnregisterOpen(OptionPopup popup)
+        {
+            openPopups.Remove(popup);
+        }
+
+        internal static int OpenPopupCountForTests
+        {
+            get
+            {
+                for (int i = openPopups.Count - 1; i >= 0; i--)
+                {
+                    OptionPopup open = openPopups[i];
+                    if (open == null || open.IsDisposed || !open.Visible) openPopups.RemoveAt(i);
+                }
+                return openPopups.Count;
+            }
+        }
         private readonly float scale;
         private readonly Font itemFont;
         private readonly Font detailFont;
@@ -6006,6 +6057,14 @@ internal static class GpuMemory
             }
         }
 
+        // Optional test hook for non-interactive desktops where Win32 forbids SetCursorPos.
+        internal static Func<Point> CursorPositionOverrideForTests;
+
+        private static Point CurrentCursorPosition()
+        {
+            return CursorPositionOverrideForTests != null ? CursorPositionOverrideForTests() : Cursor.Position;
+        }
+
         private bool IsCursorOverAnchor()
         {
             if (anchorControl == null || anchorControl.IsDisposed)
@@ -6015,7 +6074,7 @@ internal static class GpuMemory
             try
             {
                 return anchorControl.RectangleToScreen(anchorControl.ClientRectangle)
-                    .Contains(Cursor.Position);
+                    .Contains(CurrentCursorPosition());
             }
             catch
             {
@@ -6041,6 +6100,7 @@ internal static class GpuMemory
         protected override void OnShown(EventArgs e)
         {
             windowShown = true;
+            RegisterOpen(this);
             if (layeredEntrance)
             {
                 targetLocation = Location;
@@ -6069,6 +6129,7 @@ internal static class GpuMemory
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            UnregisterOpen(this);
             UiMotion.Stop(this, "popup-entrance");
             UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
             base.OnFormClosing(e);
@@ -6082,6 +6143,7 @@ internal static class GpuMemory
 
         protected override void Dispose(bool disposing)
         {
+            UnregisterOpen(this);
             if (disposing)
             {
                 UiMotion.Stop(this, "popup-entrance");

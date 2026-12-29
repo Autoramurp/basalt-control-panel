@@ -27,6 +27,8 @@ namespace BasaltLauncher
         internal static Func<TrayServiceAction> ServiceActionProvider;
         internal static bool SuppressNotifications { get; set; }
         internal static readonly int RestoreMessage = RegisterWindowMessage("BasaltControlPanel.Restore.v3");
+        internal static readonly int EnableOfflineMessage = RegisterWindowMessage("BasaltControlPanel.EnableOffline.v3");
+        internal static Action OfflineSignalHandler;
         internal static bool Background { get { return instance != null && instance.hidden.Count > 0; } }
         internal static bool Exiting { get { return instance != null && instance.exiting; } }
 
@@ -193,6 +195,18 @@ namespace BasaltLauncher
             // A native hide must not clear WinForms' managed Visible flag.
             // ShowDialog interprets that transition as a request to end its modal loop.
             if (m.Msg == 0x18 && m.WParam == IntPtr.Zero && host.hiding) return true;
+            if (m.Msg == EnableOfflineMessage && EnableOfflineMessage != 0 && form == host.main)
+            {
+                if (Background) host.Restore();
+                else host.BringToFront();
+                Action handler = OfflineSignalHandler;
+                if (handler != null)
+                {
+                    try { handler(); }
+                    catch { }
+                }
+                return true;
+            }
             if (m.Msg == RestoreMessage && RestoreMessage != 0 && form == host.main)
             {
                 if (Background) host.Restore();
@@ -398,6 +412,11 @@ namespace BasaltLauncher
                 if (main.WindowState == FormWindowState.Minimized || IsIconic(main.Handle))
                 {
                     ShowWindow(main.Handle, mainWasMaximized ? 3 : 9); // MAXIMIZED / RESTORE
+                }
+                if (main.TopMost)
+                {
+                    SetWindowPos(main.Handle, (IntPtr)(-1), 0, 0, 0, 0,
+                        0x0001 | 0x0002 | 0x0010); // HWND_TOPMOST | NOSIZE | NOMOVE | NOACTIVATE
                 }
                 RestoreMinimizedStack();
             }
@@ -686,6 +705,11 @@ namespace BasaltLauncher
                     target = active;
                 active = null;
                 if (main.WindowState == FormWindowState.Minimized || IsIconic(main.Handle)) ShowWindow(main.Handle, 9);
+                if (main.TopMost)
+                {
+                    SetWindowPos(main.Handle, (IntPtr)(-1), 0, 0, 0, 0,
+                        0x0001 | 0x0002 | 0x0010); // HWND_TOPMOST | NOSIZE | NOMOVE | NOACTIVATE
+                }
                 RestoreMinimizedStack();
                 var popup = GetLastActivePopup(target.Handle);
                 SetForegroundWindow(popup != IntPtr.Zero && IsWindowVisible(popup) ? popup : target.Handle);

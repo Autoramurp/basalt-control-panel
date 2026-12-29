@@ -14,7 +14,7 @@ namespace BasaltLauncher
         internal static DialogResult Show(string message, string title, MessageBoxButtons buttons,
             MessageBoxIcon icon, MessageBoxDefaultButton focus = MessageBoxDefaultButton.Button1)
         {
-            return Show(Form.ActiveForm, message, title, buttons, icon, focus);
+            return Show(Form.ActiveForm ?? ControlForm.ActiveInstance, message, title, buttons, icon, focus);
         }
 
         internal static IWin32Window TopOwner(IWin32Window owner)

@@ -354,6 +354,10 @@ namespace BasaltLauncher
                 string upgradeHeader = HeaderValue(headers, "Upgrade");
                 bool isUpgrade = !string.IsNullOrWhiteSpace(upgradeHeader);
 
+                // Register before reading readiness so standby cannot miss a request
+                // that has already selected the running engine.
+                Interlocked.Increment(ref activeConnections);
+                countedActive = true;
                 int upstreamPort = SafeGetUpstreamPort();
                 if (upstreamPort <= 0)
                 {
@@ -397,8 +401,6 @@ namespace BasaltLauncher
                     }
 
                     // All API / SDK / Agent / Kaelo / XHR requests wait transparently for wake.
-                    Interlocked.Increment(ref activeConnections);
-                    countedActive = true;
                     TouchActivity();
 
                     // Lift socket timeouts while the engine loads a large model.
@@ -424,8 +426,6 @@ namespace BasaltLauncher
                 }
                 else
                 {
-                    Interlocked.Increment(ref activeConnections);
-                    countedActive = true;
                     TouchActivity();
                     client.ReceiveTimeout = 0;
                     client.SendTimeout = 0;
@@ -533,7 +533,7 @@ namespace BasaltLauncher
                 if (countedActive)
                 {
                     Interlocked.Decrement(ref activeConnections);
-                    TouchActivity();
+                    if (upstream != null) TouchActivity();
                 }
                 if (upstream != null) Untrack(upstream);
                 Untrack(client);

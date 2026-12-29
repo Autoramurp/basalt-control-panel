@@ -18,7 +18,8 @@ namespace BasaltLauncher
         OfficialBlackwell,
         BasaltAda,
         BasaltRtx40,
-        BasaltAmpere
+        BasaltAmpere,
+        BasaltAmpereNext
     }
 
     internal enum EngineChannelState
@@ -311,12 +312,16 @@ namespace BasaltLauncher
         internal static bool IsCommunityKind(EngineChannelKind kind)
         {
             return kind == EngineChannelKind.BasaltAda || kind == EngineChannelKind.BasaltRtx40 ||
-                kind == EngineChannelKind.BasaltAmpere;
+                kind == EngineChannelKind.BasaltAmpere || kind == EngineChannelKind.BasaltAmpereNext;
         }
 
         internal string RequiredSm
         {
-            get { return Kind == EngineChannelKind.BasaltAmpere ? "sm_86" : "sm_89"; }
+            get
+            {
+                if (Kind == EngineChannelKind.BasaltAmpereNext) return "sm_86 / sm_89";
+                return Kind == EngineChannelKind.BasaltAmpere ? "sm_86" : "sm_89";
+            }
         }
 
         internal bool IsConfirmed
@@ -351,6 +356,7 @@ namespace BasaltLauncher
                     case EngineChannelKind.OfficialBlackwell: return "official";
                     case EngineChannelKind.BasaltAda: return "ada";
                     case EngineChannelKind.BasaltAmpere: return "ampere";
+                    case EngineChannelKind.BasaltAmpereNext: return "ampere-next";
                     case EngineChannelKind.BasaltRtx40: return "rtx40";
                     default: return "unknown";
                 }
@@ -366,6 +372,7 @@ namespace BasaltLauncher
                     case EngineChannelKind.OfficialBlackwell: return "官方 Basalt";
                     case EngineChannelKind.BasaltAda: return "Basalt-Ada";
                     case EngineChannelKind.BasaltAmpere: return "Basalt-Ampere";
+                    case EngineChannelKind.BasaltAmpereNext: return "Basalt-Ampere-Next";
                     case EngineChannelKind.BasaltRtx40: return "Basalt-RTX40";
                     default: return "未确认引擎";
                 }
@@ -381,6 +388,7 @@ namespace BasaltLauncher
                     case EngineChannelKind.OfficialBlackwell: return "Official Basalt";
                     case EngineChannelKind.BasaltAda: return "Basalt-Ada";
                     case EngineChannelKind.BasaltAmpere: return "Basalt-Ampere";
+                    case EngineChannelKind.BasaltAmpereNext: return "Basalt-Ampere-Next";
                     case EngineChannelKind.BasaltRtx40: return "Basalt-RTX40";
                     default: return "Unconfirmed engine";
                 }
@@ -394,6 +402,7 @@ namespace BasaltLauncher
                 case EngineChannelKind.OfficialBlackwell: return "官方 Basalt";
                 case EngineChannelKind.BasaltAda: return "Basalt-Ada";
                 case EngineChannelKind.BasaltAmpere: return "Basalt-Ampere";
+                case EngineChannelKind.BasaltAmpereNext: return "Basalt-Ampere-Next";
                 case EngineChannelKind.BasaltRtx40: return "Basalt-RTX40";
                 default: return "未确认";
             }
@@ -406,6 +415,7 @@ namespace BasaltLauncher
                 case EngineChannelKind.OfficialBlackwell: return "official";
                 case EngineChannelKind.BasaltAda: return "ada";
                 case EngineChannelKind.BasaltAmpere: return "ampere";
+                case EngineChannelKind.BasaltAmpereNext: return "ampere-next";
                 case EngineChannelKind.BasaltRtx40: return "rtx40";
                 default: return "unknown";
             }
@@ -415,6 +425,7 @@ namespace BasaltLauncher
         {
             string text = (value ?? "").Trim().ToLowerInvariant();
             if (text == "official" || text == "officialblackwell") return EngineChannelKind.OfficialBlackwell;
+            if (text == "ampere-next" || text == "amperenext" || text == "basaltamperenext" || text == "basalt-ampere-next") return EngineChannelKind.BasaltAmpereNext;
             if (text == "ampere" || text == "basaltampere" || text == "basalt-ampere") return EngineChannelKind.BasaltAmpere;
             if (text == "ada" || text == "basaltada" || text == "basalt-ada") return EngineChannelKind.BasaltAda;
             if (text == "rtx40" || text == "basaltrtx40" || text == "basalt-rtx40") return EngineChannelKind.BasaltRtx40;
@@ -471,6 +482,10 @@ namespace BasaltLauncher
                     reasonEn = "BASALTMF v3 requires Basalt 0.8.0 or newer.";
                     return false;
                 }
+                return true;
+            }
+            if (Kind == EngineChannelKind.BasaltAmpereNext)
+            {
                 return true;
             }
             if (Kind == EngineChannelKind.BasaltAda || Kind == EngineChannelKind.BasaltAmpere)
@@ -868,7 +883,7 @@ namespace BasaltLauncher
         private const int VersionTimeoutMs = 4000;
 
         private static readonly Regex VersionPattern = new Regex(
-            @"(?:Basalt[\s_-]*RTX[\s_-]?40[\s_-]*)?[vV]?\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?",
+            @"(?:Basalt[\s_-]*(?:RTX[\s_-]?40|Ampere[\s_-]*Next)[\s_-]*)?[vV]?\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         internal static string NormalizeRoot(string root)
@@ -1325,14 +1340,22 @@ namespace BasaltLauncher
             {
                 if (!kinds.Contains(EngineChannelKind.BasaltAda)) kinds.Add(EngineChannelKind.BasaltAda);
             }
-            if (Regex.IsMatch(value, @"(?i)\bbasalt[\s_-]*ampere\b"))
-                kinds.Add(EngineChannelKind.BasaltAmpere);
+            if (Regex.IsMatch(value, @"(?i)\bbasalt[\s_-]*ampere[\s_-]*next\b"))
+            {
+                if (!kinds.Contains(EngineChannelKind.BasaltAmpereNext)) kinds.Add(EngineChannelKind.BasaltAmpereNext);
+            }
+            if (Regex.IsMatch(value, @"(?i)\bbasalt[\s_-]*ampere(?![\s_-]*next\b)\b"))
+            {
+                if (!kinds.Contains(EngineChannelKind.BasaltAmpere)) kinds.Add(EngineChannelKind.BasaltAmpere);
+            }
             Match raw = VersionPattern.Match(value);
             if (raw.Success)
             {
                 string token = raw.Value;
-                if (Regex.IsMatch(token, @"(?i)-ampere(?:[.\-_+]|$)") &&
+                if (Regex.IsMatch(token, @"(?i)-ampere(?![\s_-]*next\b)(?:[.\-_+]|$)") &&
                     !kinds.Contains(EngineChannelKind.BasaltAmpere)) kinds.Add(EngineChannelKind.BasaltAmpere);
+                if (Regex.IsMatch(token, @"(?i)ampere[\s_-]*next") &&
+                    !kinds.Contains(EngineChannelKind.BasaltAmpereNext)) kinds.Add(EngineChannelKind.BasaltAmpereNext);
                 if (Regex.IsMatch(token, @"(?i)-rtx[\s_-]?40(?:[.\-_+]|$)") ||
                     Regex.IsMatch(token, @"(?i)^basalt"))
                 {
@@ -1356,7 +1379,9 @@ namespace BasaltLauncher
                 Regex.IsMatch(text, @"(?i)\bbasalt[\s_-]+v?\d+\.\d+(?:\.\d+)?-ada(?:[.\-_+]|$)");
             bool rtx = Regex.IsMatch(text, @"(?i)\bbasalt[\s_-]*rtx[\s_-]?40\b") ||
                 Regex.IsMatch(text, @"(?i)\bbasalt[\s_-]+v?\d+\.\d+(?:\.\d+)?-rtx[\s_-]?40(?:[.\-_+]|$)");
-            bool ampere = Regex.IsMatch(text, @"(?i)\bbasalt[\s_-]*(?:v?\d+\.\d+(?:\.\d+)?-)?ampere(?:[.\-_+\s]|$)");
+            bool ampereNext = Regex.IsMatch(text, @"(?i)\bbasalt[\s_-]*ampere[\s_-]*next\b");
+            bool ampere = Regex.IsMatch(text, @"(?i)\bbasalt[\s_-]*(?:v?\d+\.\d+(?:\.\d+)?-)?ampere(?![\s_-]*next\b)(?:[.\-_+\s]|$)");
+            if (ampereNext) return (ampere || ada || rtx) ? EngineChannelKind.Unknown : EngineChannelKind.BasaltAmpereNext;
             if (ampere) return ada || rtx ? EngineChannelKind.Unknown : EngineChannelKind.BasaltAmpere;
             if (ada && rtx) return EngineChannelKind.Unknown;
             if (ada) return EngineChannelKind.BasaltAda;
@@ -1367,17 +1392,19 @@ namespace BasaltLauncher
         private static List<string> ScanMarkerHints(string root)
         {
             var values = new List<string>();
-            string[] names = { "basalt-channel.txt", ".basalt-channel", "ENGINE_CHANNEL", "version-rtx40.txt" };
+            string[] names = { "basalt-channel.txt", ".basalt-channel", "ENGINE_CHANNEL", "version-rtx40.txt", "version-rtx30.txt" };
             for (int i = 0; i < names.Length; i++)
             {
                 try
                 {
                     string file = Path.Combine(root, names[i]);
                     if (!File.Exists(file)) continue;
-                    // Basalt-RTX40 ships version-rtx40.txt as its real marker
-                    // file; the file name itself is a weak RTX40 hint unless
-                    // its content explicitly names another channel.
+                    // Basalt-RTX40 ships version-rtx40.txt and Basalt-Ampere-Next ships
+                    // version-rtx30.txt; each file name is a weak hint unless its content
+                    // explicitly names another channel.
                     bool isRtx40Marker = string.Equals(names[i], "version-rtx40.txt",
+                        StringComparison.OrdinalIgnoreCase);
+                    bool isRtx30Marker = string.Equals(names[i], "version-rtx30.txt",
                         StringComparison.OrdinalIgnoreCase);
                     string text = ReadSmallText(file, HintFileMaxBytes);
                     bool added = false;
@@ -1385,6 +1412,10 @@ namespace BasaltLauncher
                     if (kind == EngineChannelKind.Unknown && isRtx40Marker)
                     {
                         kind = EngineChannelKind.BasaltRtx40;
+                    }
+                    else if (kind == EngineChannelKind.Unknown && isRtx30Marker)
+                    {
+                        kind = EngineChannelKind.BasaltAmpereNext;
                     }
                     if (kind != EngineChannelKind.Unknown)
                     {
@@ -1419,8 +1450,10 @@ namespace BasaltLauncher
                     // Ampere credits its Ada parent in the opening paragraph.
                     // Only its own heading is a hint, never the upstream link.
                     EngineChannelKind kind = Regex.IsMatch(text,
-                        @"(?im)^\*\*Basalt-Ampere\*\* is the community NVIDIA Ampere\b")
-                        ? EngineChannelKind.BasaltAmpere : ClassifyHintText(text);
+                        @"(?im)Basalt\s+Ampere\s+Next\s+is\s+an\s+independent\s+fork\b|alt=""Basalt Ampere Next\b")
+                        ? EngineChannelKind.BasaltAmpereNext
+                        : (Regex.IsMatch(text, @"(?im)^\*\*Basalt-Ampere\*\* is the community NVIDIA Ampere\b")
+                            ? EngineChannelKind.BasaltAmpere : ClassifyHintText(text));
                     if (kind != EngineChannelKind.Unknown) values.Add(EngineChannelSnapshot.KindKey(kind));
                 }
                 catch
@@ -2282,6 +2315,17 @@ namespace BasaltLauncher
                     AssetName = "basalt-v0.11.0-ampere.4-windows-x64.zip",
                     Size = 92226714,
                     Sha256 = "bd607d6033f515253e9dbb8971dd5fad78dd2144e3b4aa153ebfe7405cc50f87",
+                    Architecture = WindowsArchitectureKind.X64
+                };
+                releases[EngineChannelKind.BasaltAmpereNext] = new CommunityEngineRelease
+                {
+                    Channel = EngineChannelKind.BasaltAmpereNext,
+                    Author = "Nevern1y",
+                    RepositoryUrl = "https://github.com/Nevern1y/Basalt-Ampere-Next",
+                    Tag = "v0.3.0-beta.4",
+                    AssetName = "Basalt-Ampere-Next-v0.3.0-beta.4-windows-x64.zip",
+                    Size = 591371756,
+                    Sha256 = "a92dd58bd334e391d5b4a720e8187f957a4ab380ba3dbac8fef364dfc74b5438",
                     Architecture = WindowsArchitectureKind.X64
                 };
                 releases[EngineChannelKind.BasaltAda] = new CommunityEngineRelease

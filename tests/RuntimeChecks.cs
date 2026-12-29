@@ -675,6 +675,13 @@ internal static class RuntimeChecks
 
     private static void ServerEndpointPortChecks()
     {
+        int value;
+        Assert(!ServerEndpoint.TryParsePort(" ", out value) &&
+            ServerEndpoint.TryParsePort("1", out value) && value == 1 &&
+            ServerEndpoint.TryParsePort("65535", out value) && value == 65535 &&
+            !ServerEndpoint.TryParsePort("0", out value) && !ServerEndpoint.TryParsePort("65536", out value) &&
+            !ServerEndpoint.TryParsePort("+123", out value) && !ServerEndpoint.TryParsePort("8.0", out value),
+            "Manual API port accepts an unsigned TCP port only");
         int port = ServerEndpoint.FirstFree(ServerEndpoint.DefaultPort);
         Assert(port > 0, "Port pool has a free candidate");
         Assert(ServerEndpoint.IsFree(port), "Unused loopback port is reported free");
@@ -686,6 +693,14 @@ internal static class RuntimeChecks
                 "A busy loopback port is rejected by IsFree");
             Assert(ServerEndpoint.FirstFree(port) != port,
                 "FirstFree skips a busy loopback port without binding the wildcard address");
+            int original = ServerEndpoint.Port;
+            int fixedPort = ServerEndpoint.FixedPort;
+            try
+            {
+                ServerEndpoint.Configure(port, original);
+                Assert(ServerEndpoint.AvailablePort() == 0, "Pinned pool port cannot silently fall back");
+            }
+            finally { ServerEndpoint.Configure(fixedPort, original); }
         }
         finally
         {
@@ -1873,9 +1888,54 @@ internal static class RuntimeChecks
         }
     }
 
+    private static void CheckStandbyUnload(string status, string body, UnloadResult expected)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var server = Task.Run(delegate
+            {
+                using (var client = listener.AcceptTcpClient())
+                using (var stream = client.GetStream())
+                using (var reader = new StreamReader(stream, Encoding.ASCII))
+                {
+                    bool post = reader.ReadLine() == "POST /unload HTTP/1.1";
+                    bool auth = false, jsonType = false;
+                    string line;
+                    while (!string.IsNullOrEmpty(line = reader.ReadLine()))
+                    {
+                        auth |= line.Equals("Authorization: Bearer test-only", StringComparison.OrdinalIgnoreCase);
+                        jsonType |= line.Equals("Content-Type: application/json", StringComparison.OrdinalIgnoreCase);
+                    }
+                    if (status == null) Thread.Sleep(700);
+                    else
+                    {
+                        byte[] bytes = Encoding.ASCII.GetBytes("HTTP/1.1 " + status +
+                            "\r\nConnection: close\r\nContent-Length: " + body.Length + "\r\n\r\n" + body);
+                        stream.Write(bytes, 0, bytes.Length);
+                    }
+                    return post && auth && jsonType;
+                }
+            });
+            var result = StandbyUnload.RequestAsync(port, "test-only", status == null ? 300 : 3000)
+                .GetAwaiter().GetResult();
+            Assert(server.Wait(3500) && server.Result && result == expected,
+                "Authenticated standby unload " + (status ?? "timeout") + " -> " + result);
+        }
+        finally { listener.Stop(); }
+    }
+
     private static void OnDemandWakeProxyChecks(string root)
     {
         Directory.CreateDirectory(root);
+        CheckStandbyUnload("200 OK", "{\"status\":\"unloaded\"}", UnloadResult.Unloaded);
+        CheckStandbyUnload("409 Conflict", "{}", UnloadResult.Busy);
+        CheckStandbyUnload("200 OK", "{\"status\":\"busy\"}", UnloadResult.Busy);
+        CheckStandbyUnload("404 Not Found", "{}", UnloadResult.Fallback);
+        CheckStandbyUnload("200 OK", "invalid", UnloadResult.Fallback);
+        CheckStandbyUnload(null, "", UnloadResult.Timeout);
         // 1. Internal loopback port selection avoids the public pool (8081..8089) and WebUiLocalProxy (18081).
         int internalPort = OnDemandProxy.FindFreeInternalPort();
         Assert(internalPort >= OnDemandProxy.InternalPortStart &&
@@ -2625,14 +2685,14 @@ internal static class RuntimeChecks
                     ? (string)cfgMember.GetValue(ctxOpt, null)
                     : (string)ctxOpt.GetType().GetField("Config").GetValue(ctxOpt);
                 TestWriteText(Path.Combine(fixtureRoot, cfgRel), "{}\n");
-                int testPort = ServerEndpoint.FirstFree(19831);
+                int testPort = AllocateFreePort(origServerPort);
                 Assert(testPort > 0, "Found a free port for standby LAN proxy test");
                 try
                 {
                     setField("root", fixtureRoot);
                     Assert(!(bool)typeof(ControlForm).GetMethod("NeedsSetup", instFlags).Invoke(cf, null),
                         "Isolated standby fixture satisfies NeedsSetup=false");
-                    ServerEndpoint.Use(testPort);
+                    ServerEndpoint.Configure(testPort, origServerPort);
                     setField("lanShareEnabled", true);
                     setField("onDemandWakeEnabled", true);
                     setField("running", false);
@@ -2640,6 +2700,8 @@ internal static class RuntimeChecks
                     setField("busy", false);
                     Assert((bool)typeof(ControlForm).GetMethod("EnsureOnDemandProxyRunning", instFlags).Invoke(cf, new object[] { false }),
                         "On-demand proxy starts for standby LAN preservation test");
+                    Assert(((OnDemandProxy)getField("onDemandProxy")).ListenPort == testPort,
+                        "On-demand LAN proxy listens on the fixed custom API port");
                     typeof(ControlForm).GetMethod("UpdateLanShareButton", instFlags).Invoke(cf, null);
                     Assert((bool)getField("lanServiceShareEnabled") && (bool)getField("lanServiceStateKnown"),
                         "LAN share applied state initialized on proxy start");
@@ -2686,7 +2748,7 @@ internal static class RuntimeChecks
                 finally
                 {
                     typeof(ControlForm).GetMethod("StopOnDemandProxy", instFlags).Invoke(cf, null);
-                    ServerEndpoint.Use(origServerPort);
+                    ServerEndpoint.Configure(0, origServerPort);
                     setField("root", origRoot);
                     setField("lanServiceShareEnabled", false);
                     setField("lanServiceStateKnown", false);
@@ -2747,8 +2809,8 @@ internal static class RuntimeChecks
                 var heading = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("onDemandWakeHeading", instFlags).GetValue(settings);
                 var tag = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("onDemandWakeTag", instFlags).GetValue(settings);
                 var toggle = (B3ToggleSwitch)typeof(SettingsForm).GetField("onDemandWakeSwitch", instFlags).GetValue(settings);
-                var card = (Control)typeof(SettingsForm).GetField("startupCard", instFlags).GetValue(settings);
-                Assert(tag != null, "Settings wake row owns an experimental tag label");
+                var card = (Control)typeof(SettingsForm).GetField("sleepCard", instFlags).GetValue(settings);
+                Assert(tag != null && card != null && heading.Parent == card, "Settings wake row owns an experimental tag label inside sleepCard");
                 Action checkTag = delegate
                 {
                     System.Windows.Forms.Application.DoEvents();
@@ -3045,6 +3107,7 @@ internal static class RuntimeChecks
                 Assert(modePicker.Visible && opacitySlider.Visible,
                     "B3-III: overlay mode picker and opacity slider remain visible when overlay is off");
                 var overlayCard = (CardPanel)typeof(SettingsForm).GetField("overlayCard", instFlags).GetValue(settings);
+                var sleepCard = (CardPanel)typeof(SettingsForm).GetField("sleepCard", instFlags).GetValue(settings);
                 var startupCard = (CardPanel)typeof(SettingsForm).GetField("startupCard", instFlags).GetValue(settings);
                 var uiCard = (CardPanel)typeof(SettingsForm).GetField("uiCard", instFlags).GetValue(settings);
                 Assert(settings.Controls.Find("maintenanceButton", true).Length == 0, "Updates belong only in the sidebar");
@@ -3054,32 +3117,32 @@ internal static class RuntimeChecks
                 var opacityHeading = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("opacityHeading", instFlags).GetValue(settings);
                 var opacityValue = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("overlayOpacityValue", instFlags).GetValue(settings);
                 float ss = settings.EffectiveScale;
-                Assert(overlayCard.Top < startupCard.Top && startupCard.Top < uiCard.Top && uiCard.Bottom < settings.ClientSize.Height,
-                    "B3-IV: performance overlay group stays first; service and appearance follow");
-                Assert(Math.Abs(overlayCard.Top - (int)Math.Round(46f * ss)) <= 2 &&
-                    Math.Abs(overlayCard.Height - (int)Math.Round(118f * ss)) <= 2 &&
-                    Math.Abs(startupCard.Top - (int)Math.Round(172f * ss)) <= 2 &&
-                    Math.Abs(uiCard.Top - (int)Math.Round(352f * ss)) <= 2 &&
-                    autoStopSwitch.Visible && autoStopInput.Visible,
-                    "B3-IV: settings groups sit at y=46/172/352 with auto-stop and wake-on-request merged into the startup card");
+                Assert(overlayCard.Top < sleepCard.Top && sleepCard.Top < startupCard.Top &&
+                    startupCard.Top < uiCard.Top && uiCard.Bottom < settings.ClientSize.Height,
+                    "Settings groups stay ordered: overlay -> sleep/wake -> service & close -> appearance");
+                Assert(autoStopSwitch.Parent == sleepCard && autoStopInput.Parent == sleepCard &&
+                    autoStopSwitch.Visible && autoStopInput.Visible &&
+                    Math.Abs(overlayCard.Height - (int)Math.Round(105f * ss)) <= 3 &&
+                    Math.Abs(sleepCard.Height - (int)Math.Round(74f * ss)) <= 3,
+                    "Settings places idle auto-stop and wake-on-request in dedicated sleepCard between overlayCard and startupCard");
                 var wakeSwitch = (B3ToggleSwitch)typeof(SettingsForm).GetField("onDemandWakeSwitch", instFlags).GetValue(settings);
-                Assert(wakeSwitch != null && wakeSwitch.Visible && wakeSwitch.Enabled,
-                    "B3-IV: wake-on-request toggle lives inside the service & close settings card");
+                Assert(wakeSwitch != null && wakeSwitch.Parent == sleepCard && wakeSwitch.Visible && wakeSwitch.Enabled,
+                    "Wake-on-request toggle lives inside the dedicated idle & wake settings card");
                 Assert(!opacitySlider.Enabled && !opacitySlider.TabStop,
                     "B3-III: overlay opacity slider stays visible but disabled and un-tabbable when overlay is off");
                 Assert(modeHeading.Visible && modeHeading.Enabled && opacityHeading.Visible && opacityHeading.Enabled &&
                     opacityValue.Visible && opacityValue.Enabled,
                     "B3-III: overlay sub-row labels remain visible and Enabled while interactive rows are disabled");
                 int baselineHeight = settings.ClientSize.Height;
-                Assert(Math.Abs(baselineHeight - (int)Math.Round(536f * ss)) <= 2,
-                    "B3-IV: SettingsForm always opens at the 536px logical height (got " + baselineHeight + ")");
+                Assert(Math.Abs(baselineHeight - (int)Math.Round(528f * ss)) <= 3,
+                    "SettingsForm opens at the 528px logical height (got " + baselineHeight + ")");
                 int switchTopFixed = overlaySwitch.Top;
                 int modeTopFixed = modePicker.Top;
                 int sliderTopFixed = opacitySlider.Top;
                 overlaySwitch.Focus();
                 settings.SelectNextControl(overlaySwitch, true, true, true, true);
-                Assert(settings.ActiveControl == webSwitch,
-                    "B3-III: disabled overlay sub-rows are skipped in tab order");
+                Assert(settings.ActiveControl == autoStopSwitch,
+                    "B3-III: disabled overlay sub-rows are skipped in tab order into the sleep card");
                 overlaySwitch.GetType().GetMethod("SetChecked", instFlags)
                     .Invoke(overlaySwitch, new object[] { true, false, true });
                 Assert(Math.Abs(settings.ClientSize.Height - baselineHeight) <= 1,
@@ -3106,7 +3169,7 @@ internal static class RuntimeChecks
                 Assert(modePicker.Visible && !modePicker.Enabled && !modePicker.TabStop &&
                     opacitySlider.Visible && !opacitySlider.Enabled && !opacitySlider.TabStop &&
                     Math.Abs(settings.ClientSize.Height - baselineHeight) <= 1 &&
-                    Math.Abs(overlayCard.Height - (int)Math.Round(118f * ss)) <= 2,
+                    Math.Abs(overlayCard.Height - (int)Math.Round(105f * ss)) <= 3,
                     "B3-III: disabling overlay keeps rows visible/disabled and the card height fixed");
                 Assert(settings.ActiveControl == overlaySwitch,
                     "B3-III: disabling while a sub-row holds focus returns focus to the master switch");
@@ -3140,6 +3203,53 @@ internal static class RuntimeChecks
                     !(bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null),
                     "B3: RevertPreview restores openWebOnStart draft");
                 Assert(browserOpens == 0, "B3: reverting settings never opens browser");
+
+                var portBox = (SetupInput)typeof(SettingsForm).GetField("portInput", instFlags).GetValue(settings);
+                var portMode = (B3ToggleSwitch)typeof(SettingsForm).GetField("portMode", instFlags).GetValue(settings);
+                Action<bool> switchPort = delegate(bool value) { typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(portMode, new object[] { value, false, true }); };
+                var closePicker = (Control)typeof(SettingsForm).GetField("closePicker", instFlags).GetValue(settings);
+                Assert(portBox.Top >= webSwitch.Bottom && portBox.Bottom <= closePicker.Top,
+                    "Port field fits between web UI and close controls inside startupCard");
+                Func<bool> savePort = delegate { return (bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null); };
+                int previousPort = ServerEndpoint.Port;
+                int custom = AllocateFreePort(previousPort);
+                Assert(!portMode.Checked && !portBox.Enabled && portBox.ReadOnly && !portBox.TabStop &&
+                    portBox.Text == previousPort.ToString(), "Automatic port shows a disabled, read-only value");
+                switchPort(true);
+                Assert(portBox.Enabled && !portBox.ReadOnly && portBox.TabStop, "Manual port enables editing");
+                portBox.Text = "";
+                Assert(!savePort(), "Manual mode requires a port");
+                portBox.Text = "65536";
+                Assert(!savePort() && ServerEndpoint.Port == previousPort, "Invalid port cannot commit");
+                typeof(SettingsForm).GetMethod("RevertPreview", instFlags).Invoke(settings, null);
+                Assert(!portMode.Checked && !portBox.Enabled, "Cancel restores auto port");
+                switchPort(true);
+                portBox.Text = custom.ToString();
+                switchPort(false);
+                Assert(!portBox.Enabled && portBox.Text == previousPort.ToString(), "Automatic mode hides the manual draft");
+                switchPort(true);
+                Assert(portBox.Text == custom.ToString(), "Manual draft survives a mode round trip");
+                settings.PortLocked = delegate { return true; };
+                Assert(!savePort() && ServerEndpoint.Port == previousPort, "Active service prevents port changes");
+                settings.PortLocked = null;
+                var occupied = new TcpListener(IPAddress.Loopback, custom);
+                occupied.Start();
+                try { Assert(!savePort() && ServerEndpoint.Port == previousPort, "Busy custom port cannot commit"); }
+                finally { occupied.Stop(); }
+                Assert(savePort() && ServerEndpoint.AvailablePort() == custom &&
+                    LauncherStorage.ReadValue(prefsFile, "fixed_server_port") == custom.ToString() &&
+                    ServerEndpoint.ApiBaseUrl == "http://127.0.0.1:" + custom + "/v1", "Custom port is saved and applied");
+                ServerEndpoint.Configure(0, previousPort);
+                using (var reopened = new ControlForm())
+                {
+                    Assert(ServerEndpoint.FixedPort == custom && ServerEndpoint.Port == custom &&
+                        (int)typeof(ControlForm).GetMethod("DiscoverServicePort", instFlags).Invoke(reopened, null) == custom,
+                        "Restart restores the fixed port and skips other services in the automatic pool");
+                }
+                switchPort(false);
+                Assert(savePort() && ServerEndpoint.FixedPort == 0 && ServerEndpoint.InPool(ServerEndpoint.Port) &&
+                    LauncherStorage.ReadValue(prefsFile, "fixed_server_port") == "0", "Auto restores automatic selection");
+                ServerEndpoint.Use(previousPort);
 
                 // 2. Atomic whitelist save preserves unrelated keys and does not touch close_to_tray_prompted.
                 webSwitch.GetType().GetMethod("SetChecked", instFlags)
@@ -3338,16 +3448,14 @@ internal static class RuntimeChecks
                 Assert(!cf.SidebarCollapsed && sideToggle.Visible && sideToggle.TabStop,
                     "B3-III: ControlForm starts with an expanded sidebar and a visible focusable toggle");
                 Assert(Math.Abs(sideToggle.Left - (int)Math.Round(12 * cfScale)) <= 2 &&
-                    Math.Abs(sideToggle.Top - (int)Math.Round(20 * cfScale)) <= 2 &&
+                    Math.Abs(sideToggle.Top + sideToggle.Bottom -
+                        ((Control)typeof(ControlForm).GetField("overviewButton", instFlags).GetValue(cf)).Top) <= 2 &&
+                    Math.Abs(sideToggle.Top - cf.PinWindowButton.Top) <= 1 &&
                     Math.Abs(sideToggle.Width - (int)Math.Round(32 * cfScale)) <= 2 &&
                     Math.Abs(sideToggle.Height - (int)Math.Round(32 * cfScale)) <= 2,
-                    "B3-III: sidebar toggle is a 32x32 target at (12,20) logical");
-                Assert(brandLogo.Left >= sideToggle.Right + 1 && brandTitle.Left >= brandLogo.Right && brandTitle.Visible,
-                    "B3-III: brand logo and title clear the sidebar toggle");
-                Size titleNeed = TextRenderer.MeasureText(brandTitle.Text, brandTitle.Font, new Size(10000, 1000),
-                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                Assert(titleNeed.Width <= brandTitle.Width,
-                    "B3-III: Basalt title is not truncated in the expanded sidebar (" + titleNeed.Width + " > " + brandTitle.Width + ")");
+                    "B3-III: sidebar toggle is a 32x32 target centered above navigation and aligned with the pin");
+                Assert(!brandLogo.Visible && !brandTitle.Visible,
+                    "B3-III: redundant sidebar brand lockup is hidden (replaced by pin button)");
                 int expandedMainLeft = mainCard.Left;
                 int expandedMainW = mainCard.Width;
                 int expandedResW = resourcesCard.Width;
@@ -3449,9 +3557,9 @@ internal static class RuntimeChecks
                         !(bool)versionBtn.GetType().GetProperty("Compact", instFlags).GetValue(versionBtn, null),
                         "Expanded sidebar version card restores full layout: " + versionField);
                 }
-                Assert(brandLogo.Visible && brandTitle.Visible &&
+                Assert(!brandLogo.Visible && !brandTitle.Visible &&
                     sideToggle.AccessibleName == UiLanguage.T("收起侧栏", "Collapse sidebar"),
-                    "B3-III: expanded brand lockup and toggle label restored");
+                    "B3-III: expanded toggle label restored with brand lockup hidden");
 
                 // 10 rapid collapse/expand cycles stay geometrically stable in both themes and languages.
                 foreach (UiThemeMode tm in new[] { UiThemeMode.Light, UiThemeMode.Dark })
@@ -3486,10 +3594,6 @@ internal static class RuntimeChecks
                 int compactSide = sideWidthNow();
                 Assert(compactSide >= 151 * cfScale - 1 && compactSide <= 152 * cfScale + 1,
                     "B3-III: compact sidebar uses the 151 logical width");
-                Size compactTitleNeed = TextRenderer.MeasureText(brandTitle.Text, brandTitle.Font, new Size(10000, 1000),
-                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                Assert(compactTitleNeed.Width <= brandTitle.Width,
-                    "B3-III: Basalt title is not truncated in the compact 800x500 sidebar (" + compactTitleNeed.Width + " > " + brandTitle.Width + ")");
                 int compactMainLeft = mainCard.Left;
                 int compactMainW = mainCard.Width;
                 int compactResW = resourcesCard.Width;
@@ -3522,7 +3626,7 @@ internal static class RuntimeChecks
                 sideToggle.PerformClick();
                 Assert(!cf.SidebarCollapsed && mainCard.Left == compactMainLeft &&
                     mainCard.Width == compactMainW && resourcesCard.Width == compactResW &&
-                    modelBtn.Left == compactHeaderLeft && brandTitle.Visible,
+                    modelBtn.Left == compactHeaderLeft && !brandTitle.Visible,
                     "B3-III: compact expand restores the original 151px sidebar geometry");
                 cf.ClientSize = new Size(origW, origH);
                 typeof(ControlForm).GetMethod("ApplyResponsiveLayout", instFlags).Invoke(cf, null);
@@ -3583,6 +3687,324 @@ internal static class RuntimeChecks
             UiTheme.ApplyCommitted(origTheme);
             if (origTrayKnown) TrayHost.ApplyCommittedClosePreference(origTray);
         }
+    }
+
+    private static Point dropdownSimCursor;
+
+    private static void DropdownToggleChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        var instFlags = System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+        bool prevOffline = OfflineMode.IsEnabled;
+        bool prevPersist = ModelCatalogGrouping.PersistPreferences;
+        OfflineMode.SetEnabledForTests(true, true);
+        ModelCatalogGrouping.PersistPreferences = false;
+        Point previousOverride = Point.Empty;
+        OptionPopup.CursorPositionOverrideForTests = delegate { return dropdownSimCursor; };
+
+        Func<Control, Rectangle> screenRect = delegate(Control c)
+        {
+            return c.RectangleToScreen(c.ClientRectangle);
+        };
+        Action<Control> click = delegate(Control c)
+        {
+            Assert(c != null && !c.IsDisposed, "dropdown trigger exists");
+            if (!c.IsHandleCreated) c.CreateControl();
+            Rectangle r = screenRect(c);
+            dropdownSimCursor = new Point(r.Left + r.Width / 2, r.Top + r.Height / 2);
+            int cx = c.ClientRectangle.Width / 2;
+            int cy = c.ClientRectangle.Height / 2;
+            IntPtr lp = (IntPtr)(((cy & 0xFFFF) << 16) | (cx & 0xFFFF));
+            PostMessage(c.Handle, 0x0201, (IntPtr)1, lp);
+            PumpFor(50);
+            PostMessage(c.Handle, 0x0202, IntPtr.Zero, lp);
+            PumpFor(230);
+        };
+        Func<List<OptionPopup>> visiblePopups = delegate
+        {
+            var list = new List<OptionPopup>();
+            foreach (Form f in Application.OpenForms)
+            {
+                var op = f as OptionPopup;
+                if (op != null && !op.IsDisposed && op.Visible) list.Add(op);
+            }
+            return list;
+        };
+        Func<Control, bool> onlyAnchoredTo = delegate(Control anchor)
+        {
+            List<OptionPopup> open = visiblePopups();
+            return open.Count == 1 && ReferenceEquals(open[0].AnchorControl, anchor) &&
+                OptionPopup.OpenPopupCountForTests == 1;
+        };
+        Func<bool> allClosed = delegate
+        {
+            return visiblePopups().Count == 0 && OptionPopup.OpenPopupCountForTests == 0;
+        };
+        Action closeAll = delegate
+        {
+            foreach (OptionPopup op in new List<OptionPopup>(visiblePopups()))
+            {
+                try { op.Close(); } catch { }
+            }
+            PumpFor(100);
+        };
+
+        string modelsDir = Path.Combine(root, "models");
+        Directory.CreateDirectory(modelsDir);
+
+        try
+        {
+            // 1. Model library: quant variant dropdown (user screenshot), filter and sort.
+            using (var host = new Form
+            {
+                StartPosition = FormStartPosition.Manual,
+                Location = new Point(-3200, -3200),
+                ShowInTaskbar = false,
+                ClientSize = new Size(1040, 820)
+            })
+            {
+                var lib = new ModelLibraryForm(modelsDir, null) { Dock = DockStyle.Fill };
+                host.Controls.Add(lib);
+                try
+                {
+                    host.Show();
+                    host.Activate();
+                    PumpFor(250);
+
+                    var communityTab = (FlatButton)typeof(ModelLibraryForm).GetField("communityTab", instFlags).GetValue(lib);
+                    click(communityTab);
+                    PumpFor(250);
+
+                    var communityRows = (System.Collections.IList)typeof(ModelLibraryForm)
+                        .GetField("communityRows", instFlags).GetValue(lib);
+                    var v1 = default(FlatButton);
+                    var v2 = default(FlatButton);
+                    Control rowsPanel = (Control)typeof(ModelLibraryForm).GetField("rowsPanel", instFlags).GetValue(lib);
+                    for (int off = 0; off <= 400 && v2 == null; off += 40)
+                    {
+                        typeof(ModelLibraryForm).GetMethod("ApplyScroll", instFlags).Invoke(lib, new object[] { off });
+                        PumpFor(50);
+                        Rectangle vp = screenRect(rowsPanel);
+                        v1 = null;
+                        for (int i = 0; i < communityRows.Count; i++)
+                        {
+                            object rowObj = communityRows[i];
+                            Type rowType = rowObj.GetType();
+                            var card = (ModelLibraryRow)rowType.GetField("Card", instFlags).GetValue(rowObj);
+                            var grp = (ModelFamilyGroup)rowType.GetField("Group", instFlags).GetValue(rowObj);
+                            if (grp == null || !grp.HasMultipleVariants || !card.Visible || !card.VariantButton.Visible) continue;
+                            Rectangle br = screenRect(card.VariantButton);
+                            if (br.Top >= vp.Top + 2 && br.Bottom <= vp.Bottom - 2)
+                            {
+                                if (v1 == null) v1 = card.VariantButton;
+                                else { v2 = card.VariantButton; break; }
+                            }
+                        }
+                    }
+                    Assert(v1 != null, "Model library exposes a visible multi-variant quant button");
+                    Assert(v1.Visible && screenRect(v1).Width > 0, "Quant button is visible and laid out");
+
+                    closeAll();
+                    click(v1);
+                    Assert(onlyAnchoredTo(v1), "Quant dropdown expands on first click");
+                    click(v1);
+                    Assert(allClosed(), "Quant dropdown collapses on second click without reopening");
+
+                    FlatButton filterBtn = (FlatButton)typeof(ModelLibraryForm).GetField("filterButton", instFlags).GetValue(lib);
+                    FlatButton sortBtn = (FlatButton)typeof(ModelLibraryForm).GetField("sortButton", instFlags).GetValue(lib);
+                    click(v1);
+                    click(filterBtn);
+                    Assert(onlyAnchoredTo(filterBtn), "Clicking filter while quant open switches to filter (no stacking)");
+                    click(filterBtn);
+                    Assert(allClosed(), "Filter menu collapses on second click");
+
+                    click(filterBtn);
+                    click(sortBtn);
+                    Assert(onlyAnchoredTo(sortBtn), "Clicking sort while filter open switches to sort");
+                    click(sortBtn);
+                    Assert(allClosed(), "Sort menu collapses on second click");
+
+                    if (v2 != null)
+                    {
+                        click(v1);
+                        click(v2);
+                        Assert(onlyAnchoredTo(v2), "Switching quant buttons between rows keeps only the new popup");
+                        click(v2);
+                        Assert(allClosed(), "Switched row quant button collapses on second click");
+                    }
+
+                    click(v1);
+                    Control searchInput = (Control)typeof(ModelLibraryForm).GetField("searchInput", instFlags).GetValue(lib);
+                    click(searchInput);
+                    Assert(allClosed(), "Clicking outside closes quant dropdown");
+
+                    // Keyboard Enter / Space / Down each open once (no double-fire from KeyDown + PerformClick).
+                    foreach (Keys key in new[] { Keys.Enter, Keys.Space, Keys.Down })
+                    {
+                        closeAll();
+                        v1.Focus();
+                        PumpFor(80);
+                        Rectangle vrect = screenRect(v1);
+                        dropdownSimCursor = new Point(vrect.Left + vrect.Width / 2, vrect.Top + vrect.Height / 2);
+                        PostMessage(v1.Handle, 0x0100, (IntPtr)key, (IntPtr)1);
+                        PostMessage(v1.Handle, 0x0101, (IntPtr)key, (IntPtr)0xC0000001);
+                        PumpFor(230);
+                        Assert(onlyAnchoredTo(v1), "Keyboard " + key + " on quant button opens exactly one popup");
+                        closeAll();
+                        Assert(allClosed(), "Close after keyboard open leaves zero popups");
+                    }
+
+                    // Switching page tab closes any open popup.
+                    click(v1);
+                    click(communityTab);
+                    typeof(ModelLibraryForm).GetMethod("ShowPage", instFlags).Invoke(lib, new object[] { false });
+                    PumpFor(120);
+                    Assert(allClosed(), "Switching official/community tab closes open dropdown");
+                }
+                finally
+                {
+                    closeAll();
+                    lib.Dispose();
+                }
+            }
+
+            // 2. Model details dialog variant picker.
+            var groups = ModelCatalogGrouping.BuildGroups(ModelCatalog.All, modelsDir, delegate { return ""; });
+            ModelFamilyGroup group = groups.Find(delegate(ModelFamilyGroup g) { return g.HasMultipleVariants; });
+            Assert(group != null, "Catalog has a multi-variant group for details dialog check");
+            var ctx = new ModelFitHardwareContext
+            {
+                Gpus = new List<GpuReading>(),
+                TotalRamMib = 49152,
+                EngineVersion = "0.12.0",
+                FreeDiskBytes = 500L * 1073741824,
+                HardwareKnown = false
+            };
+            using (var dlg = new ModelDetailsDialog(group, modelsDir, null, ctx, null))
+            {
+                dlg.StartPosition = FormStartPosition.Manual;
+                dlg.Location = new Point(-3200, -3200);
+                dlg.ShowInTaskbar = false;
+                dlg.Show();
+                dlg.Activate();
+                PumpFor(250);
+                try
+                {
+                    FlatButton picker = (FlatButton)typeof(ModelDetailsDialog).GetField("variantPickerButton", instFlags).GetValue(dlg);
+                    click(picker);
+                    Assert(onlyAnchoredTo(picker), "Details variant picker opens on first click");
+                    click(picker);
+                    Assert(allClosed(), "Details variant picker collapses on second click");
+
+                    click(picker);
+                    closeAll();
+                    Assert(allClosed(), "Cleanup closes details variant popup");
+                }
+                finally
+                {
+                    closeAll();
+                    dlg.Close();
+                }
+            }
+
+            // 3. Run log date filter ContextMenuStrip.
+            string logFile = Path.Combine(root, "logs", "sample.log");
+            Directory.CreateDirectory(Path.GetDirectoryName(logFile));
+            File.WriteAllText(logFile, "2026-12-29 10:00:00 INFO dropdown toggle fixture\n");
+            using (var logHost = new Form
+            {
+                StartPosition = FormStartPosition.Manual,
+                Location = new Point(-3200, -3200),
+                ShowInTaskbar = false,
+                ClientSize = new Size(1120, 680)
+            })
+            {
+                var logPage = new LogTableForm("", logFile) { Dock = DockStyle.Fill };
+                logHost.Controls.Add(logPage);
+                try
+                {
+                    logHost.Show();
+                    logHost.Activate();
+                    PumpFor(250);
+                    var menu = (ContextMenuStrip)typeof(LogTableForm).GetField("dateMenu", instFlags).GetValue(logPage);
+                    if (menu.Items.Count == 0)
+                    {
+                        menu.Items.Add(new ToolStripMenuItem("全部日期"));
+                        menu.Items.Add(new ToolStripMenuItem("2026-12-29"));
+                    }
+                    Control dateSelect = (Control)typeof(LogTableForm).GetField("dateSelect", instFlags).GetValue(logPage);
+                    Control allButton = (Control)typeof(LogTableForm).GetField("allButton", instFlags).GetValue(logPage);
+
+                    click(dateSelect);
+                    bool opened = menu.Visible;
+                    click(dateSelect);
+                    Assert(opened && !menu.Visible, "Date ContextMenuStrip opens on click 1 and collapses on click 2");
+
+                    click(dateSelect);
+                    bool reopened = menu.Visible;
+                    click(allButton);
+                    Assert(reopened && !menu.Visible, "Date ContextMenuStrip still closes on outside click");
+                    try { menu.Close(); } catch { }
+                }
+                finally
+                {
+                    try { logPage.Dispose(); } catch { }
+                }
+            }
+
+            // 4. Settings SetupSelect dropdowns routed through shared OptionPopup.ShowToggle.
+            using (var settings = new SettingsForm(false, true, 100, false, false))
+            using (var setHost = new Form
+            {
+                StartPosition = FormStartPosition.Manual,
+                Location = new Point(-3200, -3200),
+                ShowInTaskbar = false,
+                ClientSize = settings.ClientSize
+            })
+            {
+                settings.Dock = DockStyle.Fill;
+                setHost.Controls.Add(settings);
+                try
+                {
+                    setHost.Show();
+                    setHost.Activate();
+                    PumpFor(250);
+                    SetupSelect lang = (SetupSelect)typeof(SettingsForm).GetField("languageSelect", instFlags).GetValue(settings);
+                    SetupSelect zoom = (SetupSelect)typeof(SettingsForm).GetField("zoomSelect", instFlags).GetValue(settings);
+
+                    click(lang);
+                    bool langOpen = onlyAnchoredTo(lang);
+                    click(lang);
+                    bool langClosed = allClosed();
+                    click(lang);
+                    click(zoom);
+                    bool switched = onlyAnchoredTo(zoom);
+                    click(zoom);
+                    Assert(langOpen && langClosed && switched && allClosed(),
+                        "Settings language/zoom dropdowns toggle, switch and collapse cleanly");
+                    closeAll();
+                }
+                finally
+                {
+                    closeAll();
+                    settings.Dispose();
+                }
+            }
+        }
+        finally
+        {
+            OptionPopup.CursorPositionOverrideForTests = null;
+            ModelCatalogGrouping.PersistPreferences = prevPersist;
+            OfflineMode.SetEnabledForTests(prevOffline, false);
+            closeAll();
+            foreach (Form f in Application.OpenForms)
+            {
+                // Safety net only closes leftover OptionPopup windows from this test.
+                if (f is OptionPopup) { try { ((OptionPopup)f).Close(); } catch { } }
+            }
+        }
+        Console.WriteLine("PASS dropdown toggle checks (quant, filter, sort, details, date menu, settings, keyboard and outside-click)");
     }
 
     private static void B3Phase3VisualChecks()
@@ -4903,11 +5325,22 @@ internal static class RuntimeChecks
             { "qwen4-35b-a3b-mxfp8", 1048576 },
             { "qwen3.8-27b", 262144 },
             { "qwen3.8-flash-next", 262144 },
+            { "qwen3.8-flash-next-nvfp4-dq8", 262144 },
+            { "qwen3.8-flash-next-ud-iq4-xs", 262144 },
+            { "qwen3.8-flash-next-ud-iq3-xxs", 262144 },
+            { "qwen3.8-flash-next-ud-iq2-xs", 262144 },
+            { "qwen3.8-flash-next-ud-iq1-m", 262144 },
             { "deepseek-v4.1-flash", 1048576 },
+            { "hy4.1-flash", 1048576 },
             { "hy4-flash", 1048576 },
             { "ernie-5.5-flash", 1048576 },
             { "community-qwen4-35b-abliterated", 1048576 },
             { "community-qwen4-35b-uncensored", 1048576 },
+            { "community-qwen4-35b-stq-4.000bpw", 1048576 },
+            { "community-qwen4-35b-stq-3.000bpw", 1048576 },
+            { "community-qwen4-35b-stq-2.750bpw", 1048576 },
+            { "community-qwen4-35b-stq-2.500bpw", 1048576 },
+            { "community-qwen4-35b-stq-2.000bpw", 1048576 },
             { "community-qwen38-fn-uncensored-dq6", 262144 },
             { "community-qwen38-fn-uncensored-dq8", 262144 },
             { "community-gemma4-26b-heretic", 262144 },
@@ -12270,7 +12703,33 @@ internal static class RuntimeChecks
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr handle, int msg, IntPtr wParam, IntPtr lParam);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr handle, uint msg, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr handle, int command);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern int GetWindowLong(IntPtr handle, int index);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr handle, uint cmd);
+    private const int GwlExStyle = -20;
+    private const int WsExTopMost = 0x00000008;
+    private const uint GwHwndPrev = 3;
+
+    private static bool IsWindowTopMostNative(IntPtr handle)
+    {
+        return (GetWindowLong(handle, GwlExStyle) & WsExTopMost) != 0;
+    }
+
+    private static bool IsWindowAbove(IntPtr upper, IntPtr lower)
+    {
+        IntPtr cur = GetWindow(lower, GwHwndPrev);
+        int guard = 0;
+        while (cur != IntPtr.Zero && guard++ < 4096)
+        {
+            if (cur == upper) return true;
+            cur = GetWindow(cur, GwHwndPrev);
+        }
+        return false;
+    }
 
     private static void TrayChecks(string folder)
     {
@@ -12379,11 +12838,15 @@ internal static class RuntimeChecks
                         case 11: wizard.Close(); break;
                         case 12:
                             Assert(IsWindowEnabled(main.Handle) && !TrayHost.Background, "Modal loop ended normally");
+                            main.TopMost = true;
+                            Assert(IsWindowTopMostNative(main.Handle), "Main window acquired WS_EX_TOPMOST");
                             SendMessage(main.Handle, 0x112, (IntPtr)0xf020, IntPtr.Zero);
                             break;
                         case 13:
                             Assert(!TrayHost.Background, "Main window minimize goes to taskbar, not tray");
                             ShowWindow(main.Handle, 9);
+                            Assert(main.TopMost && IsWindowTopMostNative(main.Handle),
+                                "Main window TopMost/WS_EX_TOPMOST survives minimize and restore");
                             SendMessage(main.Handle, 0x112, (IntPtr)0xf060, IntPtr.Zero);
                             break;
                         case 14:
@@ -12393,6 +12856,10 @@ internal static class RuntimeChecks
                             Assert(trayIcon.Text == "Basalt · 错误", "Tray tooltip avoids duplicate Basalt prefix");
                             tray.Restore();
                             Assert(!TrayHost.Background && IsWindowVisible(main.Handle), "Restore main window");
+                            Assert(main.TopMost && IsWindowTopMostNative(main.Handle),
+                                "Main window TopMost/WS_EX_TOPMOST survives hide-to-tray and restore");
+                            main.TopMost = false;
+                            Assert(!IsWindowTopMostNative(main.Handle), "Clearing TopMost removes WS_EX_TOPMOST");
                             timer.Stop();
                             tray.ExitFromTray();
                             break;
@@ -18685,7 +19152,7 @@ private static string[] BenchFixtureLines(string profile)
                 Tag = "Basalt-RTX40-v0.3.12"
             }, RuntimeLayout.Engine(probeOnlyRtx), probeOnlyRtx, "") == "0.3.12",
             "ProbePackage must accept real spaced Basalt-RTX40 version output");
-        foreach (var kind in new[] { EngineChannelKind.BasaltAda, EngineChannelKind.BasaltRtx40, EngineChannelKind.BasaltAmpere })
+        foreach (var kind in new[] { EngineChannelKind.BasaltAda, EngineChannelKind.BasaltRtx40, EngineChannelKind.BasaltAmpere, EngineChannelKind.BasaltAmpereNext })
         {
             var pin = CommunityEngineCatalog.Find(kind);
             string json = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(new {
@@ -18734,6 +19201,9 @@ private static string[] BenchFixtureLines(string profile)
             RawVersion = "v0.11.0" }.SupportsPackVersion(3, out reasonZh, out reasonEn) &&
             !new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAmpere }.SupportsPackVersion(3, out reasonZh, out reasonEn),
             "Ampere v3 model support requires a verified upstream baseline");
+        Assert(new EngineChannelSnapshot { Kind = EngineChannelKind.BasaltAmpereNext,
+            RawVersion = "Basalt-Ampere-Next-v0.3.0-beta.4" }.SupportsPackVersion(3, out reasonZh, out reasonEn),
+            "Basalt-Ampere-Next natively supports BASALTMF v3 packs");
         // Ada baseline must come from actual evidence: v0.7.3-ada.5 rejects v3,
         // v0.8.0-ada.1 accepts v3, and an Ada snapshot without version evidence
         // rejects v3 conservatively.
@@ -19126,18 +19596,35 @@ private static string[] BenchFixtureLines(string profile)
         EngineGpuRecommendationResult rSm30 = EngineGpuRecommendation.Evaluate(
             new[] { sm86 }, WindowsArchitectureKind.X64, null);
         Assert(rSm30.State == EngineGpuRecommendationState.Recommended &&
-            rSm30.Recommended == EngineChannelKind.BasaltAmpere,
-            "sm_86 recommends Ampere");
+            rSm30.Recommended == EngineChannelKind.BasaltAmpere &&
+            rSm30.Backup == EngineChannelKind.BasaltAmpereNext &&
+            EngineGpuRecommendation.IsCommunityBackup(new[] { sm86 },
+                WindowsArchitectureKind.X64, null, EngineChannelKind.BasaltAmpereNext),
+            "sm_86 recommends Ampere with Basalt-Ampere-Next as backup");
         var amp = EngineChannelKind.BasaltAmpere;
+        var ampNext = EngineChannelKind.BasaltAmpereNext;
         var ampChannel = new EngineChannelSnapshot { Kind = amp };
+        var ampNextChannel = new EngineChannelSnapshot { Kind = ampNext };
         Assert(EngineChannelSnapshot.ParseKey(ampChannel.ChannelKey) == amp &&
             EngineChannelDetector.ClassifyHintText("basalt-v0.11.0-ampere.4-windows-x64") == amp &&
             EngineChannelDetector.ClassifyOutputChannels("v0.11.0-ampere.4").Contains(amp) &&
             CommunityUpdates.VersionOf(amp, "v0.11.0-ampere.10") > CommunityUpdates.VersionOf(amp, "v0.11.0-ampere.4"),
             "Ampere identity, folder hint, probe and revision ordering");
+        var ampNextOut = EngineChannelDetector.ClassifyOutputChannels("Basalt-Ampere-Next-v0.3.0-beta.4");
+        Assert(EngineChannelSnapshot.ParseKey(ampNextChannel.ChannelKey) == ampNext &&
+            EngineChannelDetector.ClassifyHintText("Basalt-Ampere-Next-v0.3.0-beta.4-windows-x64") == ampNext &&
+            ampNextOut.Count == 1 && ampNextOut[0] == ampNext &&
+            CommunityUpdates.ShortDisplayTag(ampNext, "Basalt-Ampere-Next-v0.3.0-beta.4") == "v0.3.0-beta.4" &&
+            CommunityUpdates.VersionOf(ampNext, "v0.3.0-beta.3") < CommunityUpdates.VersionOf(ampNext, "v0.3.0-beta.4") &&
+            CommunityUpdates.VersionOf(ampNext, "v0.3.0-beta.4") < CommunityUpdates.VersionOf(ampNext, "v0.3.0") &&
+            CommunityUpdates.VersionOf(ampNext, "v0.3.0") < CommunityUpdates.VersionOf(ampNext, "v0.3.1-beta.1"),
+            "Basalt-Ampere-Next identity, non-conflict with Ampere, and prerelease version ordering");
         Assert(!EngineGpuRecommendation.IsChannelCompatible(new[] { sm86 }, WindowsArchitectureKind.Arm64, null, amp) &&
-            !EngineGpuRecommendation.IsChannelCompatible(new[] { sm89A }, WindowsArchitectureKind.X64, null, amp),
-            "Ampere requires x64 and sm_86");
+            !EngineGpuRecommendation.IsChannelCompatible(new[] { sm89A }, WindowsArchitectureKind.X64, null, amp) &&
+            EngineGpuRecommendation.IsChannelCompatible(new[] { sm86 }, WindowsArchitectureKind.X64, null, ampNext) &&
+            EngineGpuRecommendation.IsChannelCompatible(new[] { sm89A }, WindowsArchitectureKind.X64, null, ampNext) &&
+            !EngineGpuRecommendation.IsChannelCompatible(new[] { sm86 }, WindowsArchitectureKind.Arm64, null, ampNext),
+            "Ampere requires x64+sm_86; Basalt-Ampere-Next accepts x64 sm_86 and sm_89");
         if (WindowsArchitecture.CurrentOs == WindowsArchitectureKind.X64)
         {
             var picked = GpuInfo.AutomaticCards(null, new[] { sm89A, sm86 }, ampChannel);
@@ -19380,8 +19867,9 @@ private static string[] BenchFixtureLines(string profile)
                     expected + " got " + form.RecommendedKind);
                 Assert(recommendedOptions <= 1,
                     "at most one option may carry the recommended badge (" + (english ? "en" : "zh") + ")");
-                Assert(backupOptions == (expected == EngineChannelKind.BasaltAda ? 1 : 0),
-                    "RTX40 backup badge must appear only when Ada is recommended");
+                Assert(backupOptions == ((expected == EngineChannelKind.BasaltAda ||
+                    expected == EngineChannelKind.BasaltAmpere) ? 1 : 0),
+                    "Backup badge must appear only when Ada or Ampere is recommended");
                 Assert(!string.IsNullOrWhiteSpace(form.RecommendationSummary),
                     "recommendation summary must always be shown");
                 Assert(provision != null, "provision button missing from channel form");
@@ -22494,6 +22982,673 @@ private static string[] BenchFixtureLines(string profile)
         return text.ToString();
     }
 
+    private static void StartupProgressAnimationChecks()
+    {
+        const double dt60 = 1.0 / 60.0;
+        Func<double, double, double, double> lerp = (a, b, t) => a + (b - a) * t;
+
+        // 1. Stage jumps build speed from a gentle start instead of snapping (slow-to-fast).
+        foreach (int target in new[] { 33, 66 })
+        {
+            var m = new StartupProgressMotion();
+            m.SetTarget(6);
+            for (int i = 0; i < 180; i++) m.Step(dt60);
+            Assert(Math.Abs(m.Display - 6f) < 0.01f, "Preflight settles exactly on real target 6%");
+            float earlyEnergy = m.Energy;
+            float earlyPeriod = (float)lerp(2.55, 0.72, earlyEnergy);
+            Assert(earlyPeriod > 2.0f, "Early preflight keeps a calm slow sheen period (蓄势)");
+
+            float from = m.Display;
+            float phaseBefore = m.Phase;
+            float posBefore = m.Display;
+            m.SetTarget(target);
+            Assert(Math.Abs(m.Phase - phaseBefore) < 1e-6f && Math.Abs(m.Display - posBefore) < 1e-6f,
+                "Retargeting never jumps fill position or sheen phase directly");
+
+            float frac100 = 0f, frac300 = 0f, peakV = 0f, peakT = 0f, t90 = -1f, prev = from;
+            for (int i = 0; i < 120; i++)
+            {
+                m.Step(dt60);
+                double t = (i + 1) * dt60;
+                Assert(m.Display <= target + 0.0001f && m.Display >= prev - 0.0001f,
+                    "Stage chase never overshoots target or reverses while target rises");
+                prev = m.Display;
+                float frac = (m.Display - from) / (target - from);
+                if (t >= 0.1 - 1e-6 && frac100 == 0f) frac100 = frac;
+                if (t >= 0.3 - 1e-6 && frac300 == 0f) frac300 = frac;
+                if (m.Velocity > peakV) { peakV = m.Velocity; peakT = (float)t; }
+                if (t90 < 0f && frac >= 0.9f) t90 = (float)t;
+            }
+            Assert(frac100 >= 0.03f && frac100 < 0.22f && frac300 > 0.45f && frac300 > frac100 * 3f,
+                string.Format(CultureInfo.InvariantCulture,
+                    "6->{0} shows slow gather then acceleration (frac@0.1s={1:0.###}, frac@0.3s={2:0.###})",
+                    target, frac100, frac300));
+            Assert(peakT >= 0.14f && peakT <= 0.35f && t90 > 0f && t90 < 0.85f,
+                string.Format(CultureInfo.InvariantCulture,
+                    "6->{0} velocity peaks mid-surge rather than on frame one (peakT={1:0.###}, t90={2:0.###})",
+                    target, peakT, t90));
+        }
+
+        // 2. Irregular cadence and frame times never cause overshoot, teleporting or stage-99 fake finish.
+        var rng = new Random(20261229);
+        for (int trial = 0; trial < 160; trial++)
+        {
+            var m = new StartupProgressMotion();
+            int target = 6;
+            m.SetTarget(target);
+            for (int k = 0; k < 1600; k++)
+            {
+                if (rng.NextDouble() < 0.07)
+                {
+                    target = Math.Min(99, target + rng.Next(1, 18));
+                    m.SetTarget(target);
+                    Assert(Math.Abs(m.Target - target) < 0.001f, "Model target tracks real target immediately");
+                }
+                double dt = rng.NextDouble() < 0.2 ? 0.05 : (rng.NextDouble() < 0.5 ? dt60 : 1.0 / 120.0);
+                float before = m.Display;
+                m.Step(dt);
+                Assert(m.Display <= target + 0.0001f && m.Display >= before - 0.0001f && m.Display >= 0f,
+                    "Variable update cadence keeps fill monotonic and within real target");
+                Assert(Math.Abs(m.Display - before) <= 8f,
+                    "Single-frame travel stays bounded (no position teleport on retarget)");
+            }
+        }
+
+        // 3. Frequent 1% updates keep rolling velocity instead of stop-and-go stutter.
+        {
+            var m = new StartupProgressMotion();
+            m.SetTarget(66);
+            for (int i = 0; i < 120; i++) m.Step(dt60);
+            float minRollingV = float.MaxValue, maxLag = 0f;
+            for (int s = 0; s < 20; s++)
+            {
+                m.SetTarget(66 + s + 1);
+                for (int f = 0; f < 15; f++)
+                {
+                    m.Step(dt60);
+                    if (s >= 4)
+                    {
+                        minRollingV = Math.Min(minRollingV, m.Velocity);
+                        maxLag = Math.Max(maxLag, m.Target - m.Display);
+                    }
+                }
+            }
+            Assert(minRollingV > 1.5f && maxLag < 3.0f,
+                string.Format(CultureInfo.InvariantCulture,
+                    "Frequent updates sustain smooth rolling motion without stalls (minV={0:0.##}, maxLag={1:0.##}%)",
+                    minRollingV, maxLag));
+        }
+
+        // 4. Plateau never creeps past real progress, yet sheen phase stays alive.
+        {
+            var m = new StartupProgressMotion();
+            m.SetTarget(66);
+            for (int i = 0; i < 180; i++) m.Step(dt60);
+            float phaseBefore = m.Phase;
+            for (int i = 0; i < 720; i++) m.Step(dt60); // 12s with zero new progress events
+            Assert(Math.Abs(m.Display - 66f) < 1e-4f, "Plateau never drifts ahead of real reported progress");
+            Assert(Math.Abs(m.Phase - phaseBefore) > 0.1f && m.NeedsTick,
+                "Ambient light keeps breathing smoothly during loading plateaus");
+            m.Freeze(61.25f);
+            float frozenPos = m.Display;
+            for (int i = 0; i < 60; i++) m.Step(dt60);
+            Assert(Math.Abs(m.Display - frozenPos) < 1e-5f && !m.NeedsTick,
+                "Freeze on cancel/failure holds current visual position without moving toward target");
+            m.Resume(66);
+            for (int i = 0; i < 30; i++) m.Step(dt60);
+            Assert(m.NeedsTick && !m.ReadySequenceActive && m.Display > frozenPos + 0.01f,
+                "Resume after freeze with unchanged target clears ready flag and resumes motion");
+        }
+
+        // 5. Crescendo holds across fast, normal and slow startup durations even as estimate slope flattens.
+        foreach (double estimateTau in new[] { 15.0, 30.0, 45.0 })
+        {
+            var m = new StartupProgressMotion();
+            m.SetTarget(66);
+            for (int i = 0; i < 120; i++) m.Step(dt60);
+            double sumEarlyE = 0, sumLateE = 0, sumEarlyP = 0, sumLateP = 0;
+            int nEarly = 0, nLate = 0;
+            for (int i = 0; i < 75 * 60; i++)
+            {
+                double t = i * dt60;
+                double est = Math.Min(99.0, 66.0 + 33.0 * (1.0 - Math.Exp(-t / estimateTau)));
+                int rounded = (int)Math.Round(est);
+                if (rounded != m.Target) m.SetTarget(rounded);
+                m.Step(dt60);
+                double period = lerp(2.55, 0.72, m.Energy);
+                if (t >= 2.0 && t <= 8.0)
+                {
+                    sumEarlyE += m.Energy; sumEarlyP += period; nEarly++;
+                }
+                else if (t >= 45.0 && t <= 58.0)
+                {
+                    sumLateE += m.Energy; sumLateP += period; nLate++;
+                }
+            }
+            double earlyE = sumEarlyE / nEarly, lateE = sumLateE / nLate;
+            double earlyP = sumEarlyP / nEarly, lateP = sumLateP / nLate;
+            Assert(lateE - earlyE > 0.18 && lateP < earlyP * 0.80,
+                string.Format(CultureInfo.InvariantCulture,
+                    "Near-ready energy/sheen tempo accelerates over slow estimate (tau={0}s, E {1:0.##}->{2:0.##}, period {3:0.##}->{4:0.##}s)",
+                    estimateTau, earlyE, lateE, earlyP, lateP));
+        }
+
+        // 6. Sprint to 100 from different positions lands cleanly and hands off to a bounded finish sweep.
+        foreach (int start in new[] { 66, 88, 97 })
+        {
+            var m = new StartupProgressMotion();
+            m.SetTarget(start);
+            for (int i = 0; i < 120; i++) m.Step(dt60);
+            m.SetTarget(100);
+            Assert(m.IsSprinting && m.NeedsTick, "Reaching real 100% enters sprint state");
+            int frames = 0;
+            float prev = m.Display;
+            while (m.ReadyElapsed < 0 && frames < 120)
+            {
+                m.Step(dt60);
+                frames++;
+                Assert(m.Display >= prev - 0.0001f && m.Display <= 100.0001f,
+                    "Sprint is monotonic and capped at 100%");
+                prev = m.Display;
+            }
+            Assert(m.Display == 100f && !m.IsSprinting && frames / 60.0 < 0.60,
+                string.Format(CultureInfo.InvariantCulture,
+                    "Sprint from {0}% lands on exact 100% promptly ({1:0.###}s)", start, frames * dt60));
+            while (m.NeedsTick && frames < 180) { m.Step(dt60); frames++; }
+            Assert(!m.NeedsTick && m.ReadyElapsed >= StartupProgressMotion.ReadyDuration,
+                "Ready sweep finishes within ReadyDuration so timer can stop without ghost motion");
+        }
+
+        // 7. Control-level rendering: all animated light stays inside the 8px rail; completed frame is pure satin.
+        BindingFlags inst = BindingFlags.NonPublic | BindingFlags.Instance;
+        var paintMethod = typeof(StartupProgressBar).GetMethod("OnPaint", inst);
+        Func<StartupProgressBar, Bitmap> render = delegate(StartupProgressBar b)
+        {
+            var bmp = new Bitmap(b.Width, b.Height);
+            using (Graphics g = Graphics.FromImage(bmp))
+            using (var pe = new PaintEventArgs(g, b.ClientRectangle))
+            {
+                paintMethod.Invoke(b, new object[] { pe });
+            }
+            return bmp;
+        };
+
+        using (var bar = new StartupProgressBar())
+        {
+            bar.B3Style = true;
+            bar.Size = new Size(470, 16);
+            bar.Value = 66;
+            typeof(StartupProgressBar).GetField("displayValue", inst).SetValue(bar, 66f);
+            // Force animated paint at active state by leaving viewActive=true (default), terminal=false.
+            using (Bitmap bmp = render(bar))
+            {
+                for (int x = 0; x < bmp.Width; x++)
+                {
+                    for (int y = 0; y < 4; y++)
+                        Assert(bmp.GetPixel(x, y).ToArgb() == 0,
+                            "Progress animation never paints above the rail (cannot obscure labels)");
+                    for (int y = 12; y < bmp.Height; y++)
+                        Assert(bmp.GetPixel(x, y).ToArgb() == 0,
+                            "Progress animation never paints below the rail (cannot obscure milestones)");
+                }
+            }
+        }
+
+        using (Form host = new Form())
+        {
+            host.StartPosition = FormStartPosition.Manual;
+            host.Location = new Point(-3000, -3000);
+            host.Size = new Size(540, 90);
+            host.ShowInTaskbar = false;
+            var bar = new StartupProgressBar { B3Style = true, Location = new Point(10, 10), Size = new Size(470, 16) };
+            host.Controls.Add(bar);
+            try
+            {
+                host.Show();
+                Application.DoEvents();
+                Assert(UiMotion.CanAnimate(bar), "Hosted visible bar is animatable when system animations are on");
+                if (UiMotion.Enabled)
+                {
+                    bar.Value = 40;
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    while (Math.Abs(bar.DisplayValue - 40f) > 0.2f && clock.ElapsedMilliseconds < 2500)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(8);
+                    }
+                    Assert(Math.Abs(bar.DisplayValue - 40f) <= 0.2f, "First target settles near 40% before next jump");
+                    float jumpStart = bar.DisplayValue;
+                    bar.Value = 78;
+                    Assert(bar.Value == 78, "Bar target value follows real progress immediately");
+                    clock.Restart();
+                    while (clock.ElapsedMilliseconds < 110)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(8);
+                    }
+                    Assert(bar.DisplayValue > jumpStart + 0.2f && bar.DisplayValue < 77.5f,
+                        "Visible bar glides from current position toward new target instead of jumping");
+
+                    bar.IsTerminal = true;
+                    float frozenAtCancel = bar.DisplayValue;
+                    clock.Restart();
+                    while (clock.ElapsedMilliseconds < 180)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(8);
+                    }
+                    Assert(Math.Abs(bar.DisplayValue - frozenAtCancel) < 1e-4f,
+                        "Cancel/terminal mid-chase freezes bar at current visual position");
+                    var timer = (System.Windows.Forms.Timer)typeof(StartupProgressBar).GetField("pulseTimer", inst).GetValue(bar);
+                    Assert(!timer.Enabled, "Terminal state stops the progress animation timer (no idle CPU)");
+
+                    // Resume with the SAME target value first: must not stick in ready/frozen state.
+                    bar.IsTerminal = false;
+                    clock.Restart();
+                    while (Math.Abs(bar.DisplayValue - 78f) > 0.2f && clock.ElapsedMilliseconds < 2000)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(8);
+                    }
+                    Assert(Math.Abs(bar.DisplayValue - 78f) <= 0.2f && !bar.IsTerminal,
+                        "Unfreezing with unchanged Value resumes chasing real target");
+                    bar.Value = 96;
+                    bar.Value = 100;
+                    clock.Restart();
+                    while (!bar.IsDisplayComplete && clock.ElapsedMilliseconds < 1800)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(4);
+                    }
+                    Assert(bar.IsDisplayComplete, "Animated sprint reaches 100% well within ready hold budget");
+                    clock.Restart();
+                    while (timer.Enabled && clock.ElapsedMilliseconds < 1800)
+                    {
+                        Application.DoEvents();
+                        Thread.Sleep(8);
+                    }
+                    Assert(!timer.Enabled && Math.Abs(bar.DisplayValue - 100f) < 1e-4f,
+                        "Progress timer stops itself once the finishing sweep is complete");
+
+                    using (Bitmap settled = render(bar))
+                    {
+                        bar.SetActive(false);
+                        using (Bitmap staticRef = render(bar))
+                        {
+                            int diff = 0;
+                            for (int y = 4; y < 12; y++)
+                                for (int x = 2; x < bar.Width - 2; x++)
+                                    if (settled.GetPixel(x, y).ToArgb() != staticRef.GetPixel(x, y).ToArgb())
+                                        diff++;
+                            Assert(diff == 0, "Completed frame after timer stop has zero residual sheen/bloom streak");
+                        }
+                    }
+                }
+                bar.SetActive(false);
+                bar.Value = 0;
+                Assert(bar.DisplayValue == 0f, "Reset returns displayed fill to 0");
+            }
+            finally
+            {
+                bar.Dispose();
+            }
+        }
+
+        // 8. Existing ControlForm 100% hold path still satisfies real progress feedback contract.
+        using (var cf = new ControlForm())
+        {
+            var cfFlags = BindingFlags.NonPublic | BindingFlags.Instance;
+            ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", cfFlags).GetValue(cf)).Stop();
+            var attempt = new StartupAttempt(true);
+            typeof(ControlForm).GetField("busy", cfFlags).SetValue(cf, true);
+            typeof(ControlForm).GetField("activeStartupAttempt", cfFlags).SetValue(cf, attempt);
+            typeof(ControlForm).GetMethod("ShowStartupProgress", cfFlags).Invoke(cf, new object[] { 42.0, "正在加载模型" });
+            var bar = (StartupProgressBar)typeof(ControlForm).GetField("startupProgress", cfFlags).GetValue(cf);
+            var percent = (Label)typeof(ControlForm).GetField("startupPercent", cfFlags).GetValue(cf);
+            Assert(bar.Value == 42 && bar.DisplayValue == 42f &&
+                (percent.Text == "约 42%" || percent.Text == "~42%"),
+                "Unshown startup view applies real progress immediately without queued first-frame motion");
+            typeof(ControlForm).GetMethod("ShowStartupProgress", cfFlags).Invoke(cf, new object[] { 100.0, "已就绪" });
+            var holdTask = (Task)typeof(ControlForm).GetMethod("HoldStartupReadyAsync", cfFlags).Invoke(cf, null);
+            var holdClock = System.Diagnostics.Stopwatch.StartNew();
+            while (!holdTask.IsCompleted && holdClock.ElapsedMilliseconds < 3000)
+            {
+                Application.DoEvents();
+                Thread.Sleep(2);
+            }
+            Assert(holdTask.IsCompleted && holdClock.ElapsedMilliseconds >= 150 &&
+                bar.Value == 100 && percent.Text == "100%" && bar.IsDisplayComplete,
+                "HoldStartupReadyAsync still holds a settled 100% frame before switching views");
+        }
+
+        // 9. Ribbon temperature gradient stops, monotonic warmth and continuity.
+        AssertRibbonExact(0f, false, 182, 82, 38, 206, 100, 42, 230, 124, 50);
+        AssertRibbonExact(33f, false, 196, 92, 30, 228, 120, 34, 246, 150, 48);
+        AssertRibbonExact(66f, false, 212, 112, 26, 240, 142, 34, 252, 176, 62);
+        AssertRibbonExact(90f, false, 220, 130, 32, 246, 164, 48, 255, 196, 86);
+        AssertRibbonExact(100f, false, 226, 142, 44, 250, 180, 66, 255, 210, 112);
+        AssertRibbonExact(0f, true, 176, 76, 26, 198, 94, 24, 220, 116, 30);
+        AssertRibbonExact(33f, true, 188, 90, 20, 214, 110, 20, 234, 134, 26);
+        AssertRibbonExact(66f, true, 202, 106, 18, 226, 128, 20, 242, 156, 34);
+        AssertRibbonExact(90f, true, 210, 118, 20, 232, 142, 26, 246, 174, 44);
+        AssertRibbonExact(100f, true, 216, 128, 24, 238, 156, 32, 248, 184, 56);
+
+        foreach (bool light in new[] { false, true })
+        {
+            Color h0t, h0m, h0, h50t, h50m, h50, h100t, h100m, h100;
+            StartupProgressBar.ResolveRibbonColors(0f, light, out h0t, out h0m, out h0);
+            StartupProgressBar.ResolveRibbonColors(50f, light, out h50t, out h50m, out h50);
+            StartupProgressBar.ResolveRibbonColors(100f, light, out h100t, out h100m, out h100);
+            Assert(h0.ToArgb() != h50.ToArgb() && h50.ToArgb() != h100.ToArgb() && h0.ToArgb() != h100.ToArgb(),
+                "Ribbon head color differs between 0%, 50% and 100%");
+            Assert(h100.G > h0.G, "Ribbon warms toward gold with higher head green channel");
+
+            Color prevTail, prevMid, prevHead;
+            StartupProgressBar.ResolveRibbonColors(0f, light, out prevTail, out prevMid, out prevHead);
+            for (int step = 1; step <= 200; step++)
+            {
+                float u = step * 0.5f;
+                Color tail, mid, head, tail2, mid2, head2;
+                StartupProgressBar.ResolveRibbonColors(u, light, out tail, out mid, out head);
+                StartupProgressBar.ResolveRibbonColors(u, light, out tail2, out mid2, out head2);
+                Assert(tail.ToArgb() == tail2.ToArgb() && mid.ToArgb() == mid2.ToArgb() && head.ToArgb() == head2.ToArgb(),
+                    "ResolveRibbonColors is deterministic for identical input");
+                foreach (Color c in new[] { tail, mid, head })
+                    Assert(c.R > c.G && c.G > c.B, "Ribbon color stays warm ordered R > G > B");
+                Assert(Math.Abs(tail.R - prevTail.R) <= 2 && Math.Abs(tail.G - prevTail.G) <= 2 && Math.Abs(tail.B - prevTail.B) <= 2 &&
+                    Math.Abs(mid.R - prevMid.R) <= 2 && Math.Abs(mid.G - prevMid.G) <= 2 && Math.Abs(mid.B - prevMid.B) <= 2 &&
+                    Math.Abs(head.R - prevHead.R) <= 2 && Math.Abs(head.G - prevHead.G) <= 2 && Math.Abs(head.B - prevHead.B) <= 2,
+                    "Ribbon color step-to-step RGB delta stays <= 2 (smooth, no banding jump)");
+                prevTail = tail; prevMid = mid; prevHead = head;
+            }
+        }
+
+        // 10. Mote base speed strictly increases with progress and exceeds 4x ratio.
+        float prevSpeed = StartupProgressMotion.MoteBaseSpeedRail(0f);
+        for (int i = 1; i <= 400; i++)
+        {
+            float v = i * 0.25f;
+            float speed = StartupProgressMotion.MoteBaseSpeedRail(v);
+            Assert(speed > prevSpeed, "MoteBaseSpeedRail strictly increases with displayValue");
+            prevSpeed = speed;
+        }
+        Assert(StartupProgressMotion.MoteBaseSpeedRail(95f) / StartupProgressMotion.MoteBaseSpeedRail(5f) > 4f,
+            "MoteBaseSpeedRail 95%/5% ratio exceeds 4x");
+
+        // 11. Width-normalized density caps and soft-cap invariant.
+        {
+            var mWide = new StartupProgressMotion();
+            mWide.SetViewport(470f, 8f);
+            mWide.SetTarget(66);
+            for (int i = 0; i < 360; i++) mWide.Step(dt60);
+            int plateauSum = 0;
+            for (int i = 0; i < 240; i++)
+            {
+                mWide.Step(dt60);
+                int cap = mWide.CurrentMoteCap();
+                Assert(cap <= 15 && mWide.ActiveMoteCount <= cap && mWide.ActiveMoteCount <= 22,
+                    "Wide 66% plateau mote count stays within soft cap <= 15");
+                plateauSum += mWide.ActiveMoteCount;
+            }
+            double plateauMean = plateauSum / 240.0;
+
+            var mMove = new StartupProgressMotion();
+            mMove.SetViewport(470f, 8f);
+            mMove.SetTargetImmediate(66);
+            for (int i = 0; i < 60; i++) mMove.Step(dt60);
+            int moveSum = 0;
+            for (int i = 0; i < 240; i++)
+            {
+                if (i % 10 == 0) mMove.SetTarget((i / 10) % 2 == 0 ? 68 : 65);
+                mMove.Step(dt60);
+                int cap = mMove.CurrentMoteCap();
+                Assert(mMove.Display >= 64.5f && mMove.Display <= 67.5f &&
+                    cap <= 15 && mMove.ActiveMoteCount <= cap && mMove.ActiveMoteCount <= 22,
+                    string.Format(CultureInfo.InvariantCulture,
+                        "Wide ~66% moving mote count stays within soft cap <= 15 (disp={0:0.##}, count={1}, cap={2})",
+                        mMove.Display, mMove.ActiveMoteCount, cap));
+                moveSum += mMove.ActiveMoteCount;
+            }
+            double moveMean = moveSum / 240.0;
+            Assert(moveMean >= 5.0 && moveMean <= 15.0,
+                string.Format(CultureInfo.InvariantCulture,
+                    "Wide moving mote mean count is restrained in [5,15] (mean={0:0.##}, plateau={1:0.##})",
+                    moveMean, plateauMean));
+            Assert(plateauMean <= moveMean + 0.05,
+                "Plateau mote mean is not higher than moving mote mean");
+
+            var mNarrow = new StartupProgressMotion();
+            mNarrow.SetViewport(220f, 8f);
+            mNarrow.SetTarget(45);
+            int narrowSum = 0;
+            for (int i = 0; i < 360; i++)
+            {
+                mNarrow.Step(dt60);
+                Assert(mNarrow.ActiveMoteCount <= 3 && mNarrow.ActiveMoteCount <= 22,
+                    "Narrow (220,end=100) mote count never exceeds 3");
+                if (i >= 120) narrowSum += mNarrow.ActiveMoteCount;
+            }
+            Assert(narrowSum / 240.0 < 3.2, "Narrow (220,end=100) mote mean stays below 3.2");
+
+            var mTiny1 = new StartupProgressMotion();
+            mTiny1.SetViewport(120f, 8f);
+            mTiny1.SetTarget(25); // end = 30px
+            for (int i = 0; i < 480; i++) { mTiny1.Step(dt60); Assert(mTiny1.ActiveMoteCount == 0, "end=30 on w=120 has zero motes"); }
+            var mTiny2 = new StartupProgressMotion();
+            mTiny2.SetViewport(470f, 8f);
+            mTiny2.SetTarget(6); // end = 28.2px
+            for (int i = 0; i < 480; i++) { mTiny2.Step(dt60); Assert(mTiny2.ActiveMoteCount == 0, "end=28.2 on w=470 has zero motes"); }
+        }
+
+        // 12. 160 randomized stress trials: cap, position and lifecycle invariants.
+        {
+            var srng = new Random(20261230);
+            float[] widths = { 100f, 120f, 220f, 470f, 940f };
+            double[] dts = { 1.0 / 120.0, dt60, 0.05 };
+            for (int trial = 0; trial < 160; trial++)
+            {
+                float w = widths[trial % widths.Length];
+                var m = new StartupProgressMotion();
+                m.SetViewport(w, 8f);
+                m.SetTargetImmediate(srng.Next(0, 90));
+                bool localFrozen = false;
+                for (int f = 0; f < 160; f++)
+                {
+                    double roll = srng.NextDouble();
+                    if (roll < 0.06) { int nt = srng.Next(0, 101); m.SetTarget(nt); localFrozen = false; }
+                    else if (roll < 0.085) { m.Freeze(m.Display); localFrozen = true; }
+                    else if (roll < 0.11) { int nt = srng.Next(0, 101); m.Resume(nt); localFrozen = false; }
+                    double dt = dts[srng.Next(0, 3)];
+                    m.Step(dt);
+                    Assert(m.ActiveMoteCount <= 22, "Stress ActiveMoteCount never exceeds pool design max 22");
+                    if (!m.ReadySequenceActive && !localFrozen)
+                        Assert(m.ActiveMoteCount <= m.CurrentMoteCap(), "Stress ActiveMoteCount <= CurrentMoteCap()");
+                    int manualCount = 0;
+                    float end = w * Math.Max(0f, Math.Min(100f, m.Display)) / 100f;
+                    foreach (var mt in m.Motes)
+                    {
+                        if (!mt.Active) continue;
+                        manualCount++;
+                        Assert(mt.X >= 0f && mt.X < end - 0.4f * 8f + 1e-3f,
+                            "Active mote X stays in [0, killX) relative to current Display");
+                        Assert(mt.Age >= 0f && mt.Age < mt.Life, "Active mote Age stays in [0, Life)");
+                    }
+                    Assert(manualCount == m.ActiveMoteCount, "ActiveMoteCount matches Active pool flags");
+                }
+            }
+        }
+
+        // 13. Boundary drawing: no front-zone pollution, rail exterior clean, static byte-identical.
+        {
+            FieldInfo displayField = typeof(StartupProgressBar).GetField("displayValue", inst);
+            FieldInfo motionField = typeof(StartupProgressBar).GetField("motion", inst);
+            using (var bar = new StartupProgressBar { B3Style = true, Size = new Size(470, 16) })
+            {
+                var bm = (StartupProgressMotion)motionField.GetValue(bar);
+                bm.SetViewport(470f, 8f);
+                bm.SetTargetImmediate(30);
+                bm.SetTarget(62);
+                int guard = 0;
+                while ((bm.ActiveMoteCount < 3 || bm.Display < 35f) && guard++ < 900) bm.Step(dt60);
+                Assert(bm.ActiveMoteCount >= 3, "Pre-populated particle pool has at least 3 active motes for render test");
+                float disp = bm.Display;
+                displayField.SetValue(bar, disp);
+                float w = bar.Width;
+                float end = w * Math.Max(0f, Math.Min(100f, disp)) / 100f;
+                float railH = 8f;
+                float killX = end - 0.4f * railH;
+
+                using (Bitmap withMotes = render(bar))
+                {
+                    for (int x = 0; x < withMotes.Width; x++)
+                    {
+                        for (int y = 0; y < 4; y++)
+                            Assert(withMotes.GetPixel(x, y).ToArgb() == 0, "Motes never paint above rail");
+                        for (int y = 12; y < withMotes.Height; y++)
+                            Assert(withMotes.GetPixel(x, y).ToArgb() == 0, "Motes never paint below rail");
+                    }
+                    bm.ClearMotes();
+                    using (Bitmap noMotes = render(bar))
+                    {
+                        int bodyDiff = 0;
+                        for (int y = 4; y < 12; y++)
+                            for (int x = 10; x < (int)Math.Floor(killX); x++)
+                                if (withMotes.GetPixel(x, y).ToArgb() != noMotes.GetPixel(x, y).ToArgb()) bodyDiff++;
+                        Assert(bodyDiff > 0, "DrawMotes visibly renders particles inside the body");
+
+                        int frontDiff = 0;
+                        for (int x = (int)Math.Floor(killX) + 1; x <= Math.Min(withMotes.Width - 1, (int)Math.Ceiling(end) + 1); x++)
+                            for (int y = 0; y < withMotes.Height; y++)
+                                if (withMotes.GetPixel(x, y).ToArgb() != noMotes.GetPixel(x, y).ToArgb()) frontDiff++;
+                        Assert(frontDiff == 0, "Front absorption zone pixels are identical with and without motes");
+                    }
+                }
+
+                bar.SetActive(false);
+                Assert(bm.ActiveMoteCount == 0, "SetActive(false) immediately clears mote pool");
+                using (Bitmap inactiveBmp = render(bar))
+                using (var refBar = new StartupProgressBar { B3Style = true, Size = new Size(470, 16) })
+                {
+                    refBar.SetActive(false);
+                    displayField.SetValue(refBar, disp);
+                    using (Bitmap refBmp = render(refBar))
+                    {
+                        int diff = 0;
+                        for (int y = 4; y < 12; y++)
+                            for (int x = 0; x < refBmp.Width; x++)
+                                if (inactiveBmp.GetPixel(x, y).ToArgb() != refBmp.GetPixel(x, y).ToArgb()) diff++;
+                        Assert(diff == 0, "Inactive bar renders pixel-identical to pure static reference");
+                        bar.IsTerminal = true;
+                        Assert(bm.ActiveMoteCount == 0, "IsTerminal=true leaves mote pool empty");
+                        using (Bitmap termBmp = render(bar))
+                        {
+                            int termDiff = 0;
+                            for (int y = 4; y < 12; y++)
+                                for (int x = 0; x < refBmp.Width; x++)
+                                    if (termBmp.GetPixel(x, y).ToArgb() != refBmp.GetPixel(x, y).ToArgb()) termDiff++;
+                            Assert(termDiff == 0, "Terminal bar renders without any particles");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 14. Lifecycle cleanup and sprint-to-ready zero residue.
+        foreach (string action in new[] { "Freeze", "Resume", "SnapToTarget", "SetTargetImmediate", "Reset" })
+        {
+            var m = new StartupProgressMotion();
+            m.SetViewport(470f, 8f);
+            m.SetTarget(66);
+            for (int i = 0; i < 300 && m.ActiveMoteCount < 4; i++) m.Step(dt60);
+            Assert(m.ActiveMoteCount > 0, "Lifecycle test model has active motes before " + action);
+            if (action == "Freeze") m.Freeze(m.Display);
+            else if (action == "Resume") m.Resume(66);
+            else if (action == "SnapToTarget") m.SnapToTarget();
+            else if (action == "SetTargetImmediate") m.SetTargetImmediate(50);
+            else m.Reset();
+            Assert(m.ActiveMoteCount == 0, action + " immediately clears all motes");
+            if (action == "Freeze")
+            {
+                for (int i = 0; i < 60; i++) m.Step(dt60);
+                Assert(m.ActiveMoteCount == 0, "Frozen model never emits motes during 60 extra steps");
+            }
+        }
+        {
+            var m = new StartupProgressMotion();
+            m.SetViewport(470f, 8f);
+            m.SetTarget(66);
+            for (int i = 0; i < 120; i++) m.Step(dt60);
+            m.SetTarget(100);
+            bool sawSprintMotes = false;
+            int frames = 0;
+            while (m.NeedsTick && frames++ < 200)
+            {
+                m.Step(dt60);
+                if (m.IsSprinting && m.ActiveMoteCount > 0) sawSprintMotes = true;
+                if (m.ReadyElapsed >= 0.24)
+                    Assert(m.ActiveMoteCount == 0, "All motes are recycled once ReadyElapsed >= 0.24s");
+            }
+            Assert(sawSprintMotes, "Sprint phase emits visible-speed motes before handoff");
+            Assert(!m.NeedsTick && m.ActiveMoteCount == 0, "Settled sprint finish leaves zero residual motes");
+        }
+
+        // 15. Zero coupling between mote simulation and core kinematics (10,000 steps).
+        {
+            var ma = new StartupProgressMotion();
+            var mb = new StartupProgressMotion();
+            ma.SetViewport(470f, 8f);
+            mb.SetViewport(0f, 0f);
+            var krng = new Random(20261231);
+            double[] kDts = { 1.0 / 120.0, dt60, 0.05 };
+            for (int i = 0; i < 10000; i++)
+            {
+                if (i % 2000 == 400 || i % 2000 == 900) { int nt = krng.Next(1, 96); ma.SetTarget(nt); mb.SetTarget(nt); }
+                if (i % 2000 == 1500) { ma.SetTarget(100); mb.SetTarget(100); }
+                if (i % 2000 == 1800) { ma.SetTarget(0); mb.SetTarget(0); }
+                if (i % 1000 == 620) { float fd = ma.Display; ma.Freeze(fd); mb.Freeze(fd); }
+                if (i % 1000 == 700) { ma.Resume(ma.Target); mb.Resume(mb.Target); }
+                double dt = kDts[krng.Next(0, 3)];
+                ma.Step(dt);
+                mb.Step(dt);
+                Assert(ma.Display == mb.Display && ma.Velocity == mb.Velocity && ma.Energy == mb.Energy &&
+                    ma.Phase == mb.Phase && ma.FrontGlow == mb.FrontGlow &&
+                    ma.ReadyElapsed == mb.ReadyElapsed && ma.NeedsTick == mb.NeedsTick,
+                    "Mote simulation has zero coupling with kinematic fields (step " + i + ")");
+            }
+        }
+
+        // 16. Pool capacity and particle step performance smoke check.
+        {
+            var m = new StartupProgressMotion();
+            m.SetViewport(470f, 8f);
+            m.SetTarget(66);
+            for (int i = 0; i < 180; i++) m.Step(dt60);
+            Assert(m.Motes.Length == 24 && new StartupProgressMotion().Motes != m.Motes,
+                "Mote pool is fixed 24 slots per model instance");
+            for (int i = 0; i < 60; i++) m.StepMotes((float)dt60);
+            var perfClock = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < 600; i++) m.StepMotes((float)dt60);
+            perfClock.Stop();
+            double avgMs = perfClock.Elapsed.TotalMilliseconds / 600.0;
+            Assert(avgMs < 1.0, string.Format(CultureInfo.InvariantCulture,
+                "StepMotes 600-frame average step cost < 1ms (avg={0:0.####}ms)", avgMs));
+            Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                "PASS startup progress ribbon gradient + motes checks (step avg={0:0.####}ms)", avgMs));
+        }
+    }
+
+    private static void AssertRibbonExact(float u, bool light,
+        int tr, int tg, int tb, int mr, int mg, int mb, int hr, int hg, int hb)
+    {
+        Color tail, mid, head;
+        StartupProgressBar.ResolveRibbonColors(u, light, out tail, out mid, out head);
+        Assert(tail.R == tr && tail.G == tg && tail.B == tb &&
+            mid.R == mr && mid.G == mg && mid.B == mb &&
+            head.R == hr && head.G == hg && head.B == hb,
+            "Ribbon gradient exact stop mismatch at " + u + "% light=" + light);
+    }
+
+
     static int Main(string[] args)
     {
         string uiExceptionPath = Path.Combine(Path.GetTempPath(), "basalt-ui-exceptions.txt");
@@ -22506,6 +23661,7 @@ private static string[] BenchFixtureLines(string profile)
         if (args.Length == 2 && args[0] == "--suite" &&
             (string.Equals(args[1], "Startup", StringComparison.OrdinalIgnoreCase) ||
              string.Equals(args[1], "Tuning", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(args[1], "Offline", StringComparison.OrdinalIgnoreCase) ||
              string.Equals(args[1], "Engines", StringComparison.OrdinalIgnoreCase)))
         {
             suite = args[1];
@@ -22623,10 +23779,19 @@ private static string[] BenchFixtureLines(string profile)
                         suiteWatch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s");
                     return 0;
                 }
+                if (string.Equals(suite, "Offline", StringComparison.OrdinalIgnoreCase))
+                {
+                    OfflineDeploymentPhase1Checks(Path.Combine(root, "offline-p1"));
+                    OfflineDeploymentPhase2Checks(Path.Combine(root, "offline-p2"));
+                    OfflineDeploymentPhase3Checks(Path.Combine(root, "offline-p3"));
+                    Console.WriteLine("PASS suite Offline: naming, build, verify and import");
+                    return 0;
+                }
                 if (string.Equals(suite, "Engines", StringComparison.OrdinalIgnoreCase))
                 {
                     EngineChannelChecks(Path.Combine(root, "engines"));
-                    Console.WriteLine("PASS suite Engines: items=1 [channel detection, policy, write token, GPU and pack gates] elapsed=" +
+                    ModelCatalogUpgradePhase2Checks(Path.Combine(root, "catalog-p2"));
+                    Console.WriteLine("PASS suite Engines: items=2 [channel detection, policy, write token, GPU and pack gates, catalog fit] elapsed=" +
                         suiteWatch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s");
                     return 0;
                 }
@@ -22649,11 +23814,22 @@ private static string[] BenchFixtureLines(string profile)
                 B3IVWakeUiChecks(Path.Combine(root, "b3-iv-wake-ui"));
                 return 0;
             }
+            if (Environment.GetEnvironmentVariable("BASALT_TEST_STARTUP_PROGRESS_ONLY") == "1")
+            {
+                StartupProgressAnimationChecks();
+                Console.WriteLine("PASS targeted startup progress animation checks");
+                return 0;
+            }
             if (Environment.GetEnvironmentVariable("BASALT_TEST_AUTOSLEEP_ONLY") == "1")
             {
                 B3IVAutoStopSettingsChecks(Path.Combine(root, "b3-iv-auto-stop"));
                 B3IVCachedPageAutoSleepChecks(Path.Combine(root, "b3-iv-cached-page-sleep"));
                 Console.WriteLine("PASS targeted auto-sleep checks");
+                return 0;
+            }
+            if (Environment.GetEnvironmentVariable("BASALT_TEST_DROPDOWN_TOGGLE_ONLY") == "1")
+            {
+                DropdownToggleChecks(Path.Combine(root, "dropdown-toggle"));
                 return 0;
             }
             if (Environment.GetEnvironmentVariable("BASALT_TEST_B3_ONLY") == "1")
@@ -22673,6 +23849,7 @@ private static string[] BenchFixtureLines(string profile)
             StartupDiagnosisStructuredChecks(Path.Combine(root, "startup-structured"));
             StartupModelValidationChecks(Path.Combine(root, "model-validation"));
             StartupWatchdogChecks();
+            StartupProgressAnimationChecks();
             ServerEndpointPortChecks();
             StartupCancellationChecks(Path.Combine(root, "startup-cancel"));
             LayoutChecks(Path.Combine(root, "自定义 部署"));
@@ -22699,6 +23876,14 @@ private static string[] BenchFixtureLines(string profile)
             }
             Configs(Path.Combine(root, "configs"));
             ModelCatalogChecks();
+            ModelCatalogUpgradePhase1Checks(Path.Combine(root, "catalog-p1"));
+            ModelCatalogUpgradePhase2Checks(Path.Combine(root, "catalog-p2"));
+            ModelCatalogUpgradePhase3Checks(Path.Combine(root, "catalog-p3"));
+            OfflineDeploymentPhase1Checks(Path.Combine(root, "offline-p1"));
+            OfflineDeploymentPhase2Checks(Path.Combine(root, "offline-p2"));
+            OfflineDeploymentPhase3Checks(Path.Combine(root, "offline-p3"));
+            ReasoningEffortChecks(Path.Combine(root, "reasoning-effort"));
+            MainWindowTopMostChecks(Path.Combine(root, "main-topmost"));
             Basalt010Checks(Path.Combine(root, "basalt010"));
             ContextLimitChecks(Path.Combine(root, "context-limit"));
             DeepSeek1214Checks(Path.Combine(root, "deepseek-1214"));
@@ -22734,6 +23919,7 @@ private static string[] BenchFixtureLines(string profile)
             B3IVWakeUiChecks(Path.Combine(root, "b3-iv-wake-ui"));
             OnDemandWakeProxyChecks(Path.Combine(root, "on-demand-wake"));
             B3Phase3VisualChecks();
+            DropdownToggleChecks(Path.Combine(root, "dropdown-toggle"));
             LanShareChecks(Path.Combine(root, "lan"));
             RuntimeFallback(Path.Combine(root, "runtime"));
             RuntimeManifestChecks(Path.Combine(root, "manifest"));
@@ -22764,6 +23950,1878 @@ private static string[] BenchFixtureLines(string profile)
             {
                 Console.Error.WriteLine("CLEANUP_WARNING full: " + cleanup.ToString());
             }
+        }
+    }
+
+    private static class TestMinisign
+    {
+        private static readonly System.Numerics.BigInteger P = (System.Numerics.BigInteger.One << 255) - 19;
+        private static readonly System.Numerics.BigInteger L =
+            (System.Numerics.BigInteger.One << 252) +
+            System.Numerics.BigInteger.Parse("27742317777372353535851937790883648493",
+                System.Globalization.CultureInfo.InvariantCulture);
+        private static readonly System.Numerics.BigInteger D = Mod(-121665 * Inv(121666));
+        private static readonly System.Numerics.BigInteger D2 = Mod(D * 2);
+        private static readonly System.Numerics.BigInteger I = ModPow(2, (P - 1) / 4);
+        private static readonly Pt BasePt = InitBase();
+
+        private struct Pt
+        {
+            public System.Numerics.BigInteger X, Y, Z, T;
+        }
+
+        private static Pt InitBase()
+        {
+            var by = Mod(4 * Inv(5));
+            var y2 = Mod(by * by);
+            var u = Mod(y2 - 1);
+            var v = Mod(D * y2 + 1);
+            var v3 = Mod(Mod(v * v) * v);
+            var v7 = Mod(Mod(v3 * v3) * v);
+            var x = Mod(Mod(u * v3) * ModPow(Mod(u * v7), (P - 5) / 8));
+            if (Mod(Mod(v * x) * x) != u) x = Mod(x * I);
+            if (((int)(x & 1)) != 0) x = P - x;
+            return new Pt { X = x, Y = by, Z = System.Numerics.BigInteger.One, T = Mod(x * by) };
+        }
+
+        internal static void CreateTestKeypair(byte seedByte, out string publicKeyText, out byte[] seed)
+        {
+            seed = new byte[32];
+            for (int i = 0; i < 32; i++) seed[i] = (byte)(seedByte + i);
+            byte[] h;
+            using (var sha = System.Security.Cryptography.SHA512.Create())
+                h = sha.ComputeHash(seed);
+            h[0] &= 248;
+            h[31] &= 127;
+            h[31] |= 64;
+            var aBytes = new byte[32];
+            Buffer.BlockCopy(h, 0, aBytes, 0, 32);
+            var a = FromLE(aBytes);
+            var pubBytes = Encode(Mul(BasePt, a));
+            var raw = new byte[42];
+            raw[0] = (byte)'E';
+            raw[1] = (byte)'d';
+            for (int i = 0; i < 8; i++) raw[2 + i] = (byte)(0xA1 + i);
+            Buffer.BlockCopy(pubBytes, 0, raw, 10, 32);
+            publicKeyText = Convert.ToBase64String(raw);
+        }
+
+        internal static string Sign(byte[] message, byte[] seed, string publicKeyText)
+        {
+            byte[] rawPub = Convert.FromBase64String(publicKeyText.Trim());
+            byte[] keyId = new byte[8];
+            byte[] pubBytes = new byte[32];
+            Buffer.BlockCopy(rawPub, 2, keyId, 0, 8);
+            Buffer.BlockCopy(rawPub, 10, pubBytes, 0, 32);
+
+            byte[] m = Blake2b.Hash512(message);
+            byte[] sig = RawSign(m, seed, pubBytes);
+            string trusted = "timestamp:0\tfile:manifest.json";
+            byte[] trustedBytes = Encoding.UTF8.GetBytes(trusted);
+            var globalInput = new byte[64 + trustedBytes.Length];
+            Buffer.BlockCopy(sig, 0, globalInput, 0, 64);
+            Buffer.BlockCopy(trustedBytes, 0, globalInput, 64, trustedBytes.Length);
+            byte[] globalSig = RawSign(globalInput, seed, pubBytes);
+
+            var mainLine = new byte[74];
+            mainLine[0] = (byte)'E';
+            mainLine[1] = (byte)'D';
+            Buffer.BlockCopy(keyId, 0, mainLine, 2, 8);
+            Buffer.BlockCopy(sig, 0, mainLine, 10, 64);
+
+            return "untrusted comment: test catalog signature\n" +
+                Convert.ToBase64String(mainLine) + "\n" +
+                "trusted comment: " + trusted + "\n" +
+                Convert.ToBase64String(globalSig) + "\n";
+        }
+
+        private static byte[] RawSign(byte[] message, byte[] seed, byte[] pubBytes)
+        {
+            byte[] h;
+            using (var sha = System.Security.Cryptography.SHA512.Create())
+            {
+                h = sha.ComputeHash(seed);
+                h[0] &= 248;
+                h[31] &= 127;
+                h[31] |= 64;
+                var aBytes = new byte[32];
+                Buffer.BlockCopy(h, 0, aBytes, 0, 32);
+                var a = FromLE(aBytes);
+                var rIn = new byte[32 + message.Length];
+                Buffer.BlockCopy(h, 32, rIn, 0, 32);
+                Buffer.BlockCopy(message, 0, rIn, 32, message.Length);
+                var r = FromLE(sha.ComputeHash(rIn)) % L;
+                var rBytes = Encode(Mul(BasePt, r));
+                var kIn = new byte[64 + message.Length];
+                Buffer.BlockCopy(rBytes, 0, kIn, 0, 32);
+                Buffer.BlockCopy(pubBytes, 0, kIn, 32, 32);
+                Buffer.BlockCopy(message, 0, kIn, 64, message.Length);
+                var k = FromLE(sha.ComputeHash(kIn)) % L;
+                var s = (r + k * a) % L;
+                var sBytes = ToLE32(s);
+                var sig = new byte[64];
+                Buffer.BlockCopy(rBytes, 0, sig, 0, 32);
+                Buffer.BlockCopy(sBytes, 0, sig, 32, 32);
+                return sig;
+            }
+        }
+
+        private static byte[] Encode(Pt p)
+        {
+            var zi = Inv(p.Z);
+            var x = Mod(p.X * zi);
+            var y = Mod(p.Y * zi);
+            var outBytes = ToLE32(y);
+            if (!x.IsEven) outBytes[31] |= 0x80;
+            return outBytes;
+        }
+
+        private static byte[] ToLE32(System.Numerics.BigInteger v)
+        {
+            var raw = v.ToByteArray();
+            var res = new byte[32];
+            Buffer.BlockCopy(raw, 0, res, 0, Math.Min(32, raw.Length));
+            return res;
+        }
+
+        private static System.Numerics.BigInteger FromLE(byte[] b)
+        {
+            var pos = new byte[b.Length + 1];
+            Buffer.BlockCopy(b, 0, pos, 0, b.Length);
+            return new System.Numerics.BigInteger(pos);
+        }
+
+        private static Pt Add(Pt p, Pt q)
+        {
+            var a = Mod((p.Y - p.X) * (q.Y - q.X));
+            var b = Mod((p.Y + p.X) * (q.Y + q.X));
+            var c = Mod(Mod(p.T * D2) * q.T);
+            var d = Mod(2 * p.Z * q.Z);
+            var e = Mod(b - a);
+            var f = Mod(d - c);
+            var g = Mod(d + c);
+            var h = Mod(b + a);
+            return new Pt { X = Mod(e * f), Y = Mod(g * h), T = Mod(e * h), Z = Mod(f * g) };
+        }
+
+        private static Pt Double(Pt p)
+        {
+            var a = Mod(p.X * p.X);
+            var b = Mod(p.Y * p.Y);
+            var c = Mod(2 * p.Z * p.Z);
+            var h = Mod(a + b);
+            var sum = Mod(p.X + p.Y);
+            var e = Mod(h - Mod(sum * sum));
+            var g = Mod(a - b);
+            var f = Mod(c + g);
+            return new Pt { X = Mod(e * f), Y = Mod(g * h), T = Mod(e * h), Z = Mod(f * g) };
+        }
+
+        private static Pt Mul(Pt pt, System.Numerics.BigInteger s)
+        {
+            var res = new Pt { X = 0, Y = 1, Z = 1, T = 0 };
+            var addend = pt;
+            var k = s;
+            while (k > 0)
+            {
+                if (!k.IsEven) res = Add(res, addend);
+                addend = Double(addend);
+                k >>= 1;
+            }
+            return res;
+        }
+
+        private static System.Numerics.BigInteger Mod(System.Numerics.BigInteger v)
+        {
+            var r = v % P;
+            return r < 0 ? r + P : r;
+        }
+
+        private static System.Numerics.BigInteger ModPow(System.Numerics.BigInteger b, System.Numerics.BigInteger e)
+        {
+            System.Numerics.BigInteger res = 1;
+            var cur = Mod(b);
+            var exp = e;
+            while (exp > 0)
+            {
+                if (!exp.IsEven) res = Mod(res * cur);
+                cur = Mod(cur * cur);
+                exp >>= 1;
+            }
+            return res;
+        }
+
+        private static System.Numerics.BigInteger Inv(System.Numerics.BigInteger v) { return ModPow(v, P - 2); }
+    }
+
+    private static void ModelCatalogUpgradePhase1Checks(string root)
+    {
+        Directory.CreateDirectory(root);
+
+        // 1. Catalog count & Find covers community entries too.
+        Assert(ModelCatalog.All.Length == 22, "Official catalog upgraded to 22 packages");
+        Assert(ModelCatalog.Community.Length == 12, "Community catalog upgraded to 12 packages");
+        Assert(ModelCatalog.Find("hy4.1-flash") != null, "Find locates official hy4.1-flash");
+        Assert(ModelCatalog.Find("community-qwen4-35b-stq-3.000bpw") != null,
+            "Find locates community STQ package (bug fix verified)");
+        Assert(string.IsNullOrEmpty(ModelCatalogStore.ProductionManifestUrl) &&
+            string.IsNullOrEmpty(ModelCatalogStore.ProductionPublicKey),
+            "Production build ships without test manifest URL or test public key");
+
+        // 2. STQ packs must NOT hit NVFP4-specific tuning branch, yet keep DFlash2 window cap = 8.
+        var stqInfo = new BasaltModelInfo
+        {
+            Path = "Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt",
+            Name = "Qwen4-35B-A3B-STQ-3.000bpw-16GB",
+            Valid = true,
+            Version = 2,
+            Architecture = "qwen4exp",
+            ExpertFormat = "nvfp4",
+            ExpertBytes = 12236881920L,
+            KvAttentionLayers = 10,
+            HasExperts = true,
+            HasDrafter = true,
+            HasDflash2 = true,
+            HasMtp = true,
+            ContextLength = 1048576,
+            Length = 28511192485L
+        };
+        Assert(BasaltModelInspector.IsStqOrExl3(stqInfo), "STQ detected via pack identity");
+        Assert(!BasaltModelInspector.IsQwen4Nvfp4BlockDrafter(stqInfo),
+            "STQ pack never triggers NVFP4-specific tuning heuristic even with expertFormat=nvfp4");
+        Assert(BasaltModelInspector.MaxMtpWindowTokens(stqInfo) == 8,
+            "STQ pack keeps DFlash2 block drafter window capped at 8");
+
+        // 3. ObserveRemoteFile must NOT overwrite pinned Revision/Length/Digest on upstream change.
+        var pinned = ModelCatalog.Find("qwen4-35b-a3b").Snapshot();
+        string origRev = pinned.Revision;
+        string origDigest = pinned.Digest;
+        long origLen = pinned.Length;
+        var changedFile = new Dictionary<string, object>
+        {
+            { "path", pinned.FileName },
+            { "size", origLen + 4096 },
+            { "lfs", new Dictionary<string, object> { { "oid", new string('e', 64) } } },
+            { "lastCommit", new Dictionary<string, object> {
+                { "id", new string('f', 40) }, { "date", "2026-12-29T12:00:00Z" } } }
+        };
+        Assert(ModelCatalog.ObserveRemoteFile(pinned, changedFile, new string('d', 40), false),
+            "ObserveRemoteFile accepts valid remote metadata");
+        Assert(pinned.Revision == origRev && pinned.Digest == origDigest && pinned.Length == origLen,
+            "ObserveRemoteFile never mutates audited download target");
+        Assert(pinned.RemoteCandidateAvailable && pinned.RemoteCandidateLength == origLen + 4096,
+            "ObserveRemoteFile surfaces unaudited upstream change separately");
+
+        // 4. Stale .part from a different digest must never resume into a new package.
+        string resumeDir = Path.Combine(root, "resume-isolation");
+        Directory.CreateDirectory(resumeDir);
+        string stagedPath = Path.Combine(resumeDir, "test.basalt.rev1.download");
+        string partPath = stagedPath + ".part";
+        string metaPath = partPath + ".meta";
+        File.WriteAllBytes(partPath, new byte[1024]);
+        File.WriteAllText(metaPath, "sha256=" + new string('a', 64) + Environment.NewLine +
+            "length=4096" + Environment.NewLine, new UTF8Encoding(false));
+        long resumeOffset = FileDownloader.PreparePartial(partPath, metaPath, new string('b', 64), 4096, false);
+        Assert(resumeOffset == 0, "Partial file from old digest must not resume into new digest");
+
+        // 5. Signed manifest verification, offline refresh, caching & rejection matrix.
+        string pubKey, otherPubKey;
+        byte[] seed, otherSeed;
+        TestMinisign.CreateTestKeypair(0x21, out pubKey, out seed);
+        TestMinisign.CreateTestKeypair(0x55, out otherPubKey, out otherSeed);
+
+        string sampleJson = "{" +
+            "\"schemaVersion\":1,\"sequence\":2,\"publishedAt\":\"2026-12-29\",\"minConsoleVersion\":\"3.1.0\"," +
+            "\"packages\":[{" +
+                "\"packageId\":\"test-offline-new-model\"," +
+                "\"familyId\":\"test-offline-new-model\"," +
+                "\"channel\":\"official\"," +
+                "\"displayName\":\"Test Offline New Model\"," +
+                "\"publisher\":\"tester\"," +
+                "\"baseModel\":\"Test/Base\"," +
+                "\"repository\":\"tester/Test-New-Basalt\"," +
+                "\"revision\":\"" + new string('1', 40) + "\"," +
+                "\"architecture\":\"qwen4exp\"," +
+                "\"quantization\":\"NVFP4\"," +
+                "\"contextLimit\":262144," +
+                "\"parts\":[{\"fileName\":\"Test-Offline-New.basalt\",\"bytes\":1048576,\"sha256\":\"" + new string('2', 64) + "\"}]" +
+            "}]}";
+        byte[] sampleBytes = Encoding.UTF8.GetBytes(sampleJson);
+        string validSig = TestMinisign.Sign(sampleBytes, seed, pubKey);
+
+        ModelCatalogManifest parsed;
+        string err;
+        Assert(ModelCatalogManifestVerifier.TryVerifyAndParse(
+            sampleBytes, validSig, pubKey, 1, new Version(3, 1, 30), out parsed, out err),
+            "Valid signed manifest passes verification: " + err);
+        Assert(!ModelCatalogManifestVerifier.TryVerifyAndParse(
+            sampleBytes, validSig, otherPubKey, 1, new Version(3, 1, 30), out parsed, out err),
+            "Wrong public key rejected");
+        Assert(!ModelCatalogManifestVerifier.TryVerifyAndParse(
+            sampleBytes, validSig, MiniSign.BasaltReleasePublicKey, 1, new Version(3, 1, 30), out parsed, out err),
+            "Engine release public key reuse rejected");
+        Assert(!ModelCatalogManifestVerifier.TryVerifyAndParse(
+            Encoding.UTF8.GetBytes(sampleJson.Replace("Test Offline New Model", "Tampered")),
+            validSig, pubKey, 1, new Version(3, 1, 30), out parsed, out err),
+            "Tampered manifest bytes rejected");
+        Assert(!ModelCatalogManifestVerifier.TryVerifyAndParse(
+            sampleBytes, validSig, pubKey, 3, new Version(3, 1, 30), out parsed, out err),
+            "Old sequence replay rejected");
+        Assert(!ModelCatalogManifestVerifier.TryVerifyAndParse(
+            sampleBytes, validSig, pubKey, 1, new Version(2, 0, 0), out parsed, out err),
+            "Too-low console version rejected");
+
+        // Reject path traversal, duplicate ID, duplicate filename, non-https license.
+        Func<string, bool> verifyModified = delegate(string json)
+        {
+            byte[] b = Encoding.UTF8.GetBytes(json);
+            string s = TestMinisign.Sign(b, seed, pubKey);
+            ModelCatalogManifest tmp;
+            string e;
+            return ModelCatalogManifestVerifier.TryVerifyAndParse(b, s, pubKey, 1, new Version(3, 1, 30), out tmp, out e);
+        };
+        Assert(!verifyModified(sampleJson.Replace("Test-Offline-New.basalt", "../evil.basalt")),
+            "Path traversal fileName rejected");
+        Assert(!verifyModified(sampleJson.Replace("\"schemaVersion\":1", "\"schemaVersion\":99")),
+            "Unsupported schemaVersion rejected");
+        Assert(!verifyModified(sampleJson.Replace("\"quantization\":\"NVFP4\"", "\"licenseUrl\":\"http://insecure.example/lic\"")),
+            "Insecure http:// licenseUrl rejected");
+
+        // Reject duplicate packageId and duplicate fileName (both intra-manifest and vs built-in).
+        string dupPkgJson = sampleJson.Replace(
+            "]}",
+            ",{\"packageId\":\"test-offline-new-model\",\"channel\":\"official\",\"displayName\":\"Dup\",\"repository\":\"tester/Other\",\"revision\":\"" + new string('1', 40) + "\",\"parts\":[{\"fileName\":\"Other.basalt\",\"bytes\":1024,\"sha256\":\"" + new string('3', 64) + "\"}]}]}");
+        Assert(!verifyModified(dupPkgJson), "Duplicate packageId rejected");
+        string dupFileJson = sampleJson.Replace(
+            "]}",
+            ",{\"packageId\":\"test-offline-other-id\",\"channel\":\"official\",\"displayName\":\"DupFile\",\"repository\":\"tester/Other\",\"revision\":\"" + new string('1', 40) + "\",\"parts\":[{\"fileName\":\"Test-Offline-New.basalt\",\"bytes\":1024,\"sha256\":\"" + new string('3', 64) + "\"}]}]}");
+        Assert(!verifyModified(dupFileJson), "Duplicate fileName within manifest rejected");
+        string builtinClashJson = sampleJson.Replace("Test-Offline-New.basalt", "Qwen4-35B-A3B-NVFP4.basalt");
+        ModelCatalogManifest clashManifest;
+        string clashErr;
+        Assert(ModelCatalogManifestVerifier.TryVerifyAndParse(
+            Encoding.UTF8.GetBytes(builtinClashJson),
+            TestMinisign.Sign(Encoding.UTF8.GetBytes(builtinClashJson), seed, pubKey),
+            pubKey, 1, new Version(3, 1, 30), out clashManifest, out clashErr) &&
+            !ModelCatalogStore.ValidateNoBuiltInFileConflicts(ModelCatalog.All, ModelCatalog.Community, clashManifest, out clashErr),
+            "Manifest package colliding with built-in fileName is rejected");
+
+        // Test live local refresh via FixtureHttpServer & offline cache fallback.
+        string cacheDir = Path.Combine(root, "catalog-cache");
+        string prevCache = ModelCatalogStore.CacheDirectoryOverride;
+        string prevUrl = ModelCatalogStore.ManifestSourceOverride;
+        string prevPub = ModelCatalogStore.PublicKeyOverride;
+        Version prevVer = ModelCatalogStore.ConsoleVersionOverride;
+        try
+        {
+            ModelCatalogStore.CacheDirectoryOverride = cacheDir;
+            ModelCatalogStore.PublicKeyOverride = pubKey;
+            ModelCatalogStore.ConsoleVersionOverride = new Version(3, 1, 30);
+
+            using (var server = new FixtureHttpServer())
+            {
+                server.Add("/manifest.json", sampleBytes);
+                server.Add("/manifest.json.minisig", Encoding.UTF8.GetBytes(validSig));
+                ModelCatalogStore.ManifestSourceOverride = server.BaseUrl + "/manifest.json";
+
+                var refresh = ModelCatalog.RefreshManifestAsync(CancellationToken.None).GetAwaiter().GetResult();
+                Assert(refresh.Success && refresh.Updated, "Remote signed manifest refresh succeeds");
+                Assert(ModelCatalog.Find("test-offline-new-model") != null,
+                    "New package from signed manifest appears without recompiling");
+
+                // Simulate offline: point to missing endpoint and reload from cache.
+                ModelCatalogStore.ManifestSourceOverride = server.BaseUrl + "/missing.json";
+                var offlineRefresh = ModelCatalog.RefreshManifestAsync(CancellationToken.None).GetAwaiter().GetResult();
+                Assert(!offlineRefresh.Success && ModelCatalog.Find("test-offline-new-model") != null,
+                    "Offline refresh falls back to verified local cache");
+
+                // Corrupt cache signature -> falls back cleanly to built-in catalog.
+                File.WriteAllText(Path.Combine(cacheDir, "manifest.json.minisig"), "corrupt");
+                var fallbackSnap = ModelCatalog.ReloadSnapshot();
+                Assert(fallbackSnap.SourceKind == ModelCatalogSourceKind.BuiltIn &&
+                    ModelCatalog.Find("test-offline-new-model") == null &&
+                    ModelCatalog.Find("qwen4-35b-a3b") != null,
+                    "Corrupted cache falls back cleanly to built-in catalog");
+            }
+        }
+        finally
+        {
+            ModelCatalogStore.CacheDirectoryOverride = prevCache;
+            ModelCatalogStore.ManifestSourceOverride = prevUrl;
+            ModelCatalogStore.PublicKeyOverride = prevPub;
+            ModelCatalogStore.ConsoleVersionOverride = prevVer;
+            ModelCatalog.ReloadSnapshot();
+        }
+
+        // 6. Search / filter / sort checks.
+        var groups = ModelCatalogGrouping.BuildGroups(ModelCatalog.All, root, k => "");
+        var searchHit = ModelLibraryQuery.Apply(groups, "hy4.1", ModelLibraryFilter.All,
+            ModelLibrarySort.DefaultOrder, root, null, null);
+        Assert(searchHit.Count == 1 && searchHit[0].FamilyId == "hy4.1-flash",
+            "Search matches Hy4.1-flash case-insensitively");
+        var sortedAsc = ModelLibraryQuery.Apply(groups, "", ModelLibraryFilter.All,
+            ModelLibrarySort.SizeAsc, root, null, null);
+        Assert(sortedAsc.Count >= 2 && sortedAsc[0].SelectedEntry.Length <= sortedAsc[sortedAsc.Count - 1].SelectedEntry.Length,
+            "Sort SizeAsc orders smallest first");
+        var emptyHit = ModelLibraryQuery.Apply(groups, "no-such-model-xyz", ModelLibraryFilter.All,
+            ModelLibrarySort.DefaultOrder, root, null, null);
+        Assert(emptyHit.Count == 0, "Non-matching search returns empty list");
+    }
+
+    private static void ModelCatalogUpgradePhase2Checks(string root)
+    {
+        Directory.CreateDirectory(root);
+        bool prevPersist = ModelCatalogGrouping.PersistPreferences;
+        ModelCatalogGrouping.PersistPreferences = false;
+        ModelCatalogGrouping.ResetMemoryPreferencesForTests();
+        try
+        {
+            // 1. Multi-variant grouping strictly separates official vs community and generations.
+            var officialGroups = ModelCatalogGrouping.BuildGroups(ModelCatalog.All, root, k => "");
+            var communityGroups = ModelCatalogGrouping.BuildGroups(ModelCatalog.Community, root, k => "");
+
+            var qwen4Official = officialGroups.Find(g => g.FamilyId == "qwen4-35b-a3b");
+            var fnOfficial = officialGroups.Find(g => g.FamilyId == "qwen3.8-flash-next");
+            var ds1017 = officialGroups.Find(g => g.FamilyId == "deepseek-v4.1-flash-1017");
+            var ds1214 = officialGroups.Find(g => g.FamilyId == "deepseek-v4.1-flash-1214");
+            var hy41 = officialGroups.Find(g => g.FamilyId == "hy4.1-flash");
+            var stqCommunity = communityGroups.Find(g => g.FamilyId == "community-qwen4-35b-stq");
+            var qwen4Abl = communityGroups.Find(g => g.FamilyId == "community-qwen4-35b-abliterated");
+
+            Assert(qwen4Official != null && qwen4Official.Variants.Count == 2,
+                "Official Qwen4-35B-A3B merges NVFP4 & MXFP8");
+            Assert(fnOfficial != null && fnOfficial.Variants.Count == 6,
+                "Official Qwen3.8 Flash-Next merges 6 quantizations");
+            Assert(ds1017 != null && ds1214 != null && ds1017.Variants.Count == 1 && ds1214.Variants.Count == 2,
+                "DeepSeek 1017 and 1214 remain separate generations");
+            Assert(hy41 != null && !hy41.HasMultipleVariants,
+                "Single-package model does not show redundant dropdown");
+            Assert(stqCommunity != null && stqCommunity.Variants.Count == 5 && qwen4Abl != null && qwen4Abl.Variants.Count == 1,
+                "Community STQ merges 5 tiers while keeping abliterated/official separate");
+
+            // 2. Saved preference overrides default selection.
+            string prefKey = qwen4Official.GetPreferenceKey();
+            var restored = ModelCatalogGrouping.BuildGroups(ModelCatalog.All, root,
+                k => k == prefKey ? "qwen4-35b-a3b-mxfp8" : "");
+            Assert(restored.Find(g => g.FamilyId == "qwen4-35b-a3b").SelectedEntry.Key == "qwen4-35b-a3b-mxfp8",
+                "Family group restores saved quantization preference");
+
+            // 3. Hardware fit advisor matrix (8/12/16/24/32 GB, unknown, multi-card, old engine, channel, disk).
+            Func<double, double, string, EngineChannelSnapshot, long, ModelFitHardwareContext> makeCtx =
+                delegate(double vramGib, double ramGib, string engVer, EngineChannelSnapshot ch, long freeDisk)
+                {
+                    return new ModelFitHardwareContext
+                    {
+                        Gpus = vramGib > 0 ? new List<GpuReading>
+                        {
+                            new GpuReading
+                            {
+                                Index = 0, Name = "Test Blackwell", MemoryTotalMib = vramGib * 1024,
+                                ComputeCapability = 12.0
+                            }
+                        } : new List<GpuReading>(),
+                        TotalRamMib = ramGib * 1024,
+                        EngineVersion = engVer,
+                        EngineChannel = ch,
+                        FreeDiskBytes = freeDisk,
+                        HardwareKnown = vramGib > 0 && ramGib > 0
+                    };
+                };
+
+            var qwen4Nvfp4 = ModelCatalog.Find("qwen4-35b-a3b");
+            var hy41Entry = ModelCatalog.Find("hy4.1-flash");
+            var stq3Entry = ModelCatalog.Find("community-qwen4-35b-stq-3.000bpw");
+            var qwen36Entry = ModelCatalog.Find("qwen3.6-35b-a3b");
+
+            // Unknown hardware -> Unverified.
+            var unknownFit = ModelFitAdvisor.Evaluate(qwen4Nvfp4, makeCtx(0, 0, "0.12.0", null, 500L * 1073741824));
+            Assert(unknownFit.Tier == ModelFitTier.Unverified, "Unknown hardware marked Unverified");
+
+            // Old engine v0.11.0 cannot run Hy4.1-flash (requires 0.12.0+).
+            var oldEngHy = ModelFitAdvisor.Evaluate(hy41Entry, makeCtx(32, 128, "0.11.0", null, 500L * 1073741824));
+            Assert(oldEngHy.Tier == ModelFitTier.Incompatible, "Hy4.1-flash flagged incompatible on v0.11.0");
+
+            // Old engine v0.7.2 cannot run STQ (requires 0.7.3+).
+            var oldEngStq = ModelFitAdvisor.Evaluate(stq3Entry, makeCtx(16, 32, "0.7.2", null, 500L * 1073741824));
+            Assert(oldEngStq.Tier == ModelFitTier.Incompatible, "STQ flagged incompatible on v0.7.2");
+
+            // Deprecated Qwen3.6 flagged incompatible on v0.12.0+.
+            var depQwen36 = ModelFitAdvisor.Evaluate(qwen36Entry, makeCtx(24, 32, "0.12.0", null, 500L * 1073741824));
+            Assert(depQwen36.Tier == ModelFitTier.Incompatible, "Qwen3.6 flagged deprecated/incompatible on v0.12.0+");
+
+            // Community RTX40 channel not verified for STQ -> Unverified.
+            var rtx40Channel = new EngineChannelSnapshot
+            {
+                Kind = EngineChannelKind.BasaltRtx40,
+                State = EngineChannelState.Confirmed,
+                HasEngine = true,
+                RawVersion = "Basalt-RTX40-v0.3.20"
+            };
+            var rtx40Gpu = new List<GpuReading>
+            {
+                new GpuReading { Index = 0, Name = "RTX 4080", MemoryTotalMib = 16384, ComputeCapability = 8.9 }
+            };
+            var rtx40Ctx = new ModelFitHardwareContext
+            {
+                Gpus = rtx40Gpu,
+                TotalRamMib = 65536,
+                EngineVersion = "Basalt-RTX40-v0.3.20",
+                EngineChannel = rtx40Channel,
+                FreeDiskBytes = 500L * 1073741824,
+                HardwareKnown = true
+            };
+            var rtx40Stq = ModelFitAdvisor.Evaluate(stq3Entry, rtx40Ctx);
+            Assert(rtx40Stq.Tier == ModelFitTier.Unverified, "RTX40 channel marks STQ Unverified");
+            // Independent RTX40 version series (0.3.20) must NOT be falsely rejected as older than upstream 0.7.0.
+            var rtx40Qwen4 = ModelFitAdvisor.Evaluate(qwen4Nvfp4, rtx40Ctx);
+            Assert(rtx40Qwen4.EngineCompatible && rtx40Qwen4.Tier != ModelFitTier.Incompatible,
+                "RTX40 v0.3.20 is not falsely rejected against upstream MinEngineVersion 0.7.0");
+
+            // RTX 3090 (sm_86) with no engine configured yet: previews hardware via recommended Basalt-Ampere instead of Blackwell error.
+            var rtx3090Gpu = new List<GpuReading>
+            {
+                new GpuReading { Index = 0, Name = "RTX 3090", MemoryTotalMib = 24576, ComputeCapability = 8.6 }
+            };
+            var unconfigured3090Ctx = new ModelFitHardwareContext
+            {
+                Gpus = rtx3090Gpu,
+                TotalRamMib = 65536,
+                EngineVersion = "",
+                EngineChannel = null,
+                FreeDiskBytes = 500L * 1073741824,
+                HardwareKnown = true
+            };
+            var preview3090Qwen4 = ModelFitAdvisor.Evaluate(qwen4Nvfp4, unconfigured3090Ctx);
+            Assert(!preview3090Qwen4.EngineConfigured && preview3090Qwen4.FitsThisPc,
+                "Unconfigured RTX 3090 previews Qwen4 hardware fit via recommended Ampere channel instead of Blackwell error");
+
+            // RTX 3090 with Basalt-Ampere v0.11.0-ampere.4: Qwen4 & Muse 1.5 compatible, Hy4.1-flash (0.12+) flagged incompatible.
+            var ampere11Channel = new EngineChannelSnapshot
+            {
+                Kind = EngineChannelKind.BasaltAmpere,
+                State = EngineChannelState.Confirmed,
+                HasEngine = true,
+                RawVersion = "v0.11.0-ampere.4",
+                UpstreamBaseline = "0.11.0"
+            };
+            var ampere11Ctx = new ModelFitHardwareContext
+            {
+                Gpus = rtx3090Gpu,
+                TotalRamMib = 65536,
+                EngineVersion = "v0.11.0-ampere.4",
+                EngineChannel = ampere11Channel,
+                FreeDiskBytes = 500L * 1073741824,
+                HardwareKnown = true
+            };
+            var museEntry = ModelCatalog.Find("muse-glimmer-1.5-30b");
+            var mistralEntry = ModelCatalog.Find("mistral-5-nano");
+            var ampQwen4 = ModelFitAdvisor.Evaluate(qwen4Nvfp4, ampere11Ctx);
+            var ampMuse = ModelFitAdvisor.Evaluate(museEntry, ampere11Ctx);
+            var ampMistral = ModelFitAdvisor.Evaluate(mistralEntry, ampere11Ctx);
+            var ampHy41 = ModelFitAdvisor.Evaluate(hy41Entry, ampere11Ctx);
+            Assert(ampQwen4.EngineCompatible && ampQwen4.FitsThisPc, "Basalt-Ampere v0.11.0 + RTX 3090 fits Qwen4 NVFP4");
+            Assert(ampMuse.EngineCompatible && ampMuse.Tier != ModelFitTier.Unverified && ampMuse.Tier != ModelFitTier.Incompatible,
+                "Basalt-Ampere v0.11.0 supports Muse Glimmer 1.5 30B");
+            Assert(ampMistral.EngineCompatible && ampMistral.Tier != ModelFitTier.Unverified && ampMistral.Tier != ModelFitTier.Incompatible,
+                "Basalt-Ampere v0.11.0 supports Mistral 5 Nano");
+            Assert(!ampHy41.EngineCompatible && ampHy41.Tier == ModelFitTier.Incompatible,
+                "Basalt-Ampere v0.11.0 flags Hy4.1-flash (requires v0.12.0+) as incompatible");
+
+            // RTX 3090 with Basalt-Ampere-Next v0.3.0-beta.4 (independent version series):
+            // Qwen4 & Muse 1.5 supported (not rejected by 0.3.0 < 0.7/0.10), Mistral 5 Nano & Hy4.1-flash rejected.
+            var ampNextCtx = new ModelFitHardwareContext
+            {
+                Gpus = rtx3090Gpu,
+                TotalRamMib = 65536,
+                EngineVersion = "Basalt-Ampere-Next-v0.3.0-beta.4",
+                EngineChannel = new EngineChannelSnapshot
+                {
+                    Kind = EngineChannelKind.BasaltAmpereNext,
+                    State = EngineChannelState.Confirmed,
+                    HasEngine = true,
+                    RawVersion = "Basalt-Ampere-Next-v0.3.0-beta.4"
+                },
+                FreeDiskBytes = 500L * 1073741824,
+                HardwareKnown = true
+            };
+            foreach (var state in new[] { EngineChannelState.ProbeFailed, EngineChannelState.Conflict,
+                EngineChannelState.InstalledUnconfirmed, EngineChannelState.Confirmed })
+            {
+                var pending = makeCtx(32, 128, "", new EngineChannelSnapshot
+                {
+                    State = state, HasEngine = true,
+                    Kind = state == EngineChannelState.Confirmed ? EngineChannelKind.OfficialBlackwell : EngineChannelKind.Unknown
+                }, 500L << 30);
+                var fit = ModelFitAdvisor.Evaluate(hy41Entry, pending);
+                Assert(fit.Tier == ModelFitTier.Unverified && fit.EngineUnverified && !fit.EngineCompatible &&
+                    !fit.FitsThisPc && !string.IsNullOrEmpty(fit.HardwareAssessmentText),
+                    "Unknown channel or missing version retains hardware estimate only: " + state);
+            }
+
+            var nextKind = EngineChannelKind.BasaltAmpereNext;
+            Assert(CommunityUpdates.VersionOf(nextKind, "v0.2.0-rc2").Equals(
+                CommunityUpdates.VersionOf(nextKind, "v0.2.0-rc.2")), "Historical Next RC tags");
+            Assert(ampNextCtx.EngineChannel.RequiredSm == "sm_86 / sm_89", "Next reports both eligible architectures");
+            var latestNext = ampNextCtx.EngineVersion;
+            foreach (string tag in new[] { "v0.1.0", "v0.3.0-beta.1", "v0.3.0-beta.2", "v0.3.0", "bad" })
+            {
+                ampNextCtx.EngineChannel.RawVersion = ampNextCtx.EngineVersion = tag;
+                var fit = ModelFitAdvisor.Evaluate(museEntry, ampNextCtx);
+                bool supported = tag == "v0.3.0-beta.2" || tag == "v0.3.0";
+                Assert(fit.EngineCompatible == supported && (supported ||
+                    fit.Tier == (tag == "bad" ? ModelFitTier.Unverified : ModelFitTier.Incompatible)),
+                    "Next Muse adapter version gate: " + tag);
+            }
+            ampNextCtx.EngineChannel.RawVersion = ampNextCtx.EngineVersion = latestNext;
+            var unknownCard = new GpuReading { Index = 1, Name = "Other", MemoryTotalMib = 4096, ComputeCapability = -1 };
+            ampNextCtx.Gpus = new List<GpuReading> { unknownCard, rtx3090Gpu[0] };
+            var second = ModelFitAdvisor.Evaluate(qwen4Nvfp4, ampNextCtx);
+            Assert(second.FitsThisPc && ampNextCtx.HardwareSummaryText().Contains("3090"),
+                "Next chooses eligible GPU even if unknown GPU is first");
+            ampNextCtx.Gpus = new List<GpuReading> { rtx3090Gpu[0], unknownCard };
+            Assert(ModelFitAdvisor.Evaluate(qwen4Nvfp4, ampNextCtx).Tier == second.Tier,
+                "Moving unknown card does not alter Next rating");
+            ampNextCtx.Gpus = rtx3090Gpu;
+            var ampNextQwen4 = ModelFitAdvisor.Evaluate(qwen4Nvfp4, ampNextCtx);
+            var ampNextMuse = ModelFitAdvisor.Evaluate(museEntry, ampNextCtx);
+            var ampNextMistral = ModelFitAdvisor.Evaluate(mistralEntry, ampNextCtx);
+            var ampNextHy41 = ModelFitAdvisor.Evaluate(hy41Entry, ampNextCtx);
+            Assert(ampNextQwen4.EngineCompatible && ampNextQwen4.FitsThisPc,
+                "Basalt-Ampere-Next v0.3.0-beta.4 supports Qwen4 NVFP4 without independent-semver false negative");
+            Assert(ampNextMuse.EngineCompatible && ampNextMuse.Tier != ModelFitTier.Incompatible && ampNextMuse.Tier != ModelFitTier.Unverified,
+                "Basalt-Ampere-Next v0.3.0-beta.4 supports Muse Glimmer 1.5 30B");
+            Assert(!ampNextMistral.EngineCompatible && ampNextMistral.EngineUnverified && !ampNextMistral.FitsThisPc,
+                "Basalt-Ampere-Next v0.3.0-beta.4 marks Mistral 5 Nano (not yet native) as unverified/not compatible");
+            Assert(!ampNextHy41.EngineCompatible && ampNextHy41.EngineUnverified && !ampNextHy41.FitsThisPc,
+                "Basalt-Ampere-Next v0.3.0-beta.4 marks Hy4.1-flash as unverified/not compatible");
+
+            // RTX 4090 with Basalt-Ada v0.12.0-ada.1 vs v0.8.0-ada.1.
+            var rtx4090Gpu = new List<GpuReading>
+            {
+                new GpuReading { Index = 0, Name = "RTX 4090", MemoryTotalMib = 24576, ComputeCapability = 8.9 }
+            };
+            var ada12Ctx = new ModelFitHardwareContext
+            {
+                Gpus = rtx4090Gpu,
+                TotalRamMib = 131072,
+                EngineVersion = "v0.12.0-ada.1",
+                EngineChannel = new EngineChannelSnapshot
+                {
+                    Kind = EngineChannelKind.BasaltAda,
+                    State = EngineChannelState.Confirmed,
+                    HasEngine = true,
+                    RawVersion = "v0.12.0-ada.1",
+                    UpstreamBaseline = "0.12.0"
+                },
+                FreeDiskBytes = 500L * 1073741824,
+                HardwareKnown = true
+            };
+            Assert(ModelFitAdvisor.Evaluate(hy41Entry, ada12Ctx).EngineCompatible,
+                "Basalt-Ada v0.12.0-ada.1 supports Hy4.1-flash");
+            Assert(ModelFitAdvisor.Evaluate(qwen36Entry, ada12Ctx).Tier == ModelFitTier.Incompatible,
+                "Basalt-Ada v0.12.0-ada.1 flags deprecated Qwen3.6 as incompatible");
+
+            var ada08Ctx = new ModelFitHardwareContext
+            {
+                Gpus = rtx4090Gpu,
+                TotalRamMib = 65536,
+                EngineVersion = "v0.8.0-ada.1",
+                EngineChannel = new EngineChannelSnapshot
+                {
+                    Kind = EngineChannelKind.BasaltAda,
+                    State = EngineChannelState.Confirmed,
+                    HasEngine = true,
+                    RawVersion = "v0.8.0-ada.1",
+                    UpstreamBaseline = "0.8.0"
+                },
+                FreeDiskBytes = 500L * 1073741824,
+                HardwareKnown = true
+            };
+            Assert(ModelFitAdvisor.Evaluate(museEntry, ada08Ctx).Tier == ModelFitTier.Incompatible,
+                "Basalt-Ada v0.8.0-ada.1 flags Muse Glimmer 1.5 (requires v0.10.0+) as incompatible");
+
+            // GPU / installed channel mismatch (RTX 3090 running Official Blackwell) -> Incompatible.
+            var mismatchCtx = new ModelFitHardwareContext
+            {
+                Gpus = rtx3090Gpu,
+                TotalRamMib = 65536,
+                EngineVersion = "v0.12.0",
+                EngineChannel = new EngineChannelSnapshot
+                {
+                    Kind = EngineChannelKind.OfficialBlackwell,
+                    State = EngineChannelState.Confirmed,
+                    HasEngine = true,
+                    RawVersion = "v0.12.0",
+                    CompatibleVersion = "0.12.0"
+                },
+                FreeDiskBytes = 500L * 1073741824,
+                HardwareKnown = true
+            };
+            var mismatchFit = ModelFitAdvisor.Evaluate(qwen4Nvfp4, mismatchCtx);
+            Assert(mismatchFit.Tier == ModelFitTier.Incompatible && !mismatchFit.EngineCompatible,
+                "RTX 3090 paired with Official Blackwell channel is flagged incompatible");
+
+            // 8GB VRAM + 32GB RAM on Qwen4 NVFP4 -> RAM-assisted or Tight (not Recommended).
+            var fit8 = ModelFitAdvisor.Evaluate(qwen4Nvfp4, makeCtx(8, 32, "0.12.0", null, 500L * 1073741824));
+            Assert(fit8.Tier != ModelFitTier.Recommended, "8GB GPU does not mark 32GB NVFP4 pack as Recommended");
+
+            // 16GB VRAM + 12GB RAM -> Tight / low RAM warning.
+            var fitLowRam = ModelFitAdvisor.Evaluate(qwen4Nvfp4, makeCtx(16, 12, "0.12.0", null, 500L * 1073741824));
+            Assert(fitLowRam.Tier == ModelFitTier.Tight || fitLowRam.Tier == ModelFitTier.NeedsRamAssist ||
+                fitLowRam.Tier == ModelFitTier.Insufficient,
+                "Low RAM (12GB) flags Qwen4 NVFP4 honestly");
+
+            // Disk space checked independently from VRAM fit.
+            var fitDiskLow = ModelFitAdvisor.Evaluate(qwen4Nvfp4, makeCtx(24, 64, "0.12.0", null, 1024L * 1024 * 1024));
+            Assert(fitDiskLow.DiskInsufficient && !string.IsNullOrEmpty(fitDiskLow.DiskWarningText),
+                "Low disk space flagged independently of GPU fit");
+
+            // FitsThisPc filter includes Recommended/Runnable/NeedsRamAssist and excludes Insufficient/Incompatible/Unverified.
+            var ctx16 = makeCtx(16, 48, "0.12.0", null, 500L * 1073741824);
+            var fitsList = ModelLibraryQuery.Apply(officialGroups, "", ModelLibraryFilter.FitsThisPc,
+                ModelLibrarySort.DefaultOrder, root, null, e => ModelFitAdvisor.Evaluate(e, ctx16));
+            Assert(fitsList.Exists(g => g.FamilyId == "qwen4-35b-a3b"), "16GB/48GB fits Qwen4-35B-A3B");
+            Assert(!fitsList.Exists(g => g.FamilyId == "qwen3.6-35b-a3b"), "FitsThisPc excludes deprecated Qwen3.6 on v0.12.0");
+
+            // UI smoke test for ModelLibraryForm at 800x500 + bottom pause button during active download.
+            using (var form = new ModelLibraryForm(root, null))
+            using (var cts = new CancellationTokenSource())
+            {
+                form.Size = new Size(800, 500);
+                form.CreateControl();
+                Assert(form.Width == 800 && form.Height == 500, "ModelLibraryForm handles compact 800x500 sizing");
+
+                var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                var engineBanner = (Panel)typeof(ModelLibraryForm).GetField("engineBanner", flags).GetValue(form);
+                var engineLbl = (Label)typeof(ModelLibraryForm).GetField("engineBannerLabel", flags).GetValue(form);
+                Assert(engineBanner != null && engineBanner.Visible && engineLbl != null &&
+                    engineLbl.ForeColor == DashboardPalette.Muted &&
+                    (engineLbl.Text.IndexOf("未配置引擎", StringComparison.Ordinal) >= 0 ||
+                     engineLbl.Text.IndexOf("No engine", StringComparison.OrdinalIgnoreCase) >= 0),
+                    "ModelLibraryForm shows minimal muted preview note when engineRoot is empty");
+                string fakeEngineDir = Path.Combine(root, "fake-ampere");
+                Directory.CreateDirectory(Path.Combine(fakeEngineDir, "bin"));
+                File.WriteAllText(Path.Combine(fakeEngineDir, "bin", "basalt.exe"), "stub");
+                var fakeSnap = new EngineChannelSnapshot
+                {
+                    Root = fakeEngineDir,
+                    Kind = EngineChannelKind.BasaltAmpere,
+                    State = EngineChannelState.Confirmed,
+                    HasEngine = true,
+                    RawVersion = "v0.11.0-ampere.4",
+                    UpstreamBaseline = "0.11.0"
+                };
+                form.RefreshForEngineChange(fakeEngineDir, root, fakeSnap, "v0.11.0-ampere.4");
+                Assert(!engineBanner.Visible && string.IsNullOrEmpty(engineLbl.Text),
+                    "RefreshForEngineChange hides preview note once engine is configured");
+
+                var pauseBtn = (FlatButton)typeof(ModelLibraryForm).GetField("pauseButton", flags).GetValue(form);
+                Assert(pauseBtn != null && !pauseBtn.Visible, "Bottom pause button hidden when idle");
+                typeof(ModelLibraryForm).GetField("activeDownloadEntry", flags).SetValue(form, qwen4Nvfp4.Snapshot());
+                typeof(ModelLibraryForm).GetField("download", flags).SetValue(form, cts);
+                typeof(ModelLibraryForm).GetField("busy", flags).SetValue(form, true);
+                typeof(ModelLibraryForm).GetMethod("SetBusy", flags).Invoke(form, new object[] { true });
+                Assert(pauseBtn.Visible && pauseBtn.Enabled,
+                    "Bottom pause button stays visible and enabled while a download is active (even if hidden by filter)");
+                typeof(ModelLibraryForm).GetField("download", flags).SetValue(form, null);
+                typeof(ModelLibraryForm).GetField("activeDownloadEntry", flags).SetValue(form, null);
+                typeof(ModelLibraryForm).GetField("busy", flags).SetValue(form, false);
+                typeof(ModelLibraryForm).GetMethod("SetBusy", flags).Invoke(form, new object[] { false });
+                Assert(!pauseBtn.Visible, "Bottom pause button hides again when download finishes");
+            }
+        }
+        finally
+        {
+            ModelCatalogGrouping.PersistPreferences = prevPersist;
+        }
+    }
+
+    private static void ModelCatalogUpgradePhase3Checks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string modelsDir = Path.Combine(root, "models");
+        Directory.CreateDirectory(modelsDir);
+
+        // 1. FindVerifiedBackups ignores corrupt backups and RestoreBackup restores atomically.
+        var entry = ModelCatalog.Find("gemma-4-12b").Snapshot();
+        string primaryPath = entry.FullPath(modelsDir);
+        string goodBackup = primaryPath + ".previous-good1";
+        string badBackup = primaryPath + ".previous-bad1";
+        CreateModel(primaryPath, "gemma4", 262144, false, false, false);
+        CreateModel(goodBackup, "gemma4", 131072, false, false, false);
+        File.WriteAllText(badBackup, "corrupted backup data");
+
+        string currentHash = RuntimeEnvironment.Hash(primaryPath);
+        string goodBackupHash = RuntimeEnvironment.Hash(goodBackup);
+
+        var backups = ModelDownload.FindVerifiedBackups(entry, modelsDir);
+        Assert(backups.Count == 1 && backups[0].Suffix == "good1",
+            "FindVerifiedBackups filters out corrupted backup and returns valid backup");
+
+        string restoreErr;
+        Assert(ModelDownload.RestoreBackup(entry, modelsDir, backups[0], out restoreErr),
+            "RestoreBackup succeeds for verified backup: " + restoreErr);
+        Assert(RuntimeEnvironment.Hash(primaryPath) == goodBackupHash,
+            "Restored model matches verified backup bytes");
+        string[] safetyBackups = Directory.GetFiles(modelsDir, entry.FileName + ".previous-before-restore-*");
+        Assert(safetyBackups.Length == 1 && RuntimeEnvironment.Hash(safetyBackups[0]) == currentHash,
+            "RestoreBackup preserves previous active file as safety backup");
+
+        // 2. ModelDetailsDialog instantiates & checks sourced benchmarks vs empty state.
+        var qwen4Entry = ModelCatalog.Find("qwen4-35b-a3b");
+        Assert(qwen4Entry.Benchmarks != null && qwen4Entry.Benchmarks.Length == 3,
+            "Qwen4 NVFP4 carries 3 real sourced benchmark entries from knowledge graph");
+        foreach (var b in qwen4Entry.Benchmarks)
+        {
+            Assert(!string.IsNullOrWhiteSpace(b.Gpu) && !string.IsNullOrWhiteSpace(b.SourceLabel) &&
+                b.PrefillTokS > 0 && b.DecodeTokS > 0,
+                "Benchmark entry has complete source and hardware conditions");
+        }
+        var unbenchEntry = ModelCatalog.Find("hy4.1-flash");
+        Assert(unbenchEntry.Benchmarks == null || unbenchEntry.Benchmarks.Length == 0,
+            "Unbenchmarked model carries zero fabricated benchmark numbers");
+
+        var groups = ModelCatalogGrouping.BuildGroups(ModelCatalog.All, modelsDir, k => "");
+        var qwen4Group = groups.Find(g => g.FamilyId == "qwen4-35b-a3b");
+        var hy41Group = groups.Find(g => g.FamilyId == "hy4.1-flash");
+        var ctx = new ModelFitHardwareContext
+        {
+            Gpus = new List<GpuReading>
+            {
+                new GpuReading { Index = 0, Name = "RTX 5070 Ti", MemoryTotalMib = 16384, ComputeCapability = 12.0 }
+            },
+            TotalRamMib = 49152,
+            EngineVersion = "0.12.0",
+            FreeDiskBytes = 200L * 1073741824,
+            HardwareKnown = true
+        };
+        using (var d1 = new ModelDetailsDialog(qwen4Group, modelsDir, null, ctx, null))
+        using (var d2 = new ModelDetailsDialog(hy41Group, modelsDir, null, ctx, null))
+        {
+            d1.CreateControl();
+            d2.CreateControl();
+            Assert(d1.SelectedEntry != null && d2.SelectedEntry != null,
+                "ModelDetailsDialog instantiates cleanly for multi-variant and single-variant groups");
+        }
+    }
+
+    private static void OfflineDeploymentPhase1Checks(string root)
+    {
+        Directory.CreateDirectory(root);
+        try
+        {
+            // 1. CLI and bundle-launcher startup parsing precedence
+            OfflineStartupOptions cli = OfflineStartupOptions.Parse(
+                new[] { "--offline" }, @"C:\Apps\Basalt\Basalt控制台.exe");
+            Assert(cli.ForceOffline && !cli.LaunchedFromBundle, "--offline flag sets ForceOffline");
+
+            OfflineStartupOptions imp = OfflineStartupOptions.Parse(
+                new[] { "--import-bundle", @"D:\Bundles\Basalt-Offline" }, @"C:\Apps\Basalt\Basalt控制台.exe");
+            Assert(imp.ForceOffline && !string.IsNullOrWhiteSpace(imp.ExplicitBundleDir),
+                "--import-bundle sets ForceOffline and ExplicitBundleDir");
+
+            string bundleSim = Path.Combine(root, "bundle-launch");
+            Directory.CreateDirectory(Path.Combine(bundleSim, "launcher"));
+            File.WriteAllText(Path.Combine(bundleSim, "manifest.json"), "{}", Encoding.UTF8);
+            OfflineStartupOptions fromBundle = OfflineStartupOptions.Parse(
+                new string[0], Path.Combine(bundleSim, "launcher", "Basalt控制台.exe"));
+            Assert(fromBundle.ForceOffline && fromBundle.LaunchedFromBundle &&
+                string.Equals(fromBundle.AutoImportBundleDir, Path.GetFullPath(bundleSim), StringComparison.OrdinalIgnoreCase),
+                "Launching from <bundle>\\launcher\\auto-enables offline and AutoImportBundleDir");
+
+            // 2. Fail-closed when prefs are unreadable and offline marker exists
+            string markerDir = Path.Combine(root, "marker");
+            Directory.CreateDirectory(markerDir);
+            File.WriteAllText(Path.Combine(markerDir, ".offline"), "1", Encoding.UTF8);
+            OfflineMode.InitializeAtStartup(new[] { "--offline" }, Path.Combine(markerDir, "Basalt控制台.exe"));
+            Assert(OfflineMode.IsEnabled && OfflineMode.ForcedByLaunch, "InitializeAtStartup honors --offline");
+
+            // 3. Loopback detection
+            Assert(OfflineMode.IsLoopbackUri("http://127.0.0.1:8081/v1/models"), "127.0.0.1 is loopback");
+            Assert(OfflineMode.IsLoopbackUri("http://localhost:8081/metrics"), "localhost is loopback");
+            Assert(!OfflineMode.IsLoopbackUri("https://github.com/jesdga95/basalt"), "github.com is NOT loopback");
+            Assert(!OfflineMode.IsLoopbackUri("https://hf-mirror.com/"), "hf-mirror.com is NOT loopback");
+
+            // 4. Child process environment isolation
+            var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c exit 0");
+            OfflineMode.ApplyChildProcessEnvironment(psi);
+            Assert(psi.EnvironmentVariables["UV_OFFLINE"] == "1", "UV_OFFLINE=1 injected");
+            Assert(psi.EnvironmentVariables["UV_NO_INDEX"] == "1", "UV_NO_INDEX=1 injected");
+            Assert(psi.EnvironmentVariables["UV_PYTHON_DOWNLOADS"] == "never", "UV_PYTHON_DOWNLOADS=never injected");
+            Assert(psi.EnvironmentVariables["HF_HUB_OFFLINE"] == "1", "HF_HUB_OFFLINE=1 injected");
+            Assert(psi.EnvironmentVariables["TRANSFORMERS_OFFLINE"] == "1", "TRANSFORMERS_OFFLINE=1 injected");
+            Assert(psi.EnvironmentVariables["PIP_NO_INDEX"] == "1", "PIP_NO_INDEX=1 injected");
+
+            // 5. Real zero-request verification against a local HttpListener
+            var portProbe = new TcpListener(IPAddress.Loopback, 0);
+            portProbe.Start();
+            int port = ((IPEndPoint)portProbe.LocalEndpoint).Port;
+            portProbe.Stop();
+            int hits = 0;
+            using (var listener = new HttpListener())
+            {
+                listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
+                listener.Start();
+                Task acceptTask = Task.Run(delegate
+                {
+                    try
+                    {
+                        while (listener.IsListening)
+                        {
+                            var ctx = listener.GetContext();
+                            Interlocked.Increment(ref hits);
+                            ctx.Response.StatusCode = 200;
+                            ctx.Response.Close();
+                        }
+                    }
+                    catch { }
+                });
+                try
+                {
+                    string url = "http://127.0.0.1:" + port + "/file.bin";
+                    bool dlBlocked = false;
+                    try
+                    {
+                        FileDownloader.Download(
+                            new List<DownloadEndpoint> { new DownloadEndpoint("Mock", url, false) },
+                            Path.Combine(root, "never.bin"), null, -1, CancellationToken.None, null);
+                    }
+                    catch (OfflineModeBlockedException) { dlBlocked = true; }
+                    Assert(dlBlocked, "FileDownloader.Download blocked in offline mode");
+
+                    bool updaterBlocked = false;
+                    try { BasaltUpdater.DownloadFile(url, Path.Combine(root, "never2.bin"), null, CancellationToken.None); }
+                    catch (OfflineModeBlockedException) { updaterBlocked = true; }
+                    Assert(updaterBlocked, "BasaltUpdater.DownloadFile blocked in offline mode");
+
+                    bool basaltCheckBlocked = false;
+                    try { BasaltUpdateChecker.FetchLatestRelease(CancellationToken.None); }
+                    catch (OfflineModeBlockedException) { basaltCheckBlocked = true; }
+                    Assert(basaltCheckBlocked, "BasaltUpdateChecker.FetchLatestRelease blocked in offline mode");
+
+                    bool launcherCheckBlocked = false;
+                    try { LauncherUpdateChecker.FetchLatestRelease(CancellationToken.None); }
+                    catch (OfflineModeBlockedException) { launcherCheckBlocked = true; }
+                    Assert(launcherCheckBlocked, "LauncherUpdateChecker.FetchLatestRelease blocked in offline mode");
+
+                    bool communityBlocked = false;
+                    try { CommunityUpdates.Latest(EngineChannelKind.BasaltAda, CancellationToken.None); }
+                    catch (OfflineModeBlockedException) { communityBlocked = true; }
+                    Assert(communityBlocked, "CommunityUpdates.Latest blocked in offline mode");
+
+                    bool officialRecoveryBlocked = false;
+                    try { OfficialEngineRecovery.FetchVerifiedAssetForRecovery("v0.7.3", WindowsArchitectureKind.X64, CancellationToken.None); }
+                    catch (OfflineModeBlockedException) { officialRecoveryBlocked = true; }
+                    Assert(officialRecoveryBlocked, "OfficialEngineRecovery blocked in offline mode");
+
+                    // ModelCatalog.CheckAsync returns cleanly without hitting network
+                    ModelCatalog.CheckAsync(root, true).GetAwaiter().GetResult();
+
+                    // ModelCatalogManifest refresh returns offline error without request
+                    ModelCatalogStore.ManifestSourceOverride = url;
+                    ModelCatalogStore.PublicKeyOverride = "fake";
+                    var mres = ModelCatalog.RefreshManifestAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    Assert(!mres.Success, "ModelCatalog.RefreshManifestAsync blocked in offline mode");
+                    ModelCatalogStore.ManifestSourceOverride = null;
+                    ModelCatalogStore.PublicKeyOverride = null;
+
+                    Assert(hits == 0, "Expected 0 HTTP requests while offline, got " + hits);
+                    Assert(OfflineMode.BlockedOutboundCount >= 6, "BlockedOutboundCount incremented");
+                }
+                finally
+                {
+                    listener.Stop();
+                }
+            }
+
+            // 6. Online -> Offline transition cancels active task and preserves .part; Offline -> Online does not auto-resume
+            OfflineMode.ExitOfflineMode(false);
+            Assert(!OfflineMode.IsEnabled, "Exited offline mode");
+            var partDir = Path.Combine(root, "partial");
+            Directory.CreateDirectory(partDir);
+            var partFile = Path.Combine(partDir, "model.basalt.part");
+            File.WriteAllText(partFile, "partial-data", Encoding.UTF8);
+            var activeCts = new CancellationTokenSource();
+            bool canceledSeen = false;
+            Task activeWorker = Task.Run(delegate
+            {
+                try { activeCts.Token.WaitHandle.WaitOne(5000); }
+                finally { canceledSeen = activeCts.IsCancellationRequested; }
+            });
+            using (OfflineMode.RegisterActiveTask("mock-dl", activeCts, activeWorker, true))
+            {
+                bool settled = OfflineMode.EnterOfflineModeAsync(false, 4000).GetAwaiter().GetResult();
+                Assert(settled, "EnterOfflineModeAsync waited for active task to settle");
+            }
+            Assert(canceledSeen && OfflineMode.IsEnabled, "Active task cancelled on entering offline mode");
+            Assert(File.Exists(partFile), "Resumable .part file preserved on entering offline mode");
+            OfflineMode.ExitOfflineMode(false);
+            Assert(!OfflineMode.IsEnabled && File.Exists(partFile), "Exiting offline keeps .part without auto-resuming");
+            activeCts.Dispose();
+        }
+        finally
+        {
+            ModelCatalogStore.ManifestSourceOverride = null;
+            ModelCatalogStore.PublicKeyOverride = null;
+            OfflineMode.ResetForTests();
+        }
+    }
+
+    private static void OfflineDeploymentPhase2Checks(string root)
+    {
+        Directory.CreateDirectory(root);
+        try
+        {
+            var targets = new Dictionary<string, string>
+            {
+                { "official", "RTX50-Official" }, { "ada", "RTX40-Ada" }, { "rtx40", "RTX40" },
+                { "ampere", "RTX30-Ampere" }, { "ampere-next", "RTX30+40-Ampere-Next" }
+            };
+            foreach (var pair in targets)
+            {
+                var m = new OfflineBundleManifest { TargetArchitecture = "x64", EngineChannel = pair.Key,
+                    EngineTag = pair.Key == "rtx40" ? "Basalt-RTX40-v0.3.0" : "v0.3.0" };
+                string path = OfflineBundleBuilder.ResolveFinalArchivePath(root, m);
+                Assert(Path.GetFileName(path) == "Basalt-" + pair.Value + "-Offline-x64-v0.3.0.zip",
+                    "Offline ZIP identifies " + pair.Key);
+                m.IncludesModels = true;
+                Assert(OfflineBundleBuilder.ResolveFinalArchivePath(root, m).EndsWith("-Models.zip"),
+                    "Model bundle suffix");
+                Assert(OfflineBundleBuilder.ResolveFinalArchivePath(Path.Combine(root, "custom.zip"), m) ==
+                    Path.Combine(root, "custom.zip"), "Explicit ZIP path retained");
+            }
+            Assert(OfflineBundleBuilder.ArchiveName("arm64", EngineChannelKind.OfficialBlackwell, "", false)
+                == "Basalt-Blackwell-Official-Offline-arm64-Auto.zip", "ARM64 is not labelled RTX50");
+            string firstZip = Path.Combine(root, "repeat.zip");
+            string pendingZip = firstZip + ".tmp";
+            File.WriteAllText(firstZip, "original");
+            File.WriteAllText(pendingZip, "new");
+            string nextZip = OfflineBundleBuilder.CommitArchive(pendingZip, firstZip);
+            Assert(Path.GetFileName(nextZip) == "repeat (2).zip" && File.ReadAllText(firstZip) == "original" &&
+                File.ReadAllText(nextZip) == "new", "Repeated builds keep both ZIPs");
+            using (var dialog = new OfflineBundleBuildDialog(root, root))
+            {
+                var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                var type = dialog.GetType();
+                type.GetField("selectedArch", flags).SetValue(dialog, WindowsArchitectureKind.X64);
+                type.GetField("selectedChannel", flags).SetValue(dialog, EngineChannelKind.BasaltAmpereNext);
+                ((SetupInput)type.GetField("versionBox", flags).GetValue(dialog)).Text = "v0.3.0-beta.4";
+                Assert(((Label)type.GetField("archiveLabel", flags).GetValue(dialog)).Text.Contains(
+                    "Basalt-RTX30+40-Ampere-Next-Offline-x64-v0.3.0-beta.4.zip"), "Live ZIP name preview");
+            }
+
+            // 1. OfflinePathGuard traversal, reserved names, and sensitive file exclusions
+            string pathErr;
+            Assert(OfflinePathGuard.IsSafeRelativePath("wheels/foo.whl", out pathErr), "Valid relative path accepted");
+            Assert(!OfflinePathGuard.IsSafeRelativePath("../evil.exe", out pathErr), "Parent traversal rejected");
+            Assert(!OfflinePathGuard.IsSafeRelativePath("C:/Windows/System32/cmd.exe", out pathErr), "Drive prefix rejected");
+            Assert(!OfflinePathGuard.IsSafeRelativePath("CON.txt", out pathErr), "Reserved device name rejected");
+            Assert(!OfflinePathGuard.IsSafeRelativePath("wheels/trailing.", out pathErr), "Trailing dot rejected");
+            Assert(OfflinePathGuard.IsSensitiveOrForbiddenFile("control_prefs.ini"), "control_prefs.ini excluded");
+            Assert(OfflinePathGuard.IsSensitiveOrForbiddenFile("official_install_credentials.ini"), "official creds excluded");
+            Assert(OfflinePathGuard.IsSensitiveOrForbiddenFile("logs/control_error.log"), "log files excluded");
+            Assert(OfflinePathGuard.IsSensitiveOrForbiddenFile("engine/.venv/Scripts/python.exe"), ".venv excluded");
+            Assert(OfflinePathGuard.IsSensitiveOrForbiddenFile("a/b.key"), ".key files excluded");
+            Assert(!OfflinePathGuard.IsSensitiveOrForbiddenFile("wheels/numpy-2.2.0-cp313-cp313-win_amd64.whl"), "wheel allowed");
+
+            // 2. OfflinePylockParser pure-wheel parsing and sdist rejection
+            string goodToml =
+                "[[packages]]\n" +
+                "name = \"jinja2\"\n" +
+                "version = \"3.1.6\"\n" +
+                "[[packages.wheels]]\n" +
+                "url = \"https://files.pythonhosted.org/packages/a/b/jinja2-3.1.6-py3-none-any.whl\"\n" +
+                "size = 134890\n" +
+                "hashes = { sha256 = \"" + new string('a', 64) + "\" }\n";
+            List<OfflinePylockWheel> parsedWheels;
+            string tomlErr;
+            Assert(OfflinePylockParser.TryParse(goodToml, out parsedWheels, out tomlErr) &&
+                parsedWheels.Count == 1 && parsedWheels[0].FileName == "jinja2-3.1.6-py3-none-any.whl" &&
+                parsedWheels[0].Size == 134890,
+                "OfflinePylockParser parses valid wheel entry: " + tomlErr);
+
+            string sdistOnlyToml =
+                "[[packages]]\n" +
+                "name = \"evilpkg\"\n" +
+                "version = \"1.0.0\"\n" +
+                "[packages.sdist]\n" +
+                "url = \"https://example.com/evilpkg-1.0.0.tar.gz\"\n";
+            Assert(!OfflinePylockParser.TryParse(sdistOnlyToml, out parsedWheels, out tomlErr) &&
+                tomlErr.IndexOf("evilpkg", StringComparison.OrdinalIgnoreCase) >= 0,
+                "OfflinePylockParser rejects sdist-only package with clear name");
+
+            string inlineUvHash = "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6";
+            string inlineUvToml =
+                "lock-version = \"1.0\"\n" +
+                "created-by = \"uv\"\n" +
+                "[[packages]]\n" +
+                "name = \"colorama\"\n" +
+                "version = \"0.4.6\"\n" +
+                "wheels = [{ url = \"https://files.pythonhosted.org/packages/d1/d6/colorama-0.4.6-py2.py3-none-any.whl\", upload-time = 2022-10-25T02:36:20Z, size = 25335, hashes = { sha256 = \"" + inlineUvHash + "\" } }]\n";
+            Assert(OfflinePylockParser.TryParse(inlineUvToml, out parsedWheels, out tomlErr) &&
+                parsedWheels.Count == 1 &&
+                parsedWheels[0].FileName == "colorama-0.4.6-py2.py3-none-any.whl" &&
+                parsedWheels[0].Size == 25335 &&
+                parsedWheels[0].Sha256 == inlineUvHash,
+                "OfflinePylockParser derives filename from real uv 0.9.18 inline wheel URL: " + tomlErr);
+
+            string multiLineHash = "5f7a90456b1392db60e28719547ba6e00696bfa81304b6887cf287f9edf2c1d7";
+            string multiLineToml =
+                "[[packages]]\n" +
+                "name = \"nvidia-cublas\"\n" +
+                "version = \"13.0.2.14\"\n" +
+                "wheels = [\n" +
+                "  { url = \"https://files.pythonhosted.org/packages/f3/91/nvidia_cublas-13.0.2.14-py3-none-win_amd64.whl\", size = 401887280, hashes = { sha256 = \"" + multiLineHash + "\" } },\n" +
+                "]\n";
+            Assert(OfflinePylockParser.TryParse(multiLineToml, out parsedWheels, out tomlErr) &&
+                parsedWheels.Count == 1 &&
+                parsedWheels[0].FileName == "nvidia_cublas-13.0.2.14-py3-none-win_amd64.whl" &&
+                parsedWheels[0].Size == 401887280 &&
+                parsedWheels[0].Sha256 == multiLineHash,
+                "OfflinePylockParser parses multi-line inline wheels array: " + tomlErr);
+
+            string inlineSdistToml =
+                "[[packages]]\n" +
+                "name = \"badinline\"\n" +
+                "version = \"1.0.0\"\n" +
+                "sdist = { url = \"https://example.com/bad-1.0.tar.gz\" }\n";
+            Assert(!OfflinePylockParser.TryParse(inlineSdistToml, out parsedWheels, out tomlErr) &&
+                tomlErr.IndexOf("badinline", StringComparison.OrdinalIgnoreCase) >= 0,
+                "OfflinePylockParser rejects inline sdist-only package");
+
+            // 3. OfflineTarGzExtractor safe extract + symlink rejection
+            string tarGzGood = Path.Combine(root, "good.tar.gz");
+            WriteMinimalTarGz(tarGzGood, "python/hello.txt", Encoding.UTF8.GetBytes("ok"), '0');
+            string tarOut = Path.Combine(root, "tar-out");
+            OfflineTarGzExtractor.ExtractSafely(tarGzGood, tarOut);
+            Assert(File.ReadAllText(Path.Combine(tarOut, "python", "hello.txt"), Encoding.UTF8) == "ok",
+                "OfflineTarGzExtractor extracts normal file");
+
+            string tarGzSym = Path.Combine(root, "sym.tar.gz");
+            WriteMinimalTarGz(tarGzSym, "python/link", new byte[0], '2');
+            bool symRejected = false;
+            try { OfflineTarGzExtractor.ExtractSafely(tarGzSym, Path.Combine(root, "tar-sym")); }
+            catch (InvalidDataException) { symRejected = true; }
+            Assert(symRejected, "OfflineTarGzExtractor rejects symlinks");
+
+            string tarGzTrav = Path.Combine(root, "trav.tar.gz");
+            WriteMinimalTarGz(tarGzTrav, "../escape.txt", Encoding.UTF8.GetBytes("bad"), '0');
+            bool travRejected = false;
+            try { OfflineTarGzExtractor.ExtractSafely(tarGzTrav, Path.Combine(root, "tar-trav")); }
+            catch (InvalidDataException) { travRejected = true; }
+            Assert(travRejected, "OfflineTarGzExtractor rejects path traversal");
+
+            // 4. ARM64 rejects community channels
+            string specErr;
+            Assert(!OfflineBundleBuilder.ValidateSpec(new OfflineBundleBuildSpec
+            {
+                TargetArchitecture = WindowsArchitectureKind.Arm64,
+                EngineChannel = EngineChannelKind.BasaltAda,
+                OutputDirectory = Path.Combine(root, "arm64-bad")
+            }, out specErr), "ARM64 community channel rejected");
+
+            var adaOnly = new[] { new GpuReading { Name = "RTX 4090", ComputeCapability = 8.9 } };
+            Assert(OfflineBundleImporter.CheckBundleGpu(adaOnly, WindowsArchitectureKind.X64, "",
+                EngineChannelKind.OfficialBlackwell).Length > 0 &&
+                OfflineBundleImporter.CheckBundleGpu(adaOnly, WindowsArchitectureKind.X64, "",
+                EngineChannelKind.BasaltAda).Length == 0 &&
+                OfflineBundleImporter.CheckBundleGpu(null, WindowsArchitectureKind.X64, "",
+                EngineChannelKind.OfficialBlackwell).Length > 0,
+                "GPU preflight distinguishes Ada, official and undetected GPUs");
+
+            // 5. End-to-end mock OfflineBundleBuilder.Build + manifest round-trip
+            string fixtures = Path.Combine(root, "fixtures");
+            Directory.CreateDirectory(fixtures);
+            string mockZip = CreateMockEngineZip(Path.Combine(fixtures, "basalt-v0.12.0-windows-x64.zip"), CurrentPeMachine());
+            string mockUv = Path.Combine(fixtures, "uv-0.9.18-py3-none-win_amd64.whl");
+            File.WriteAllText(mockUv, "mock-uv-wheel", Encoding.UTF8);
+            string mockPy = tarGzGood;
+            string mockVc = Path.Combine(fixtures, "vc_redist.x64.exe");
+            File.WriteAllText(mockVc, "mock-vc", Encoding.UTF8);
+            string mockWhl = Path.Combine(fixtures, "jinja2-3.1.6-py3-none-any.whl");
+            File.WriteAllText(mockWhl, "mock-wheel", Encoding.UTF8);
+            string mockExe = Path.Combine(fixtures, "Basalt控制台.exe");
+            File.WriteAllBytes(mockExe, MakeNativePe(CurrentPeMachine()));
+            Assert(!OfflineBundleBuilder.IsReleaseLauncher(mockExe), "Reject an unverified PE launcher");
+            File.Copy(typeof(RuntimeChecks).Assembly.Location, mockExe, true);
+
+            OfflineBundleBuilder.EngineArchiveProviderForTests = delegate { return mockZip; };
+            OfflineBundleBuilder.RuntimeFilesProviderForTests = delegate { return new[] { mockUv, mockPy, mockVc }; };
+            OfflineBundleBuilder.WheelsProviderForTests = delegate { return new List<string> { mockWhl }; };
+
+            string outDir = Path.Combine(root, "bundle-out");
+            OfflineBundleBuildResult built = OfflineBundleBuilder.Build(new OfflineBundleBuildSpec
+            {
+                TargetArchitecture = WindowsArchitecture.CurrentOs,
+                EngineChannel = EngineChannelKind.OfficialBlackwell,
+                EngineTag = "v0.12.0",
+                OutputDirectory = outDir,
+                IncludeModels = false,
+                LauncherExecutablePath = mockExe
+            }, null, CancellationToken.None);
+
+            Assert(built.Success, "Mock OfflineBundleBuilder.Build succeeded: " + built.Error);
+            Assert(File.Exists(built.ManifestPath), "manifest.json created");
+            Assert(File.Exists(Path.Combine(built.BundleDirectory, "launcher", "离线启动.bat")), "离线启动.bat created");
+            Assert(File.Exists(Path.Combine(built.BundleDirectory, "instructions.txt")), "instructions.txt created");
+            Assert(built.Provenance == OfflineBundleProvenance.CustomUnverified,
+                "Self-made test bundle marked CustomUnverified");
+
+            OfflineBundleManifest loaded;
+            string loadErr;
+            Assert(OfflineBundleManifest.TryLoad(built.ManifestPath, out loaded, out loadErr),
+                "Generated manifest.json parses cleanly: " + loadErr);
+            Assert(loaded.Files.Count >= 6, "Manifest tracks all bundle files");
+        }
+        finally
+        {
+            OfflineBundleBuilder.EngineArchiveProviderForTests = null;
+            OfflineBundleBuilder.RuntimeFilesProviderForTests = null;
+            OfflineBundleBuilder.WheelsProviderForTests = null;
+            OfflineMode.ResetForTests();
+        }
+    }
+
+    private static void OfflineDeploymentPhase3Checks(string root)
+    {
+        Directory.CreateDirectory(root);
+        try
+        {
+            // Build a reusable mock bundle for import tests
+            string fixtures = Path.Combine(root, "fixtures");
+            Directory.CreateDirectory(fixtures);
+            string mockZip = CreateMockEngineZip(Path.Combine(fixtures, "basalt-v0.12.0-windows-x64.zip"), CurrentPeMachine());
+            string mockUv = Path.Combine(fixtures, "uv-0.9.18-py3-none-win_amd64.whl");
+            File.WriteAllText(mockUv, "mock-uv-wheel", Encoding.UTF8);
+            string mockPy = Path.Combine(fixtures, "cpython-3.13.11.tar.gz");
+            WriteMinimalTarGz(mockPy, "python/python.exe", MakeNativePe(CurrentPeMachine()), '0');
+            string mockVc = Path.Combine(fixtures, "vc_redist.x64.exe");
+            File.WriteAllText(mockVc, "mock-vc", Encoding.UTF8);
+            string mockWhl = Path.Combine(fixtures, "jinja2-3.1.6-py3-none-any.whl");
+            File.WriteAllText(mockWhl, "mock-wheel", Encoding.UTF8);
+            string mockExe = Path.Combine(fixtures, "Basalt控制台.exe");
+            File.WriteAllBytes(mockExe, MakeNativePe(CurrentPeMachine()));
+            Assert(!OfflineBundleBuilder.IsReleaseLauncher(mockExe), "Reject an unverified PE launcher");
+            File.Copy(typeof(RuntimeChecks).Assembly.Location, mockExe, true);
+
+            OfflineBundleBuilder.EngineArchiveProviderForTests = delegate { return mockZip; };
+            OfflineBundleBuilder.RuntimeFilesProviderForTests = delegate { return new[] { mockUv, mockPy, mockVc }; };
+            OfflineBundleBuilder.WheelsProviderForTests = delegate { return new List<string> { mockWhl }; };
+
+            string bundleDir = Path.Combine(root, "Basalt-Offline");
+            OfflineBundleBuildResult built = OfflineBundleBuilder.Build(new OfflineBundleBuildSpec
+            {
+                TargetArchitecture = WindowsArchitecture.CurrentOs,
+                EngineChannel = EngineChannelKind.OfficialBlackwell,
+                EngineTag = "v0.12.0",
+                OutputDirectory = bundleDir,
+                IncludeModels = false,
+                LauncherExecutablePath = mockExe
+            }, null, CancellationToken.None);
+            Assert(built.Success, "Setup bundle for Phase 3 succeeded: " + built.Error);
+
+            // 1. Wrong host architecture rejected
+            OfflineBundleImporter.HostArchitectureOverrideForTests = delegate
+            {
+                return WindowsArchitecture.CurrentOs == WindowsArchitectureKind.Arm64
+                    ? WindowsArchitectureKind.X64 : WindowsArchitectureKind.Arm64;
+            };
+            OfflineBundlePreflight wrongArch = OfflineBundleImporter.InspectBundle(bundleDir, Path.Combine(root, "t-wrong"));
+            Assert(!wrongArch.Valid && !wrongArch.ArchitectureMatches, "Wrong architecture bundle rejected");
+            OfflineBundleImporter.HostArchitectureOverrideForTests = null;
+
+            // 2. Claiming official-signed without valid MiniSign signature is rejected
+            string fakeOfficialDir = Path.Combine(root, "fake-official");
+            CopyDirectorySimple(bundleDir, fakeOfficialDir);
+            string mfPath = Path.Combine(fakeOfficialDir, "manifest.json");
+            File.WriteAllText(mfPath, File.ReadAllText(mfPath, Encoding.UTF8)
+                .Replace("custom-unverified", "official-signed"), Encoding.UTF8);
+            OfflineBundlePreflight fakePf = OfflineBundleImporter.InspectBundle(fakeOfficialDir, Path.Combine(root, "t-fake"));
+            Assert(!fakePf.Valid, "Fake official-signed bundle rejected offline");
+
+            // 3. Tampered file SHA-256 fails before touching target directory
+            string tamperedDir = Path.Combine(root, "tampered");
+            CopyDirectorySimple(bundleDir, tamperedDir);
+            File.AppendAllText(Path.Combine(tamperedDir, "wheels", "jinja2-3.1.6-py3-none-any.whl"), "TAMPER");
+            string tamperTarget = Path.Combine(root, "target-tampered");
+            OfflineBundleImportResult tamperRes = OfflineBundleImporter.Import(new OfflineBundleImportOptions
+            {
+                BundleDirectory = tamperedDir,
+                TargetDirectory = tamperTarget,
+                PersistOfflineMode = false
+            }, null, CancellationToken.None);
+            Assert(!tamperRes.Success && !Directory.Exists(tamperTarget),
+                "Tampered bundle rejected without creating target directory");
+
+            // 4. Successful fresh offline import (custom-unverified never grants official credential!)
+            string freshTarget = Path.Combine(root, "target-fresh");
+            OfflineBundleImporter.VcInstallOverrideForTests = delegate { return true; };
+            OfflineBundleImporter.DeepVerifyOverrideForTests = delegate { return true; };
+            OfflineBundleImporter.OfflineRuntimePrepareOverrideForTests = delegate(
+                string tRoot, OfflineBundleManifest mf, string bDir,
+                Action<SetupProgressUpdate> prog, CancellationToken tok)
+            {
+                string venv = Path.Combine(RuntimeEnvironment.RuntimeRoot(tRoot), "v1-offline-test");
+                string pyDir = Path.Combine(venv, "Scripts");
+                Directory.CreateDirectory(pyDir);
+                string py = Path.Combine(pyDir, "python.exe");
+                File.WriteAllBytes(py, MakeNativePe(CurrentPeMachine()));
+                File.WriteAllText(Path.Combine(venv, "pyvenv.cfg"), "home=offline\n", Encoding.UTF8);
+                return py;
+            };
+            OfflineBundleImportResult freshRes = OfflineBundleImporter.Import(new OfflineBundleImportOptions
+            {
+                BundleDirectory = bundleDir,
+                TargetDirectory = freshTarget,
+                ModelMode = OfflineModelAttachMode.None,
+                PersistOfflineMode = false
+            }, null, CancellationToken.None);
+            Assert(freshRes.Success, "Fresh offline import succeeded: " + freshRes.Error);
+            Assert(!freshRes.OfficialCredentialGranted, "Unverified bundle NEVER gets official update credential");
+            Assert(!OfflineMode.IsEnabled, "Offline mode restored after import when PersistOfflineMode is false");
+            Assert(File.Exists(Path.Combine(freshTarget, RuntimeEnvironment.Selector)), "Selector written after deep self-check");
+            Assert(File.Exists(RuntimeLayout.Engine(freshTarget)), "Engine extracted to final target");
+
+            // 5. Rollback on deep verification failure preserves existing runtime, models & configs
+            string existingTarget = Path.Combine(root, "target-existing");
+            Directory.CreateDirectory(Path.Combine(existingTarget, "bin"));
+            Directory.CreateDirectory(Path.Combine(existingTarget, "serve"));
+            Directory.CreateDirectory(Path.Combine(existingTarget, "models"));
+            File.WriteAllBytes(Path.Combine(existingTarget, "bin", "basalt.exe"), MakeNativePe(CurrentPeMachine()));
+            File.WriteAllText(Path.Combine(existingTarget, "serve", "server.py"), "# original", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(existingTarget, "models", "keep.basalt"), "KEEP-ME", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(existingTarget, "basalt_config.json"), "{\"keep\":true}", Encoding.UTF8);
+            OfflineBundleImporter.DeepVerifyOverrideForTests = delegate { return false; };
+            OfflineBundleImportResult failRes = OfflineBundleImporter.Import(new OfflineBundleImportOptions
+            {
+                BundleDirectory = bundleDir,
+                TargetDirectory = existingTarget,
+                PersistOfflineMode = false
+            }, null, CancellationToken.None);
+            Assert(!failRes.Success && failRes.RolledBack, "Failed deep verify triggered clean rollback");
+            Assert(File.ReadAllText(Path.Combine(existingTarget, "serve", "server.py"), Encoding.UTF8) == "# original",
+                "Original serve/server.py restored after rollback");
+            Assert(File.ReadAllText(Path.Combine(existingTarget, "models", "keep.basalt"), Encoding.UTF8) == "KEEP-ME",
+                "Existing models preserved after rollback");
+            Assert(File.ReadAllText(Path.Combine(existingTarget, "basalt_config.json"), Encoding.UTF8) == "{\"keep\":true}",
+                "Existing basalt_config.json preserved after rollback");
+
+            // 6. Missing wheel diagnostic extraction
+            string diag = RuntimeEnvironment.DescribeOfflineMissingWheel(
+                "error: Distribution not found at: file:///wheels\n× No solution found when resolving dependencies: `foo==9.9.9` was not found in the package registry");
+            Assert(diag.IndexOf("foo==9.9.9", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                diag.IndexOf("No solution found", StringComparison.OrdinalIgnoreCase) >= 0,
+                "DescribeOfflineMissingWheel extracts missing package detail");
+
+            // 7. ZIP archive export + ZIP preflight + direct ZIP import
+            string zipOutDir = Path.Combine(root, "zip-out");
+            OfflineBundleBuildResult zipBuilt = OfflineBundleBuilder.Build(new OfflineBundleBuildSpec
+            {
+                TargetArchitecture = WindowsArchitecture.CurrentOs,
+                EngineChannel = EngineChannelKind.OfficialBlackwell,
+                EngineTag = "v0.12.0-zip",
+                LauncherExecutablePath = mockExe,
+                OutputDirectory = zipOutDir,
+                ExportAsZip = true,
+                IncludeModels = false
+            }, null, CancellationToken.None);
+            Assert(zipBuilt.Success && !string.IsNullOrWhiteSpace(zipBuilt.ArchivePath) && File.Exists(zipBuilt.ArchivePath),
+                "ExportAsZip created bundle archive: " + zipBuilt.Error);
+            Assert(Path.GetFileName(zipBuilt.ArchivePath) == OfflineBundleBuilder.ArchiveName(
+                OfflineBundleBuilder.ArchitectureKey(WindowsArchitecture.CurrentOs),
+                EngineChannelKind.OfficialBlackwell, "v0.12.0-zip", false), "Built ZIP matches preview");
+            string zipTarget = Path.Combine(root, "target-zip");
+            OfflineBundlePreflight zipPf = OfflineBundleImporter.InspectBundle(zipBuilt.ArchivePath, zipTarget);
+            Assert(zipPf.Valid && zipPf.IsArchive && zipPf.Manifest != null,
+                "InspectBundle preflight succeeded on ZIP archive: " + zipPf.Error);
+            OfflineBundleImporter.DeepVerifyOverrideForTests = delegate { return true; };
+            OfflineBundleImportResult zipImportRes = OfflineBundleImporter.Import(new OfflineBundleImportOptions
+            {
+                BundleDirectory = zipBuilt.ArchivePath,
+                TargetDirectory = zipTarget,
+                ModelMode = OfflineModelAttachMode.None,
+                PersistOfflineMode = false
+            }, null, CancellationToken.None);
+            Assert(zipImportRes.Success, "Direct ZIP offline import succeeded: " + zipImportRes.Error);
+            Assert(File.Exists(RuntimeLayout.Engine(zipTarget)), "Engine extracted from ZIP offline bundle");
+            Assert(File.Exists(Path.Combine(zipTarget, RuntimeEnvironment.Selector)), "Selector written after ZIP import");
+        }
+        finally
+        {
+            OfflineBundleBuilder.EngineArchiveProviderForTests = null;
+            OfflineBundleBuilder.RuntimeFilesProviderForTests = null;
+            OfflineBundleBuilder.WheelsProviderForTests = null;
+            OfflineBundleImporter.OfflineRuntimePrepareOverrideForTests = null;
+            OfflineBundleImporter.DeepVerifyOverrideForTests = null;
+            OfflineBundleImporter.VcInstallOverrideForTests = null;
+            OfflineBundleImporter.HostArchitectureOverrideForTests = null;
+            OfflineMode.ResetForTests();
+        }
+    }
+
+    private static string CreateMockEngineZip(string path, ushort machine)
+    {
+        using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var zip = new System.IO.Compression.ZipArchive(fs, System.IO.Compression.ZipArchiveMode.Create))
+        {
+            AddZipFile(zip, "basalt/bin/basalt.exe", MakeNativePe(machine));
+            AddZipText(zip, "basalt/serve/server.py", "# mock server\n");
+            AddZipText(zip, "basalt/requirements.txt", "jinja2==3.1.6\n");
+        }
+        return path;
+    }
+
+    private static void WriteMinimalTarGz(string path, string entryName, byte[] content, char typeFlag)
+    {
+        using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var gz = new System.IO.Compression.GZipStream(fs, System.IO.Compression.CompressionLevel.Fastest))
+        {
+            byte[] header = new byte[512];
+            byte[] nameBytes = Encoding.ASCII.GetBytes(entryName);
+            Array.Copy(nameBytes, 0, header, 0, Math.Min(100, nameBytes.Length));
+            Array.Copy(Encoding.ASCII.GetBytes("0000644\0"), 0, header, 100, 8);
+            Array.Copy(Encoding.ASCII.GetBytes("0000000\0"), 0, header, 108, 8);
+            Array.Copy(Encoding.ASCII.GetBytes("0000000\0"), 0, header, 116, 8);
+            string sizeOct = Convert.ToString(content.Length, 8).PadLeft(11, '0') + "\0";
+            Array.Copy(Encoding.ASCII.GetBytes(sizeOct), 0, header, 124, 12);
+            header[156] = (byte)typeFlag;
+            Array.Copy(Encoding.ASCII.GetBytes("ustar\0"), 0, header, 257, 6);
+            Array.Copy(Encoding.ASCII.GetBytes("00"), 0, header, 263, 2);
+            gz.Write(header, 0, 512);
+            if (content.Length > 0)
+            {
+                gz.Write(content, 0, content.Length);
+                int pad = (512 - (content.Length % 512)) % 512;
+                if (pad > 0) gz.Write(new byte[pad], 0, pad);
+            }
+            gz.Write(new byte[1024], 0, 1024);
+        }
+    }
+
+    private static void CopyDirectorySimple(string src, string dst)
+    {
+        Directory.CreateDirectory(dst);
+        foreach (string dir in Directory.GetDirectories(src, "*", SearchOption.AllDirectories))
+        {
+            string rel = dir.Substring(src.Length).TrimStart(Path.DirectorySeparatorChar);
+            Directory.CreateDirectory(Path.Combine(dst, rel));
+        }
+        foreach (string file in Directory.GetFiles(src, "*", SearchOption.AllDirectories))
+        {
+            string rel = file.Substring(src.Length).TrimStart(Path.DirectorySeparatorChar);
+            string target = Path.Combine(dst, rel);
+            string parent = Path.GetDirectoryName(target);
+            if (!string.IsNullOrWhiteSpace(parent)) Directory.CreateDirectory(parent);
+            File.Copy(file, target, true);
+        }
+    }
+
+    private static string WriteMinimalBasaltModel(string path, string name, string architecture, long contextLength)
+    {
+        return CreateModel(path, architecture, contextLength, false, false, false);
+    }
+
+    private static void WriteEngineReasoningFiles(string engineRoot, bool supported, string choicesToml = "[\"none\", \"low\", \"medium\", \"high\", \"xhigh\", \"max\"]")
+    {
+        Directory.CreateDirectory(Path.Combine(engineRoot, "bin"));
+        Directory.CreateDirectory(Path.Combine(engineRoot, "serve"));
+        Directory.CreateDirectory(Path.Combine(engineRoot, "data"));
+        File.WriteAllBytes(Path.Combine(engineRoot, "bin", "basalt.exe"), MakeNativePe(CurrentPeMachine()));
+        File.WriteAllText(Path.Combine(engineRoot, "serve", "server.py"),
+            supported ? "svc.reasoning_effort = a.reasoning_effort\n" : "svc.port = a.port\n",
+            new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(engineRoot, "data", "flags.toml"),
+            supported
+                ? "[server]\nreasoning-effort.flag = {type = \"lower\", choices = " + choicesToml + ", scope = \"entry\"}\n[bench]\n"
+                : "[server]\nport.flag = {type = \"int\"}\n[bench]\n",
+            new UTF8Encoding(false));
+    }
+
+    private static void ReasoningEffortChecks(string root)
+    {
+        Assert(ReasoningEffort.SameService("A", 100, "A", 100) &&
+            !ReasoningEffort.SameService("A", 100, "B", 100) &&
+            !ReasoningEffort.SameService("A", 100, "A", 101) &&
+            !ReasoningEffort.SameService("", 100, "", 100),
+            "Reasoning observations reject a different model, service generation or missing alias");
+        Directory.CreateDirectory(root);
+        bool origEnglish = UiLanguage.English;
+        string origOverride = Environment.GetEnvironmentVariable("BASALT_CONSOLE_TEST_PREFS");
+        string tempPrefs = Path.Combine(root, "control_prefs.ini");
+        string savedOverride = LauncherStorage.PrefsWritePath;
+        try
+        {
+            ReasoningEffort.ResetCachesForTests();
+            UiLanguage.SetCommitted(false);
+
+            string engineSupported = Path.Combine(root, "engine-v11");
+            WriteEngineReasoningFiles(engineSupported, true);
+            string engineLegacy = Path.Combine(root, "engine-legacy");
+            WriteEngineReasoningFiles(engineLegacy, false);
+
+            // 1. Engine flags.toml probing & cache invalidation on upgrade/downgrade
+            EngineReasoningSupport sup = ReasoningEffort.ProbeEngine(engineSupported);
+            Assert(sup.Supported && sup.Choices.Length == 6 && sup.Scope == "entry",
+                "ReasoningEffort: supported engine parsed all 6 choices from flags.toml");
+            EngineReasoningSupport leg = ReasoningEffort.ProbeEngine(engineLegacy);
+            Assert(!leg.Supported && !leg.RuntimeMissing && leg.Choices.Length == 0 &&
+                leg.Reason.IndexOf("暂不支持", StringComparison.Ordinal) >= 0,
+                "ReasoningEffort: legacy engine reports unsupported (not runtime missing)");
+
+            // Empty / missing runtime directories must report incomplete/missing runtime, not unsupported engine
+            string engineEmpty = Path.Combine(root, "engine-empty");
+            Directory.CreateDirectory(engineEmpty);
+            EngineReasoningSupport emptyProbe = ReasoningEffort.ProbeEngine(engineEmpty);
+            Assert(!emptyProbe.Supported && emptyProbe.RuntimeMissing &&
+                emptyProbe.Reason.IndexOf("serve/server.py", StringComparison.Ordinal) >= 0 &&
+                emptyProbe.Reason.IndexOf("暂不支持", StringComparison.Ordinal) < 0,
+                "ReasoningEffort: empty runtime directory reports missing serve/server.py (got: " + emptyProbe.Reason + ")");
+
+            string engineMissingDir = Path.Combine(root, "engine-does-not-exist");
+            EngineReasoningSupport missingDirProbe = ReasoningEffort.ProbeEngine(engineMissingDir);
+            Assert(!missingDirProbe.Supported && missingDirProbe.RuntimeMissing &&
+                missingDirProbe.Reason.IndexOf("不存在", StringComparison.Ordinal) >= 0,
+                "ReasoningEffort: non-existent runtime directory reports missing directory");
+
+            // Package-style serve/server/__main__.py layout is also recognized
+            string enginePkg = Path.Combine(root, "engine-pkg");
+            Directory.CreateDirectory(Path.Combine(enginePkg, "serve", "server"));
+            Directory.CreateDirectory(Path.Combine(enginePkg, "data"));
+            File.WriteAllText(Path.Combine(enginePkg, "serve", "server", "__main__.py"),
+                "svc.reasoning_effort = a.reasoning_effort\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(enginePkg, "data", "flags.toml"),
+                "[server]\nreasoning-effort.flag = {type = \"lower\", choices = [\"none\", \"low\", \"high\"], scope = \"entry\"}\n",
+                new UTF8Encoding(false));
+            EngineReasoningSupport pkgProbe = ReasoningEffort.ProbeEngine(enginePkg);
+            Assert(pkgProbe.Supported && !pkgProbe.RuntimeMissing && pkgProbe.Choices.Length == 3,
+                "ReasoningEffort: serve/server/__main__.py layout is supported");
+            // Downgrade file in-place and confirm fingerprint invalidates cache automatically
+            WriteEngineReasoningFiles(engineSupported, false);
+            Assert(!ReasoningEffort.ProbeEngine(engineSupported).Supported,
+                "ReasoningEffort: cache auto-invalidates when flags.toml/server.py change");
+            WriteEngineReasoningFiles(engineSupported, true);
+            Assert(ReasoningEffort.ProbeEngine(engineSupported).Supported,
+                "ReasoningEffort: cache auto-invalidates when upgraded back");
+
+            // 2. Dialect capability matrix (must match real Basalt v0.11.0 verification)
+            string modelQwen4 = WriteMinimalBasaltModel(Path.Combine(root, "models-a", "Qwen4-35B-A3B-NVFP4.basalt"),
+                "Qwen4-35B-A3B-NVFP4", "qwen4exp", 262144);
+            string modelQwen4B = WriteMinimalBasaltModel(Path.Combine(root, "models-b", "Qwen4-35B-A3B-NVFP4.basalt"),
+                "Qwen4-35B-A3B-NVFP4", "qwen4exp", 262144);
+            string modelMistral5 = WriteMinimalBasaltModel(Path.Combine(root, "models-a", "Mistral5.basalt"),
+                "Mistral5", "mistral5", 262144);
+            string modelDeepSeek = WriteMinimalBasaltModel(Path.Combine(root, "models-a", "DeepSeek41.basalt"),
+                "DeepSeek41", "deepseek41", 262144);
+            string modelErnie = WriteMinimalBasaltModel(Path.Combine(root, "models-a", "Ernie55.basalt"),
+                "Ernie55", "ernie55", 262144);
+            string modelGemma = WriteMinimalBasaltModel(Path.Combine(root, "models-a", "Gemma4.basalt"),
+                "Gemma4", "gemma4", 131072);
+            string modelUnknown = WriteMinimalBasaltModel(Path.Combine(root, "models-a", "MysteryModel.basalt"),
+                "MysteryModel", "mysteryarch", 131072);
+
+            BasaltModelInfo infoQ4 = new BasaltModelInfo { Path = modelQwen4, Name = "Qwen4-35B-A3B-NVFP4", Architecture = "qwen4exp", Valid = true };
+            BasaltModelInfo infoQ4B = new BasaltModelInfo { Path = modelQwen4B, Name = "Qwen4-35B-A3B-NVFP4", Architecture = "qwen4exp", Valid = true };
+            BasaltModelInfo infoM5 = new BasaltModelInfo { Path = modelMistral5, Name = "Mistral5", Architecture = "mistral5", Valid = true };
+            BasaltModelInfo infoDS = new BasaltModelInfo { Path = modelDeepSeek, Name = "DeepSeek41", Architecture = "deepseek41", Valid = true };
+            BasaltModelInfo infoErnie = new BasaltModelInfo { Path = modelErnie, Name = "Ernie55", Architecture = "ernie55", Valid = true };
+            BasaltModelInfo infoGemma = new BasaltModelInfo { Path = modelGemma, Name = "Gemma4", Architecture = "gemma4", Valid = true };
+            BasaltModelInfo infoUnk = new BasaltModelInfo { Path = modelUnknown, Name = "MysteryModel", Architecture = "mysteryarch", Valid = true };
+
+            var capsQ4 = ReasoningEffort.ResolveCapabilities(engineSupported, infoQ4, "q4");
+            Assert(capsQ4.CanSelect && string.Join(",", capsQ4.AllowedLevels) == "none,low,high,xhigh",
+                "ReasoningEffort: qwen4exp allows none,low,high,xhigh (got " + string.Join(",", capsQ4.AllowedLevels) + ")");
+            var capsM5 = ReasoningEffort.ResolveCapabilities(engineSupported, infoM5, "m5");
+            Assert(capsM5.CanSelect && !capsM5.SupportsLevel("none") &&
+                string.Join(",", capsM5.AllowedLevels) == "low,high,max",
+                "ReasoningEffort: mistral5 excludes none (got " + string.Join(",", capsM5.AllowedLevels) + ")");
+            var capsDS = ReasoningEffort.ResolveCapabilities(engineSupported, infoDS, "ds");
+            Assert(string.Join(",", capsDS.AllowedLevels) == "none,low,high,max",
+                "ReasoningEffort: deepseek41 allows none,low,high,max");
+            var capsErnie = ReasoningEffort.ResolveCapabilities(engineSupported, infoErnie, "ernie");
+            Assert(string.Join(",", capsErnie.AllowedLevels) == "none,low,medium,high",
+                "ReasoningEffort: ernie55 allows none,low,medium,high");
+            var capsGemma = ReasoningEffort.ResolveCapabilities(engineSupported, infoGemma, "gemma");
+            Assert(capsGemma.CanSelect && string.Join(",", capsGemma.AllowedLevels) == "none",
+                "ReasoningEffort: gemma4 allows thinking-off only");
+            var capsUnk = ReasoningEffort.ResolveCapabilities(engineSupported, infoUnk, "unk");
+            Assert(!capsUnk.CanSelect && !capsUnk.ModelConfirmed,
+                "ReasoningEffort: unknown architecture stays unconfirmed before live observation");
+
+            // 3. Live /v1/models observation overrides static matrix
+            ReasoningEffort.RecordLiveObservation(engineSupported, infoUnk, "unk",
+                new[] { "low", "medium", "high" }, "medium");
+            var capsUnkLive = ReasoningEffort.ResolveCapabilities(engineSupported, infoUnk, "unk");
+            Assert(capsUnkLive.FromLiveServer && capsUnkLive.CanSelect &&
+                string.Join(",", capsUnkLive.AllowedLevels) == "low,medium,high" &&
+                capsUnkLive.ServerDefault == "medium",
+                "ReasoningEffort: live /v1/models observation unlocks unknown architecture");
+
+            // 4. Stable per-model identity scoping (same name different paths isolated; context-independent)
+            string scopeA = ReasoningEffort.ModelScopeKey(engineSupported, infoQ4, "q4");
+            string scopeB = ReasoningEffort.ModelScopeKey(engineSupported, infoQ4B, "q4");
+            Assert(scopeA != scopeB,
+                "ReasoningEffort: same model filename in different folders must have distinct scopes");
+
+            // 5. Launch document apply/preserve/conflict check without mutating stored preset
+            string presetPath = Path.Combine(engineSupported, "basalt_config.json");
+            string presetJson = "{\"version\":2,\"server\":{\"port\":8081,\"host\":\"127.0.0.1\"},\"engine\":{\"reasoning-effort\":\"low\"},\"models\":[{\"model\":\"" +
+                modelQwen4.Replace("\\", "\\\\") + "\",\"alias\":\"q4\",\"max-context\":262144,\"reasoning-budget-tokens\":4096}]}";
+            File.WriteAllText(presetPath, presetJson, new UTF8Encoding(false));
+            byte[] beforePreset = File.ReadAllBytes(presetPath);
+
+            var sel = new Dictionary<string, object> { { "model", modelQwen4 }, { "alias", "q4" }, { "reasoning-budget-tokens", 4096 } };
+            var eng = new Dictionary<string, object> { { "reasoning-effort", "low" } };
+            // Unset ("沿用原配置"): leaves preset completely untouched
+            var rUnset = ReasoningEffort.ApplyToLaunchDocument(engineSupported, sel, eng, infoQ4, "q4", "");
+            Assert(string.IsNullOrEmpty(rUnset.EffectiveOverride) &&
+                Equals(eng["reasoning-effort"], "low") && !sel.ContainsKey("reasoning-effort"),
+                "ReasoningEffort: empty override leaves preset engine/model keys untouched");
+
+            // Explicit override: writes models[0]["reasoning-effort"], clears duplicate engine key, preserves manual budget
+            var rXhigh = ReasoningEffort.ApplyToLaunchDocument(engineSupported, sel, eng, infoQ4, "q4", "xhigh");
+            Assert(rXhigh.EffectiveOverride == "xhigh" &&
+                Equals(sel["reasoning-effort"], "xhigh") &&
+                !eng.ContainsKey("reasoning-effort") &&
+                Equals(sel["reasoning-budget-tokens"], 4096) &&
+                rXhigh.HasManualBudget && !rXhigh.BudgetConflict,
+                "ReasoningEffort: override replaces engine duplicate and preserves reasoning-budget-tokens");
+
+            // Explicit "none" with manual budget: flags conflict while preserving budget
+            var rNone = ReasoningEffort.ApplyToLaunchDocument(engineSupported, sel, eng, infoQ4, "q4", "none");
+            Assert(rNone.EffectiveOverride == "none" && rNone.BudgetConflict &&
+                Equals(sel["reasoning-budget-tokens"], 4096),
+                "ReasoningEffort: none + manual budget raises BudgetConflict without deleting budget");
+
+            // Unsupported level on legacy engine: fallback triggered, override omitted, preset untouched
+            var selLeg = new Dictionary<string, object> { { "model", modelQwen4 }, { "alias", "q4" } };
+            var engLeg = new Dictionary<string, object>();
+            var rLeg = ReasoningEffort.ApplyToLaunchDocument(engineLegacy, selLeg, engLeg, infoQ4, "q4", "high");
+            Assert(rLeg.FallbackTriggered && string.IsNullOrEmpty(rLeg.EffectiveOverride) &&
+                !selLeg.ContainsKey("reasoning-effort"),
+                "ReasoningEffort: legacy engine omits reasoning-effort and triggers fallback notice");
+
+            // Stored preset bytes unchanged
+            Assert(SameBytes(beforePreset, File.ReadAllBytes(presetPath)),
+                "ReasoningEffort: stored preset file must remain byte-identical");
+
+            // 6. ControlForm header non-overlap across sizes, sidebar states, CN/EN, with & without update pill
+            using (var form = new ControlForm())
+            {
+                var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", flags).GetValue(form)).Stop();
+                IntPtr handle = form.Handle;
+                var layout = typeof(ControlForm).GetMethod("ApplyResponsiveLayout", flags);
+                var modelBtn = (Control)typeof(ControlForm).GetField("modelButton", flags).GetValue(form);
+                var ctxChip = (Control)typeof(ControlForm).GetField("contextChip", flags).GetValue(form);
+                var rChip = (Control)typeof(ControlForm).GetField("reasoningChip", flags).GetValue(form);
+                var startBtn = (Control)typeof(ControlForm).GetField("startButton", flags).GetValue(form);
+                var pinBtn = (Control)typeof(ControlForm).GetField("pinButton", flags).GetValue(form);
+                var updatePill = (Control)typeof(ControlForm).GetField("launcherUpdateNotice", flags).GetValue(form);
+
+                float s = UiScale.For(form);
+                int[,] sizes = { { 800, 532 }, { 800, 580 }, { 900, 592 } };
+                foreach (bool english in new[] { false, true })
+                {
+                    UiLanguage.SetCommitted(english);
+                    form.ApplyLanguage();
+                    modelBtn.Text = "Qwen4-35B-A3B-NVFP4";
+                    foreach (bool withPill in new[] { false, true })
+                    {
+                        typeof(ControlForm).GetField("basaltUpdateAvailable", flags).SetValue(form, withPill);
+                        typeof(ControlForm).GetField("latestReleaseTag", flags).SetValue(form, withPill ? "v0.11.0" : "");
+                        typeof(ControlForm).GetMethod("RefreshUpdateNotice", flags).Invoke(form, null);
+                        foreach (bool collapsed in new[] { false, true })
+                        {
+                            form.SetSidebarCollapsed(collapsed);
+                            for (int i = 0; i < sizes.GetLength(0); i++)
+                            {
+                                form.ClientSize = new Size((int)Math.Round(sizes[i, 0] * s), (int)Math.Round(sizes[i, 1] * s));
+                                layout.Invoke(form, null);
+                                Rectangle rCtx = ctxChip.Bounds;
+                                Rectangle rReas = rChip.Bounds;
+                                Rectangle rStart = startBtn.Bounds;
+                                Rectangle rPin = pinBtn.Bounds;
+                                Assert(!rCtx.IntersectsWith(rReas), "Header overlap: contextChip vs reasoningChip");
+                                Assert(!rReas.IntersectsWith(rStart), "Header overlap: reasoningChip vs startButton");
+                                Assert(!rStart.IntersectsWith(rPin), "Header overlap: startButton vs pinButton");
+                                if (withPill && updatePill.Visible && updatePill.Width > 0)
+                                {
+                                    Assert(!rReas.IntersectsWith(updatePill.Bounds), "Header overlap: reasoningChip vs updatePill");
+                                    Assert(!updatePill.Bounds.IntersectsWith(rStart), "Header overlap: updatePill vs startButton");
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 7. Pending-restart state clears immediately when reverting back to running value
+                typeof(ControlForm).GetField("selectedModelPath", flags).SetValue(form, modelQwen4);
+                typeof(ControlForm).GetField("selectedModelAlias", flags).SetValue(form, "q4");
+                typeof(ControlForm).GetField("root", flags).SetValue(form, engineSupported);
+                typeof(ControlForm).GetField("running", flags).SetValue(form, true);
+                typeof(ControlForm).GetField("appliedReasoningManagedByConsole", flags).SetValue(form, true);
+                typeof(ControlForm).GetField("appliedReasoningEffort", flags).SetValue(form, "high");
+                typeof(ControlForm).GetField("selectedReasoningEffort", flags).SetValue(form, "low");
+                typeof(ControlForm).GetMethod("UpdateReasoningSelection", flags).Invoke(form, new object[] { false });
+                Assert((bool)typeof(ControlForm).GetField("reasoningPendingRestart", flags).GetValue(form),
+                    "ReasoningEffort: changing effort while running marks pending restart");
+                Assert(form.RestoreReasoningPreference("high") &&
+                    ReasoningEffort.ReadSavedPreference(engineSupported, ContextPresets.Inspect(modelQwen4), "q4") == "high",
+                    "ReasoningEffort: failed restart restores the prior preference on disk and in memory");
+                Assert(!(bool)typeof(ControlForm).GetField("reasoningPendingRestart", flags).GetValue(form),
+                    "ReasoningEffort: reverting back to active value clears pending restart immediately");
+
+                // Standby/stop reset clears applied reasoning state
+                typeof(ControlForm).GetMethod("ClearAppliedReasoningState", flags).Invoke(form, null);
+                Assert(!(bool)typeof(ControlForm).GetField("appliedReasoningManagedByConsole", flags).GetValue(form) &&
+                    !(bool)typeof(ControlForm).GetField("reasoningPendingRestart", flags).GetValue(form),
+                    "ReasoningEffort: ClearAppliedReasoningState clears managed & pending flags");
+
+                // 8. ShowReasoningMenu syncs stale chip when runtime directory is emptied while console is open
+                UiLanguage.SetCommitted(false);
+                string ephemeralRoot = Path.Combine(root, "engine-ephemeral");
+                WriteEngineReasoningFiles(ephemeralRoot, true);
+                typeof(ControlForm).GetField("running", flags).SetValue(form, false);
+                typeof(ControlForm).GetField("busy", flags).SetValue(form, false);
+                typeof(ControlForm).GetField("root", flags).SetValue(form, ephemeralRoot);
+                typeof(ControlForm).GetField("selectedModelPath", flags).SetValue(form, modelQwen4);
+                typeof(ControlForm).GetField("selectedModelAlias", flags).SetValue(form, "q4");
+                typeof(ControlForm).GetField("selectedReasoningEffort", flags).SetValue(form, "");
+                typeof(ControlForm).GetMethod("UpdateReasoningSelection", flags).Invoke(form, new object[] { false });
+                var rChipTyped = (ReasoningChip)rChip;
+                var footerLbl = (Label)typeof(ControlForm).GetField("footerLabel", flags).GetValue(form);
+                Assert(rChipTyped.Enabled && rChipTyped.ValueText == "原配置",
+                    "ReasoningEffort: chip starts enabled with 原配置 while runtime files exist");
+
+                // Simulate clearing the runtime directory underneath the open console
+                Directory.Delete(Path.Combine(ephemeralRoot, "serve"), true);
+                Directory.Delete(Path.Combine(ephemeralRoot, "data"), true);
+                typeof(ControlForm).GetMethod("ShowReasoningMenu", flags).Invoke(form, null);
+                Assert(!rChipTyped.Enabled && rChipTyped.ValueText == "—",
+                    "ReasoningEffort: ShowReasoningMenu immediately syncs chip to disabled '—' when runtime is missing (got enabled=" +
+                    rChipTyped.Enabled + " text=" + rChipTyped.ValueText + ")");
+                Assert(footerLbl.Text.IndexOf("serve/server.py", StringComparison.Ordinal) >= 0 &&
+                    footerLbl.Text.IndexOf("暂不支持", StringComparison.Ordinal) < 0,
+                    "ReasoningEffort: footer reports missing serve/server.py instead of unsupported engine (got: " + footerLbl.Text + ")");
+            }
+        }
+        finally
+        {
+            UiLanguage.SetCommitted(origEnglish);
+            Environment.SetEnvironmentVariable("BASALT_CONSOLE_TEST_PREFS", origOverride);
+            ReasoningEffort.ResetCachesForTests();
+        }
+    }
+
+    private static void MainWindowTopMostChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        bool origEnglish = UiLanguage.English;
+        try
+        {
+            UiLanguage.SetCommitted(false);
+            using (var sibling = new Form())
+            using (var form = new ControlForm())
+            {
+                var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", flags).GetValue(form)).Stop();
+                string isolatedPrefs = Path.Combine(root, "control_prefs.ini");
+                File.WriteAllText(isolatedPrefs, "ui_theme=dark\nmain_window_topmost=invalid_val\n", new UTF8Encoding(false));
+                typeof(ControlForm).GetField("prefsPath", flags).SetValue(form, isolatedPrefs);
+
+                // Corrupt/invalid value defaults to false
+                typeof(ControlForm).GetMethod("LoadPreferences", flags).Invoke(form, null);
+                Assert(!form.MainWindowTopMost && !form.TopMost,
+                    "TopMost: invalid main_window_topmost defaults to false");
+
+                // Place both windows offscreen for real Win32 WS_EX_TOPMOST & z-order check
+                sibling.FormBorderStyle = FormBorderStyle.FixedToolWindow;
+                sibling.StartPosition = FormStartPosition.Manual;
+                sibling.Bounds = new Rectangle(-30000, -30000, 300, 200);
+                sibling.Show();
+
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-30000, -30000);
+                form.Show();
+                Application.DoEvents();
+
+                Rectangle beforeBounds = form.Bounds;
+                Control beforeActive = form.ActiveControl;
+                var pinBtn = form.PinWindowButton;
+                var sideToggleBtn = form.SidebarToggleButton;
+                Assert(pinBtn != null && pinBtn.Visible && pinBtn.TabStop &&
+                    pinBtn.AccessibleRole == AccessibleRole.CheckButton,
+                    "TopMost: pinButton is visible, focusable, and uses CheckButton role");
+                Assert(sideToggleBtn != null && pinBtn.Left > sideToggleBtn.Right &&
+                    Math.Abs(pinBtn.Top - sideToggleBtn.Top) <= 2,
+                    "TopMost: pinButton sits in the expanded sidebar header to the right of sidebarToggle");
+
+                var overview = (Control)typeof(ControlForm).GetField("overviewButton", flags).GetValue(form);
+                Assert(pinBtn.OnSidebar && pinBtn.Width > pinBtn.Height && pinBtn.Right == overview.Right,
+                    "TopMost: labeled pin aligns with the navigation right edge");
+
+                // Toggle ON: sets WS_EX_TOPMOST, preserves bounds/location/focus, saves atomically
+                bool savedOn = form.SetMainWindowTopMost(true, true);
+                Assert(savedOn && form.TopMost && IsWindowTopMostNative(form.Handle),
+                    "TopMost: toggling on sets Win32 WS_EX_TOPMOST");
+                Assert(pinBtn.Pinned && form.Bounds == beforeBounds && ReferenceEquals(form.ActiveControl, beforeActive),
+                    "TopMost: toggling on does not move/resize window or steal focus");
+                Assert(IsWindowAbove(form.Handle, sibling.Handle),
+                    "TopMost: pinned main window sits above ordinary sibling window in Win32 z-order");
+                Assert(LauncherStorage.ReadValue(isolatedPrefs, "main_window_topmost") == "1" &&
+                    LauncherStorage.ReadValue(isolatedPrefs, "ui_theme") == "dark",
+                    "TopMost: atomic save writes main_window_topmost=1 without overwriting ui_theme");
+
+                // Toggle OFF: clears WS_EX_TOPMOST and saves 0
+                bool savedOff = form.SetMainWindowTopMost(false, true);
+                Assert(savedOff && !form.TopMost && !IsWindowTopMostNative(form.Handle) && !pinBtn.Pinned,
+                    "TopMost: toggling off clears Win32 WS_EX_TOPMOST");
+                Assert(LauncherStorage.ReadValue(isolatedPrefs, "main_window_topmost") == "0",
+                    "TopMost: atomic save writes main_window_topmost=0");
+
+                // Save failure: keeps session TopMost and reports inline warning
+                string badPrefsPath = Path.Combine(root, "readonly-dir-as-file");
+                Directory.CreateDirectory(badPrefsPath);
+                typeof(ControlForm).GetField("prefsPath", flags).SetValue(form, badPrefsPath);
+                bool savedFail = form.SetMainWindowTopMost(true, true);
+                var footer = (Label)typeof(ControlForm).GetField("footerLabel", flags).GetValue(form);
+                Assert(!savedFail && form.TopMost && !string.IsNullOrEmpty(footer.Text),
+                    "TopMost: failed save keeps session TopMost and shows inline warning");
+                typeof(ControlForm).GetField("prefsPath", flags).SetValue(form, isolatedPrefs);
+
+                // Persistent pinButton stays visible and clear of pageStatusButton on sub-pages
+                typeof(ControlForm).GetMethod("ShowSettingsDialog", flags).Invoke(form, null);
+                Application.DoEvents();
+                var headerPanel = (Control)typeof(ControlForm).GetField("pageHeaderPanel", flags).GetValue(form);
+                var statusBtn = (Control)typeof(ControlForm).GetField("pageStatusButton", flags).GetValue(form);
+                Rectangle statusRect = form.RectangleToClient(headerPanel.RectangleToScreen(statusBtn.Bounds));
+                Assert(pinBtn.Visible && !pinBtn.Bounds.IntersectsWith(statusRect),
+                    "TopMost: pinButton stays visible and clear of pageStatusButton on Settings page");
+                form.SetSidebarCollapsed(true);
+                Application.DoEvents();
+                statusRect = form.RectangleToClient(headerPanel.RectangleToScreen(statusBtn.Bounds));
+                Assert(!pinBtn.Visible && !pinBtn.TabStop &&
+                    Math.Abs(statusBtn.Right - headerPanel.Width) <= 1,
+                    "TopMost: pinButton hides when sidebar is collapsed and pageStatusButton stays right-aligned");
+                form.SetSidebarCollapsed(false);
+                Application.DoEvents();
+                Assert(pinBtn.Visible && pinBtn.TabStop && pinBtn.OnSidebar,
+                    "TopMost: pinButton reappears on expanded sidebar");
+
+                // PerformanceOverlayForm TopMost remains independent of main window unpin
+                form.SetMainWindowTopMost(false, false);
+                var overlayCtor = typeof(PerformanceOverlayForm).GetConstructor(
+                    BindingFlags.Instance | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+                using (var overlay = (PerformanceOverlayForm)overlayCtor.Invoke(null))
+                {
+                    Assert(overlay.TopMost && !form.TopMost,
+                        "TopMost: PerformanceOverlayForm remains independently TopMost when main unpins");
+                }
+            }
+        }
+        finally
+        {
+            UiLanguage.SetCommitted(origEnglish);
         }
     }
 }

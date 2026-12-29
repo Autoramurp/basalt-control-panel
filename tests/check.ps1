@@ -1,6 +1,6 @@
 param(
     [switch]$Tray,
-    [ValidateSet('All', 'Startup', 'Tuning', 'Engines')]
+    [ValidateSet('All', 'Startup', 'Tuning', 'Engines', 'Offline')]
     [string]$Suite = 'All',
     [string]$LogPath
 )

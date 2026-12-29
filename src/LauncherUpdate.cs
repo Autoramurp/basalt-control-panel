@@ -231,7 +231,7 @@ namespace BasaltLauncher
                 Version version = typeof(LauncherUpdateChecker).Assembly.GetName().Version;
                 if (version == null)
                 {
-                    return "3.1.30";
+                    return "3.1.31";
                 }
                 return version.Major + "." + version.Minor + "." + Math.Max(0, version.Build);
             }
@@ -250,6 +250,7 @@ namespace BasaltLauncher
         internal static LauncherReleaseInfo FetchLatestRelease(LauncherUpdateTarget target,
             CancellationToken cancel = default(CancellationToken))
         {
+            OfflineMode.AssertOutboundAllowed("检查控制台更新", LatestApi);
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Exception apiError = null;
             try
@@ -357,6 +358,7 @@ namespace BasaltLauncher
 
         private static LauncherReleaseInfo FetchLatestFromPageOnce(CancellationToken cancel)
         {
+            OfflineMode.AssertOutboundAllowed("检查控制台更新", RepositoryUrl + "/releases/latest");
             var request = (HttpWebRequest)WebRequest.Create(RepositoryUrl + "/releases/latest");
             request.UserAgent = "Basalt-Control-Panel/" + CurrentVersion;
             request.Accept = "text/html,application/xhtml+xml";
@@ -603,6 +605,7 @@ namespace BasaltLauncher
             {
                 return "";
             }
+            OfflineMode.AssertOutboundAllowed("获取控制台校验文件", url);
             return FetchText(url, "text/plain");
         }
 
@@ -637,6 +640,7 @@ namespace BasaltLauncher
 
         private static string FetchTextOnce(string url, string accept, CancellationToken cancel)
         {
+            OfflineMode.AssertOutboundAllowed("读取更新信息", url);
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/" + CurrentVersion;
