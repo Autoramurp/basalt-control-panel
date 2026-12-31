@@ -1649,6 +1649,8 @@ internal static string RunTitle(RunRecord run)
     {
         private readonly DarkScrollBar scrollBar = new DarkScrollBar();
         private readonly ToolTip hoverTip = new ToolTip();
+        private readonly System.Windows.Forms.Timer hoverTimer = new System.Windows.Forms.Timer();
+        private Point hoverPoint;
         private List<RunRecord> records = new List<RunRecord>();
         private int selectedIndex = -1;
         private int hoverIndex = -1;
@@ -1683,6 +1685,21 @@ internal static string RunTitle(RunRecord run)
             Controls.Add(scrollBar);
             RebuildFonts();
             UpdateScrollRange();
+            hoverTimer.Interval = B3Visuals.ToolTipInitialDelayMs;
+            B3Visuals.ApplyHoverDelay(hoverTip);
+            hoverTimer.Tick += delegate
+            {
+                hoverTimer.Stop();
+                if (string.IsNullOrEmpty(activeTooltip) || !Visible || !IsHandleCreated) return;
+                try
+                {
+                    hoverTip.SetToolTip(this, activeTooltip);
+                    hoverTip.Show(activeTooltip, this, hoverPoint.X, hoverPoint.Y, 8000);
+                }
+                catch
+                {
+                }
+            };
         }
 
         internal int SelectedIndex
@@ -1805,6 +1822,8 @@ internal static string RunTitle(RunRecord run)
                     boldFont.Dispose();
                     boldFont = null;
                 }
+                hoverTimer.Stop();
+                hoverTimer.Dispose();
                 if (hoverTip != null) hoverTip.Dispose();
             }
             base.Dispose(disposing);
@@ -2139,21 +2158,30 @@ internal static string RunTitle(RunRecord run)
                     }
                 }
             }
-            if (string.Equals(tip, activeTooltip, StringComparison.Ordinal)) return;
+            Point nextPoint = new Point(e.X + 12, e.Y + 18);
+            if (string.Equals(tip, activeTooltip, StringComparison.Ordinal))
+            {
+                hoverPoint = nextPoint;
+                return;
+            }
             activeTooltip = tip ?? "";
+            hoverTimer.Stop();
             try
             {
-                hoverTip.SetToolTip(this, activeTooltip);
-                if (string.IsNullOrEmpty(activeTooltip)) hoverTip.Hide(this);
-                else hoverTip.Show(activeTooltip, this, e.X + 12, e.Y + 18, 8000);
+                hoverTip.Hide(this);
+                hoverTip.SetToolTip(this, "");
             }
             catch
             {
             }
+            if (string.IsNullOrEmpty(activeTooltip)) return;
+            hoverPoint = nextPoint;
+            hoverTimer.Start();
         }
 
         private void ClearTooltip()
         {
+            hoverTimer.Stop();
             if (string.IsNullOrEmpty(activeTooltip)) return;
             activeTooltip = "";
             try
@@ -2178,6 +2206,7 @@ internal static string RunTitle(RunRecord run)
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
+            ClearTooltip();
             ScrollBy(-Math.Sign(e.Delta) * RowHeight * 3);
         }
 
@@ -2488,6 +2517,8 @@ internal static string RunTitle(RunRecord run)
 
         private readonly DarkScrollBar scrollBar = new DarkScrollBar();
         private readonly ToolTip hoverTip = new ToolTip();
+        private readonly System.Windows.Forms.Timer hoverTimer = new System.Windows.Forms.Timer();
+        private Point hoverPoint;
         private List<RunHistorySection> sections = new List<RunHistorySection>();
         private List<LayoutSection> layout = new List<LayoutSection>();
         private RunRecord record;
@@ -2527,6 +2558,21 @@ internal static string RunTitle(RunRecord run)
             Controls.Add(scrollBar);
             RebuildFonts();
             UpdateScrollRange();
+            hoverTimer.Interval = B3Visuals.ToolTipInitialDelayMs;
+            B3Visuals.ApplyHoverDelay(hoverTip);
+            hoverTimer.Tick += delegate
+            {
+                hoverTimer.Stop();
+                if (string.IsNullOrEmpty(activeTooltip) || !Visible || !IsHandleCreated) return;
+                try
+                {
+                    hoverTip.SetToolTip(this, activeTooltip);
+                    hoverTip.Show(activeTooltip, this, hoverPoint.X, hoverPoint.Y, 8000);
+                }
+                catch
+                {
+                }
+            };
         }
 
         internal bool Expanded
@@ -2621,6 +2667,8 @@ internal static string RunTitle(RunRecord run)
             if (disposing)
             {
                 ClearTooltip();
+                hoverTimer.Stop();
+                hoverTimer.Dispose();
                 hoverTip.Dispose();
                 if (boldFont != null) { boldFont.Dispose(); boldFont = null; }
                 if (titleFont != null) { titleFont.Dispose(); titleFont = null; }
@@ -2632,6 +2680,7 @@ internal static string RunTitle(RunRecord run)
 
         private void ClearTooltip()
         {
+            hoverTimer.Stop();
             activeTooltip = "";
             try
             {
@@ -2877,6 +2926,35 @@ internal static string RunTitle(RunRecord run)
                 {
                     y = Math.Max(0, y - SectionGap);
                 }
+                // Allocate spare height only after measuring wrapped rows. Keep the
+                // summary in the same position when extra sections are expanded.
+                int count = Math.Min(compactCount, nextLayout.Count);
+                int units = count * 2;
+                for (int i = 0; i < count; i++) units += nextLayout[i].Rows.Count;
+                int spare = ViewportHeight - toggleY - toggleHeight - RunHistoryPaint.Scale(this, 6);
+                int extra = Math.Min(RunHistoryPaint.Scale(this, 5), spare / Math.Max(1, units));
+                if (tight && extra > 0)
+                {
+                    int offset = 0;
+                    for (int i = 0; i < nextLayout.Count; i++)
+                    {
+                        LayoutSection item = nextLayout[i];
+                        item.Y += offset;
+                        if (i >= count) continue;
+                        item.TitleHeight += extra;
+                        int added = extra;
+                        foreach (LayoutRow row in item.Rows)
+                        {
+                            row.Y += added;
+                            row.Height += extra;
+                            added += extra;
+                        }
+                        item.Height += added;
+                        offset += added + extra;
+                    }
+                    toggleY += offset;
+                    y += offset;
+                }
                 totalHeight = Math.Max(0, y);
             }
             layout = nextLayout;
@@ -2905,6 +2983,7 @@ internal static string RunTitle(RunRecord run)
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
+            ClearTooltip();
             int step = Math.Max(Font.Height, RunHistoryPaint.Scale(this, 42));
             ScrollBy(-Math.Sign(e.Delta) * step * 2);
         }
@@ -2942,16 +3021,23 @@ internal static string RunTitle(RunRecord run)
                 Invalidate();
             }
             string tip = ToggleScreenRect().Contains(e.Location) ? "" : TooltipAt(e.Location);
-            if (!string.Equals(tip, activeTooltip, StringComparison.Ordinal))
+            Point nextPoint = new Point(e.X + 12, e.Y + 18);
+            if (string.Equals(tip, activeTooltip, StringComparison.Ordinal))
             {
-                activeTooltip = tip ?? "";
-                try
-                {
-                    hoverTip.SetToolTip(this, activeTooltip);
-                    if (!string.IsNullOrEmpty(activeTooltip)) hoverTip.Show(activeTooltip, this, e.X + 12, e.Y + 18, 8000);
-                }
-                catch { }
+                hoverPoint = nextPoint;
+                return;
             }
+            activeTooltip = tip ?? "";
+            hoverTimer.Stop();
+            try
+            {
+                hoverTip.Hide(this);
+                hoverTip.SetToolTip(this, "");
+            }
+            catch { }
+            if (string.IsNullOrEmpty(activeTooltip)) return;
+            hoverPoint = nextPoint;
+            hoverTimer.Start();
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -3455,6 +3541,7 @@ internal static string RunTitle(RunRecord run)
 
     internal sealed class RunHistoryDialog : B3PageControl, IB3ThemedForm
     {
+        private readonly FlatButton limitButton;
         private readonly RunHistoryStore store;
         private readonly Func<string> baseUrlProvider;
         private readonly Func<string> apiKeyProvider;
@@ -3491,7 +3578,7 @@ internal static string RunTitle(RunRecord run)
             baseUrlProvider = serverBaseUrlProvider;
             apiKeyProvider = serverApiKeyProvider;
             onBenchCompletedAsync = onBenchmarkCompletedAsync;
-            Text = UiLanguage.T("运行记录（最近 30 次）", "Run history (last 30)");
+            Text = UiLanguage.T("运行记录", "Run history");
             ClientSize = new Size(900, 600);
             MinimumSize = new Size(780, 500);
             StartPosition = FormStartPosition.CenterParent;
@@ -3505,6 +3592,18 @@ internal static string RunTitle(RunRecord run)
 
             if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
 
+            limitButton = MakeButton(UiLanguage.T("记录上限", "Run limit"), B3ButtonVariant.Secondary);
+            limitButton.Click += delegate {
+                using (var dialog = new RecordLimitDialog(true))
+                {
+                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                }
+                if (!store.ApplyLimit())
+                    UiPrompt.Show(this, UiLanguage.T("设置已保存，但未能清理旧记录。", "Limit saved, but older runs could not be removed."),
+                        Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Reload();
+            };
+            Controls.Add(limitButton);
             list = new RunHistoryListTable();
             list.Location = new Point(12, 12);
             list.Size = new Size(412, 536);
@@ -3523,6 +3622,7 @@ internal static string RunTitle(RunRecord run)
             statusLabel.Size = new Size(400, 32);
             statusLabel.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             statusLabel.AutoEllipsis = true;
+            statusLabel.TextChanged += delegate { LayoutPageForHost(); };
             statusLabel.TextAlign = ContentAlignment.MiddleLeft;
             statusLabel.ForeColor = RunHistoryPalette.Muted;
             statusLabel.BackColor = Color.Transparent;
@@ -3608,8 +3708,6 @@ internal static string RunTitle(RunRecord run)
             int W = ClientSize.Width;
             int H = ClientSize.Height;
             if (W <= 8 || H <= 8) return;
-            int logicalW = (int)Math.Floor(W / s);
-            bool compact = logicalW < 760;
             int pad = HistoryPx(IsHostedInWindow ? 2f : 12f, s);
             int gap = HistoryPx(8f, s);
             int groupGap = HistoryPx(14f, s);
@@ -3648,25 +3746,30 @@ internal static string RunTitle(RunRecord run)
 
             int top = pad;
             int contentBottom;
-            if (compact)
+            int statusWidth = TextRenderer.MeasureText(statusLabel.Text, statusLabel.Font).Width;
+            int limitW = MeasureButtonWidth(limitButton, HistoryPx(86f, s), s);
+            int statusX = pad + limitW + gap;
+            bool wrapLimit = statusX > clearX;
+            limitButton.SetBounds(pad, wrapLimit ? btnY - btnH - gap : btnY, limitW, btnH);
+            if (wrapLimit || statusWidth > clearX - statusX - gap)
             {
-                int statusH = HistoryPx(20f, s);
-                int statusY = btnY - HistoryPx(4f, s) - statusH;
-                statusLabel.SetBounds(pad, statusY, Math.Max(1, W - pad * 2), statusH);
+                int statusH = wrapLimit ? btnH : HistoryPx(20f, s);
+                int statusY = wrapLimit ? limitButton.Top : btnY - HistoryPx(4f, s) - statusH;
+                int x = wrapLimit ? statusX : pad;
+                statusLabel.SetBounds(x, statusY, Math.Max(1, W - x - pad), statusH);
                 contentBottom = statusY - HistoryPx(6f, s);
             }
             else
             {
-                statusLabel.SetBounds(pad, btnY,
-                    Math.Max(1, clearX - pad - gap), btnH);
+                statusLabel.SetBounds(statusX, btnY,
+                    Math.Max(1, clearX - statusX - gap), btnH);
                 contentBottom = btnY - HistoryPx(10f, s);
             }
             int contentH = Math.Max(HistoryPx(70f, s), contentBottom - top);
             int paneGap = HistoryPx(10f, s);
-            // Side-by-side split (~1:3): keep the left list wide enough for
-            // readable time/status/profile columns while reserving ~72-75% for details.
+            // Keep the three list columns readable and cap their share on wide windows.
             int availableW = Math.Max(2, W - pad * 2 - paneGap);
-            int listW = (int)Math.Round(availableW * 0.27f);
+            int listW = (int)Math.Round(availableW * 0.30f);
             int minListW = Math.Min(HistoryPx(190f, s), Math.Max(1, availableW / 3));
             int maxListW = HistoryPx(255f, s);
             listW = Math.Max(minListW, Math.Min(maxListW, listW));
@@ -3818,6 +3921,7 @@ internal static string RunTitle(RunRecord run)
             benchStepLabel = "";
             benchWatch = System.Diagnostics.Stopwatch.StartNew();
             benchButton.Text = UiLanguage.T("取消测试", "Cancel");
+            limitButton.Enabled = false;
             clearButton.Enabled = false;
             deleteButton.Enabled = false;
             exportButton.Enabled = false;
@@ -3862,6 +3966,7 @@ internal static string RunTitle(RunRecord run)
                 if (!IsDisposed)
                 {
                     benchButton.Text = UiLanguage.T("基准测试", "Benchmark");
+                    limitButton.Enabled = true;
                     clearButton.Enabled = records.Count > 0;
                     deleteButton.Enabled = records.Count > 0;
                     exportButton.Enabled = records.Count > 0;
@@ -3982,10 +4087,9 @@ internal static string RunTitle(RunRecord run)
             string legend = "";
             if (anyPartial) legend += UiLanguage.T(" · * 部分记录", " · * partial record");
             if (anyLegacy) legend += UiLanguage.T(" · † 旧记录：仅自然完成", " · † legacy: natural-complete only");
-            statusLabel.Text = records.Count > 0
-                ? UiLanguage.T("共 ", "") + records.Count.ToString(CultureInfo.InvariantCulture) +
-                  UiLanguage.T(" 条记录", " runs") + legend
-                : "";
+            statusLabel.Text = records.Count.ToString(CultureInfo.InvariantCulture) + " / " +
+                RecordLimit.Runs.Value.ToString(CultureInfo.InvariantCulture) +
+                UiLanguage.T(" 条记录", " runs") + legend;
         }
 
         private void ShowSelected()

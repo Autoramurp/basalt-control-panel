@@ -11,7 +11,7 @@ namespace BasaltLauncher
     internal static class UiZoom
     {
         internal const int DefaultPercent = 100;
-        private static readonly int[] steps = { 90, 100, 110, 125 };
+        private static readonly int[] steps = { 80, 90, 100, 110, 125, 150 };
         private static int percent = DefaultPercent;
 
         internal static int Percent { get { return percent; } }

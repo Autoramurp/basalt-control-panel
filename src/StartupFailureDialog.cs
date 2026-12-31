@@ -48,7 +48,7 @@ namespace BasaltLauncher
         private readonly FlatButton ok, log, copy;
 
         internal NoticeDialog(int width, int height, string title, string subtitle, string hardware,
-            string cause, IList<string> advice)
+            string cause, IList<string> advice, IList<NoticeLine> report = null)
         {
             NoticeTitle = title ?? "";
             Text = "Basalt · " + UiLanguage.T("错误", "Error");
@@ -62,7 +62,7 @@ namespace BasaltLauncher
             Font = B3Fonts.TextPx(12.5f, FontStyle.Regular);
             AutoScaleMode = AutoScaleMode.None;
             if (UiScale.AppIcon != null) Icon = UiScale.AppIcon;
-            Body = new NoticeText(title, subtitle, hardware, cause, advice) { BackColor = Color.Transparent };
+            Body = new NoticeText(title, subtitle, hardware, cause, advice, report) { BackColor = Color.Transparent };
             Controls.Add(Body);
             copy = MakeButton(this, UiLanguage.T("复制信息", "Copy"), false);
             copy.Click += delegate { CopyNotice(); };

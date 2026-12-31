@@ -20,7 +20,7 @@ namespace BasaltLauncher
             this.connectUri = connectUri ?? "";
             QrCodeMatrix matrix = QrCodeEncoder.Encode(this.connectUri);
 
-            Text = UiLanguage.T("扫码连接", "Scan to connect");
+            Text = UiLanguage.T("Kaelo 扫码连接", "Pair with Kaelo");
             ClientSize = new Size(348, 404);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -44,7 +44,7 @@ namespace BasaltLauncher
             title.ForeColor = DashboardPalette.Ink;
             title.BackColor = Color.Transparent;
             title.TextAlign = ContentAlignment.MiddleCenter;
-            title.Text = UiLanguage.T("扫码连接", "Scan to connect");
+            title.Text = UiLanguage.T("Kaelo 扫码连接", "Pair with Kaelo");
             Controls.Add(title);
 
             var qrCanvas = new QrCanvasControl(matrix);
@@ -141,8 +141,8 @@ namespace BasaltLauncher
             {
                 Clipboard.SetText(connectUri);
                 statusLabel.ForeColor = DashboardPalette.Green;
-                statusLabel.Text = UiLanguage.T("接入链接已复制，可直接发给手机端 kaelo 导入",
-                    "Connect link copied for kaelo import");
+                statusLabel.Text = UiLanguage.T("配对链接已复制",
+                    "Link copied");
             }
             catch (Exception ex)
             {
@@ -151,7 +151,7 @@ namespace BasaltLauncher
             }
         }
 
-        private sealed class QrCanvasControl : Control
+        internal sealed class QrCanvasControl : Control
         {
             private readonly QrCodeMatrix matrix;
 

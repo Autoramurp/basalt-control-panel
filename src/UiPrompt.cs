@@ -32,9 +32,10 @@ namespace BasaltLauncher
 
         internal static DialogResult Show(IWin32Window owner, string message, string title,
             MessageBoxButtons buttons = MessageBoxButtons.OK, MessageBoxIcon icon = MessageBoxIcon.Information,
-            MessageBoxDefaultButton focus = MessageBoxDefaultButton.Button1)
+            MessageBoxDefaultButton focus = MessageBoxDefaultButton.Button1,
+            string primaryButtonText = null, string cancelButtonText = null, string noButtonText = null)
         {
-            using (var prompt = new UiPrompt(message, title, buttons, icon, focus))
+            using (var prompt = new UiPrompt(message, title, buttons, icon, focus, primaryButtonText, cancelButtonText, noButtonText))
             {
                 IWin32Window topOwner = TopOwner(owner);
                 if (topOwner == null) prompt.StartPosition = FormStartPosition.CenterScreen;
@@ -43,7 +44,8 @@ namespace BasaltLauncher
         }
 
         internal UiPrompt(string message, string title, MessageBoxButtons buttons,
-            MessageBoxIcon icon, MessageBoxDefaultButton focus)
+            MessageBoxIcon icon, MessageBoxDefaultButton focus,
+            string primaryButtonText = null, string cancelButtonText = null, string noButtonText = null)
         {
             kind = icon;
             Text = "Basalt";
@@ -54,7 +56,35 @@ namespace BasaltLauncher
             AutoScaleMode = AutoScaleMode.None;
             BackColor = DashboardPalette.WorkspaceBack;
             Font = B3Fonts.TextPx(12.5f, FontStyle.Regular);
-            const int width = 360;
+            bool yesNo = buttons == MessageBoxButtons.YesNo || buttons == MessageBoxButtons.YesNoCancel;
+            bool cancel = buttons == MessageBoxButtons.OKCancel || buttons == MessageBoxButtons.YesNoCancel;
+            int count = 1 + (yesNo ? 1 : 0) + (cancel ? 1 : 0);
+            var results = new DialogResult[count];
+            var labels = new string[count];
+            bool customLabels = !string.IsNullOrEmpty(primaryButtonText) ||
+                !string.IsNullOrEmpty(cancelButtonText) || !string.IsNullOrEmpty(noButtonText);
+            int maxLabelWidth = 0;
+            for (int i = 0; i < count; i++)
+            {
+                DialogResult result = i == 0 ? (yesNo ? DialogResult.Yes : DialogResult.OK)
+                    : i == 1 && yesNo ? DialogResult.No : DialogResult.Cancel;
+                results[i] = result;
+                string label = result == DialogResult.Yes ? (string.IsNullOrEmpty(primaryButtonText) ? UiLanguage.T("是", "Yes") : primaryButtonText)
+                    : result == DialogResult.No
+                        ? (!string.IsNullOrEmpty(noButtonText) ? noButtonText
+                            : (string.IsNullOrEmpty(cancelButtonText) ? UiLanguage.T("否", "No") : cancelButtonText))
+                    : result == DialogResult.Cancel ? (string.IsNullOrEmpty(cancelButtonText) ? UiLanguage.T("取消", "Cancel") : cancelButtonText)
+                    : (string.IsNullOrEmpty(primaryButtonText) ? UiLanguage.T("确定", "OK") : primaryButtonText);
+                labels[i] = label;
+                if (customLabels)
+                    maxLabelWidth = Math.Max(maxLabelWidth, TextRenderer.MeasureText(label, Font).Width);
+            }
+            int buttonWidth = customLabels ? Math.Max(76, maxLabelWidth + 32) : 76;
+            int width = customLabels
+                ? Math.Min(680, Math.Max(380, count * buttonWidth + (count - 1) * 8 + 24))
+                : 380;
+            if (customLabels)
+                buttonWidth = Math.Min(buttonWidth, (width - 24 - (count - 1) * 8) / Math.Max(1, count));
             body = new NoticeText(title, null, null, message, null) {
                 BackColor = Color.Transparent,
                 Bounds = new Rectangle(54, 14, width - 54 - 12, 110),
@@ -62,26 +92,17 @@ namespace BasaltLauncher
             };
             Controls.Add(body);
             body.Reflow(1f, true);
-            int height = Math.Min(190, Math.Max(36, body.ContentHeight + 4));
+            int height = Math.Min(230, Math.Max(36, body.ContentHeight + 4));
             body.Height = height;
             body.Reflow(1f, true);
             int buttonTop = 14 + height + 14;
-            int buttonWidth = 76;
             int buttonHeight = 30;
             ClientSize = new Size(width, buttonTop + buttonHeight + 12);
-            bool yesNo = buttons == MessageBoxButtons.YesNo || buttons == MessageBoxButtons.YesNoCancel;
-            bool cancel = buttons == MessageBoxButtons.OKCancel || buttons == MessageBoxButtons.YesNoCancel;
-            int count = 1 + (yesNo ? 1 : 0) + (cancel ? 1 : 0);
             int index = focus == MessageBoxDefaultButton.Button2 && count > 1 ? 1 : 0;
             for (int i = 0; i < count; i++)
             {
-                DialogResult result = i == 0 ? (yesNo ? DialogResult.Yes : DialogResult.OK)
-                    : i == 1 && yesNo ? DialogResult.No : DialogResult.Cancel;
-                string label = result == DialogResult.Yes ? UiLanguage.T("是", "Yes")
-                    : result == DialogResult.No ? UiLanguage.T("否", "No")
-                    : result == DialogResult.Cancel ? UiLanguage.T("取消", "Cancel")
-                    : UiLanguage.T("确定", "OK");
-                var button = NoticeDialog.MakeButton(this, label, i == index);
+                DialogResult result = results[i];
+                var button = NoticeDialog.MakeButton(this, labels[i], i == index);
                 int left = width - 12 - (count - i) * buttonWidth - (count - 1 - i) * 8;
                 button.SetBounds(left, buttonTop, buttonWidth, buttonHeight);
                 button.TabIndex = i;

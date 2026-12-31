@@ -798,7 +798,8 @@ namespace BasaltLauncher
                 {
                     try
                     {
-                        InstallRequirements(uvExe, python, root, requirements, progress, operationId, cancel);
+                        InstallRequirements(uvExe, python, root, requirements, progress, operationId, cancel,
+                            staged && update != null);
                     }
                     catch (SetupException failure)
                     {
@@ -828,7 +829,7 @@ namespace BasaltLauncher
                     if (pythonReused)
                         throw new SetupException(InstallFailureKind.CudaLoad, SetupStage.Cuda,
                             "运行库状态已变化，请重试修复：" + cuda.Detail, null);
-                    InstallCuda(uvExe, python, root, progress, operationId, cancel);
+                    InstallCuda(uvExe, python, root, progress, operationId, cancel, staged && update != null);
                     cuda = CheckCuda(python, root);
                     if (!cuda.Ready)
                     {
@@ -1723,7 +1724,8 @@ namespace BasaltLauncher
         // Dependencies and CUDA packages
         // -----------------------------------------------------------------
         private static void InstallRequirements(string uvExe, string python, string root,
-            string requirements, Action<SetupProgressUpdate> progress, string operationId, CancellationToken cancel)
+            string requirements, Action<SetupProgressUpdate> progress, string operationId, CancellationToken cancel,
+            bool stagedUpdate)
         {
             string manifest = Path.GetFileName(requirements);
             Step(progress, 5, "正在读取 Python 依赖列表", 0.1, null, manifest);
@@ -1741,7 +1743,7 @@ namespace BasaltLauncher
                     installFile = strippedTemp;
                 }
                 InstallPackages(uvExe, python, root, "-r " + Quote(installFile), progress, 5,
-                    "Python 依赖", operationId, 0.35, 0.95, cancel);
+                    "Python 依赖", operationId, 0.35, 0.95, cancel, null, stagedUpdate && !isReqTxt);
             }
             finally
             {
@@ -1807,7 +1809,7 @@ namespace BasaltLauncher
         }
 
         private static void InstallCuda(string uvExe, string python, string root,
-            Action<SetupProgressUpdate> progress, string operationId, CancellationToken cancel)
+            Action<SetupProgressUpdate> progress, string operationId, CancellationToken cancel, bool stagedUpdate)
         {
             Step(progress, 6, "正在检查 CUDA 运行库", 0.1, null, "cudart / cuBLAS");
             if (TargetArchitecture == WindowsArchitectureKind.Arm64)
@@ -1851,7 +1853,7 @@ namespace BasaltLauncher
                 "--reinstall-package nvidia-cuda-runtime --reinstall-package nvidia-cublas " +
                 "nvidia-cuda-runtime==" + CudaRuntimeVersion + " nvidia-cublas==" + CublasVersion,
                 progress, 6, "CUDA 运行库", operationId, 0.4, 0.85, cancel,
-                DownloadMirrors.CudaPypiIndexes());
+                DownloadMirrors.CudaPypiIndexes(), stagedUpdate);
             Step(progress, 6, "CUDA 组件已安装", 0.9, null, "cudart / cuBLAS");
         }
 
@@ -1905,7 +1907,7 @@ namespace BasaltLauncher
         private static void InstallPackages(string uvExe, string python, string root,
             string packageArgs, Action<SetupProgressUpdate> progress, int step, string component,
             string operationId, double start, double end, CancellationToken cancel,
-            IList<DownloadEndpoint> indexOverride = null)
+            IList<DownloadEndpoint> indexOverride = null, bool preferCache = false)
         {
             var indexes = indexOverride ?? DownloadMirrors.PypiIndexes();
             string forcedIndex = Environment.GetEnvironmentVariable("UV_DEFAULT_INDEX");
@@ -1955,6 +1957,25 @@ namespace BasaltLauncher
                 }
                 args += " " + packageArgs;
 
+                // The new venv remains isolated by manifest, lock and architecture.
+                // Try the selected index's wheel cache without refreshing metadata.
+                if (preferCache && i == 0 && !noIndex)
+                {
+                    Step(progress, step, "正在检查本机依赖缓存", start, null, component);
+                    var elapsed = Stopwatch.StartNew();
+                    CommandResult cached = RunCommand(uvExe, args + " --offline --no-build", root,
+                        null, 30000, null, cancel);
+                    bool hit = !cached.TimedOut && cached.ExitCode == 0;
+                    DiagnosticsLog.Info(DiagnosticsArea.Environment, "安装 Basalt 环境", component,
+                        (hit ? "已使用本机依赖缓存" : "缓存安装未完成，继续常规安装") +
+                        " · " + elapsed.ElapsedMilliseconds + " ms");
+                    if (hit)
+                    {
+                        Step(progress, step, "已从本机缓存安装 " + component, end, "已复用本机依赖缓存", component);
+                        return;
+                    }
+                    Step(progress, step, "正在安装 " + component, start, null, component, indexName);
+                }
                 if (i > 0)
                 {
                     Step(progress, step, "正在切换到" + indexName, null, null, component);

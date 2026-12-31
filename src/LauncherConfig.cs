@@ -646,7 +646,7 @@ namespace BasaltLauncher
                     if (peerPair) resident = 0;
                 }
                 if (resident > 0) SetEngineValue(selected, engine, "kv-resident", resident);
-                else SetEngineValue(selected, engine, "kv-resident", null);
+                else if (!EngineTuning.IsMuse(info)) SetEngineValue(selected, engine, "kv-resident", null);
 
                 if (BasaltModelInspector.SupportsExpertResidency(info))
                 {
@@ -1188,7 +1188,18 @@ namespace BasaltLauncher
                 }
             }
 
-            if (!BasaltModelInspector.CanUseKvResident(info, kv))
+            if (EngineTuning.IsMuse(info))
+            {
+                object museValue;
+                bool hasMuseValue = selected.TryGetValue("kv-resident", out museValue);
+                if (!hasMuseValue) hasMuseValue = engine.TryGetValue("kv-resident", out museValue);
+                string mode = EngineTuning.NormalizeMuseResident(museValue);
+                selected.Remove("kv-resident");
+                engine.Remove("kv-resident");
+                if (hasMuseValue && mode.Length > 0)
+                    engine["kv-resident"] = mode;
+            }
+            else if (!BasaltModelInspector.CanUseKvResident(info, kv))
             {
                 selected.Remove("kv-resident");
                 engine.Remove("kv-resident");

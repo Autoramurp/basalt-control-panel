@@ -6,9 +6,23 @@ using System.Windows.Forms;
 
 namespace BasaltLauncher
 {
+    internal enum NoticeRole { Title, Subtitle, Hardware, Cause, PromptCause, Advice, Normal, Muted, Success, Warning, Error, Section }
+
+    internal sealed class NoticeLine
+    {
+        internal readonly string Text;
+        internal readonly NoticeRole Role;
+
+        internal NoticeLine(string text, NoticeRole role = NoticeRole.Normal)
+        {
+            Text = text;
+            Role = role;
+        }
+    }
+
     internal sealed class NoticeText : Control
     {
-        private enum NoticeRole { Title, Subtitle, Hardware, Cause, PromptCause, Advice }
+        private readonly IList<NoticeLine> report;
 
         private sealed class Row
         {
@@ -31,8 +45,9 @@ namespace BasaltLauncher
         internal int ContentHeight { get; private set; }
         internal int FirstLine { get { return bar.Value; } }
 
-        internal NoticeText(string title, string subtitle, string hardware, string cause, IList<string> advice)
+        internal NoticeText(string title, string subtitle, string hardware, string cause, IList<string> advice, IList<NoticeLine> report = null)
         {
+            this.report = report;
             this.title = title;
             this.subtitle = subtitle;
             this.hardware = hardware;
@@ -42,6 +57,7 @@ namespace BasaltLauncher
             DoubleBuffered = true;
             TabStop = true;
             var summary = new List<string> { title, subtitle, hardware, cause };
+            if (report != null) foreach (var line in report) summary.Add(line.Text);
             if (advice != null) summary.AddRange(advice);
             summary.RemoveAll(string.IsNullOrWhiteSpace);
             AccessibleName = string.Join(Environment.NewLine, summary);
@@ -71,7 +87,17 @@ namespace BasaltLauncher
             using (Graphics measure = IsHandleCreated ? CreateGraphics() : null)
             {
                 Add(title, Face(14f, scale, true), NoticeRole.Title, 0, measure);
-                Add(subtitle, normal, NoticeRole.Subtitle, 1, measure);
+                Add(subtitle, normal, report == null ? NoticeRole.Subtitle : NoticeRole.Muted, 1, measure);
+                if (report != null)
+                {
+                    var heading = Face(9f, scale, true);
+                    foreach (var line in report)
+                    {
+                        bool section = line.Role == NoticeRole.Section;
+                        Add(line.Text, section ? heading : normal, line.Role,
+                            section ? 8 : (line == report[0] ? 6 : 2), measure);
+                    }
+                }
                 Add(hardware, Face(8f, scale, false), NoticeRole.Hardware, 0, measure);
                 Add(cause, Face(9.6f, scale, false), prompt ? NoticeRole.PromptCause : NoticeRole.Cause, prompt ? 11 : 5, measure);
                 if (advice != null)
@@ -143,6 +169,11 @@ namespace BasaltLauncher
         {
             switch (role)
             {
+                case NoticeRole.Success: return DashboardPalette.Green;
+                case NoticeRole.Warning: return DashboardPalette.Warning;
+                case NoticeRole.Error: return DashboardPalette.Red;
+                case NoticeRole.Muted: return DashboardPalette.Muted;
+                case NoticeRole.Section:
                 case NoticeRole.Title: return DashboardPalette.Ink;
                 case NoticeRole.Subtitle: return DashboardPalette.Warning;
                 case NoticeRole.Hardware: return DashboardPalette.Muted;

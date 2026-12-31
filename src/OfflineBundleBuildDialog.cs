@@ -187,10 +187,9 @@ namespace BasaltLauncher
             progressLabel = AddLabel(this, "", 20, 450, 660, 20, 11f, false, DashboardPalette.Muted);
             progressLabel.AutoEllipsis = true;
             statusToolTip = new ToolTip();
-            statusToolTip.AutoPopDelay = 20000;
-            statusToolTip.InitialDelay = 300;
-            statusToolTip.ReshowDelay = 100;
             statusToolTip.ShowAlways = true;
+            statusToolTip.AutoPopDelay = 20000;
+            B3Visuals.ApplyHoverDelay(statusToolTip);
 
             openOutputButton = MakeButton(UiLanguage.T("打开输出位置", "Open output"), 20, 478, 124, 30, B3ButtonVariant.Secondary);
             openOutputButton.Visible = false;

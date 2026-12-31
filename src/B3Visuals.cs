@@ -992,13 +992,23 @@ namespace BasaltLauncher
 
     internal static class B3Visuals
     {
+        internal const int ToolTipInitialDelayMs = 2500;
+        internal const int ToolTipReshowDelayMs = 2500;
+        internal const int ToolTipAutoPopDelayMs = 12000;
+
+        internal static void ApplyHoverDelay(ToolTip tip)
+        {
+            if (tip == null) return;
+            tip.InitialDelay = ToolTipInitialDelayMs;
+            tip.ReshowDelay = ToolTipReshowDelayMs;
+        }
+
         internal static ToolTip CreateToolTip()
         {
             var tip = new ToolTip();
             tip.OwnerDraw = true;
-            tip.InitialDelay = 380;
-            tip.ReshowDelay = 120;
-            tip.AutoPopDelay = 12000;
+            ApplyHoverDelay(tip);
+            tip.AutoPopDelay = ToolTipAutoPopDelayMs;
             tip.Popup += delegate(object sender, PopupEventArgs e)
             {
                 ToolTip self = sender as ToolTip;

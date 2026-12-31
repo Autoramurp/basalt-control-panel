@@ -16,6 +16,7 @@ namespace BasaltLauncher
         private EngineChannelSnapshot knownEngineChannel;
         private string knownEngineVersion;
         private string lastEngineFingerprint = "";
+        private string loadedModelFoldersKey = "";
         private readonly List<ModelRow> officialRows = new List<ModelRow>();
         private readonly List<ModelRow> communityRows = new List<ModelRow>();
         private List<ModelFamilyGroup> officialGroups = new List<ModelFamilyGroup>();
@@ -47,9 +48,38 @@ namespace BasaltLauncher
         private readonly FlatButton sortButton;
         private readonly FlatButton checkButton;
         private readonly FlatButton openFolderButton;
+        private readonly FlatButton modelFoldersButton;
         private readonly FlatButton pauseButton;
         private readonly FlatButton closeButton;
+        private readonly FlatButton returnWizardButton;
+        private Action returnWizardCallback;
+        private Action pendingFolderChange;
+        internal static event Action DownloadStateChanged;
+        internal string LastDownloadedPath { get; private set; }
+        internal bool HasWizardReturn { get { return returnWizardCallback != null; } }
+
+        internal bool DownloadingTo(string folder)
+        {
+            return activeDownloadEntry != null && string.Equals(
+                LauncherStorage.NormalizeConfiguredDirectory(modelsFolder),
+                LauncherStorage.NormalizeConfiguredDirectory(folder), StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal bool DownloadingElsewhere(string folder)
+        {
+            return activeDownloadEntry != null && !DownloadingTo(folder);
+        }
+
+        private static void NotifyDownloadState()
+        {
+            Action handler = DownloadStateChanged;
+            if (handler != null) { try { handler(); } catch { } }
+        }
         private OptionPopup activePopup;
+
+        // Raised after a model download finishes and passes verification.
+        // Parameter is the models folder it was downloaded into.
+        internal static event Action<string> ModelDownloaded;
 
         private CancellationTokenSource download;
         private ModelRow activeRow;
@@ -369,6 +399,12 @@ namespace BasaltLauncher
             checkButton.Enabled = !OfflineMode.IsEnabled;
             Controls.Add(checkButton);
 
+            modelFoldersButton = MakeFooterButton(UiLanguage.T("管理模型目录", "Manage folders"),
+                304, 452, 116);
+            modelFoldersButton.Icon = FlatIcon.Folder;
+            modelFoldersButton.Click += delegate { OpenModelFoldersDialog(); };
+            Controls.Add(modelFoldersButton);
+
             pauseButton = MakeFooterButton(UiLanguage.T("暂停", "Pause"), 476, 452, 82);
             pauseButton.ForeColor = DashboardPalette.Warning;
             pauseButton.BorderColor = DashboardPalette.WarningBorder;
@@ -397,6 +433,18 @@ namespace BasaltLauncher
                 }
             };
             Controls.Add(closeButton);
+
+            returnWizardButton = MakeFooterButton(
+                UiLanguage.T("返回配置向导", "Back to setup wizard"), 0, 452, 136);
+            returnWizardButton.B3Variant = B3ButtonVariant.Primary;
+            returnWizardButton.Visible = false;
+            returnWizardButton.Click += delegate
+            {
+                Action callback = returnWizardCallback;
+                if (callback != null) callback();
+                else Close();
+            };
+            Controls.Add(returnWizardButton);
 
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
@@ -451,6 +499,7 @@ namespace BasaltLauncher
             };
 
             RefreshFitContext();
+            loadedModelFoldersKey = ComputeModelFoldersKey();
             RebuildRowsFromCatalog(null, false);
             ShowPage(false);
         }
@@ -500,7 +549,7 @@ namespace BasaltLauncher
             string r = string.IsNullOrWhiteSpace(rootPath) ? "" : EngineChannelDetector.NormalizeRoot(rootPath);
             string f = string.IsNullOrWhiteSpace(folderPath) ? "" : LauncherStorage.NormalizeConfiguredDirectory(folderPath);
             string k = ch != null && ch.HasEngine
-                ? ch.ChannelKey + "|" + ch.State + "|" + ch.DisplayVersion + "|" + ch.SourceTag
+                ? ch.ChannelKey + "|" + ch.State + "|" + ch.DisplayVersion + "|" + ch.SourceTag + "|" + ch.ProbeSucceeded + "|" + ch.ProbeVersion + "|" + ch.HintKind
                 : "none";
             string v = (version ?? "").Trim();
             return r + "|" + f + "|" + k + "|" + v;
@@ -515,6 +564,14 @@ namespace BasaltLauncher
                 LauncherStorage.NormalizeConfiguredDirectory(modelsFolder),
                 LauncherStorage.NormalizeConfiguredDirectory(nextFolder),
                 StringComparison.OrdinalIgnoreCase);
+            // The worker, cancellation cleanup and completion all use the same directory.
+            pendingFolderChange = null;
+            if (folderChanged && activeDownloadEntry != null)
+            {
+                pendingFolderChange = delegate { RefreshForEngineChange(newEngineRoot,
+                    nextFolder, newKnownChannel, newKnownVersion); };
+                return;
+            }
             string fp = BuildEngineFingerprint(newEngineRoot, nextFolder, newKnownChannel, newKnownVersion);
             if (!folderChanged && string.Equals(fp, lastEngineFingerprint, StringComparison.OrdinalIgnoreCase))
             {
@@ -522,6 +579,7 @@ namespace BasaltLauncher
             }
             engineRoot = newEngineRoot;
             modelsFolder = nextFolder;
+            loadedModelFoldersKey = ComputeModelFoldersKey();
             knownEngineChannel = newKnownChannel;
             knownEngineVersion = newKnownVersion ?? "";
             Dictionary<string, string> keptVariants = CaptureSelectedVariants();
@@ -537,18 +595,53 @@ namespace BasaltLauncher
             LayoutForPageSize();
         }
 
+        // When opened from the setup wizard, show a dedicated button that
+        // returns to the still-open wizard without cancelling downloads.
+        internal void SetWizardReturnContext(Action onReturn)
+        {
+            if (IsDisposed || Disposing) return;
+            returnWizardCallback = onReturn;
+            closeButton.Visible = onReturn == null || activeDownloadEntry != null;
+            if (returnWizardButton != null && !returnWizardButton.IsDisposed)
+            {
+                returnWizardButton.Visible = onReturn != null;
+                returnWizardButton.Text = UiLanguage.T("返回配置向导", "Back to setup wizard");
+            }
+            LayoutForPageSize();
+        }
+
+        protected override void OnPageShownAgain()
+        {
+            base.OnPageShownAgain();
+            if (!string.Equals(loadedModelFoldersKey, ComputeModelFoldersKey(),
+                    StringComparison.Ordinal))
+            {
+                RefreshModelFoldersNow();
+            }
+            if (returnWizardCallback != null && returnWizardButton != null &&
+                !returnWizardButton.IsDisposed)
+            {
+                returnWizardButton.Text = UiLanguage.T("返回配置向导", "Back to setup wizard");
+                LayoutForPageSize();
+            }
+        }
+
         private void UpdateEngineBanner()
         {
             if (engineBanner == null || engineBanner.IsDisposed || engineBannerLabel == null) return;
             bool configured = fitContext != null && fitContext.EngineConfigured;
-            engineBanner.Visible = !configured;
-            if (configured)
+            bool preview = configured && fitContext.CanPreviewInstalledEngine;
+            engineBanner.Visible = !configured || preview;
+            if (configured && !preview)
             {
                 engineBannerLabel.Text = "";
                 return;
             }
             engineBannerLabel.ForeColor = DashboardPalette.Muted;
-            engineBannerLabel.Text = UiLanguage.T("未配置引擎，仅按硬件预览", "No engine set · hardware preview");
+            engineBannerLabel.Text = preview
+                ? UiLanguage.T("引擎已安装，按版本和硬件预估 · 点击左下角引擎版本核验渠道",
+                    "Engine installed · estimates use version and hardware. Click the engine version to verify.")
+                : UiLanguage.T("未配置引擎，仅按硬件预览", "No engine set · hardware preview");
             LayoutEngineBanner();
         }
 
@@ -597,10 +690,11 @@ namespace BasaltLauncher
                 return ModelCatalogGrouping.ReadVariantPreference(key);
             };
 
+            List<string> modelFolders = ModelFolders();
             officialGroups = ModelCatalogGrouping.BuildGroups(
-                ModelCatalog.ForPage(false), modelsFolder, prefReader);
+                ModelCatalog.ForPage(false), modelFolders, prefReader);
             communityGroups = ModelCatalogGrouping.BuildGroups(
-                ModelCatalog.ForPage(true), modelsFolder, prefReader);
+                ModelCatalog.ForPage(true), modelFolders, prefReader);
 
             ClearPagePanel(officialPagePanel, officialRows);
             ClearPagePanel(communityPagePanel, communityRows);
@@ -740,6 +834,54 @@ namespace BasaltLauncher
             }, this));
         }
 
+        private List<string> ModelFolders()
+        {
+            return ModelDirectories.GetScanFoldersForPrimary(modelsFolder);
+        }
+
+        private string FindInstalledFolder(ModelCatalogEntry entry)
+        {
+            List<string> folders = ModelFolders();
+            return ModelCatalogGrouping.FindInstalledFolder(entry, folders);
+        }
+
+        private bool IsPrimaryFolder(string folder)
+        {
+            return !string.IsNullOrWhiteSpace(folder) && string.Equals(
+                LauncherStorage.NormalizeConfiguredDirectory(folder),
+                LauncherStorage.NormalizeConfiguredDirectory(modelsFolder),
+                StringComparison.OrdinalIgnoreCase);
+        }
+
+        private string ComputeModelFoldersKey()
+        {
+            return string.Join("\n", ModelFolders());
+        }
+
+        private void OpenModelFoldersDialog()
+        {
+            using (var dialog = new ModelDirectoriesDialog(modelsFolder))
+            {
+                dialog.ShowDialog(UiPrompt.TopOwner(this));
+                // Changes are saved immediately by the dialog, even if the user
+                // dismisses it with the title-bar X button.
+                if (!dialog.Changed) return;
+            }
+            RefreshModelFoldersNow();
+            RefreshFitContext();
+            LayoutForPageSize();
+            footerStatus.ForeColor = DashboardPalette.Green;
+            footerStatus.Text = UiLanguage.T("模型目录已更新", "Model folders updated");
+        }
+
+        private void RefreshModelFoldersNow()
+        {
+            SetupWizardForm.InvalidateModelScanCache();
+            loadedModelFoldersKey = ComputeModelFoldersKey();
+            Dictionary<string, string> keptVariants = CaptureSelectedVariants();
+            RebuildRowsFromCatalog(keptVariants, true);
+        }
+
         internal void ClearFilters()
         {
             searchQuery = "";
@@ -761,7 +903,7 @@ namespace BasaltLauncher
 
             List<ModelFamilyGroup> matched = ModelLibraryQuery.Apply(
                 activeGroups, searchQuery, currentFilter, currentSort,
-                modelsFolder, activeKey, GetFit);
+                ModelFolders(), activeKey, GetFit);
 
             var visibleRows = new List<ModelRow>(matched.Count);
             var matchedSet = new HashSet<ModelFamilyGroup>(matched);
@@ -835,7 +977,7 @@ namespace BasaltLauncher
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            if (rowsPanel == null || scrollBar == null || footerStatus == null) return;
+            if (rowsPanel == null || scrollBar == null || footerStatus == null || returnWizardButton == null) return;
             LayoutForPageSize();
             ResizeRows();
         }
@@ -940,35 +1082,40 @@ namespace BasaltLauncher
             subtitleLabel.SetBounds(pad, ScalePx(hasBanner ? 94f : 72f, s), contentW, ScalePx(18f, s));
 
             int top = ScalePx(hasBanner ? (hasSubtitle ? 114f : 96f) : (hasSubtitle ? 94f : 74f), s);
-            int bottomReserve = ScalePx(showProgress ? 84f : 56f, s);
-            int rowsH = Math.Max(ScalePx(120f, s), H - top - bottomReserve);
-            rowsPanel.SetBounds(pad, top, rowsW, rowsH);
-            scrollBar.SetBounds(rowsPanel.Right + ScalePx(5f, s), top, ScalePx(10f, s), rowsH);
-
+            int gap = ScalePx(8f, s);
             int btnH = ScalePx(32f, s);
             int btnY = H - ScalePx(4f, s) - btnH;
-            int footerY = showProgress ? (H - ScalePx(82f, s)) : (btnY - ScalePx(22f, s));
+            int openW = Math.Max(ScalePx(120f, s), ButtonTextWidth(openFolderButton) + ScalePx(24f, s));
+            int checkW = Math.Max(ScalePx(96f, s), ButtonTextWidth(checkButton) + ScalePx(24f, s));
+            int foldersW = Math.Max(ScalePx(108f, s), ButtonTextWidth(modelFoldersButton) + ScalePx(24f, s));
+            int closeW = Math.Max(ScalePx(96f, s), ButtonTextWidth(closeButton) + ScalePx(24f, s));
+            int pauseW = Math.Max(ScalePx(74f, s), ButtonTextWidth(pauseButton) + ScalePx(24f, s));
+            int returnW = Math.Max(ScalePx(128f, s), ButtonTextWidth(returnWizardButton) + ScalePx(28f, s));
+            int right = pad + contentW;
+            if (HasWizardReturn)
+            {
+                returnWizardButton.SetBounds(right - returnW, btnY, returnW, btnH);
+                right -= returnW + gap;
+            }
+            closeButton.SetBounds(right - closeW, btnY, closeW, btnH);
+            if (!HasWizardReturn || activeDownloadEntry != null || pauseButton.Visible)
+                right -= closeW + gap;
+            pauseButton.SetBounds(right - pauseW, btnY, pauseW, btnH);
+            if (pauseButton.Visible) right -= pauseW + gap;
+            int extra = pad + openW + gap + checkW + gap + foldersW > right ? btnH + gap : 0;
+            openFolderButton.SetBounds(pad, btnY - extra, openW, btnH);
+            checkButton.SetBounds(pad + openW + gap, btnY - extra, checkW, btnH);
+            modelFoldersButton.SetBounds(pad + openW + gap + checkW + gap, btnY - extra, foldersW, btnH);
+
+            int footerY = btnY - extra - ScalePx(showProgress ? 46f : 24f, s);
+            int rowsH = Math.Max(ScalePx(48f, s), footerY - top - ScalePx(4f, s));
+            rowsPanel.SetBounds(pad, top, rowsW, rowsH);
+            scrollBar.SetBounds(rowsPanel.Right + ScalePx(5f, s), top, ScalePx(10f, s), rowsH);
             footerStatus.SetBounds(pad, footerY, contentW, ScalePx(18f, s));
             int amountW = (int)(contentW * 0.55f);
             downloadAmount.SetBounds(pad, footerY, amountW, ScalePx(18f, s));
             downloadRate.SetBounds(pad + amountW, footerY, contentW - amountW, ScalePx(18f, s));
-            progressBar.SetBounds(pad, btnY - ScalePx(20f, s), contentW, ScalePx(8f, s));
-            int openW = ScalePx(140f, s);
-            int checkW = ScalePx(116f, s);
-            int closeW = ScalePx(110f, s);
-            if (openFolderButton != null)
-                openW = Math.Max(openW, ButtonTextWidth(openFolderButton) + ScalePx(28f, s));
-            checkW = Math.Max(checkW, ButtonTextWidth(checkButton) + ScalePx(28f, s));
-            closeW = Math.Max(closeW, ButtonTextWidth(closeButton) + ScalePx(28f, s));
-            if (openFolderButton != null)
-                openFolderButton.SetBounds(pad, btnY, openW, btnH);
-            checkButton.SetBounds(pad + openW + ScalePx(12f, s), btnY, checkW, btnH);
-            closeButton.SetBounds(pad + contentW - closeW, btnY, closeW, btnH);
-            if (pauseButton != null)
-            {
-                int pauseW = Math.Max(ScalePx(74f, s), ButtonTextWidth(pauseButton) + ScalePx(24f, s));
-                pauseButton.SetBounds(closeButton.Left - ScalePx(8f, s) - pauseW, btnY, pauseW, btnH);
-            }
+            progressBar.SetBounds(pad, btnY - extra - ScalePx(20f, s), contentW, ScalePx(8f, s));
             PositionRuntimeStatus();
         }
 
@@ -1049,7 +1196,7 @@ namespace BasaltLauncher
             for (int i = 0; i < variants.Count; i++)
             {
                 ModelCatalogEntry v = variants[i];
-                bool installed = v.IsInstalled(modelsFolder);
+                bool installed = FindInstalledFolder(v) != null;
                 bool active = busy && activeDownloadEntry != null &&
                     string.Equals(activeDownloadEntry.Key, v.Key, StringComparison.OrdinalIgnoreCase);
                 string tag = active ? UiLanguage.T(" · 下载中", " · Downloading")
@@ -1088,7 +1235,7 @@ namespace BasaltLauncher
                     }
                     RefreshFitContext();
                     RefreshRows();
-                });
+                }, ModelFolders());
         }
 
         private void ShowPage(bool community)
@@ -1256,8 +1403,10 @@ namespace BasaltLauncher
                 bool anotherVariantDownloading = busy && activeKey != null &&
                     !isThisDownloading && row.Group.FindVariantIndex(activeKey) >= 0;
 
-                bool installed = entry.IsInstalled(modelsFolder);
-                bool update = installed && entry.HasUpdate(modelsFolder);
+                string installedFolder = FindInstalledFolder(entry);
+                bool installed = installedFolder != null;
+                bool update = installed && IsPrimaryFolder(installedFolder) &&
+                    entry.HasUpdate(modelsFolder);
                 bool partial = !installed && entry.HasPartial(modelsFolder);
 
                 string status;
@@ -1274,7 +1423,9 @@ namespace BasaltLauncher
                 }
                 else if (installed)
                 {
-                    status = UiLanguage.T("已安装", "Installed");
+                    status = installed && !IsPrimaryFolder(installedFolder)
+                        ? UiLanguage.T("已安装 · 附加目录", "Installed · extra folder")
+                        : UiLanguage.T("已安装", "Installed");
                     statusColor = DashboardPalette.Green;
                 }
                 else if (partial)
@@ -1385,8 +1536,17 @@ namespace BasaltLauncher
                 footerStatus.Text = OfflineMode.DisabledNoticeText();
                 return;
             }
+            string existingInstalled = FindInstalledFolder(entry);
+            if (existingInstalled != null && !IsPrimaryFolder(existingInstalled))
+            {
+                footerStatus.ForeColor = DashboardPalette.Muted;
+                footerStatus.Text = UiLanguage.T(
+                    "该模型已存在于附加扫描目录（只读）。如需更新，请将主目录指向该目录。",
+                    "This model is already in an extra read-only folder. Point the primary folder there to update it.");
+                return;
+            }
 
-            if (!entry.IsInstalled(modelsFolder))
+            if (existingInstalled == null)
             {
                 ModelFitAssessment preFit = GetFit(entry);
                 if (preFit != null && !preFit.EngineConfigured)
@@ -1408,8 +1568,8 @@ namespace BasaltLauncher
                 {
                     if (UiPrompt.Show(this,
                         preFit.EngineUnverified ? UiLanguage.T(
-                            preFit.ReasonText + "\n\n是否仍要下载（约 " + entry.SizeText + "）？",
-                            preFit.ReasonText + "\n\nDownload anyway (" + entry.SizeText + ")?") :
+                            preFit.EngineAssessmentText + "\n\n是否仍要下载（约 " + entry.SizeText + "）？",
+                            preFit.EngineAssessmentText + "\n\nDownload anyway (" + entry.SizeText + ")?") :
                         UiLanguage.T(
                             "当前引擎不支持此模型：" + preFit.ReasonText + "\n\n是否仍要下载（约 " + entry.SizeText + "）？",
                             "Current engine cannot run this model: " + preFit.ReasonText + "\n\nDownload anyway (" + entry.SizeText + ")?"),
@@ -1494,6 +1654,8 @@ namespace BasaltLauncher
             activeRow = FindRowContainingKey(snapshot.Key, officialRows) ??
                 FindRowContainingKey(snapshot.Key, communityRows);
             download = new CancellationTokenSource();
+            bool completed = false;
+            NotifyDownloadState();
             SetBusy(true);
             RefreshRows();
             progressBar.ShowProgress(null);
@@ -1562,7 +1724,9 @@ namespace BasaltLauncher
                     liveEntry.UpdateAvailable = liveEntry.Digest != snapshot.Digest;
                     liveEntry.CheckedFolder = modelsFolder;
                 }
+                LastDownloadedPath = snapshot.FullPath(modelsFolder);
                 InstalledAny = true;
+                completed = true;
                 TrayHost.Notify(UiLanguage.T("模型下载完成", "Download complete") + " · " + snapshot.DisplayName);
                 progressBar.ShowProgress(100);
                 ShowDownloadStats(false);
@@ -1612,6 +1776,15 @@ namespace BasaltLauncher
                 busy = false;
                 activeRow = null;
                 activeDownloadEntry = null;
+                NotifyDownloadState();
+                Action<string> downloadedHandlers = ModelDownloaded;
+                if (completed && downloadedHandlers != null)
+                {
+                    try { downloadedHandlers(modelsFolder); } catch { }
+                }
+                Action refresh = pendingFolderChange;
+                pendingFolderChange = null;
+                if (refresh != null) refresh();
                 TrayHost.Update(this, Text);
                 discardOnCancel = false;
                 progressBar.HideProgress();
@@ -1663,7 +1836,7 @@ namespace BasaltLauncher
                     int updates = 0, failures = 0, candidates = 0;
                     foreach (var entry in ModelCatalog.Entries)
                     {
-                        if (entry.HasUpdate(modelsFolder)) updates++;
+                        if (entry.IsInstalled(modelsFolder) && entry.HasUpdate(modelsFolder)) updates++;
                         if (entry.CheckFailed) failures++;
                         if (entry.RemoteCandidateAvailable) candidates++;
                     }
@@ -1710,6 +1883,7 @@ namespace BasaltLauncher
             }
             if (closeButton != null)
             {
+                closeButton.Visible = downloading || !HasWizardReturn;
                 closeButton.Text = downloading
                     ? UiLanguage.T("取消下载", "Cancel download")
                     : UiLanguage.T("关闭", "Close");

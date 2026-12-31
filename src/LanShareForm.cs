@@ -284,7 +284,7 @@ namespace BasaltLauncher
             return result;
         }
 
-        private static bool IsLanAddress(IPAddress address)
+        internal static bool IsLanAddress(IPAddress address)
         {
             if (address == null || address.AddressFamily != AddressFamily.InterNetwork)
             {
@@ -346,6 +346,16 @@ namespace BasaltLauncher
         private bool layingOut;
         private bool hasWorkspaceLayout;
         private int lastAutoScrollHeight = -1;
+        private int lastWorkspaceWidth;
+        private int lastWorkspaceHeight;
+
+        // Hosted-mode Network Sharing tabs (LAN / Public Tunnel).
+        // Remains null in standalone compact LAN dialog mode.
+        private B3SegmentedPicker shareTabPicker;
+        private CloudflareTunnelPage tunnelPage;
+        private CloudflareTunnelManager tunnelManager;
+        private Action<int> onShareTabChanged;
+        private int activeShareTabIndex;
 
         public bool ShareEnabled { get; private set; }
         public string ApiKey { get; private set; }
@@ -355,6 +365,9 @@ namespace BasaltLauncher
         internal string KeyText { get { return keyInput.Text; } }
         internal bool KeyValid { get { return LanShareNetwork.KeyProblem(ApiKey) == null; } }
         internal bool SaveEnabled { get { return save.Enabled; } }
+        internal int ActiveShareTabIndex { get { return activeShareTabIndex; } }
+        internal CloudflareTunnelPage TunnelPageControl { get { return tunnelPage; } }
+        internal B3SegmentedPicker ShareTabPickerControl { get { return shareTabPicker; } }
 
         public LanShareForm(bool enabled, string apiKey, bool serviceRunning, string model,
             int port, bool actualEnabled, bool actualStateKnown)
@@ -376,7 +389,7 @@ namespace BasaltLauncher
             this.actualStateKnown = actualStateKnown;
             addresses = LanShareNetwork.Addresses();
             host = LanShareNetwork.Host(this.port);
-            modelName = string.IsNullOrWhiteSpace(model) ? "Qwen4-35B-A3B" : model.Trim();
+            modelName = serviceRunning ? (model ?? "").Trim() : "";
             if (ShareEnabled && string.IsNullOrWhiteSpace(ApiKey))
             {
                 ApiKey = LanShareNetwork.NewKey();
@@ -524,6 +537,7 @@ namespace BasaltLauncher
             topologyCard.Controls.Add(topologyVisual);
 
             topologyTip = new ToolTip();
+            B3Visuals.ApplyHoverDelay(topologyTip);
             peerPollTimer = new Timer();
             peerPollTimer.Interval = 1500;
             peerPollTimer.Tick += delegate { PollLivePeers(); };
@@ -552,7 +566,7 @@ namespace BasaltLauncher
             snippetTitle.Text = UiLanguage.T("快速测试", "Quick test");
             snippetCard.Controls.Add(snippetTitle);
 
-            qrConnect = AddSmallButton(this, UiLanguage.T("扫码连接", "QR code"), 402, 12, 96);
+            qrConnect = AddSmallButton(this, UiLanguage.T("Kaelo 扫码", "Kaelo QR"), 402, 12, 96);
             qrConnect.Click += delegate { ShowQrConnectDialog(); };
 
             copySnippet = AddSmallButton(snippetCard, UiLanguage.T("复制命令", "Copy curl"), 0, 0, 76);
@@ -646,10 +660,115 @@ namespace BasaltLauncher
             AutoScrollMinSize = pixelHeight > 0 ? new Size(0, pixelHeight) : Size.Empty;
         }
 
-        private void LayoutLanWorkspace(int width, int height, int w)
+        internal void AttachTunnelManager(
+            CloudflareTunnelManager manager,
+            Func<bool> serviceAvailableProvider,
+            Func<bool> serviceStandbyProvider,
+            int initialTabIndex,
+            Action<int> onTabChanged)
         {
-            int contentTop = 0;
-            int gap = height >= 560 ? 12 : (height >= 500 ? 6 : 2);
+            if (manager == null || tunnelPage != null) return;
+            tunnelManager = manager;
+            onShareTabChanged = onTabChanged;
+            activeShareTabIndex = initialTabIndex == 1 ? 1 : 0;
+
+            shareTabPicker = new B3SegmentedPicker(
+                UiLanguage.T("局域网", "LAN"),
+                UiLanguage.T("公网隧道", "Public Tunnel"));
+            shareTabPicker.Name = "shareTabPicker";
+            shareTabPicker.TabIndex = 0;
+            shareTabPicker.SetSelected(activeShareTabIndex, false);
+            shareTabPicker.SelectedIndexChanged += delegate
+            {
+                SelectShareTab(shareTabPicker.SelectedIndex, true);
+            };
+            shareTabPicker.Visible = false;
+            Controls.Add(shareTabPicker);
+
+            tunnelPage = new CloudflareTunnelPage(
+                manager, serviceAvailableProvider, serviceStandbyProvider, modelName);
+            tunnelPage.Name = "cloudflareTunnelPage";
+            tunnelPage.Visible = false;
+            Controls.Add(tunnelPage);
+
+            ApplyTabVisibility();
+            if (hasWorkspaceLayout && lastWorkspaceWidth > 0 && lastWorkspaceHeight > 0)
+            {
+                ApplyWorkspaceLayout(lastWorkspaceWidth, lastWorkspaceHeight);
+            }
+        }
+
+        internal void SelectShareTab(int index, bool notifyOwner = true)
+        {
+            if (shareTabPicker == null || tunnelPage == null) return;
+            int next = index == 1 ? 1 : 0;
+            if (activeShareTabIndex == next && shareTabPicker.SelectedIndex == next) return;
+            activeShareTabIndex = next;
+            if (shareTabPicker.SelectedIndex != next)
+            {
+                shareTabPicker.SetSelected(next, false);
+            }
+            UiPaint.Batch(this, delegate
+            {
+                ApplyTabVisibility();
+                if (hasWorkspaceLayout && lastWorkspaceWidth > 0 && lastWorkspaceHeight > 0)
+                {
+                    ApplyWorkspaceLayout(lastWorkspaceWidth, lastWorkspaceHeight);
+                }
+            });
+            if (notifyOwner && onShareTabChanged != null)
+            {
+                try { onShareTabChanged(activeShareTabIndex); } catch { }
+            }
+        }
+
+        private void ApplyTabVisibility()
+        {
+            if (shareTabPicker == null || tunnelPage == null) return;
+            bool showTabs = IsHostedInWindow;
+            shareTabPicker.Visible = showTabs;
+            bool lanVisible = !showTabs || activeShareTabIndex == 0;
+            bool tunnelVisible = showTabs && activeShareTabIndex == 1;
+
+            card.Visible = lanVisible;
+            qrConnect.Visible = lanVisible;
+            copyStatus.Visible = lanVisible;
+            cancel.Visible = lanVisible;
+            save.Visible = lanVisible;
+            if (!lanVisible)
+            {
+                topologyCard.Visible = false;
+                snippetCard.Visible = false;
+            }
+            tunnelPage.Visible = tunnelVisible;
+            AcceptButton = lanVisible ? save : null;
+            CancelButton = lanVisible ? cancel : null;
+            SyncLiveTimers();
+        }
+
+        internal void ApplyLanguage()
+        {
+            if (IsDisposed) return;
+            if (shareTabPicker != null)
+            {
+                shareTabPicker.SetLabels(
+                    UiLanguage.T("局域网", "LAN"),
+                    UiLanguage.T("公网隧道", "Public Tunnel"));
+            }
+            if (tunnelPage != null && !tunnelPage.IsDisposed)
+            {
+                tunnelPage.ApplyLanguage();
+            }
+            if (hasWorkspaceLayout && lastWorkspaceWidth > 0 && lastWorkspaceHeight > 0)
+            {
+                ApplyWorkspaceLayout(lastWorkspaceWidth, lastWorkspaceHeight);
+            }
+        }
+
+        private void LayoutLanWorkspace(int width, int height, int w, int contentTop)
+        {
+            int availH = Math.Max(220, height - contentTop);
+            int gap = availH >= 520 ? 12 : (availH >= 460 ? 6 : 2);
             int cardHeight = 198 + gap * 5;
             PlaceInPage(card, 1, contentTop, w, cardHeight);
             foreach (Control child in card.Controls)
@@ -665,7 +784,7 @@ namespace BasaltLauncher
 
             int minFooter = contentTop + cardHeight + 18;
             int footer = Math.Max(minFooter, height - 36);
-            int companionTop = contentTop + cardHeight + (height >= 455 ? 16 : 12);
+            int companionTop = contentTop + cardHeight + (availH >= 420 ? 16 : 12);
             int companionH = footer - companionTop - 12;
             bool showCompanions = companionH >= 130 && w >= 480;
             topologyCard.Visible = showCompanions;
@@ -702,7 +821,7 @@ namespace BasaltLauncher
             }
 
             PlaceInPage(qrConnect, 1, footer, 96, 32);
-            PlaceInPage(copyStatus, 110, footer, width - 310, 32);
+            PlaceInPage(copyStatus, 110, footer, Math.Max(40, width - 310), 32);
             PlaceInPage(cancel, width - 185, footer, 86, 32);
             PlaceInPage(save, width - 91, footer, 90, 32);
         }
@@ -714,12 +833,52 @@ namespace BasaltLauncher
             try
             {
                 hasWorkspaceLayout = true;
+                lastWorkspaceWidth = width;
+                lastWorkspaceHeight = height;
                 float scale = EffectiveScale;
                 if (scale <= 0.01f) scale = 1f;
                 int w = Math.Max(120, width - 2);
                 title.Visible = false;
-                LayoutLanWorkspace(width, height, w);
-                SetAutoScrollMinHeight(ScaledPx(304, scale));
+
+                bool showTabs = IsHostedInWindow && shareTabPicker != null && tunnelPage != null;
+                int contentTop = 0;
+                if (showTabs)
+                {
+                    int idealTabW = (int)Math.Ceiling(shareTabPicker.MeasureIdealWidth(scale) / scale);
+                    int tabW = Math.Min(w, Math.Max(228, idealTabW + 12));
+                    shareTabPicker.Visible = true;
+                    PlaceInPage(shareTabPicker, 1, 0, tabW, 32);
+                    contentTop = 42;
+                }
+
+                if (showTabs && activeShareTabIndex == 1)
+                {
+                    card.Visible = false;
+                    topologyCard.Visible = false;
+                    snippetCard.Visible = false;
+                    qrConnect.Visible = false;
+                    copyStatus.Visible = false;
+                    cancel.Visible = false;
+                    save.Visible = false;
+                    tunnelPage.Visible = true;
+                    int topPx = ScaledPx(contentTop, scale);
+                    int tpW = Math.Max(120, ClientSize.Width);
+                    int tpH = Math.Max(120, ClientSize.Height - topPx);
+                    tunnelPage.SetBounds(0, topPx, tpW, tpH);
+                    tunnelPage.LayoutForHost(tpW, tpH, scale);
+                    SetAutoScrollMinHeight(0);
+                }
+                else
+                {
+                    if (tunnelPage != null) tunnelPage.Visible = false;
+                    card.Visible = true;
+                    qrConnect.Visible = true;
+                    copyStatus.Visible = true;
+                    cancel.Visible = true;
+                    save.Visible = true;
+                    LayoutLanWorkspace(width, height, w, contentTop);
+                    SetAutoScrollMinHeight(ScaledPx(304 + contentTop, scale));
+                }
                 SyncLiveTimers();
             }
             finally
@@ -733,15 +892,20 @@ namespace BasaltLauncher
             SyncServiceStatus(running, actualOn, known, port, modelName);
         }
 
-        internal void SyncServiceStatus(bool running, bool actualOn, bool known, int livePort, string liveModel)
+        internal void SyncServiceStatus(bool running, bool actualOn, bool known, int livePort, string liveModel, bool isStandby = false, string idleAddress = null)
         {
             if (IsDisposed) return;
+            if (tunnelPage != null && !tunnelPage.IsDisposed)
+            {
+                tunnelPage.SyncExternalContext(running, isStandby, liveModel);
+            }
             int nextPort = livePort > 0 ? livePort : port;
-            string nextModel = string.IsNullOrWhiteSpace(liveModel) ? modelName : liveModel.Trim();
+            string nextModel = running ? (liveModel ?? "").Trim() : "";
+            string boundHost = !string.IsNullOrEmpty(idleAddress) ? "http://" + idleAddress + ":" + nextPort : null;
             bool unchanged = serviceRunning == running &&
                 actualEnabled == actualOn &&
                 actualStateKnown == known &&
-                port == nextPort &&
+                port == nextPort && (boundHost == null || host == boundHost) &&
                 string.Equals(modelName, nextModel, StringComparison.Ordinal);
             if (unchanged)
             {
@@ -751,10 +915,10 @@ namespace BasaltLauncher
             serviceRunning = running;
             actualEnabled = actualOn;
             actualStateKnown = known;
-            if (port != nextPort)
+            if (port != nextPort || boundHost != null)
             {
                 port = nextPort;
-                host = LanShareNetwork.Host(port);
+                host = boundHost ?? LanShareNetwork.Host(port);
             }
             if (!string.Equals(modelName, nextModel, StringComparison.Ordinal))
             {
@@ -808,13 +972,14 @@ namespace BasaltLauncher
 
         private bool IsLanCurrentlyActive
         {
-            get { return serviceRunning && actualStateKnown && actualEnabled && !string.IsNullOrWhiteSpace(host); }
+            get { return actualStateKnown && actualEnabled && !string.IsNullOrWhiteSpace(host); }
         }
 
         private void SyncLiveTimers()
         {
             if (peerPollTimer == null || topologyVisual == null) return;
-            bool shouldPoll = IsHostedInWindow && Visible &&
+            bool lanTabShown = shareTabPicker == null || !IsHostedInWindow || activeShareTabIndex == 0;
+            bool shouldPoll = IsHostedInWindow && Visible && lanTabShown &&
                 topologyCard != null && topologyCard.Visible && IsLanCurrentlyActive;
             if (shouldPoll)
             {
@@ -896,8 +1061,8 @@ namespace BasaltLauncher
         {
             if (peers == null || peers.Count == 0)
             {
-                return UiLanguage.T("局域网服务运行中，等待其他设备或 kaelo 连接",
-                    "LAN service active; waiting for devices or kaelo");
+                return UiLanguage.T("局域网服务运行中，等待客户端连接",
+                    "LAN service active. Waiting for clients.");
             }
             var lines = new System.Collections.Generic.List<string>();
             lines.Add(UiLanguage.T("当前已连接设备：", "Connected devices:"));
@@ -971,8 +1136,7 @@ namespace BasaltLauncher
             {
                 return;
             }
-            bool actualRunning = serviceRunning && actualStateKnown;
-            bool actualOn = actualRunning && actualEnabled;
+            bool actualOn = actualStateKnown && actualEnabled;
 
             string displayedHost = string.IsNullOrWhiteSpace(host)
                 ? UiLanguage.T("未检测到局域网 IPv4 地址", "No LAN IPv4 address found")
@@ -1004,15 +1168,17 @@ namespace BasaltLauncher
 
             copyHost.Enabled = actualOn && !string.IsNullOrWhiteSpace(host);
             copyPath.Enabled = actualOn;
-            copyKey.Enabled = actualOn && keyReady;
-            copyModel.Enabled = actualOn;
+            copyKey.Enabled = actualOn && keyReady && ApiKey == appliedKey;
+            bool hasModel = serviceRunning && !string.IsNullOrWhiteSpace(modelName);
+            modelValue.Text = hasModel ? modelName : UiLanguage.T("等待服务报告模型", "Waiting for model ID");
+            copyModel.Enabled = actualOn && hasModel;
             regenerate.Enabled = ShareEnabled;
             save.Enabled = keyUsable && (!ShareEnabled ||
                 (!string.IsNullOrWhiteSpace(host) && keyReady));
             bool restartPending = serviceRunning && actualStateKnown &&
                 (actualEnabled != ShareEnabled || (actualOn && ApiKey != appliedKey));
             serviceValue.Text = !serviceRunning
-                ? UiLanguage.T("未运行", "Stopped")
+                ? (actualOn ? UiLanguage.T("共享已开启 · 模型未启动", "LAN on · model stopped") : UiLanguage.T("未运行", "Stopped"))
                 : (!actualStateKnown
                     ? UiLanguage.T("运行中", "Running")
                     : (restartPending
@@ -1028,7 +1194,7 @@ namespace BasaltLauncher
                 copyStatus.Text = qrConnect.Enabled
                     ? UiLanguage.T("请用同一局域网内的 Kaelo 扫码", "Scan with Kaelo on the same LAN")
                     : !ShareEnabled ? UiLanguage.T("开启共享后可扫码", "Enable sharing to scan")
-                    : !serviceRunning ? UiLanguage.T("启动服务后可扫码", "Start the service to scan")
+                    : !serviceRunning ? UiLanguage.T("保存并开启共享后可扫码", "Save sharing settings to scan")
                     : UiLanguage.T("共享设置生效后可扫码", "Apply settings to scan");
             }
             copyHost.Invalidate();
@@ -1059,7 +1225,7 @@ namespace BasaltLauncher
             {
                 topologyBadge.Text = restartPending
                     ? UiLanguage.T("● 保存并重启生效", "● Restart to apply")
-                    : UiLanguage.T("● 待启动生效", "● Ready on start");
+                    : UiLanguage.T("● 待生效", "● Pending");
                 topologyBadge.ForeColor = Color.FromArgb(240, 179, 90);
             }
             else
@@ -1088,13 +1254,15 @@ namespace BasaltLauncher
                 qrConnect.Enabled = lanActive && ShareEnabled && keyReady && ApiKey == appliedKey;
                 qrConnect.Invalidate();
             }
-            copySnippet.Enabled = !string.IsNullOrWhiteSpace(host) && (lanActive || (ShareEnabled && keyReady));
+            copySnippet.Enabled = lanActive && ShareEnabled && keyReady && ApiKey == appliedKey;
             copySnippet.Invalidate();
 
             string webHost = string.IsNullOrWhiteSpace(host)
                 ? "http://127.0.0.1:" + port + "/"
                 : host + "/";
-            webEntryLabel.Text = lanActive
+            webEntryLabel.Text = lanActive && !serviceRunning
+                ? UiLanguage.T("可先配置客户端，启动模型后即可调用 API。", "Configure clients now. Start the model to use the API.")
+                : lanActive
                 ? UiLanguage.T("Web UI  " + webHost + "  (本机免密)", "Web UI  " + webHost + "  (local auto-auth)")
                 : "Web UI  " + webHost;
         }
@@ -1109,6 +1277,8 @@ namespace BasaltLauncher
             {
                 shownKey = shownKey.Substring(0, 8) + "…" + shownKey.Substring(shownKey.Length - 6);
             }
+            if (string.IsNullOrWhiteSpace(modelName))
+                return string.Join("\n", BuildCurlLines(maskedDisplay, false));
             return "curl " + baseHost + "/v1" + LanShareNetwork.ChatPath + " \\\n" +
                    "  -H \"Authorization: Bearer " + shownKey + "\" \\\n" +
                    "  -H \"Content-Type: application/json\" \\\n" +
@@ -1125,6 +1295,8 @@ namespace BasaltLauncher
             {
                 shownKey = shownKey.Substring(0, 8) + "…" + shownKey.Substring(shownKey.Length - 6);
             }
+            if (string.IsNullOrWhiteSpace(modelName))
+                return new[] { "curl " + baseHost + "/v1/models \\", "  -H \"Authorization: Bearer " + shownKey + "\"" };
             if (compact)
             {
                 return new[]
@@ -1524,10 +1696,10 @@ namespace BasaltLauncher
                 {
                     string caption = active
                         ? (peers.Count > 0
-                            ? UiLanguage.T("实时交互中  ·  OpenAI API  ·  Bearer 鉴权", "Live traffic  ·  OpenAI API  ·  Bearer auth")
-                            : UiLanguage.T("OpenAI API  ·  支持 kaelo 免密配对与扫码", "OpenAI API  ·  kaelo pairing & QR ready"))
+                            ? UiLanguage.T("实时交互中  ·  OpenAI 兼容 API  ·  Bearer 鉴权", "Live traffic  ·  OpenAI-compatible API  ·  Bearer auth")
+                            : UiLanguage.T("OpenAI 兼容 API  ·  使用地址和 API Key 连接", "OpenAI-compatible API  ·  Connect with URL and API key"))
                         : (pending
-                            ? UiLanguage.T("已开启共享  ·  保存并重启服务后生效", "Sharing enabled  ·  restart service to apply")
+                            ? UiLanguage.T("已开启共享  ·  保存后应用共享设置", "Sharing enabled  ·  save to apply")
                             : UiLanguage.T("回环监听  ·  仅本机 127.0.0.1 可访问", "Loopback only  ·  127.0.0.1 local access"));
                     Font cf = B3Fonts.ScaledTextPx(10.5f, FontStyle.Regular, s);
                     try

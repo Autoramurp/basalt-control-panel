@@ -604,6 +604,16 @@ namespace BasaltLauncher
             {
                 ((SetupInput)control).ApplyB3Theme();
             }
+            else if (control is CloudflareTunnelPage)
+            {
+                ((CloudflareTunnelPage)control).ApplyB3Theme();
+                return;
+            }
+            else if (control is B3SegmentedPicker)
+            {
+                control.Invalidate();
+                return;
+            }
             else if (control is SetupSelect || control is CapsuleChoice ||
                      control is ChoiceCheck || control is MiniToggle ||
                      control is DarkScrollBar || control is OpacitySlider ||

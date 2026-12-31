@@ -283,7 +283,7 @@ namespace BasaltLauncher
     }
 
     /// <summary>
-    /// Independent JSON store for the last 30 runs. Only summaries and
+    /// Independent JSON store for recent runs. Only summaries and
     /// hardware/tuning metadata are persisted; prompts, replies, reasoning,
     /// paths, IPs and UUIDs are never stored. Writes go through a temp file
     /// and atomic replace; a corrupt file is quarantined instead of crashing.
@@ -292,10 +292,17 @@ namespace BasaltLauncher
     {
         private readonly string path;
         private readonly object gate = new object();
-        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
         private string lastError = "";
 
-        internal const int MaxRecords = 30;
+        internal bool ApplyLimit()
+        {
+            lock (gate)
+            {
+                RunHistoryFile file = LoadLocked();
+                return lastError.Length == 0 && (file.Runs.Count <= RecordLimit.Runs.Value || WriteLocked(file));
+            }
+        }
 
         internal RunHistoryStore(string filePath)
         {
@@ -343,7 +350,7 @@ namespace BasaltLauncher
             try
             {
                 if (string.IsNullOrWhiteSpace(raw)) return false;
-                var serializer = new JavaScriptSerializer();
+                var serializer = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
                 RunHistoryFile file = serializer.Deserialize<RunHistoryFile>(raw);
                 if (file == null) return false;
                 if (file.Schema <= 0 || file.Schema > 2) return false;
@@ -440,7 +447,8 @@ namespace BasaltLauncher
             try
             {
                 Sort(file.Runs);
-                while (file.Runs.Count > MaxRecords)
+                int limit = RecordLimit.Runs.Value;
+                while (file.Runs.Count > limit)
                 {
                     file.Runs.RemoveAt(file.Runs.Count - 1);
                 }

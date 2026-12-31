@@ -551,7 +551,7 @@ namespace BasaltLauncher
             if (arm64) return UiLanguage.T("此版本仅支持 Windows x64。", "Windows x64 only.");
             if (release == null) return UiLanguage.T("暂无可下载的版本。", "No download available.");
             if (release.Channel == EngineChannelKind.BasaltAmpere)
-                return UiLanguage.T("社区版  ·  适合 RTX 30 系（sm_86），同步上游 v0.11", "Community build  ·  RTX 30 series (sm_86), upstream v0.11");
+                return UiLanguage.T("社区版  ·  RTX 30 系 / RTX A3000（sm_86），上游 v0.11", "Community  ·  RTX 30 / RTX A3000 (sm_86), upstream v0.11");
             if (release.Channel == EngineChannelKind.BasaltAmpereNext)
                 return UiLanguage.T("社区版  ·  RTX 30/40 系（独立分支，内置 CUDA 13）", "Community build  ·  RTX 30/40 series (independent fork, CUDA 13)");
             return UiLanguage.T("社区版  ·  适合 RTX 40 系", "Community build  ·  RTX 40 series");

@@ -16,6 +16,7 @@ namespace BasaltLauncher
     {
         private readonly ModelFamilyGroup group;
         private readonly string modelsFolder;
+        private readonly IList<string> modelFolders;
         private readonly string engineRoot;
         private readonly ModelFitHardwareContext fitContext;
         private readonly Action<ModelCatalogEntry> onChanged;
@@ -41,11 +42,14 @@ namespace BasaltLauncher
             string modelsFolder,
             string engineRoot,
             ModelFitHardwareContext fitContext,
-            Action<ModelCatalogEntry> onChanged)
+            Action<ModelCatalogEntry> onChanged,
+            IList<string> modelFolders = null)
         {
             this.group = group;
             this.modelsFolder = modelsFolder;
             this.engineRoot = engineRoot;
+            this.modelFolders = modelFolders ?? (string.IsNullOrWhiteSpace(modelsFolder)
+                ? null : new[] { modelsFolder });
             this.fitContext = fitContext ?? ModelFitHardwareContext.CaptureLive(engineRoot, modelsFolder);
             this.onChanged = onChanged;
 
@@ -114,16 +118,22 @@ namespace BasaltLauncher
             RebuildSections();
         }
 
+        private bool IsInstalledAnywhere(ModelCatalogEntry entry)
+        {
+            return ModelCatalogGrouping.IsInstalledAnywhere(entry, modelFolders);
+        }
+
         internal static void ShowDetails(
             IWin32Window owner,
             ModelFamilyGroup group,
             string modelsFolder,
             string engineRoot,
             ModelFitHardwareContext fitContext,
-            Action<ModelCatalogEntry> onChanged)
+            Action<ModelCatalogEntry> onChanged,
+            IList<string> modelFolders = null)
         {
             if (group == null || group.SelectedEntry == null) return;
-            using (var dialog = new ModelDetailsDialog(group, modelsFolder, engineRoot, fitContext, onChanged))
+            using (var dialog = new ModelDetailsDialog(group, modelsFolder, engineRoot, fitContext, onChanged, modelFolders))
             {
                 dialog.ShowDialog(UiPrompt.TopOwner(owner));
             }
@@ -186,7 +196,7 @@ namespace BasaltLauncher
             for (int i = 0; i < variants.Count; i++)
             {
                 ModelCatalogEntry v = variants[i];
-                bool installed = !string.IsNullOrWhiteSpace(modelsFolder) && v.IsInstalled(modelsFolder);
+                bool installed = IsInstalledAnywhere(v);
                 labels[i] = v.EffectiveVariantLabel + " · " + v.SizeText +
                     (installed ? UiLanguage.T(" · 已安装", " · Installed") : "");
                 ModelFitAssessment fit = ModelFitAdvisor.Evaluate(v, fitContext);
@@ -308,6 +318,10 @@ namespace BasaltLauncher
                 };
                 if (fit.EngineUnverified && !string.IsNullOrWhiteSpace(fit.HardwareAssessmentText))
                     fitRows.Add(Row(UiLanguage.T("硬件预估", "Hardware estimate"), fit.HardwareAssessmentText));
+                string localInstalledFolder = ModelCatalogGrouping.FindInstalledFolder(entry, modelFolders);
+                if (!string.IsNullOrWhiteSpace(localInstalledFolder))
+                    fitRows.Add(Row(UiLanguage.T("本地文件", "Local file"),
+                        entry.FullPath(localInstalledFolder)));
                 if (!string.IsNullOrWhiteSpace(fit.RecommendedKv))
                     fitRows.Add(Row(UiLanguage.T("建议 KV", "Suggested KV"), fit.RecommendedKv.ToUpperInvariant()));
                 if (!string.IsNullOrWhiteSpace(fit.SuggestedContextText))
@@ -329,7 +343,7 @@ namespace BasaltLauncher
                     {
                         ModelCatalogEntry v = group.Variants[i];
                         ModelFitAssessment vf = ModelFitAdvisor.Evaluate(v, fitContext);
-                        bool inst = !string.IsNullOrWhiteSpace(modelsFolder) && v.IsInstalled(modelsFolder);
+                        bool inst = IsInstalledAnywhere(v);
                         string val = v.SizeText +
                             (v.ExpertBytes > 0 ? UiLanguage.T(" · 专家 " + ModelCatalog.FormatSize(v.ExpertBytes), " · exp " + ModelCatalog.FormatSize(v.ExpertBytes)) : "") +
                             " · " + vf.BadgeText +

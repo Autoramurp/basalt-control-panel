@@ -38,12 +38,29 @@ namespace BasaltLauncher
         private readonly FlatButton folderButton;
         private readonly FlatButton refreshButton;
         private readonly Label titleLabel;
+        private readonly FlatButton limitButton;
+        private int displayLimit;
         private readonly Label subtitleLabel;
+
+        private void UpdateLimits()
+        {
+            displayLimit = RecordLimit.Rows.Value;
+            subtitleLabel.Text = string.Format(UiLanguage.T("诊断日志保留 {0} 天，列表最多显示最近 {1} 条。长日志可左右滑动查看。",
+                "Log retention (days)  {0}    ·    Latest entries shown  {1} max."),
+                RecordLimit.Days.Value, displayLimit);
+        }
         private readonly Label searchLabel;
         private readonly CardPanel tableCard;
         private readonly CardPanel detailCard;
         private readonly Timer autoTimer;
+        private readonly ToolTip gridToolTip = B3Visuals.CreateToolTip();
+        private readonly Timer gridTipTimer = new Timer();
+        private string pendingGridTip = "";
+        private Point gridTipLocation;
+        private int gridTipRow = -1;
+        private int gridTipCol = -1;
         private bool logLayoutBusy;
+        private bool narrowColumns;
         private List<LogRow> allRows = new List<LogRow>();
         private string levelFilter = "ALL";
         private string dateFilter = "";
@@ -78,8 +95,20 @@ namespace BasaltLauncher
             titleLabel = AddLabel(this, UiLanguage.T("运行日志", "Run log"), 24, 16, 360, 34, 18F, true,
                 DashboardPalette.Ink);
             subtitleLabel = AddLabel(this,
-                UiLanguage.T("安装、下载、更新、模型、服务与界面操作的记录；按日期保存，最多保留 7 天。长日志可左右滑动查看。", "Logs are kept for seven days. Scroll horizontally for long entries."),
-                24, 52, 900, 20, 8.0F, false, DashboardPalette.Muted);
+                "", 24, 52, 800, 20, 8.0F, false, DashboardPalette.Muted);
+            UpdateLimits();
+            limitButton = MakeButton(UiLanguage.T("日志上限", "Log limits"), 880, 48, 96, 28, false);
+            limitButton.Click += delegate {
+                int previousDays = RecordLimit.Days.Value;
+                using (var dialog = new RecordLimitDialog(false))
+                {
+                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                }
+                UpdateLimits();
+                if (RecordLimit.Days.Value < previousDays) DiagnosticsLog.ApplyRetention();
+                Reload(true);
+            };
+            Controls.Add(limitButton);
 
             searchLabel = AddLabel(this, UiLanguage.T("搜索", "Find"), 24, 92, 34, 18, 7.6F, false,
                 DashboardPalette.Muted);
@@ -211,7 +240,7 @@ namespace BasaltLauncher
             grid.RowTemplate.Height = 26;
             grid.ScrollBars = ScrollBars.None;
             grid.ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableAlwaysIncludeHeaderText;
-            grid.ShowCellToolTips = true;
+            grid.ShowCellToolTips = false;
             grid.DefaultCellStyle.BackColor = Color.FromArgb(17, 23, 30);
             grid.DefaultCellStyle.ForeColor = Color.FromArgb(190, 201, 212);
             grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(42, 53, 65);
@@ -235,9 +264,25 @@ namespace BasaltLauncher
             grid.Columns.Add(message);
             grid.SelectionChanged += delegate { UpdateDetail(); };
             grid.CellFormatting += FormatRowColor;
-            grid.Scroll += delegate { SyncScrollBars(); };
+            grid.Scroll += delegate { SyncScrollBars(); HideGridTip(); };
+            grid.MouseMove += delegate(object sender, MouseEventArgs e) { UpdateGridTip(e); };
+            grid.MouseLeave += delegate { HideGridTip(); };
+            gridTipTimer.Interval = B3Visuals.ToolTipInitialDelayMs;
+            gridTipTimer.Tick += delegate
+            {
+                gridTipTimer.Stop();
+                if (string.IsNullOrEmpty(pendingGridTip) || !IsHandleCreated || !Visible) return;
+                try
+                {
+                    gridToolTip.SetToolTip(grid, pendingGridTip);
+                    gridToolTip.Show(pendingGridTip, grid,
+                        gridTipLocation.X + 14, gridTipLocation.Y + 20, 12000);
+                }
+                catch { }
+            };
             grid.MouseWheel += delegate(object sender, MouseEventArgs e)
             {
+                HideGridTip();
                 if (vScroll == null || !vScroll.Visible) return;
                 vScroll.Value = vScroll.Value -
                     Math.Sign(e.Delta) * Math.Max(1, grid.DisplayedRowCount(false) - 1);
@@ -424,7 +469,8 @@ namespace BasaltLauncher
                 bool compact = logicalWidth < 1000;
 
                 titleLabel.Visible = false;
-                PlaceLogControl(subtitleLabel, left, 0, contentWidth, 20, scale);
+                PlaceLogControl(subtitleLabel, left, 2, contentWidth - 104, 24, scale);
+                PlaceLogControl(limitButton, right - 96, 0, 96, 27, scale);
                 int tableTop = 72;
                 if (!compact)
                 {
@@ -459,9 +505,9 @@ namespace BasaltLauncher
                         PlaceLogControl(allButton, x, y, 58, 30, scale); x += 62;
                         PlaceLogControl(infoButton, x, y, 58, 30, scale); x += 62;
                         PlaceLogControl(warnButton, x, y, 58, 30, scale); x += 62;
-                        PlaceLogControl(errorButton, x, y, 58, 30, scale); x += 58 + 6;
-                        PlaceLogControl(exportButton, x, y, 86, 30, scale); x += 86 + 4;
-                        PlaceLogControl(folderButton, x, y, 104, 30, scale); x += 104 + 4;
+                        PlaceLogControl(errorButton, x, y, 58, 30, scale); x = right - actionRowWidth;
+                        PlaceLogControl(exportButton, x, y, 86, 30, scale); x += 86 + 6;
+                        PlaceLogControl(folderButton, x, y, 104, 30, scale); x += 104 + 6;
                         PlaceLogControl(refreshButton, x, y, 78, 30, scale);
                         tableTop = 106;
                     }
@@ -497,6 +543,7 @@ namespace BasaltLauncher
                 int gridWidth = Math.Max(120, contentWidth - 20 - scrollBarLogical);
                 int gridHeight = Math.Max(50, tableHeight - 20 - scrollBarLogical);
                 PlaceLogControl(grid, 10, 10, gridWidth, gridHeight, scale);
+                if (narrowColumns != (gridWidth < 800)) ApplyColumnWidths(scale);
                 PlaceLogControl(emptyLabel, 10, 10, gridWidth, gridHeight, scale);
 
                 int innerWidth = Math.Max(160, contentWidth - 24);
@@ -520,10 +567,53 @@ namespace BasaltLauncher
             }
         }
 
+        private void UpdateGridTip(MouseEventArgs e)
+        {
+            string tip = "";
+            int rowIndex = -1, colIndex = -1;
+            DataGridView.HitTestInfo hit = grid.HitTest(e.X, e.Y);
+            if (hit.RowIndex >= 0 && hit.ColumnIndex >= 0 &&
+                hit.RowIndex < grid.Rows.Count && hit.ColumnIndex < grid.Columns.Count)
+            {
+                rowIndex = hit.RowIndex;
+                colIndex = hit.ColumnIndex;
+                tip = grid.Rows[rowIndex].Cells[colIndex].ToolTipText ?? "";
+            }
+            if (rowIndex == gridTipRow && colIndex == gridTipCol &&
+                string.Equals(tip, pendingGridTip, StringComparison.Ordinal))
+            {
+                gridTipLocation = e.Location;
+                return;
+            }
+            HideGridTip();
+            gridTipRow = rowIndex;
+            gridTipCol = colIndex;
+            pendingGridTip = tip;
+            gridTipLocation = e.Location;
+            if (string.IsNullOrEmpty(pendingGridTip)) return;
+            gridTipTimer.Start();
+        }
+
+        private void HideGridTip()
+        {
+            gridTipTimer.Stop();
+            gridTipRow = gridTipCol = -1;
+            pendingGridTip = "";
+            try
+            {
+                gridToolTip.Hide(grid);
+                gridToolTip.SetToolTip(grid, "");
+            }
+            catch { }
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                HideGridTip();
+                gridToolTip.Dispose();
+                gridTipTimer.Dispose();
                 if (autoTimer != null)
                 {
                     autoTimer.Stop();
@@ -533,14 +623,22 @@ namespace BasaltLauncher
             base.Dispose(disposing);
         }
 
-        private void ApplyGridMetrics()
+        private void ApplyColumnWidths(float scale)
         {
-            float scale = EffectiveScale <= 0f ? 1f : EffectiveScale;
-            int[] widths = new int[] { 132, 58, 68, 140, 110 };
+            narrowColumns = grid.Width < Scale(800, scale);
+            int[] widths = narrowColumns
+                ? new int[] { 116, 56, 62, 106, 82 }
+                : new int[] { 132, 58, 68, 140, 110 };
             for (int i = 0; i < widths.Length && i < grid.Columns.Count; i++)
             {
                 grid.Columns[i].Width = Scale(widths[i], scale);
             }
+        }
+
+        private void ApplyGridMetrics()
+        {
+            float scale = EffectiveScale <= 0f ? 1f : EffectiveScale;
+            ApplyColumnWidths(scale);
             grid.ColumnHeadersHeight = Scale(32, scale);
             int rowHeight = Scale(26, scale);
             grid.RowTemplate.Height = rowHeight;
@@ -724,7 +822,7 @@ namespace BasaltLauncher
             try
             {
                 List<DiagnosticsEntry> entries = DiagnosticsLog.ReadEntries(
-                    launcherLogPath, 4000);
+                    launcherLogPath, displayLimit);
                 var rows = new List<LogRow>(entries.Count);
                 for (int i = 0; i < entries.Count; i++)
                 {
@@ -833,6 +931,7 @@ namespace BasaltLauncher
             grid.SuspendLayout();
             try
             {
+                HideGridTip();
                 grid.Rows.Clear();
                 int shown = 0;
                 for (int i = 0; i < allRows.Count; i++)

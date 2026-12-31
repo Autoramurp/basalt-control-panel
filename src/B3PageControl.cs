@@ -389,7 +389,7 @@ namespace BasaltLauncher
                     Font = ownFont,
                     Radius = card == null ? 0 : card.Radius
                 });
-                if (!(child is SetupInput)) CaptureLayout(child, child.Font ?? parentFont);
+                if (!(child is SetupInput) && !(child is CloudflareTunnelPage)) CaptureLayout(child, child.Font ?? parentFont);
             }
         }
 

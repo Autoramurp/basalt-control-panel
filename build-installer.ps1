@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 param(
-    [string]$Version = '3.1.31',
-    [string]$FileVersion = '3.1.31.0',
+    [string]$Version = '3.1.32',
+    [string]$FileVersion = '3.1.32.0',
     [string[]]$Architectures = @('x64', 'arm64'),
     [switch]$SkipBuild,
     [string]$LauncherSha256 = ''

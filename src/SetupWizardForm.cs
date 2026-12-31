@@ -59,7 +59,6 @@ namespace BasaltLauncher
         private readonly Label envHelpLink;
         private readonly Label envDescLabel;
         private readonly CardPanel modelCard;
-        private readonly Label modelHelpLabel;
         private readonly Label hfLink;
         private readonly Label scopeLink;
         private readonly FlatButton logButton;
@@ -108,6 +107,10 @@ namespace BasaltLauncher
         private readonly FlatButton browseModelsButton;
         private readonly FlatButton resetModelsDirButton;
         private readonly FlatButton rescanButton;
+        private readonly FlatButton downloadModelButton;
+        private HashSet<string> modelsBeforeLibraryVisit;
+        private string visitFolder;
+        private string downloadedModelPath;
         private readonly FlatButton openRootButton;
         private readonly System.Windows.Forms.Timer resultTimer;
         private List<SetupModelEntry> models = new List<SetupModelEntry>();
@@ -305,10 +308,6 @@ namespace BasaltLauncher
 
             AddLabel(modelCard, "模型", 50, 12, 140, 28, 10.5F,
                 DashboardPalette.Ink, true);
-            modelHelpLabel = AddLabel(modelCard, "", 220, 14, 480, 24,
-                7.8F, DashboardPalette.Muted, false);
-            modelHelpLabel.TextAlign = ContentAlignment.MiddleRight;
-            modelHelpLabel.Visible = false;
 
             modelsDirBox = new SetupInput();
             modelsDirBox.Location = new Point(18, 52);
@@ -335,7 +334,7 @@ namespace BasaltLauncher
 
             modelSelect = new SetupSelect();
             modelSelect.Location = new Point(18, 92);
-            modelSelect.Size = new Size(599, 30);
+            modelSelect.Size = new Size(486, 30);
             modelSelect.Font = B3Fonts.TextPx(12f, FontStyle.Regular);
             modelSelect.Text = "正在扫描模型…";
             modelSelect.Click += delegate { ShowModelMenu(); };
@@ -351,13 +350,24 @@ namespace BasaltLauncher
             };
             modelCard.Controls.Add(rescanButton);
 
-            modelStatus = AddLabel(modelCard, "", 18, 127, 684, 22,
-                7.6F, DashboardPalette.Muted, false);
+            downloadModelButton = MakeButton(
+                UiLanguage.T("下载模型", "Download model"), 512, 92, 105, 30, true);
+            downloadModelButton.Click += delegate
+            {
+                if (OfflineMode.IsEnabled) OpenModelsFolder();
+                else OpenModelLibraryForDownload();
+            };
+            modelCard.Controls.Add(downloadModelButton);
 
-            hfLink = AddExternalLink(modelCard, "Hugging Face", 18, 157, 112, 24);
+            modelStatus = AddLabel(modelCard, "", 18, 127, 684, 22,
+                8.2F, DashboardPalette.Muted, false);
+            modelStatus.AutoEllipsis = true;
+
+            hfLink = AddExternalLink(modelCard, "Hugging Face", 470, 14, 112, 24);
             hfLink.Click += delegate { OpenExternal("https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"); };
 
-            scopeLink = AddExternalLink(modelCard, "ModelScope", 140, 157, 112, 24);
+            scopeLink = AddExternalLink(modelCard, "ModelScope", 590, 14, 112, 24);
+            hfLink.TextAlign = scopeLink.TextAlign = ContentAlignment.MiddleRight;
             scopeLink.Click += delegate { OpenExternal("https://www.modelscope.cn/models"); };
 
             int requestedContext = (initialContext >= 0 && initialContext < ContextLabels.Length)
@@ -417,6 +427,8 @@ namespace BasaltLauncher
             RefreshModelChoices();
             ApplyOfflineButtonsState(OfflineMode.IsEnabled);
             OfflineMode.ModeChanged += OnWizardOfflineModeChanged;
+            ModelLibraryForm.ModelDownloaded += OnLibraryModelDownloaded;
+            ModelLibraryForm.DownloadStateChanged += OnDownloadStateChanged;
             SyncButtonBackgrounds(this);
             UiLanguage.Apply(this);
             AutoScroll = true;
@@ -579,35 +591,25 @@ namespace BasaltLauncher
                 int envY = IsHostedInWindow ? 4 : 60;
                 int cardGap = compactPage ? 8 : (IsHostedInWindow && logicalH >= 520 ? 16 : 10);
                 int modelY = envY + envH + cardGap;
-                int modelH;
-                PlaceControl(modelHelpLabel, 200, 14, Math.Max(70, cardW - 218), 24, s);
-                modelHelpLabel.AutoEllipsis = true;
-                int resetW = Math.Max(76, LogicalTextWidth(resetModelsDirButton, s) + 24);
-                int browseModelsW = Math.Max(105, LogicalTextWidth(browseModelsButton, s) + 24);
+                int resetW = Math.Max(84, Math.Max(LogicalTextWidth(resetModelsDirButton, s),
+                    LogicalTextWidth(rescanButton, s)) + 24);
+                int actionW = Math.Max(105, Math.Max(LogicalTextWidth(browseModelsButton, s),
+                    LogicalTextWidth(downloadModelButton, s)) + 28);
                 int resetX = cardW - 18 - resetW;
-                int browseModelsX = resetX - 8 - browseModelsW;
-                PlaceControl(resetModelsDirButton, resetX, 52, resetW, 30, s);
-                PlaceControl(browseModelsButton, browseModelsX, 52, browseModelsW, 30, s);
-                PlaceControl(modelsDirBox, 18, 52, Math.Max(80, browseModelsX - 18 - 8), 30, s);
-                int rescanW = Math.Max(76, LogicalTextWidth(rescanButton, s) + 24);
-                int rescanX = cardW - 18 - rescanW;
-                PlaceControl(rescanButton, rescanX, 92, rescanW, 30, s);
-                PlaceControl(modelSelect, 18, 92, Math.Max(100, rescanX - 18 - 8), 30, s);
-                PlaceControl(modelStatus, 18, 127, Math.Max(120, cardW - 36), 22, s);
-                PlaceControl(hfLink, 18, 157, 112, 24, s);
-                PlaceControl(scopeLink, 140, 157, 112, 24, s);
-                if (compactPage)
-                {
-                    PlaceControl(modelsDirBox, 18, 42, Math.Max(80, browseModelsX - 26), 30, s);
-                    PlaceControl(browseModelsButton, browseModelsX, 42, browseModelsW, 30, s);
-                    PlaceControl(resetModelsDirButton, resetX, 42, resetW, 30, s);
-                    PlaceControl(modelSelect, 18, 80, Math.Max(100, rescanX - 26), 30, s);
-                    PlaceControl(rescanButton, rescanX, 80, rescanW, 30, s);
-                    PlaceControl(modelStatus, 18, 113, cardW - 36, 20, s);
-                    PlaceControl(hfLink, 18, 135, 112, 24, s);
-                    PlaceControl(scopeLink, 140, 135, 112, 24, s);
-                }
-                modelH = compactPage ? 166 : 192;
+                int actionX = resetX - 8 - actionW;
+                int fieldW = Math.Max(60, actionX - 26);
+                int dirY = compactPage ? 46 : 52;
+                int selectY = dirY + (compactPage ? 40 : 44);
+                PlaceControl(hfLink, cardW - 250, 14, 112, 24, s);
+                PlaceControl(scopeLink, cardW - 130, 14, 112, 24, s);
+                PlaceControl(modelsDirBox, 18, dirY, fieldW, 30, s);
+                PlaceControl(browseModelsButton, actionX, dirY, actionW, 30, s);
+                PlaceControl(resetModelsDirButton, resetX, dirY, resetW, 30, s);
+                PlaceControl(modelSelect, 18, selectY, fieldW, 30, s);
+                PlaceControl(downloadModelButton, actionX, selectY, actionW, 30, s);
+                PlaceControl(rescanButton, resetX, selectY, resetW, 30, s);
+                PlaceControl(modelStatus, 18, selectY + 37, cardW - 36, 22, s);
+                int modelH = selectY + (compactPage ? 68 : 74);
                 PlaceControl(environmentCard, margin, envY, cardW, envH, s);
                 PlaceControl(modelCard, margin, modelY, cardW, modelH, s);
 
@@ -695,6 +697,42 @@ namespace BasaltLauncher
             return (root ?? "").Trim() + "\n" + (folder ?? "").Trim();
         }
 
+        private static string ModelScanCacheKey(string root, IList<string> folders)
+        {
+            var sb = new StringBuilder();
+            sb.Append((root ?? "").Trim());
+            if (folders != null)
+            {
+                for (int i = 0; i < folders.Count; i++)
+                {
+                    sb.Append('\n').Append((folders[i] ?? "").Trim());
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string ComputeModelScanSignature(IList<string> rootFolders, string root,
+            out bool hadBasaltFile)
+        {
+            hadBasaltFile = false;
+            if (rootFolders == null || rootFolders.Count == 0) return null;
+            var sb = new StringBuilder(512);
+            bool anyFolder = false;
+            for (int i = 0; i < rootFolders.Count; i++)
+            {
+                string folder = rootFolders[i];
+                if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) continue;
+                bool hadFile;
+                string signature = ComputeModelScanSignature(root, folder, out hadFile);
+                if (hadFile) hadBasaltFile = true;
+                if (signature == null) continue;
+                anyFolder = true;
+                sb.Append(folder.ToLowerInvariant()).Append('|')
+                  .Append(signature).Append("||");
+            }
+            return anyFolder ? sb.ToString() : null;
+        }
+
         private static string ComputeModelScanSignature(string root, string folder, out bool hadBasaltFile)
         {
             hadBasaltFile = false;
@@ -758,10 +796,10 @@ namespace BasaltLauncher
             hadBasaltFile = false;
             try
             {
-                string folder = FindModelsFolder(root, null, false);
-                string signature = ComputeModelScanSignature(root, folder, out hadBasaltFile);
+                List<string> folders = ModelDirectories.GetScanFolders(root, null, false);
+                string signature = ComputeModelScanSignature(folders, root, out hadBasaltFile);
                 if (signature == null) return false;
-                string key = ModelScanCacheKey(root, folder);
+                string key = ModelScanCacheKey(root, folders);
                 lock (ModelScanCacheLock)
                 {
                     ModelScanCacheEntry cached;
@@ -783,20 +821,25 @@ namespace BasaltLauncher
         internal static List<SetupModelEntry> ScanModels(string root, string customModelsDir)
         {
             var result = new List<SetupModelEntry>();
-            string folder = null;
+            IList<string> folders = new List<string>();
             string signature = null;
             bool hadBasaltFile = false;
             try
             {
-                folder = FindModelsFolder(root, customModelsDir, false);
-                if (!Directory.Exists(folder))
+                folders = ModelDirectories.GetScanFolders(root, customModelsDir, false);
+                bool anyFolder = false;
+                for (int i = 0; i < folders.Count; i++)
+                {
+                    if (Directory.Exists(folders[i])) { anyFolder = true; break; }
+                }
+                if (!anyFolder)
                 {
                     return result;
                 }
-                signature = ComputeModelScanSignature(root, folder, out hadBasaltFile);
+                signature = ComputeModelScanSignature(folders, root, out hadBasaltFile);
                 if (signature != null)
                 {
-                    string key = ModelScanCacheKey(root, folder);
+                    string key = ModelScanCacheKey(root, folders);
                     lock (ModelScanCacheLock)
                     {
                         ModelScanCacheEntry cached;
@@ -809,24 +852,35 @@ namespace BasaltLauncher
                 }
                 var aliases = ReadModelAliases(root);
                 var files = new List<KeyValuePair<string, long>>();
-                foreach (string path in Directory.GetFiles(folder, "*.basalt", SearchOption.TopDirectoryOnly))
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int folderIndex = 0; folderIndex < folders.Count; folderIndex++)
                 {
-                    try
+                    string folder = folders[folderIndex];
+                    if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) continue;
+                    foreach (string path in Directory.GetFiles(folder, "*.basalt", SearchOption.TopDirectoryOnly))
                     {
-                        string full = Path.GetFullPath(path);
-                        if (!BasaltModelValidator.IsUsable(full))
+                        try
                         {
-                            continue;
+                            string full = Path.GetFullPath(path);
+                            if (seen.Contains(full)) continue;
+                            if (!BasaltModelValidator.IsUsable(full))
+                            {
+                                continue;
+                            }
+                            seen.Add(full);
+                            files.Add(new KeyValuePair<string, long>(full,
+                                new FileInfo(full).Length));
                         }
-                        files.Add(new KeyValuePair<string, long>(full,
-                            new FileInfo(full).Length));
-                    }
-                    catch
-                    {
+                        catch
+                        {
+                        }
                     }
                 }
                 files.Sort(delegate(KeyValuePair<string, long> a, KeyValuePair<string, long> b)
                 {
+                    int byFolder = string.Compare(Path.GetDirectoryName(a.Key),
+                        Path.GetDirectoryName(b.Key), StringComparison.OrdinalIgnoreCase);
+                    if (byFolder != 0) return byFolder;
                     return string.Compare(Path.GetFileName(a.Key), Path.GetFileName(b.Key),
                         StringComparison.OrdinalIgnoreCase);
                 });
@@ -855,9 +909,9 @@ namespace BasaltLauncher
                 if (byName != 0) return byName;
                 return string.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
             });
-            if (signature != null && !string.IsNullOrWhiteSpace(folder))
+            if (signature != null && folders.Count > 0)
             {
-                string key = ModelScanCacheKey(root, folder);
+                string key = ModelScanCacheKey(root, folders);
                 lock (ModelScanCacheLock)
                 {
                     if (ModelScanCache.Count >= MaxModelScanCacheEntries && !ModelScanCache.ContainsKey(key))
@@ -1656,6 +1710,8 @@ namespace BasaltLauncher
                 resetModelsDirButton.Enabled = !installing && !string.IsNullOrWhiteSpace(customModelsDir);
             }
 
+            if (modelsBeforeLibraryVisit != null && !SameModelsFolder(folder, visitFolder))
+                modelsBeforeLibraryVisit = null;
             models = ScanModels(root, customModelsDir);
             selectedModel = null;
             if (!string.IsNullOrWhiteSpace(preferredModel))
@@ -1684,6 +1740,22 @@ namespace BasaltLauncher
                 ? UiLanguage.T("未找到可用模型", "No usable model found")
                 : selectedModel.ToString();
 
+            bool downloading = IsModelDownloading(folder);
+            downloadModelButton.Text = OfflineMode.IsEnabled ? UiLanguage.T("打开目录", "Open folder")
+                : downloading ? UiLanguage.T("查看下载", "View download")
+                : selectedModel == null ? UiLanguage.T("下载模型", "Download model")
+                : UiLanguage.T("模型库", "Model library");
+            downloadModelButton.B3Variant = selectedModel == null && !downloading && !OfflineMode.IsEnabled
+                ? B3ButtonVariant.Primary : B3ButtonVariant.Secondary;
+            if (downloading && selectedModel == null)
+                modelSelect.Text = UiLanguage.T("正在下载模型…", "Downloading model…");
+            if (downloading && modelsBeforeLibraryVisit != null)
+            {
+                modelStatus.Text = UiLanguage.T("正在后台下载，完成后将自动选中模型。",
+                    "Downloading in the background. The model will be selected when ready.");
+                modelStatus.ForeColor = DashboardPalette.Muted;
+                return;
+            }
             if (!RuntimeLayout.IsRoot(root) && string.IsNullOrWhiteSpace(customModelsDir))
             {
                 modelStatus.Text = UiLanguage.T(
@@ -1697,7 +1769,7 @@ namespace BasaltLauncher
                 modelStatus.Text = UiLanguage.English
                     ? "✓ Found " + models.Count + " model entr" + (models.Count == 1 ? "y" : "ies") + "."
                     : "✓ 已找到 " + models.Count + " 个模型条目。";
-                modelStatus.ForeColor = Color.FromArgb(78, 211, 154);
+                modelStatus.ForeColor = DashboardPalette.Green;
                 if (IsEnvironmentReadyForConfigs(root))
                 {
                     AutoGenerateDefaultConfigs(root);
@@ -1708,8 +1780,16 @@ namespace BasaltLauncher
             bool hadFiles = false;
             try
             {
-                hadFiles = Directory.Exists(folder) &&
-                    Directory.GetFiles(folder, "*.basalt", SearchOption.TopDirectoryOnly).Length > 0;
+                List<string> scanFolders = ModelDirectories.GetScanFolders(root, customModelsDir, false);
+                for (int i = 0; i < scanFolders.Count; i++)
+                {
+                    if (Directory.Exists(scanFolders[i]) &&
+                        Directory.GetFiles(scanFolders[i], "*.basalt", SearchOption.TopDirectoryOnly).Length > 0)
+                    {
+                        hadFiles = true;
+                        break;
+                    }
+                }
             }
             catch
             {
@@ -1723,10 +1803,12 @@ namespace BasaltLauncher
             }
             else
             {
-                modelStatus.Text = UiLanguage.T(
-                    "△ 还没有模型。请把 .basalt 放到：",
-                    "△ No model yet. Put a .basalt file in: ") + folder;
-                modelStatus.ForeColor = DashboardPalette.Warning;
+                modelStatus.Text = OfflineMode.IsEnabled
+                    ? UiLanguage.T("离线模式下，请将 .basalt 文件放入上方目录后重新扫描。",
+                        "Offline mode is on. Add a .basalt file to the folder above and rescan.")
+                    : UiLanguage.T("从模型库下载，或将 .basalt 文件放入上方目录后重新扫描。",
+                        "Download from the library or add a .basalt file above and rescan.");
+                modelStatus.ForeColor = DashboardPalette.Muted;
             }
         }
 
@@ -1788,8 +1870,8 @@ namespace BasaltLauncher
             int selectedIndex = -1;
             if (models.Count == 0)
             {
-                labels = new[] { UiLanguage.T("没有可用模型", "No model available") };
-                details = new[] { UiLanguage.T("把 .basalt 文件放进 models 文件夹", "Put a .basalt file in the models folder") };
+                downloadModelButton.PerformClick();
+                return;
             }
             else
             {
@@ -1798,7 +1880,9 @@ namespace BasaltLauncher
                 for (int i = 0; i < models.Count; i++)
                 {
                     labels[i] = models[i].ToString();
-                    details[i] = string.Empty;
+                    string sourceFolder = Path.GetDirectoryName(models[i].Path);
+                    details[i] = string.IsNullOrWhiteSpace(sourceFolder)
+                        ? string.Empty : sourceFolder;
                     if (models[i] == selectedModel)
                     {
                         selectedIndex = i;
@@ -1812,9 +1896,10 @@ namespace BasaltLauncher
                     if (index >= 0 && index < models.Count)
                     {
                         selectedModel = models[index];
+                        modelsBeforeLibraryVisit = null;
                         preferredModel = selectedModel.Path;
                         preferredAlias = selectedModel.Alias;
-                        modelSelect.Text = models[index].ToString();
+                        RefreshModelChoices(true);
                     }
                 }, this);
             if (modelMenu != null)
@@ -1906,6 +1991,195 @@ namespace BasaltLauncher
             }
         }
 
+        private void OpenModelLibraryForDownload()
+        {
+            if (installing) return;
+            if (OfflineMode.IsEnabled)
+            {
+                UiPrompt.Show(this,
+                    UiLanguage.T(
+                        "当前已开启离线模式，无法在线下载模型。请将 .basalt 文件放入模型目录后点击“重新扫描”，或先在“设置”中关闭离线模式。",
+                        "Offline mode is on, so online model download is unavailable. Put .basalt files into the models folder and click Rescan, or turn off offline mode in Settings first."),
+                    UiLanguage.T("离线模式", "Offline mode"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            ApplyModelsDirInput();
+            if (!string.IsNullOrWhiteSpace(customModelsDir) && File.Exists(customModelsDir))
+            {
+                UiPrompt.Show(this,
+                    UiLanguage.T("所选模型目录路径是一个文件，请改为文件夹路径。",
+                        "The selected models path is a file. Choose a folder instead."),
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string engineRoot = EffectiveRootDirectory(rootBox.Text.Trim());
+            string folder;
+            try
+            {
+                bool create = !string.IsNullOrWhiteSpace(engineRoot) ||
+                    !string.IsNullOrWhiteSpace(customModelsDir);
+                folder = FindModelsFolder(engineRoot, customModelsDir, create);
+            }
+            catch (Exception ex)
+            {
+                UiPrompt.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(folder))
+            {
+                UiPrompt.Show(this,
+                    UiLanguage.T("请先选择模型存放目录或运行目录。",
+                        "Choose a models folder or runtime folder first."),
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            ModelLibraryForm current = ModelLibraryForm.Current;
+            if (current != null && current.DownloadingElsewhere(folder))
+            {
+                UiPrompt.Show(this, UiLanguage.T("模型库正在下载到其他目录。请先在模型库暂停下载，或等下载完成后再切换目录。",
+                    "A download is using another folder. Pause it in the library or wait for it to finish."),
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            visitFolder = folder;
+            downloadedModelPath = null;
+            var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (SetupModelEntry item in models)
+                if (item != null && !string.IsNullOrWhiteSpace(item.Path)) known.Add(item.Path);
+            try
+            {
+                var scanFolders = ModelDirectories.GetScanFolders(engineRoot, customModelsDir, false);
+                for (int i = 0; i < scanFolders.Count; i++)
+                {
+                    if (!Directory.Exists(scanFolders[i])) continue;
+                    foreach (string path in Directory.GetFiles(scanFolders[i], "*.basalt", SearchOption.TopDirectoryOnly))
+                        known.Add(path);
+                }
+            }
+            catch { }
+            modelsBeforeLibraryVisit = known;
+
+            ControlForm shell = WindowHost ?? ControlForm.ActiveInstance;
+            if (shell != null && !shell.IsDisposed && !shell.Disposing &&
+                shell.OpenModelLibraryFromWizard(folder, engineRoot))
+            {
+                return;
+            }
+
+            if (IsHostedInWindow) return;
+            if (current != null && current.DownloadingTo(folder))
+            {
+                current.BringForward();
+                return;
+            }
+            // Fallback for standalone (non-hosted) wizard windows.
+            var library = ModelLibraryForm.CreateHosted(folder, delegate
+            {
+                if (IsDisposed || Disposing) return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (!IsDisposed && !Disposing) RefreshModelsAfterLibraryVisit(true);
+                    }));
+                }
+                catch { }
+            }, engineRoot);
+            library.SetWizardReturnContext(delegate
+            {
+                if (!IsDisposed && !Disposing) { Activate(); RefreshModelsAfterLibraryVisit(true); }
+                if (!library.DownloadingTo(folder)) library.Close();
+                else library.WindowState = FormWindowState.Minimized;
+            });
+            FormClosed += delegate { if (!library.IsDisposed) library.SetWizardReturnContext(null); };
+            library.Show(UiPrompt.TopOwner(this));
+        }
+
+        protected override void OnPageShownAgain()
+        {
+            base.OnPageShownAgain();
+            if (modelsBeforeLibraryVisit != null)
+                RefreshModelsAfterLibraryVisit(true);
+            else
+                OnDownloadStateChanged();
+        }
+
+        private static bool SameModelsFolder(string a, string b)
+        {
+            return !string.IsNullOrWhiteSpace(a) && !string.IsNullOrWhiteSpace(b) &&
+                string.Equals(LauncherStorage.NormalizeConfiguredDirectory(a),
+                    LauncherStorage.NormalizeConfiguredDirectory(b), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsModelDownloading(string folder)
+        {
+            ModelLibraryForm library = ModelLibraryForm.Current;
+            return library != null && library.DownloadingTo(folder);
+        }
+
+        private void OnDownloadStateChanged()
+        {
+            if (IsDisposed || Disposing || installing || !Visible) return;
+            RefreshModelChoices();
+            ApplyResponsiveLayout();
+        }
+
+        private void OnLibraryModelDownloaded(string folder)
+        {
+            if (IsDisposed || Disposing || modelsBeforeLibraryVisit == null ||
+                !SameModelsFolder(folder, visitFolder)) return;
+            ModelLibraryForm library = ModelLibraryForm.Current;
+            downloadedModelPath = library == null ? null : library.LastDownloadedPath;
+            if (Visible && !installing) RefreshModelsAfterLibraryVisit(true);
+        }
+
+        private void RefreshModelsAfterLibraryVisit(bool autoSelectNew)
+        {
+            InvalidateModelScanCache();
+            BasaltModelInspector.InvalidateCache();
+            RefreshModelChoices(true);
+            ApplyResponsiveLayout();
+            HashSet<string> before = modelsBeforeLibraryVisit;
+            if (!autoSelectNew || before == null) return;
+
+            SetupModelEntry picked = models.Find(item => string.Equals(item.Path,
+                downloadedModelPath, StringComparison.OrdinalIgnoreCase))
+                ?? PickNewlyAddedModel(models, before);
+            if (picked == null) return;
+
+            preferredModel = picked.Path;
+            preferredAlias = picked.Alias;
+            modelsBeforeLibraryVisit = null;
+            RefreshModelChoices(true);
+            modelStatus.Text = UiLanguage.T(
+                "✓ 已下载并选中：" + picked.Alias + "，可直接保存配置。",
+                "✓ Downloaded and selected: " + picked.Alias + ". Ready to save.");
+            modelStatus.ForeColor = DashboardPalette.Green;
+        }
+
+        internal static SetupModelEntry PickNewlyAddedModel(List<SetupModelEntry> current,
+            HashSet<string> before)
+        {
+            if (current == null || current.Count == 0) return null;
+            SetupModelEntry best = null;
+            DateTime bestWrite = DateTime.MinValue;
+            foreach (SetupModelEntry item in current)
+            {
+                if (item == null || string.IsNullOrWhiteSpace(item.Path)) continue;
+                if (before != null && before.Contains(item.Path)) continue;
+                DateTime write = DateTime.MinValue;
+                try { write = File.GetLastWriteTimeUtc(item.Path); } catch { }
+                if (best == null || write > bestWrite)
+                {
+                    best = item;
+                    bestWrite = write;
+                }
+            }
+            return best;
+        }
+
         private void BrowseModelsFolder()
         {
             if (installing)
@@ -1930,6 +2204,7 @@ namespace BasaltLauncher
             {
                 return;
             }
+            modelsBeforeLibraryVisit = null;
             customModelsDir = "";
             InvalidateModelScanCache();
             RefreshModelChoices(true);
@@ -1941,11 +2216,13 @@ namespace BasaltLauncher
             {
                 return;
             }
-            SetCustomModelsDir(modelsDirBox.Text);
+            string folder = FindModelsFolder(EffectiveRootDirectory(rootBox.Text.Trim()), customModelsDir, false);
+            if (!SameModelsFolder(modelsDirBox.Text, folder)) SetCustomModelsDir(modelsDirBox.Text);
         }
 
         internal void SetCustomModelsDir(string path)
         {
+            modelsBeforeLibraryVisit = null;
             string normalized = LauncherStorage.NormalizeConfiguredDirectory(path);
             string root = EffectiveRootDirectory(rootBox.Text.Trim());
             string defaultDir = LauncherStorage.NormalizeConfiguredDirectory(
@@ -2013,16 +2290,39 @@ namespace BasaltLauncher
                 return;
             }
 
+            if (selectedModel == null || !File.Exists(selectedModel.Path))
+            {
+                InvalidateModelScanCache();
+                RefreshModelChoices(true);
+            }
             SetupModelEntry entry = selectedModel;
             if (entry == null)
             {
-                DialogResult answer = UiPrompt.Show(this,
-                    "还没有找到可用的 .basalt 模型。\n可以先保存目录，之后再把模型放进 models；现在保存吗？",
-                    "配置 Basalt", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (answer != DialogResult.Yes)
+                bool downloading = IsModelDownloading(FindModelsFolder(root, customModelsDir, false));
+                bool offline = OfflineMode.IsEnabled;
+                string message = downloading
+                    ? UiLanguage.T("模型正在后台下载。现在保存会关闭向导，下载将继续。下载完成后可在控制台选择模型。",
+                        "Saving closes setup. The download will continue and you can select the model later.")
+                    : offline
+                    ? UiLanguage.T("离线模式下未找到可用模型。可以先保存目录，稍后添加 .basalt 文件。",
+                        "No usable model found offline. Save the folders and add a .basalt file later.")
+                    : UiLanguage.T("还没有可用模型。去模型库下载会保留当前配置，也可以先保存目录，稍后添加模型。",
+                        "Setup stays open while you download a model. You can also save the folders and add a model later.");
+                DialogResult answer = UiPrompt.Show(this, message,
+                    UiLanguage.T("保存配置", "Save setup"),
+                    offline ? MessageBoxButtons.OKCancel : MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question, MessageBoxDefaultButton.Button1,
+                    offline ? UiLanguage.T("仅保存目录", "Save folders")
+                        : downloading ? UiLanguage.T("查看下载", "View download")
+                        : UiLanguage.T("去下载模型", "Download model"),
+                    UiLanguage.T("继续配置", "Keep editing"),
+                    UiLanguage.T("仅保存目录", "Save folders"));
+                if (answer == DialogResult.Yes)
                 {
+                    OpenModelLibraryForDownload();
                     return;
                 }
+                if (answer != DialogResult.No && answer != DialogResult.OK) return;
             }
 
             string modelPath = entry == null ? null : entry.Path;
@@ -2078,7 +2378,7 @@ namespace BasaltLauncher
             string model = Path.GetFullPath(Path.Combine(root, Convert.ToString(entry["model"])));
             string archive = ProfilePath(root, model, ModelIdentity.AliasOf(entry, root), Path.GetFileName(path));
             Directory.CreateDirectory(Path.GetDirectoryName(archive));
-            LauncherConfig.Write(archive, previous);
+            LauncherConfig.Write(archive, RepairLegacyCachePath(root, previous));
         }
 
         internal static string SavedPreset(string root, string model, string alias, int index)
@@ -2132,6 +2432,40 @@ namespace BasaltLauncher
             return false;
         }
 
+        // Older installations ran inside a versioned child of the current root.
+        // Only rebase the exact generated path. Never merge or delete cache files.
+        internal static string RepairLegacyCachePath(string root, string text)
+        {
+            if (text.IndexOf("basalt-v", StringComparison.OrdinalIgnoreCase) < 0) return text;
+            var doc = LauncherConfig.Parse(text);
+            var models = (IList)doc["models"];
+            if (models.Count != 1) return text;
+            var entry = (Dictionary<string, object>)models[0];
+            object value;
+            if (!entry.TryGetValue("conversation-cache-dir", out value) || !(value is string)) return text;
+            string path = ((string)value).Replace('/', '\\');
+            string prefix = Path.GetFullPath(root).TrimEnd('\\') + "\\";
+            if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return text;
+            int end = path.IndexOf('\\', prefix.Length);
+            if (end < 0) return text;
+            string folder = path.Substring(prefix.Length, end - prefix.Length);
+            if (!System.Text.RegularExpressions.Regex.IsMatch(folder,
+                @"\Abasalt-v[0-9]+\.[0-9]+\.[0-9]+-windows-(x64|arm64)\z",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant)) return text;
+            string alias = ModelIdentity.AliasOf(entry, root);
+            if (!string.Equals(path, CacheDir(Path.Combine(prefix, folder), alias),
+                    StringComparison.OrdinalIgnoreCase)) return text;
+            // Preserve formatting and unrelated literals when the path is unique.
+            string replacement = CacheDir(prefix, alias);
+            string token = LauncherConfig.Serialize(value);
+            int index = text.IndexOf(token, StringComparison.Ordinal);
+            if (index >= 0 && text.LastIndexOf(token, StringComparison.Ordinal) == index)
+                return text.Remove(index, token.Length).Insert(index, LauncherConfig.Serialize(replacement));
+            entry["conversation-cache-dir"] = replacement;
+            return LauncherConfig.Serialize(doc);
+        }
+
         internal static int EnsureConfigs(string root, string modelPath, string alias)
         {
             string modelRelative = ModelRelative(root, modelPath);
@@ -2159,6 +2493,9 @@ namespace BasaltLauncher
                             BasaltModelInspector.ClampContext(info, ContextTokens[i]),
                             expectedAlias))
                     {
+                        string repaired = RepairLegacyCachePath(root, previous);
+                        if (repaired != previous)
+                            planned.Add(new PlannedConfig(path, previous, repaired));
                         continue;
                     }
                     if (usable)
@@ -2192,7 +2529,7 @@ namespace BasaltLauncher
                 string text;
                 if (saved != null)
                 {
-                    text = File.ReadAllText(saved);
+                    text = RepairLegacyCachePath(root, File.ReadAllText(saved));
                 }
                 else
                 {
@@ -4269,6 +4606,7 @@ namespace BasaltLauncher
             if (modelsDirBox != null) modelsDirBox.ReadOnly = value;
             if (installButton != null) installButton.Enabled = !value;
             if (rescanButton != null) rescanButton.Enabled = !value;
+            if (downloadModelButton != null) downloadModelButton.Enabled = !value;
             if (openRootButton != null) openRootButton.Enabled = !value;
             if (modelSelect != null) modelSelect.Enabled = !value;
             if (value)
@@ -4974,6 +5312,12 @@ namespace BasaltLauncher
         private void ApplyOfflineButtonsState(bool isOffline)
         {
             if (IsDisposed) return;
+            if (downloadModelButton != null)
+            {
+                downloadModelButton.Enabled = !installing;
+                hfLink.Visible = scopeLink.Visible = !isOffline;
+                RefreshModelChoices();
+            }
             if (importOfflineButton != null)
             {
                 importOfflineButton.Text = UiLanguage.T("导入离线部署包", "Import offline bundle");
@@ -5047,6 +5391,8 @@ namespace BasaltLauncher
             if (disposing)
             {
                 OfflineMode.ModeChanged -= OnWizardOfflineModeChanged;
+                ModelLibraryForm.ModelDownloaded -= OnLibraryModelDownloaded;
+                ModelLibraryForm.DownloadStateChanged -= OnDownloadStateChanged;
                 if (offlineOperationRegistration != null)
                 {
                     offlineOperationRegistration.Dispose();
@@ -5694,6 +6040,17 @@ namespace BasaltLauncher
         {
             get { return textBox.MaxLength; }
             set { textBox.MaxLength = value; }
+        }
+
+        public bool UseSystemPasswordChar
+        {
+            get { return textBox.UseSystemPasswordChar; }
+            set { textBox.UseSystemPasswordChar = value; }
+        }
+
+        public void ClearText()
+        {
+            textBox.Clear();
         }
 
         public void RefreshLayout()

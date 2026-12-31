@@ -87,6 +87,92 @@ namespace BasaltLauncher
         private readonly Label statusLabel;
         private readonly FlatButton closeButton;
         private readonly FlatButton saveButton;
+        private readonly FeedbackButton feedbackLink;
+
+        private sealed class FeedbackButton : Control
+        {
+            private bool hot;
+
+            internal FeedbackButton()
+            {
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                    ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable |
+                    ControlStyles.StandardClick, true);
+                TabStop = true;
+                BackColor = DashboardPalette.WorkspaceBack;
+                AccessibleRole = AccessibleRole.Link;
+            }
+
+            protected override bool ProcessDialogKey(Keys keyData)
+            {
+                if (keyData != Keys.Enter && keyData != Keys.Space) return base.ProcessDialogKey(keyData);
+                OnClick(EventArgs.Empty);
+                return true;
+            }
+
+            protected override void OnKeyDown(KeyEventArgs e)
+            {
+                if (e.KeyData == Keys.Space) { e.SuppressKeyPress = true; OnClick(EventArgs.Empty); }
+                else base.OnKeyDown(e);
+            }
+
+            protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+            protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+            protected override void OnMouseEnter(EventArgs e)
+            {
+                hot = true;
+                Invalidate();
+                base.OnMouseEnter(e);
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                hot = false;
+                Invalidate();
+                base.OnMouseLeave(e);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                g.Clear(BackColor);
+                Color ink = hot ? DashboardPalette.Ink : DashboardPalette.Muted;
+                int size = Math.Min(Height, Math.Max(12, Font.Height));
+                var state = g.Save();
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.TranslateTransform(2, (Height - size) / 2f);
+                g.ScaleTransform(size / 16f, size / 16f);
+                // GitHub silhouette in a 16-unit square, including the tail cutout.
+                using (var mark = new System.Drawing.Drawing2D.GraphicsPath())
+                using (var brush = new SolidBrush(ink))
+                {
+                    mark.AddBezier(8, 0, 3.58f, 0, 0, 3.58f, 0, 8);
+                    mark.AddBezier(0, 8, 0, 11.54f, 2.29f, 14.53f, 5.47f, 15.59f);
+                    mark.AddBezier(5.47f, 15.59f, 6, 15.78f, 6, 15.3f, 6, 14);
+                    mark.AddBezier(6, 14, 3, 14.7f, 3.7f, 12.65f, 2.3f, 12);
+                    mark.AddBezier(2.3f, 12, 1.5f, 11.4f, 3, 11.4f, 3.6f, 12.4f);
+                    mark.AddBezier(3.6f, 12.4f, 4.2f, 13.4f, 5.3f, 13.2f, 6, 12.9f);
+                    mark.AddLine(6, 12.9f, 6.5f, 11.9f);
+                    mark.AddBezier(6.5f, 11.9f, 3, 11.6f, 2, 8, 3.9f, 5.8f);
+                    mark.AddBezier(3.9f, 5.8f, 3.5f, 4.7f, 3.9f, 3.8f, 4, 3.6f);
+                    mark.AddBezier(4, 3.6f, 4.6f, 3.4f, 5.8f, 4.1f, 6.1f, 4.4f);
+                    mark.AddBezier(6.1f, 4.4f, 7.4f, 4, 8.6f, 4, 9.9f, 4.4f);
+                    mark.AddBezier(9.9f, 4.4f, 10.2f, 4.1f, 11.4f, 3.4f, 12, 3.6f);
+                    mark.AddBezier(12, 3.6f, 12.1f, 3.8f, 12.5f, 4.7f, 12.1f, 5.8f);
+                    mark.AddBezier(12.1f, 5.8f, 14, 8, 13, 11.6f, 9.5f, 11.9f);
+                    mark.AddBezier(9.5f, 11.9f, 10.6f, 12.8f, 9.4f, 16, 10.53f, 15.59f);
+                    mark.AddBezier(10.53f, 15.59f, 13.71f, 14.53f, 16, 11.54f, 16, 8);
+                    mark.AddBezier(16, 8, 16, 3.58f, 12.42f, 0, 8, 0);
+                    g.FillPath(brush, mark);
+                }
+                g.Restore(state);
+                int left = size + size / 2;
+                TextRenderer.DrawText(g, Text, Font, new Rectangle(left, 0, Math.Max(0, Width - left), Height), ink,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+                if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, ClientRectangle, ink, BackColor);
+            }
+        }
         private readonly ToolTip tip;
 
         internal event Action<SettingsForm> SettingsSaved;
@@ -104,7 +190,7 @@ namespace BasaltLauncher
                 return secs >= 60 && secs % 60 == 0 ? secs / 60 : 0;
             }
         }
-        internal bool SelectedOnDemandWake { get { return autoStopPolicyLocked ? originalOnDemandWake : onDemandWake; } }
+        internal bool SelectedOnDemandWake { get { return SelectedAutoStopSeconds > 0 && (autoStopPolicyLocked ? originalOnDemandWake : onDemandWake); } }
         internal bool AutoStopPolicyLocked
         {
             get { return autoStopPolicyLocked; }
@@ -199,7 +285,7 @@ namespace BasaltLauncher
             originalAutoStopSeconds = savedAutoStopSec;
             originalAutoStopInSeconds = autoStopInSeconds;
             originalAutoStopDraftText = autoStopDraftText;
-            onDemandWake = autoStopEnabled && EngineTuning.LoadOnDemandWake();
+            onDemandWake = EngineTuning.LoadOnDemandWake();
             originalOnDemandWake = onDemandWake;
 
             Text = UiLanguage.T("设置", "Settings");
@@ -265,10 +351,10 @@ namespace BasaltLauncher
                     return;
                 }
                 autoStopEnabled = autoStopSwitch.Checked;
-                if (!autoStopEnabled && onDemandWake)
+                if (!autoStopEnabled)
                 {
                     onDemandWake = false;
-                    if (onDemandWakeSwitch != null) onDemandWakeSwitch.SetCheckedSilent(false);
+                    onDemandWakeSwitch.SetCheckedSilent(false);
                 }
                 int parsedSec;
                 if (autoStopEnabled && !EngineTuning.TryParseAutoStopValue(autoStopDraftText, autoStopInSeconds, out parsedSec))
@@ -348,19 +434,22 @@ namespace BasaltLauncher
                 onDemandWake = onDemandWakeSwitch.Checked;
                 if (onDemandWake && !autoStopEnabled)
                 {
+                    // Wake-on-request requires an idle timer: turning it on
+                    // automatically turns on idle auto-sleep.
                     autoStopEnabled = true;
                     autoStopSwitch.SetCheckedSilent(true);
-                    int parsedDraft;
-                    bool hadCustomSaved = originalAutoStopSeconds > 0;
-                    if (!hadCustomSaved || !EngineTuning.TryParseAutoStopValue(autoStopDraftText, autoStopInSeconds, out parsedDraft))
+                    int parsedSec;
+                    if (!EngineTuning.TryParseAutoStopValue(autoStopDraftText, autoStopInSeconds, out parsedSec))
                     {
-                        autoStopInSeconds = hadCustomSaved && (originalAutoStopSeconds < 60 || originalAutoStopSeconds % 60 != 0);
-                        autoStopSeconds = hadCustomSaved ? originalAutoStopSeconds : 5 * 60;
                         autoStopDraftText = FormatAutoStopInputValue(autoStopSeconds, autoStopInSeconds);
-                        bool prevSync = syncingControls;
+                        bool prevSyncAuto = syncingControls;
                         syncingControls = true;
                         try { autoStopInput.Text = autoStopDraftText; }
-                        finally { syncingControls = prevSync; }
+                        finally { syncingControls = prevSyncAuto; }
+                    }
+                    else
+                    {
+                        autoStopSeconds = parsedSec;
                     }
                 }
                 SyncAutoStopLabels();
@@ -523,7 +612,26 @@ namespace BasaltLauncher
             statusLabel.TextAlign = ContentAlignment.MiddleLeft;
             statusLabel.UseMnemonic = false;
             statusLabel.Text = "";
+            statusLabel.AutoEllipsis = true;
             Controls.Add(statusLabel);
+            feedbackLink = new FeedbackButton {
+                Name = "feedbackLink", Text = UiLanguage.T("问题反馈", "Feedback"),
+                Tag = LauncherUpdateChecker.RepositoryUrl + "/issues/new",
+                Cursor = Cursors.Hand, Font = B3Fonts.TextPx(13f, FontStyle.Regular)
+            };
+            feedbackLink.AccessibleName = "GitHub · " + feedbackLink.Text;
+            feedbackLink.AccessibleDescription = (string)feedbackLink.Tag;
+            feedbackLink.Click += delegate {
+                try {
+                    using (System.Diagnostics.Process browser = System.Diagnostics.Process.Start(
+                        new System.Diagnostics.ProcessStartInfo((string)feedbackLink.Tag) { UseShellExecute = true })) { }
+                }
+                catch (System.ComponentModel.Win32Exception) {
+                    statusLabel.ForeColor = DashboardPalette.Red;
+                    statusLabel.Text = UiLanguage.T("无法打开 GitHub，请检查默认浏览器。", "Cannot open GitHub. Check your default browser.");
+                }
+            };
+            Controls.Add(feedbackLink);
 
             closeButton = MakeActionButton("closeButton", UiLanguage.T("关闭", "Close"), B3ButtonVariant.Secondary);
             closeButton.Click += delegate { Close(); };
@@ -555,8 +663,9 @@ namespace BasaltLauncher
             languageSelect.TabIndex = 0;
             zoomSelect.TabIndex = 1;
             themePicker.TabIndex = 2;
-            closeButton.TabIndex = 4;
-            saveButton.TabIndex = 5;
+            feedbackLink.TabIndex = 4;
+            closeButton.TabIndex = 5;
+            saveButton.TabIndex = 6;
 
             openWebSwitch.SetCheckedSilent(openWebOnStart);
             autoStopSwitch.SetCheckedSilent(autoStopEnabled);
@@ -869,6 +978,13 @@ namespace BasaltLauncher
             int vPad = S(2f);
             int rowH = S(compact ? 29f : 35f);
             int subRowH = S(compact ? 28f : 33f);
+            if (IsHostedInWindow)
+            {
+                // Nine standard rows and two secondary rows share the space above the footer.
+                int budget = ClientSize.Height - firstY - S(54f) - cardGap * 3 - vPad * 8;
+                rowH = Math.Max(S(29f), Math.Min(S(40f), (budget + S(4f)) / 11));
+                subRowH = Math.Max(S(28f), rowH - S(2f));
+            }
             int pickH = S(compact ? 24f : 27f);
             int inputH = S(compact ? 23f : 26f);
             int dropH = S(compact ? 24f : 27f);
@@ -907,8 +1023,9 @@ namespace BasaltLauncher
                 int slR1 = vPad;
                 int slR2 = slR1 + rowH;
                 sleepDividers = new[] { slR2 };
-                int unitW = MeasureTextPx(autoStopUnit.Text, 11.5f, false, scale);
-                int unitSelW = S(compact ? 58f : 62f);
+                int unitW = Math.Max(MeasureTextPx(autoStopUnit.Text, 11.5f, false, scale),
+                    TextRenderer.MeasureText(autoStopUnit.Text, autoStopUnit.Font).Width + S(4f));
+                int unitSelW = S(UiLanguage.English ? 84f : 70f);
                 int inputW = S(compact ? 50f : 54f);
                 int rowGap = S(compact ? 5f : 6f);
                 int swW = autoStopSwitch.MeasureIdealWidth(scale);
@@ -959,8 +1076,11 @@ namespace BasaltLauncher
                     : minBtnY;
                 saveButton.SetBounds(padX + cardW - btnW, btnY, btnW, btnH);
                 closeButton.SetBounds(saveButton.Left - btnGap - btnW, btnY, btnW, btnH);
-                int statusW = Math.Max(S(60f), closeButton.Left - padX - S(10f));
-                statusLabel.SetBounds(padX, btnY - S(2f), statusW, btnH + S(4f));
+                int linkW = TextRenderer.MeasureText(feedbackLink.Text, feedbackLink.Font).Width + feedbackLink.Font.Height * 2;
+                feedbackLink.SetBounds(padX, btnY, linkW, btnH);
+                int statusX = feedbackLink.Right + S(10f);
+                int statusW = Math.Max(0, closeButton.Left - statusX - S(10f));
+                statusLabel.SetBounds(statusX, btnY - S(2f), statusW, btnH + S(4f));
 
                 overlayCard.Invalidate(false);
                 sleepCard.Invalidate(false);
@@ -1071,6 +1191,7 @@ namespace BasaltLauncher
             if (autoStopHeading != null) autoStopHeading.ForeColor = ink;
             if (onDemandWakeHeading != null) onDemandWakeHeading.ForeColor = ink;
             if (onDemandWakeTag != null) onDemandWakeTag.ForeColor = DashboardPalette.Muted;
+            if (feedbackLink != null) feedbackLink.BackColor = BackColor;
             if (statusLabel != null && string.IsNullOrEmpty(statusLabel.Text))
             {
                 statusLabel.ForeColor = DashboardPalette.Muted;
@@ -1081,9 +1202,11 @@ namespace BasaltLauncher
             Invalidate(true);
         }
 
+        private bool SleepWakePolicySelected { get { return autoStopEnabled && onDemandWake; } }
+
         private string AutoStopHeadingText()
         {
-            return onDemandWake
+            return SleepWakePolicySelected
                 ? UiLanguage.T("空闲自动休眠", "Auto-sleep when idle")
                 : UiLanguage.T("空闲自动停止", "Auto-stop when idle");
         }
@@ -1097,7 +1220,7 @@ namespace BasaltLauncher
 
         private string AutoStopUnitText()
         {
-            return onDemandWake
+            return SleepWakePolicySelected
                 ? UiLanguage.T("后休眠", "sleep")
                 : UiLanguage.T("后停止", "idle");
         }
@@ -1136,13 +1259,13 @@ namespace BasaltLauncher
             string autoStopTip = autoStopPolicyLocked
                 ? UiLanguage.T("服务启动或停止期间暂不可修改空闲自动停止策略",
                     "Idle auto-stop cannot be changed while the service is starting or stopping")
-                : (onDemandWake
+                : (SleepWakePolicySelected
                     ? UiLanguage.T(
                         "空闲超过设定时长后自动休眠释放显存与内存（支持自定义秒或分钟，如 15/30/45 秒或 5 分钟），端口继续待命等待请求唤醒",
                         "Sleep after this idle duration (custom seconds or minutes, e.g. 15/30/45 s or 5 min) to free VRAM and RAM while keeping the port ready to wake")
                     : UiLanguage.T(
-                        "空闲超过设定时长后自动停止服务（支持自定义秒或分钟）；关闭表示永不自动停止",
-                        "Stop the service after this idle duration (custom seconds or minutes); Off disables auto-stop"));
+                        "空闲超过设定时长后彻底停止服务并释放端口（支持自定义秒或分钟）；仅开启本项不会联动请求自动唤醒",
+                        "Stop the service and release the port after this idle duration (custom seconds or minutes); enabling this alone never links wake-on-request"));
             tip.SetToolTip(autoStopHeading, autoStopTip);
             tip.SetToolTip(autoStopSwitch, autoStopTip);
             tip.SetToolTip(autoStopInput, autoStopTip);
@@ -1152,8 +1275,8 @@ namespace BasaltLauncher
                 ? UiLanguage.T("服务启动或停止期间暂不可修改按需唤醒策略",
                     "Wake-on-request cannot be changed while the service is starting or stopping")
                 : UiLanguage.T(
-                    "由控制台常驻监听 API 端口：空闲休眠释放显存与内存后，收到任意浏览器或 API 请求自动拉起引擎并转发，后台托盘通知状态变化",
-                    "Keep the API port listening via the console proxy: wake the engine automatically on any browser or API request after idle sleep, with tray notifications in the background");
+                    "可直接开启；开启后会自动开启空闲自动休眠。到点后只休眠释放显存，仍监听端口，收到请求自动加载模型。关闭本项但保留自动休眠时，到点会完全停止并释放端口；关闭空闲定时也会关闭请求唤醒。",
+                    "Can be enabled directly; turning it on also enables idle auto-sleep. When idle it sleeps to free VRAM while keeping the port listening and wakes on request. Turning wake off while auto-sleep stays on makes idle expiry a full stop that releases the port. Turning off the idle timer also disables wake.");
             if (onDemandWakeHeading != null) tip.SetToolTip(onDemandWakeHeading, wakeTip);
             if (onDemandWakeTag != null) tip.SetToolTip(onDemandWakeTag, wakeTip);
             if (onDemandWakeSwitch != null) tip.SetToolTip(onDemandWakeSwitch, wakeTip);
@@ -1171,6 +1294,8 @@ namespace BasaltLauncher
             }
             if (onDemandWakeSwitch != null)
             {
+                // Wake-on-request can be enabled directly; it turns on the idle
+                // timer automatically, so it never depends on auto-stop state.
                 onDemandWakeSwitch.Enabled = editable;
                 onDemandWakeSwitch.TabStop = editable;
                 onDemandWakeSwitch.Invalidate();
@@ -1253,6 +1378,7 @@ namespace BasaltLauncher
             }
             return current == root ? null : current;
         }
+
 
         private void SetOverlayChoice(bool value)
         {
@@ -1522,6 +1648,8 @@ namespace BasaltLauncher
             overlayOpacitySlider.AccessibleName = opacityHeading.Text;
             closeButton.Text = UiLanguage.T("关闭", "Close");
             closeButton.AccessibleName = closeButton.Text;
+            feedbackLink.Text = UiLanguage.T("问题反馈", "Feedback");
+            feedbackLink.AccessibleName = "GitHub · " + feedbackLink.Text;
             saveButton.Text = UiLanguage.T("保存", "Save");
             saveButton.AccessibleName = saveButton.Text;
             UpdateToolTips();
@@ -1570,9 +1698,7 @@ namespace BasaltLauncher
                 selectedAutoStopMin.ToString(CultureInfo.InvariantCulture)));
             updates.Add(new KeyValuePair<string, string>("auto_stop_seconds",
                 selectedAutoStopSec.ToString(CultureInfo.InvariantCulture)));
-            bool selectedOnDemandWake = autoStopPolicyLocked
-                ? originalOnDemandWake
-                : (onDemandWake && selectedAutoStopSec > 0);
+            bool selectedOnDemandWake = selectedAutoStopSec > 0 && SelectedOnDemandWake;
             updates.Add(new KeyValuePair<string, string>("on_demand_wake", selectedOnDemandWake ? "1" : "0"));
             updates.Add(new KeyValuePair<string, string>("language", english ? "en" : "zh"));
             updates.Add(new KeyValuePair<string, string>("ui_zoom", normalizedZoom.ToString(CultureInfo.InvariantCulture)));

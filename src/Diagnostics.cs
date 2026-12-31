@@ -53,7 +53,6 @@ namespace BasaltLauncher
     {
         private const int MaxFileBytes = 2 * 1024 * 1024;
         private const int KeepFiles = 5;
-        private const int RetentionDays = 7;
         private const int RecentLineLimit = 600;
         private const int RepeatWindowSeconds = 120;
 
@@ -566,7 +565,16 @@ namespace BasaltLauncher
             {
                 return;
             }
-            CleanupFolder(directory, DateTime.Today, RetentionDays);
+            CleanupFolder(directory, DateTime.Today, RecordLimit.Days.Value);
+        }
+
+        internal static void ApplyRetention()
+        {
+            lock (Gate)
+            {
+                lastCleanupDay = null;
+                EnsurePaths();
+            }
         }
 
         internal static int CleanupFolder(string folder, DateTime today, int retentionDays)
@@ -1114,18 +1122,20 @@ namespace BasaltLauncher
                     return compared != 0 ? compared : string.Compare(left, right,
                         StringComparison.OrdinalIgnoreCase);
                 });
-                // Twenty files covers many days even when a day needed a
-                // size rotation; loading every historical file would make
-                // the table slow to open after months of use.
-                int start = Math.Max(0, files.Length - 20);
-                for (int i = start; i < files.Length; i++)
+                // Read newest files first, stopping once the table is full.
+                var batches = new Stack<List<DiagnosticsEntry>>();
+                int loaded = 0;
+                for (int i = files.Length - 1; i >= 0 && (maxEntries <= 0 || loaded < maxEntries); i--)
                 {
                     string text = ReadTextShared(files[i]);
                     if (!string.IsNullOrEmpty(text))
                     {
-                        all.AddRange(ParseEntries(text));
+                        var batch = ParseEntries(text);
+                        loaded += batch.Count;
+                        batches.Push(batch);
                     }
                 }
+                foreach (var batch in batches) all.AddRange(batch);
             }
 
             AppendLauncherEntries(launcherLogPath, all, 400);

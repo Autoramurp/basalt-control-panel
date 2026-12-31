@@ -95,6 +95,14 @@ namespace BasaltLauncher
         internal void ResolveDefaultSelection(string modelsFolder,
             Func<string, string> readPreference)
         {
+            ResolveDefaultSelection(
+                string.IsNullOrWhiteSpace(modelsFolder) ? null : new[] { modelsFolder },
+                readPreference);
+        }
+
+        internal void ResolveDefaultSelection(IList<string> modelsFolders,
+            Func<string, string> readPreference)
+        {
             if (Variants.Count == 0)
             {
                 SelectedIndex = 0;
@@ -112,13 +120,13 @@ namespace BasaltLauncher
                 }
             }
             // 2. Otherwise prefer an installed variant (best recommended order first).
-            if (!string.IsNullOrWhiteSpace(modelsFolder))
+            if (modelsFolders != null && modelsFolders.Count > 0)
             {
                 int bestInstalled = -1;
                 int bestOrder = int.MaxValue;
                 for (int i = 0; i < Variants.Count; i++)
                 {
-                    if (!Variants[i].IsInstalled(modelsFolder)) continue;
+                    if (!ModelCatalogGrouping.IsInstalledAnywhere(Variants[i], modelsFolders)) continue;
                     int order = Variants[i].RecommendedOrder;
                     if (order < bestOrder)
                     {
@@ -149,6 +157,28 @@ namespace BasaltLauncher
 
     internal static class ModelCatalogGrouping
     {
+        internal static bool IsInstalledAnywhere(ModelCatalogEntry entry, IList<string> modelsFolders)
+        {
+            if (entry == null || modelsFolders == null) return false;
+            for (int i = 0; i < modelsFolders.Count; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(modelsFolders[i]) && entry.IsInstalled(modelsFolders[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        internal static string FindInstalledFolder(ModelCatalogEntry entry, IList<string> modelsFolders)
+        {
+            if (entry == null || modelsFolders == null) return null;
+            for (int i = 0; i < modelsFolders.Count; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(modelsFolders[i]) && entry.IsInstalled(modelsFolders[i]))
+                    return modelsFolders[i];
+            }
+            return null;
+        }
+
         internal static bool PersistPreferences = true;
         private static readonly Dictionary<string, string> MemoryPreferences =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -192,6 +222,14 @@ namespace BasaltLauncher
         internal static List<ModelFamilyGroup> BuildGroups(IList<ModelCatalogEntry> entries,
             string modelsFolder, Func<string, string> readPreference = null)
         {
+            return BuildGroups(entries,
+                string.IsNullOrWhiteSpace(modelsFolder) ? null : new[] { modelsFolder },
+                readPreference);
+        }
+
+        internal static List<ModelFamilyGroup> BuildGroups(IList<ModelCatalogEntry> entries,
+            IList<string> modelsFolders, Func<string, string> readPreference = null)
+        {
             var groups = new List<ModelFamilyGroup>();
             var map = new Dictionary<string, ModelFamilyGroup>(StringComparer.OrdinalIgnoreCase);
             if (entries == null) return groups;
@@ -230,7 +268,7 @@ namespace BasaltLauncher
                     if (c != 0) return c;
                     return b.Length.CompareTo(a.Length);
                 });
-                groups[i].ResolveDefaultSelection(modelsFolder, reader);
+                groups[i].ResolveDefaultSelection(modelsFolders, reader);
             }
             return groups;
         }
@@ -247,6 +285,20 @@ namespace BasaltLauncher
             string activeDownloadKey,
             Func<ModelCatalogEntry, ModelFitAssessment> fitEvaluator)
         {
+            return Apply(groups, searchText, filter, sort,
+                string.IsNullOrWhiteSpace(modelsFolder) ? null : new[] { modelsFolder },
+                activeDownloadKey, fitEvaluator);
+        }
+
+        internal static List<ModelFamilyGroup> Apply(
+            IList<ModelFamilyGroup> groups,
+            string searchText,
+            ModelLibraryFilter filter,
+            ModelLibrarySort sort,
+            IList<string> modelsFolders,
+            string activeDownloadKey,
+            Func<ModelCatalogEntry, ModelFitAssessment> fitEvaluator)
+        {
             var result = new List<ModelFamilyGroup>();
             if (groups == null) return result;
             string needle = (searchText ?? "").Trim();
@@ -260,7 +312,7 @@ namespace BasaltLauncher
                     continue;
 
                 if (filter != ModelLibraryFilter.All &&
-                    !GroupMatchesFilter(group, filter, modelsFolder, activeDownloadKey, fitEvaluator))
+                    !GroupMatchesFilter(group, filter, modelsFolders, activeDownloadKey, fitEvaluator))
                     continue;
 
                 result.Add(group);
@@ -333,27 +385,30 @@ namespace BasaltLauncher
         private static bool GroupMatchesFilter(
             ModelFamilyGroup group,
             ModelLibraryFilter filter,
-            string modelsFolder,
+            IList<string> modelsFolders,
             string activeDownloadKey,
             Func<ModelCatalogEntry, ModelFitAssessment> fitEvaluator)
         {
+            string primaryFolder = modelsFolders != null && modelsFolders.Count > 0
+                ? modelsFolders[0] : null;
             for (int i = 0; i < group.Variants.Count; i++)
             {
                 ModelCatalogEntry e = group.Variants[i];
-                bool installed = !string.IsNullOrWhiteSpace(modelsFolder) && e.IsInstalled(modelsFolder);
+                bool installed = ModelCatalogGrouping.IsInstalledAnywhere(e, modelsFolders);
                 switch (filter)
                 {
                     case ModelLibraryFilter.Installed:
                         if (installed) return true;
                         break;
                     case ModelLibraryFilter.UpdateAvailable:
-                        if (installed && e.HasUpdate(modelsFolder)) return true;
+                        if (!string.IsNullOrWhiteSpace(primaryFolder) &&
+                            e.IsInstalled(primaryFolder) && e.HasUpdate(primaryFolder)) return true;
                         break;
                     case ModelLibraryFilter.ActiveOrPaused:
                         bool active = !string.IsNullOrWhiteSpace(activeDownloadKey) &&
                             string.Equals(e.Key, activeDownloadKey, StringComparison.OrdinalIgnoreCase);
-                        bool paused = !installed && !string.IsNullOrWhiteSpace(modelsFolder) &&
-                            e.HasPartial(modelsFolder);
+                        bool paused = !installed && !string.IsNullOrWhiteSpace(primaryFolder) &&
+                            e.HasPartial(primaryFolder);
                         if (active || paused) return true;
                         break;
                     case ModelLibraryFilter.FitsThisPc:

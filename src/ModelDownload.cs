@@ -219,7 +219,7 @@ namespace BasaltLauncher
                 if (fileCount == 1 && !targetReady[0])
                 {
                     string staged = model.DownloadPath(folder, 0);
-                    if (!BasaltModelInspector.Inspect(staged).Valid)
+                    if (!BasaltModelInspector.InspectFresh(staged).Valid)
                     {
                         try { File.Delete(staged); } catch (IOException) { }
                         throw new InvalidDataException("下载文件未通过 Basalt 模型结构检查，未替换原文件。");
@@ -249,7 +249,7 @@ namespace BasaltLauncher
                             moved.Add(target);
                         }
                     }
-                    BasaltModelInfo installed = BasaltModelInspector.Inspect(primaryTarget);
+                    BasaltModelInfo installed = BasaltModelInspector.InspectFresh(primaryTarget);
                     if (!installed.Valid || installed.PartCount != fileCount)
                         throw new InvalidDataException("下载文件未通过 Basalt 模型结构检查，未替换原文件。");
                 }

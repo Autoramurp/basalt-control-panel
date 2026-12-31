@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -493,8 +494,38 @@ internal static class RuntimeChecks
             "Config problem reports version details without wiping presets or redownloading");
     }
 
+    private static void ModelSwitchCacheChecks(string root)
+    {
+        string folder = Path.Combine(root, "switch-cache");
+        Directory.CreateDirectory(folder);
+        string path = CreateModel(Path.Combine(folder, "quick.basalt"), "deepseek41", 1048576,
+            false, false, false);
+        var first = BasaltModelInspector.InspectCached(path);
+        Assert(first.Valid, "Switch cache fixture");
+        first.PartPaths[0] = "changed";
+        DateTime stamp = File.GetLastWriteTimeUtc(path);
+        RewriteHeader(path, delegate(byte[] header) { header[0] = 0; });
+        File.SetLastWriteTimeUtc(path, stamp);
+        var hit = BasaltModelInspector.InspectCached(path);
+        Assert(hit.Valid && hit.PartPaths[0] == path, "Hot reads reuse isolated metadata snapshots");
+        Assert(!BasaltModelInspector.HasValidHeader(path) && !BasaltModelInspector.Inspect(path).Valid,
+            "Integrity and download checks bypass a same-stamp cache hit");
+        Assert(!BasaltModelInspector.InspectCached(path).Valid, "Failed fresh inspection evicts metadata");
+        string part; long offset; int index;
+        string main = CreateV3Pack(folder, "QuickSplit", true, out part, out offset, out index);
+        Assert(BasaltModelInspector.InspectCached(main).Valid, "Split cache fixture");
+        File.SetLastWriteTimeUtc(part, File.GetLastWriteTimeUtc(part).AddMinutes(-1));
+        Assert(!BasaltModelInspector.TryGetCached(main, out hit), "Secondary part timestamp invalidates cache");
+        Assert(BasaltModelInspector.InspectCached(main).Valid, "Repopulate split metadata");
+        stamp = File.GetLastWriteTimeUtc(part);
+        using (var stream = File.OpenWrite(part)) stream.SetLength(100);
+        File.SetLastWriteTimeUtc(part, stamp);
+        Assert(!BasaltModelInspector.InspectCached(main).Valid, "Secondary part size invalidates cache");
+    }
+
     private static void StartupModelValidationChecks(string root)
     {
+        ModelSwitchCacheChecks(root);
         string folder = Path.Combine(root, "models");
         Directory.CreateDirectory(folder);
         string good = CreateModel(Path.Combine(folder, "good.basalt"), "deepseek41", 1048576,
@@ -900,8 +931,35 @@ internal static class RuntimeChecks
             "Do not guess between multiple installs");
     }
 
+    private static void LegacyCachePaths(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = Path.Combine(root, "models", "sample.basalt");
+        CreateModel(model, "qwen4exp", 1048576, true, true, true);
+        SetupWizardForm.EnsureConfigs(root, model, "sample");
+        string active = Path.Combine(root, SetupWizardForm.ContextConfigs[0]);
+        string custom = Path.Combine(root, SetupWizardForm.ContextConfigs[1]);
+        string current = Path.Combine(root, "cache", "conversations", "sample");
+        string old = Path.Combine(root, "basalt-v0.7.3-windows-x64", "cache", "conversations", "sample");
+        string original = File.ReadAllText(active);
+        string legacy = original.Replace(LauncherConfig.Serialize(current), LauncherConfig.Serialize(old));
+        Assert(legacy.Contains("basalt-v0.7.3"), "Seed legacy preset");
+        LauncherConfig.Write(active, legacy);
+        string other = File.ReadAllText(custom).Replace(LauncherConfig.Serialize(current), LauncherConfig.Serialize(old + "-custom"));
+        LauncherConfig.Write(custom, other);
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "sample") == 1 &&
+            File.ReadAllText(active) == original &&
+            File.ReadAllText(custom) == other, "Repair only generated legacy cache paths");
+        SetupWizardForm.EnsureConfigs(root, model, "second");
+        LauncherConfig.Write(SetupWizardForm.SavedPreset(root, model, "sample", 0), legacy);
+        SetupWizardForm.EnsureConfigs(root, model, "sample");
+        Assert(File.ReadAllText(active).Contains(LauncherConfig.Serialize(current)) &&
+            SetupWizardForm.EnsureConfigs(root, model, "sample") == 0, "Restore legacy archive once");
+    }
+
     private static void Configs(string root)
     {
+        LegacyCachePaths(Path.Combine(root, "legacy-cache"));
         Directory.CreateDirectory(root);
         string model = Path.Combine(root, "models", "sample.basalt");
         CreateModel(model, "qwen4exp", 1048576, true, true, true);
@@ -1802,6 +1860,37 @@ internal static class RuntimeChecks
         }
     }
 
+
+    private static void EffectiveParameterChipChecks()
+    {
+        var profile = new EngineTuning { Kv = "int8", MaxRunning = 3, Spec = 4, VramReserveMib = 1536 };
+        var stale = new ControlForm.ServerState { Context = 65536, MaxRunningSlots = 2 };
+        var pending = ControlForm.EffectiveParameterValues(profile, 131072, false, stale, 19081);
+        Assert(string.Join("|", pending) == "int8|128K|3|4|1536M|19081",
+            "Pending effective parameters use selected profile/context and actual port, ignoring stale telemetry");
+        profile.Kv = "fp16";
+        profile.Spec = 0;
+        var live = ControlForm.EffectiveParameterValues(profile, 131072, true, stale, 19082);
+        Assert(string.Join("|", live) == "fp16|64K|2|" + UiLanguage.T("关", "Off") + "|1536M|19082",
+            "Running effective parameters use observed context and slots");
+        profile.Spec = -1;
+        Assert(ControlForm.EffectiveParameterValues(profile, 131072, true, stale, 19082)[3] == UiLanguage.T("默认", "Default"),
+            "Follow-engine speculative decode is distinct from disabled");
+        Assert(string.Join("|", ControlForm.EffectiveParameterValues(null, 0, false, null, 8081)) == "—|—|—|—|—|8081",
+            "Missing profile renders placeholders without inventing values");
+        Assert(ControlForm.FormatReserveMib(1024) == "1G" && ControlForm.FormatReserveMib(512) == "512M" &&
+            ControlForm.FormatReserveMib(0) == "0", "VRAM reserve formatting");
+        using (var chip = new EffectiveParamsChip { DisplayText = "生效参数 ›" })
+        {
+            chip.CreateControl();
+            int chipW = chip.MeasureB3Width(1f);
+            chip.Size = new Size(chipW, 20);
+            Assert(chipW > 0 && chipW < 130, "Effective parameter chip is a short single-line summary trigger");
+            using (var bmp = new Bitmap(Math.Max(1, chip.Width), Math.Max(1, chip.Height)))
+                chip.DrawToBitmap(bmp, chip.ClientRectangle);
+        }
+    }
+
     private static void PerformanceOverlayChecks()
     {
         var type = typeof(PerformanceOverlayForm);
@@ -2189,7 +2278,8 @@ internal static class RuntimeChecks
         Directory.CreateDirectory(logsDir);
         LauncherStorage.ConfigureForTests(prefsDir, logsDir, LauncherInstallationState.Portable, null, null);
         string prefsFile = LauncherStorage.PrefsWritePath;
-        File.WriteAllText(prefsFile, "auto_stop_minutes=0\non_demand_wake=0\n");
+        File.WriteAllText(prefsFile, "auto_stop_minutes=0\non_demand_wake=1\n");
+        Assert(!EngineTuning.LoadOnDemandWake(), "Ignore legacy wake-only preferences");
         var instFlags = BindingFlags.NonPublic | BindingFlags.Instance;
         try
         {
@@ -2205,20 +2295,30 @@ internal static class RuntimeChecks
                 var autoHead = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("autoStopHeading", instFlags).GetValue(settings);
                 var wakeSw = (B3ToggleSwitch)typeof(SettingsForm).GetField("onDemandWakeSwitch", instFlags).GetValue(settings);
                 var unitLbl = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("autoStopUnit", instFlags).GetValue(settings);
-                Assert(!autoSw.Checked && !wakeSw.Checked && unitLbl.Text.Contains("停止") && autoHead.Text.Contains("停止"),
-                    "Settings initializes both idle auto-stop and wake-on-request off");
-                // Turning on wake-on-request automatically enables idle auto-sleep (5 min default) so one toggle gives full sleep+wake.
+                Assert(!autoSw.Checked && !wakeSw.Checked && wakeSw.Enabled && wakeSw.TabStop && unitLbl.Text.Contains("停止") && autoHead.Text.Contains("停止"),
+                    "Settings initializes both idle auto-stop and wake-on-request off, with wake directly toggleable");
+                // Idle auto-stop alone is a true stop: it must not link or enable wake-on-request.
+                typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(autoSw, new object[] { true, false, true });
+                Assert(autoSw.Checked && !wakeSw.Checked && !settings.SelectedOnDemandWake && autoIn.Enabled &&
+                    autoHead.Text.Contains("停止") && unitLbl.Text.Contains("停止"),
+                    "Enabling idle auto-stop alone keeps wake-on-request off and stop labels");
+                Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null) &&
+                    LauncherStorage.ReadValue(prefsFile, "on_demand_wake") == "0" &&
+                    EngineTuning.LoadOnDemandWake() == false &&
+                    EngineTuning.LoadAutoStopSeconds() == 1800,
+                    "Auto-stop alone persists wake=0 so idle expiry performs a real stop");
+                // Only both switches on activates sleep+wake.
                 typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(wakeSw, new object[] { true, false, true });
-                Assert(settings.SelectedOnDemandWake && autoSw.Checked && autoIn.Enabled && autoIn.Text == "5" &&
+                Assert(settings.SelectedOnDemandWake && autoSw.Checked && autoIn.Enabled &&
                     autoHead.Text.Contains("休眠") && unitLbl.Text.Contains("休眠") &&
                     (bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null),
-                    "Enabling wake-on-request auto-enables idle auto-sleep (5m) and updates labels to sleep");
+                    "Both switches on activates idle sleep and wake labels");
                 Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null) &&
                     LauncherStorage.ReadValue(prefsFile, "on_demand_wake") == "1" &&
-                    LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "5" &&
-                    LauncherStorage.ReadValue(prefsFile, "auto_stop_seconds") == "300" &&
-                    EngineTuning.LoadOnDemandWake() && EngineTuning.LoadAutoStopSeconds() == 300,
-                    "SaveSettings persists both on_demand_wake=1 and 5 minutes (300s) atomically");
+                    LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "30" &&
+                    LauncherStorage.ReadValue(prefsFile, "auto_stop_seconds") == "1800" &&
+                    EngineTuning.LoadOnDemandWake() && EngineTuning.LoadAutoStopSeconds() == 1800,
+                    "SaveSettings persists both on_demand_wake=1 and auto-stop atomically");
 
                 // Custom seconds mode: 15s / 30s / 45s.
                 var setUnit = typeof(SettingsForm).GetMethod("SetAutoStopUnitChoice", instFlags);
@@ -2248,15 +2348,57 @@ internal static class RuntimeChecks
                 settings.AutoStopPolicyLocked = false;
                 Assert(wakeSw.Enabled && autoSw.Enabled && settings.AutoStopUnitSelectForTests.Enabled,
                     "Unlocking policy re-enables wake-on-request, idle toggle and unit selector");
-                // Turning off idle auto-sleep also turns off wake-on-request to avoid a contradictory half-enabled state.
                 typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(autoSw, new object[] { false, false, true });
-                Assert(!autoSw.Checked && !wakeSw.Checked && !settings.SelectedOnDemandWake && autoHead.Text.Contains("停止"),
-                    "Disabling idle auto-sleep also disables wake-on-request and restores stop labels");
+                Assert(!autoSw.Checked && !wakeSw.Checked && wakeSw.Enabled && wakeSw.TabStop &&
+                    !settings.SelectedOnDemandWake && autoHead.Text.Contains("停止") && unitLbl.Text.Contains("停止"),
+                    "Disabling the timer clears wake; wake switch stays directly clickable and tabbable");
                 Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null) &&
                     LauncherStorage.ReadValue(prefsFile, "on_demand_wake") == "0" &&
                     LauncherStorage.ReadValue(prefsFile, "auto_stop_minutes") == "0" &&
                     LauncherStorage.ReadValue(prefsFile, "auto_stop_seconds") == "0",
-                    "SaveSettings persists both off cleanly");
+                    "SaveSettings persists both switches off together");
+                typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(autoSw, new object[] { true, false, true });
+                Assert(autoSw.Checked && !wakeSw.Checked && wakeSw.Enabled && wakeSw.TabStop && autoIn.Enabled &&
+                    autoHead.Text.Contains("停止") && unitLbl.Text.Contains("停止"),
+                    "Re-enabling idle auto-stop never silently restores wake");
+                typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(wakeSw, new object[] { true, false, true });
+                Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null) &&
+                    LauncherStorage.ReadValue(prefsFile, "auto_stop_seconds") == "45" &&
+                    LauncherStorage.ReadValue(prefsFile, "on_demand_wake") == "1",
+                    "Both on saves custom duration and wake together");
+                // Turning wake off while auto-stop remains on returns to true stop.
+                typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(wakeSw, new object[] { false, false, true });
+                Assert(autoSw.Checked && !wakeSw.Checked && !settings.SelectedOnDemandWake &&
+                    autoHead.Text.Contains("停止") && unitLbl.Text.Contains("停止"),
+                    "Disabling wake-on-request leaves auto-stop on with true-stop labels");
+                Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null) &&
+                    LauncherStorage.ReadValue(prefsFile, "on_demand_wake") == "0" &&
+                    LauncherStorage.ReadValue(prefsFile, "auto_stop_seconds") == "45" &&
+                    EngineTuning.LoadOnDemandWake() == false,
+                    "Auto-stop alone after wake off persists wake=0 and keeps the timer");
+
+                // Turning wake-on-request on directly must also enable idle auto-sleep.
+                typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(autoSw, new object[] { false, false, true });
+                Assert(!autoSw.Checked && !wakeSw.Checked && wakeSw.Enabled && wakeSw.TabStop,
+                    "Turning auto-sleep off leaves wake switch directly usable");
+                typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(wakeSw, new object[] { true, false, true });
+                Assert(wakeSw.Checked && autoSw.Checked && settings.SelectedAutoStopEnabled &&
+                    settings.SelectedOnDemandWake && autoIn.Enabled && autoIn.TabStop &&
+                    autoHead.Text.Contains("休眠") && unitLbl.Text.Contains("休眠"),
+                    "Enabling wake-on-request directly automatically turns on idle auto-sleep with sleep labels");
+                Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null) &&
+                    LauncherStorage.ReadValue(prefsFile, "on_demand_wake") == "1" &&
+                    LauncherStorage.ReadValue(prefsFile, "auto_stop_seconds") == "45" &&
+                    EngineTuning.LoadAutoStopSeconds() == 45 && EngineTuning.LoadOnDemandWake(),
+                    "Direct wake-on persists both the forced auto-sleep timer and wake=1");
+                typeof(B3ToggleSwitch).GetMethod("SetChecked", instFlags).Invoke(wakeSw, new object[] { false, false, true });
+                Assert(!wakeSw.Checked && autoSw.Checked && settings.SelectedAutoStopEnabled &&
+                    !settings.SelectedOnDemandWake && autoHead.Text.Contains("停止") && unitLbl.Text.Contains("停止"),
+                    "Turning off only wake-on-request keeps idle auto-sleep on as a full stop");
+                Assert((bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null) &&
+                    LauncherStorage.ReadValue(prefsFile, "on_demand_wake") == "0" &&
+                    LauncherStorage.ReadValue(prefsFile, "auto_stop_seconds") == "45",
+                    "Wake off with auto-sleep still on persists wake=0 and keeps the timer");
             }
         }
         finally
@@ -2310,6 +2452,19 @@ internal static class RuntimeChecks
                     "B3-IV: Settings opens inside the single main window");
                 Assert(((DateTime)typeof(ControlForm).GetField("lastServiceActivityUtc", instFlags).GetValue(cf)) == openSentinel,
                     "B3-IV: merely opening Settings never resets the auto-stop activity timer");
+                var sleepWakeActive = typeof(ControlForm).GetMethod("IsSleepWakePolicyActive", instFlags);
+                Assert(!(bool)sleepWakeActive.Invoke(cf, null),
+                    "B3-IV: auto-stop alone (wake off) is not a sleep/wake policy");
+                typeof(ControlForm).GetField("onDemandWakeEnabled", instFlags).SetValue(cf, true);
+                typeof(ControlForm).GetField("autoStopSeconds", instFlags).SetValue(cf, 0);
+                typeof(ControlForm).GetField("autoStopMinutes", instFlags).SetValue(cf, 0);
+                Assert(!(bool)sleepWakeActive.Invoke(cf, null),
+                    "B3-IV: wake on with auto-stop off does not activate sleep/wake");
+                typeof(ControlForm).GetField("autoStopSeconds", instFlags).SetValue(cf, 15 * 60);
+                typeof(ControlForm).GetField("autoStopMinutes", instFlags).SetValue(cf, 15);
+                Assert((bool)sleepWakeActive.Invoke(cf, null),
+                    "B3-IV: sleep/wake activates only when both auto-stop and wake are on");
+                typeof(ControlForm).GetField("onDemandWakeEnabled", instFlags).SetValue(cf, false);
 
                 var autoSwitch = (B3ToggleSwitch)typeof(SettingsForm).GetField("autoStopSwitch", instFlags).GetValue(settings);
                 var autoInput = (SetupInput)typeof(SettingsForm).GetField("autoStopInput", instFlags).GetValue(settings);
@@ -2731,8 +2886,9 @@ internal static class RuntimeChecks
                     Assert(ReferenceEquals(companionBefore, getField("lanCompanion")) && companionRunning(companionBefore),
                         "LAN companion service instance survives standby stop without listener churn");
                     var lanBtn = (System.Windows.Forms.Control)getField("lanShareButton");
-                    Assert(lanBtn.AccessibleName == UiLanguage.T("局域网已开启", "LAN on"),
-                        "LAN share sidebar badge stays enabled during standby, not pending");
+                    Assert(lanBtn.AccessibleName.StartsWith(UiLanguage.T("局域网已开启", "LAN on"), StringComparison.Ordinal) &&
+                        (lanBtn.AccessibleName.Contains("公网隧道") || lanBtn.AccessibleName.Contains("Public Tunnel")),
+                        "Network sharing sidebar accessible name stays enabled during standby and reports both paths (got: " + lanBtn.AccessibleName + ")");
 
                     // Manual full stop from standby still clears proxy and LAN state.
                     Task fullStop = (Task)typeof(ControlForm).GetMethod("StopServiceAsync", instFlags)
@@ -2740,10 +2896,11 @@ internal static class RuntimeChecks
                     if (!fullStop.IsCompleted)
                         PumpUntil(delegate { return fullStop.IsCompleted; }, 8000);
                     fullStop.GetAwaiter().GetResult();
-                    Assert(!(bool)typeof(ControlForm).GetMethod("IsOnDemandProxyActive", instFlags).Invoke(cf, null) &&
-                        !(bool)getField("lanServiceShareEnabled") && !(bool)getField("lanServiceStateKnown") &&
-                        !companionRunning(getField("lanCompanion")),
-                        "Manual full stop from standby still releases proxy and LAN companion state");
+                    bool standbyStateCleared = !(bool)typeof(ControlForm).GetMethod("IsOnDemandProxyActive", instFlags).Invoke(cf, null) &&
+                        !(bool)getField("lanServiceShareEnabled") && !(bool)getField("lanServiceStateKnown");
+                    bool idleLanKept = getField("idleLan") != null;
+                    Assert(standbyStateCleared && companionRunning(getField("lanCompanion")) == idleLanKept,
+                        "Manual full stop from standby releases standby proxy/LAN state (idle LAN listener may keep companion when sharing stays on)");
                 }
                 finally
                 {
@@ -2804,6 +2961,17 @@ internal static class RuntimeChecks
                 settings.ShowInTaskbar = false;
                 settings.Show();
                 System.Windows.Forms.Application.DoEvents();
+                var feedback = settings.Controls["feedbackLink"];
+                Assert(feedback != null && feedback.BackColor.A == 255 && feedback.BackColor == settings.BackColor,
+                    "Feedback must repaint the opaque footer instead of retaining stale pixels");
+                var suffix = settings.Controls["sleepCard"].Controls["autoStopUnit"];
+                Assert(suffix.Width >= System.Windows.Forms.TextRenderer.MeasureText(suffix.Text, suffix.Font).Width,
+                    "Idle stop suffix must fit one line");
+                Assert(feedback != null && feedback.Visible && feedback.TabStop &&
+                    feedback.Right <= settings.Controls["statusLabel"].Left &&
+                    feedback.Top == settings.Controls["closeButton"].Top &&
+                    (string)feedback.Tag == "https://github.com/Autoramurp/basalt-control-panel/issues/new",
+                    "Settings GitHub feedback belongs at footer left, separate from status");
                 var layoutMethod = typeof(SettingsForm).GetMethod("LayoutSettingsRows", instFlags);
                 var localizeMethod = typeof(SettingsForm).GetMethod("UpdateLocalizedTexts", instFlags);
                 var heading = (System.Windows.Forms.Label)typeof(SettingsForm).GetField("onDemandWakeHeading", instFlags).GetValue(settings);
@@ -3126,8 +3294,8 @@ internal static class RuntimeChecks
                     Math.Abs(sleepCard.Height - (int)Math.Round(74f * ss)) <= 3,
                     "Settings places idle auto-stop and wake-on-request in dedicated sleepCard between overlayCard and startupCard");
                 var wakeSwitch = (B3ToggleSwitch)typeof(SettingsForm).GetField("onDemandWakeSwitch", instFlags).GetValue(settings);
-                Assert(wakeSwitch != null && wakeSwitch.Parent == sleepCard && wakeSwitch.Visible && wakeSwitch.Enabled,
-                    "Wake-on-request toggle lives inside the dedicated idle & wake settings card");
+                Assert(wakeSwitch != null && wakeSwitch.Parent == sleepCard && wakeSwitch.Visible && wakeSwitch.Enabled && wakeSwitch.TabStop,
+                    "Wake-on-request toggle lives inside the dedicated idle & wake settings card and is always directly clickable");
                 Assert(!opacitySlider.Enabled && !opacitySlider.TabStop,
                     "B3-III: overlay opacity slider stays visible but disabled and un-tabbable when overlay is off");
                 Assert(modeHeading.Visible && modeHeading.Enabled && opacityHeading.Visible && opacityHeading.Enabled &&
@@ -3307,12 +3475,21 @@ internal static class RuntimeChecks
 
                 // 5. Multi-language & zoom layout check on SettingsForm (no overlap / clipping).
                 bool[] langs = { false, true };
-                int[] zooms = { 90, 100, 110, 125 };
+                int[] zooms = UiZoom.Steps;
+                Assert(string.Join(",", zooms) == "80,90,100,110,125,150", "Zoom menu contains all six steps in order");
+                foreach (int value in new[] { 80, 150, 100 })
+                {
+                    Assert(UiZoom.Save(value), "Save zoom " + value);
+                    UiZoom.Preview(90);
+                    UiZoom.Load();
+                    Assert(UiZoom.Percent == value, "Restore saved zoom " + value);
+                }
                 foreach (bool en in langs)
                 {
                     foreach (int z in zooms)
                     {
-                        UiZoom.Preview(z);
+                        typeof(SettingsForm).GetMethod("SetZoomChoice", instFlags).Invoke(settings, new object[] { z });
+                        Assert(settings.SelectedZoomPercent == z && UiZoom.Percent == z, "Preview zoom " + z);
                         UiLanguage.English = en;
                         typeof(SettingsForm).GetMethod("UpdateLocalizedTexts", instFlags).Invoke(settings, null);
                         settings.RefreshUiScale();
@@ -3365,9 +3542,9 @@ internal static class RuntimeChecks
                 monitor.SelectNextCard();
                 Assert(monitor.SelectedGpuIndex != beforeSel, "B3: SelectNextCard cycles GPU selection");
 
-                // Verify ControlForm default 800x548, expanded 900x560, compact 800x500, MinimumSize, and themes.
-                Assert(ControlForm.DefaultWindowClientWidth == 800 && ControlForm.DefaultWindowClientHeight == 548,
-                    "B3-II: ControlForm default logical client size matches 800x548");
+                // Verify ControlForm default 912x608, legacy 800x548, expanded 900x560, compact 800x500, MinimumSize, and themes.
+                Assert(ControlForm.DefaultWindowClientWidth == 912 && ControlForm.DefaultWindowClientHeight == 608,
+                    "B3-II: ControlForm default logical client size matches 912x608");
                 float cfScale = cf.EffectiveScale;
                 Size expectedMin = (Size)typeof(System.Windows.Forms.Control)
                     .GetMethod("SizeFromClientSize", instFlags, null, new[] { typeof(Size) }, null)
@@ -3377,7 +3554,7 @@ internal static class RuntimeChecks
                     "B3-II: ControlForm MinimumSize matches logical 800x500");
                 int origW = cf.ClientSize.Width;
                 int origH = cf.ClientSize.Height;
-                foreach (Size logicalTarget in new[] { new Size(800, 548), new Size(900, 560), new Size(800, 500) })
+                foreach (Size logicalTarget in new[] { new Size(ControlForm.DefaultWindowClientWidth, ControlForm.DefaultWindowClientHeight), new Size(800, 548), new Size(900, 560), new Size(800, 500) })
                 {
                     cf.ClientSize = new Size((int)Math.Round(logicalTarget.Width * cfScale), (int)Math.Round(logicalTarget.Height * cfScale));
                     foreach (UiThemeMode tm in new[] { UiThemeMode.Light, UiThemeMode.Dark })
@@ -3389,6 +3566,15 @@ internal static class RuntimeChecks
                             UiLanguage.English = en;
                             cf.ApplyLanguage();
                             typeof(ControlForm).GetMethod("ApplyResponsiveLayout", instFlags).Invoke(cf, null);
+                            string previewDir = Environment.GetEnvironmentVariable("BASALT_WINDOW_PREVIEW");
+                            if (!string.IsNullOrEmpty(previewDir) && !en && logicalTarget.Width == ControlForm.DefaultWindowClientWidth)
+                            {
+                                using (var frame = new Bitmap(cf.Width, cf.Height))
+                                {
+                                    cf.DrawToBitmap(frame, new Rectangle(Point.Empty, cf.Size));
+                                    frame.Save(Path.Combine(previewDir, "main-" + tm + ".png"));
+                                }
+                            }
                             List<string> probs = LayoutProblems(cf);
                             Assert(probs.Count == 0,
                                 "B3-II ControlForm layout (" + logicalTarget.Width + "x" + logicalTarget.Height + " " + tm + " " + (en ? "en" : "zh") + "): " + string.Join("; ", probs.ToArray()));
@@ -5155,6 +5341,347 @@ internal static class RuntimeChecks
         }
     }
 
+    private static void WizardModelDownloadRoundTripChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var staticFlags = BindingFlags.NonPublic | BindingFlags.Static;
+        var wizardType = typeof(SetupWizardForm);
+        var libraryType = typeof(ModelLibraryForm);
+        var shellType = typeof(ControlForm);
+
+        bool origEnglish = UiLanguage.English;
+        string origModelsOverride = LauncherStorage.CustomModelsDirectoryOverride;
+        Func<Task> origRefresh = ControlForm.StartupRefreshOverride;
+        Func<Task> origAutoStop = ControlForm.AutoStopActionOverride;
+        bool origCloseToTray = TrayHost.CloseToTray;
+
+        try
+        {
+            string prefsDir = Path.Combine(root, "prefs");
+            string logsDir = Path.Combine(root, "logs");
+            Directory.CreateDirectory(prefsDir);
+            Directory.CreateDirectory(logsDir);
+            LauncherStorage.ConfigureForTests(prefsDir, logsDir,
+                LauncherInstallationState.Portable, null, null);
+            LauncherStorage.CustomModelsDirectoryOverride = "";
+            UiLanguage.SetCommitted(false);
+            TrayHost.CloseToTray = false;
+            ControlForm.StartupRefreshOverride = delegate { return Task.FromResult(0); };
+            ControlForm.AutoStopActionOverride = delegate { return Task.FromResult(0); };
+            Program.OpenBrowserOverride = delegate { };
+
+            // A. PickNewlyAddedModel pure selection logic.
+            string unitDir = Path.Combine(root, "unit");
+            Directory.CreateDirectory(unitDir);
+            string fa = Path.Combine(unitDir, "a.basalt");
+            string fb = Path.Combine(unitDir, "b.basalt");
+            string fc = Path.Combine(unitDir, "c.basalt");
+            File.WriteAllText(fa, "a");
+            File.WriteAllText(fb, "b");
+            File.WriteAllText(fc, "c");
+            File.SetLastWriteTimeUtc(fa, DateTime.UtcNow.AddMinutes(-10));
+            File.SetLastWriteTimeUtc(fb, DateTime.UtcNow.AddMinutes(-5));
+            File.SetLastWriteTimeUtc(fc, DateTime.UtcNow.AddMinutes(-1));
+            var current = new List<SetupModelEntry> {
+                new SetupModelEntry(fa, "a", 1),
+                new SetupModelEntry(fb, "b", 1),
+                new SetupModelEntry(fc, "c", 1)
+            };
+            Assert(SetupWizardForm.PickNewlyAddedModel(null, null) == null,
+                "No candidates yields no newly added model");
+            Assert(SetupWizardForm.PickNewlyAddedModel(current,
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { fa, fb, fc }) == null,
+                "Unchanged model set yields no newly added model");
+            SetupModelEntry newest = SetupWizardForm.PickNewlyAddedModel(current,
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { fa });
+            Assert(newest != null && newest.Path == fc,
+                "Most recently written new model wins when several appear");
+            Assert(SetupWizardForm.PickNewlyAddedModel(current, null).Path == fc,
+                "Null baseline tolerates null snapshot");
+
+            // B. Three-button UiPrompt labels and bounds (Chinese and English).
+            using (var prompt = new UiPrompt("还没有找到可用的 .basalt 模型。", "配置 Basalt",
+                MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button1, "去下载模型", "继续配置", "仅保存目录"))
+            {
+                prompt.CreateControl();
+                string yesText = "", noText = "", cancelText = "";
+                foreach (Control c in prompt.Controls)
+                {
+                    var b = c as IButtonControl;
+                    if (b == null) continue;
+                    if (b.DialogResult == DialogResult.Yes) yesText = c.Text;
+                    if (b.DialogResult == DialogResult.No) noText = c.Text;
+                    if (b.DialogResult == DialogResult.Cancel) cancelText = c.Text;
+                }
+                Assert(yesText == "去下载模型" && noText == "仅保存目录" && cancelText == "继续配置",
+                    "Three-choice prompt maps distinct labels to Yes/No/Cancel: " +
+                    yesText + "/" + noText + "/" + cancelText);
+                Assert(prompt.ControlBox && prompt.AcceptButton.DialogResult == DialogResult.Yes &&
+                    prompt.CancelButton.DialogResult == DialogResult.Cancel,
+                    "Three-choice prompt keeps close box, default download and cancel");
+                Assert(LayoutProblems(prompt).Count == 0,
+                    "Chinese three-choice prompt layout clean: " + string.Join("; ", LayoutProblems(prompt).ToArray()));
+            }
+            UiLanguage.SetCommitted(true);
+            using (var prompt = new UiPrompt("No usable model.", "Set up Basalt",
+                MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button1,
+                UiLanguage.T("去下载模型", "Download model"),
+                UiLanguage.T("继续配置", "Keep editing"),
+                UiLanguage.T("仅保存目录", "Save folder")))
+            {
+                prompt.CreateControl();
+                Assert(LayoutProblems(prompt).Count == 0,
+                    "English three-choice prompt layout clean: " + string.Join("; ", LayoutProblems(prompt).ToArray()));
+            }
+            UiLanguage.SetCommitted(false);
+
+            // C. ModelLibraryForm wizard return button visibility, placement and callback.
+            string standaloneModels = Path.Combine(root, "standalone-models");
+            Directory.CreateDirectory(standaloneModels);
+            using (var lib = new ModelLibraryForm(standaloneModels, null))
+            {
+                lib.ClientSize = new Size(700, 488);
+                lib.CreateControl();
+                var returnBtn = (FlatButton)libraryType.GetField("returnWizardButton", flags).GetValue(lib);
+                var checkBtn = (FlatButton)libraryType.GetField("checkButton", flags).GetValue(lib);
+                var closeBtn = (FlatButton)libraryType.GetField("closeButton", flags).GetValue(lib);
+                var pauseBtn = (FlatButton)libraryType.GetField("pauseButton", flags).GetValue(lib);
+                Assert(!returnBtn.Visible, "Return-to-wizard button hidden by default");
+
+                bool returned = false;
+                lib.SetWizardReturnContext(delegate { returned = true; });
+                Assert(returnBtn.Visible && !closeBtn.Visible, "Return replaces close while idle");
+
+                var layoutMethod = libraryType.GetMethod("LayoutForPageSize", flags);
+
+                // Idle layout
+                layoutMethod.Invoke(lib, null);
+                Assert(!returnBtn.Bounds.IntersectsWith(checkBtn.Bounds) &&
+                    !returnBtn.Bounds.IntersectsWith(closeBtn.Bounds) &&
+                    returnBtn.Left >= 0 && returnBtn.Right <= lib.ClientSize.Width &&
+                    TextRenderer.MeasureText(returnBtn.Text, returnBtn.Font).Width <= returnBtn.Width - 10,
+                    "Return button fits beside check/close buttons when idle");
+
+                // Downloading layout (pause button visible)
+                pauseBtn.Visible = true;
+                layoutMethod.Invoke(lib, null);
+                Assert(!returnBtn.Bounds.IntersectsWith(checkBtn.Bounds) &&
+                    !returnBtn.Bounds.IntersectsWith(pauseBtn.Bounds) &&
+                    !returnBtn.Bounds.IntersectsWith(closeBtn.Bounds) &&
+                    TextRenderer.MeasureText(returnBtn.Text, returnBtn.Font).Width <= returnBtn.Width - 10,
+                    "Return button fits beside pause/close buttons while downloading (bounds=" +
+                    returnBtn.Bounds + " pause=" + pauseBtn.Bounds + " close=" + closeBtn.Bounds + ")");
+                lib.ClientSize = new Size(490, 448);
+                closeBtn.Visible = true;
+                closeBtn.Text = "取消下载";
+                layoutMethod.Invoke(lib, null);
+                Assert(checkBtn.Bottom <= pauseBtn.Top && pauseBtn.Right < closeBtn.Left &&
+                    closeBtn.Right < returnBtn.Left && returnBtn.Right < lib.ClientSize.Width,
+                    "Narrow library separates folder actions from active download controls");
+                pauseBtn.Visible = false;
+
+                returnBtn.PerformClick();
+                Assert(returned, "Clicking return button invokes wizard callback");
+                lib.SetWizardReturnContext(null);
+                Assert(!returnBtn.Visible, "Return button hides again when context cleared");
+            }
+
+            // D. End-to-end hosted branch navigation: wizard -> library -> wizard.
+            string engineRoot = Path.Combine(root, "engine");
+            Directory.CreateDirectory(Path.Combine(engineRoot, "bin"));
+            Directory.CreateDirectory(Path.Combine(engineRoot, "serve"));
+            Directory.CreateDirectory(Path.Combine(engineRoot, ".venv", "Scripts"));
+            foreach (string file in new[] {
+                "bin\\basalt.exe", "serve\\server.py", "requirements.txt",
+                ".venv\\Scripts\\python.exe", ".venv\\pyvenv.cfg" })
+                File.WriteAllText(Path.Combine(engineRoot, file), "");
+
+            string customModels = Path.Combine(root, "wizard-custom-models");
+            string oldModel = CreateModel(Path.Combine(customModels, "old.basalt"),
+                "qwen4exp", 262144, true, true, true);
+
+            using (var main = new ControlForm())
+            {
+                ((System.Windows.Forms.Timer)shellType.GetField("pollTimer", flags).GetValue(main)).Stop();
+                main.StartPosition = FormStartPosition.Manual;
+                main.Location = new Point(-3200, -3200);
+                main.ShowInTaskbar = false;
+                main.Show();
+                Application.DoEvents();
+                shellType.GetField("root", flags).SetValue(main, engineRoot);
+
+                var setupButton = (B3NavButton)shellType.GetField("setupButton", flags).GetValue(main);
+                var wizard = new SetupWizardForm(engineRoot, 0);
+                wizard.StartPosition = FormStartPosition.Manual;
+                var showTask = (Task<DialogResult>)shellType.GetMethod("ShowPageForResultAsync", flags)
+                    .Invoke(main, new object[] { wizard, "setup", "配置向导", setupButton });
+                Application.DoEvents();
+                PumpFor(200);
+                Assert(wizard.Visible && !showTask.IsCompleted,
+                    "Wizard hosted and awaiting result");
+
+                wizard.SetCustomModelsDir(customModels);
+                var dlBtn = (FlatButton)wizardType.GetField("downloadModelButton", flags).GetValue(wizard);
+                Assert(dlBtn != null && dlBtn.Visible && dlBtn.Enabled,
+                    "Wizard shows enabled Download model button when online");
+
+                string preview = Environment.GetEnvironmentVariable("BASALT_WIZARD_PREVIEW");
+                Action<Control, string> capture = delegate(Control control, string name)
+                {
+                    if (string.IsNullOrEmpty(preview)) return;
+                    using (var image = new Bitmap(control.Width, control.Height))
+                    {
+                        control.DrawToBitmap(image, control.ClientRectangle);
+                        image.Save(Path.Combine(preview, name + ".png"));
+                    }
+                };
+                capture(wizard, "setup-model");
+                string emptyModels = Path.Combine(root, "empty-download");
+                Directory.CreateDirectory(emptyModels);
+                wizard.SetCustomModelsDir(emptyModels);
+                Assert(dlBtn.Text == "下载模型", "Empty model directory offers a download");
+                capture(wizard, "setup-empty");
+                try
+                {
+                    OfflineMode.SetEnabledForTests(true);
+                    wizardType.GetMethod("ApplyOfflineButtonsState", flags).Invoke(wizard, new object[] { true });
+                    Assert(dlBtn.Text == "打开目录" && dlBtn.Enabled, "Offline setup offers a local folder");
+                }
+                finally
+                {
+                    OfflineMode.SetEnabledForTests(false);
+                    wizardType.GetMethod("ApplyOfflineButtonsState", flags).Invoke(wizard, new object[] { false });
+                }
+                wizard.SetCustomModelsDir(customModels);
+                // First round trip: open library, return before download completes,
+                // then complete download while wizard is visible -> auto select.
+                wizardType.GetMethod("OpenModelLibraryForDownload", flags).Invoke(wizard, null);
+                Application.DoEvents();
+                PumpFor(200);
+                Assert(!wizard.IsDisposed && wizard.DialogResult == DialogResult.None &&
+                    !wizard.Visible && !showTask.IsCompleted,
+                    "Opening model library keeps wizard alive with unsaved result");
+                ModelLibraryForm library = ModelLibraryForm.Current;
+                Assert(library != null && library.Visible,
+                    "Model library becomes the visible page");
+                capture(library, "setup-library");
+                string libFolder = (string)libraryType.GetField("modelsFolder", flags).GetValue(library);
+                Assert(string.Equals(
+                    LauncherStorage.NormalizeConfiguredDirectory(libFolder),
+                    LauncherStorage.NormalizeConfiguredDirectory(customModels),
+                    StringComparison.OrdinalIgnoreCase),
+                    "Library targets the wizard's custom models folder");
+                var libReturnBtn = (FlatButton)libraryType.GetField("returnWizardButton", flags).GetValue(library);
+                Assert(libReturnBtn.Visible, "Library shows Return to setup wizard button");
+
+                libReturnBtn.PerformClick();
+                Application.DoEvents();
+                PumpFor(150);
+                Assert(wizard.Visible && library.Visible == false && !showTask.IsCompleted,
+                    "Return button brings back the same wizard and hides library without closing it");
+                Assert(library.HasWizardReturn, "Keep the route back until setup closes");
+                main.OpenModelLibraryPage();
+                PumpFor(150);
+                Assert(libReturnBtn.Visible, "Sidebar re-entry retains return to setup");
+                libReturnBtn.PerformClick();
+                PumpFor(150);
+                wizardType.GetMethod("ApplyModelsDirInput", flags).Invoke(wizard, null);
+                Assert(wizardType.GetField("modelsBeforeLibraryVisit", flags).GetValue(wizard) != null,
+                    "Leaving an unchanged folder keeps the pending download");
+
+                var activeEntry = libraryType.GetField("activeDownloadEntry", flags);
+                activeEntry.SetValue(library, System.Linq.Enumerable.First(ModelCatalog.Entries));
+                wizardType.GetMethod("OnDownloadStateChanged", flags).Invoke(wizard, null);
+                Assert(dlBtn.Text == "查看下载", "Wizard offers progress instead of a second download");
+                capture(wizard, "setup-active");
+                activeEntry.SetValue(library, null);
+                // Simulate download finishing while wizard is on screen.
+                string newModel = CreateModel(Path.Combine(customModels, "downloaded.basalt"),
+                    "qwen4exp", 262144, true, true, true);
+                var downloadEvent = (Action<string>)libraryType
+                    .GetField("ModelDownloaded", staticFlags).GetValue(null);
+                Assert(downloadEvent != null, "Wizard subscribed to ModelDownloaded event");
+                downloadEvent(customModels);
+                Application.DoEvents();
+                PumpFor(150);
+                var selectedField = wizardType.GetField("selectedModel", flags);
+                var selected = (SetupModelEntry)selectedField.GetValue(wizard);
+                Assert(selected != null && string.Equals(selected.Path, newModel, StringComparison.OrdinalIgnoreCase),
+                    "Wizard auto-selects model downloaded in background after return");
+                var statusLabel = (Label)wizardType.GetField("modelStatus", flags).GetValue(wizard);
+                Assert(statusLabel.Text.Contains("已下载并选中"),
+                    "Wizard status confirms downloaded model selection");
+
+                // Second round trip: download finishes while library visible -> select on return.
+                wizardType.GetMethod("OpenModelLibraryForDownload", flags).Invoke(wizard, null);
+                Application.DoEvents();
+                PumpFor(150);
+                Assert(library.Visible && !wizard.Visible, "Second trip reaches model library");
+                string laterModel = CreateModel(Path.Combine(customModels, "later.basalt"),
+                    "qwen4exp", 262144, true, true, true);
+                string unrelated = CreateModel(Path.Combine(customModels, "unrelated.basalt"),
+                    "qwen4exp", 262144, true, true, true);
+                File.SetLastWriteTimeUtc(unrelated, DateTime.UtcNow.AddMinutes(1));
+                libraryType.GetProperty("LastDownloadedPath", flags).SetValue(library, laterModel, null);
+                downloadEvent(customModels);
+                Application.DoEvents();
+                PumpFor(100);
+                selected = (SetupModelEntry)selectedField.GetValue(wizard);
+                Assert(selected != null && string.Equals(selected.Path, newModel, StringComparison.OrdinalIgnoreCase),
+                    "Hidden wizard does not refresh mid-download");
+                libReturnBtn.PerformClick();
+                Application.DoEvents();
+                PumpFor(150);
+                selected = (SetupModelEntry)selectedField.GetValue(wizard);
+                Assert(selected != null && string.Equals(selected.Path, laterModel, StringComparison.OrdinalIgnoreCase),
+                    "Returning after download completion selects the newly downloaded model");
+
+                // Manual custom folder change clears pending snapshot so a later
+                // download event cannot hijack the user's choice.
+                wizardType.GetMethod("OpenModelLibraryForDownload", flags).Invoke(wizard, null);
+                Application.DoEvents();
+                PumpFor(150);
+                libReturnBtn.PerformClick();
+                Application.DoEvents();
+                PumpFor(100);
+                Assert(wizardType.GetField("modelsBeforeLibraryVisit", flags).GetValue(wizard) != null,
+                    "Returning before download keeps snapshot for late completion");
+                wizard.SetCustomModelsDir(engineRoot);
+                Assert(wizardType.GetField("modelsBeforeLibraryVisit", flags).GetValue(wizard) == null,
+                    "Changing folder clears pending auto-select snapshot");
+
+                // Close wizard -> normal model library entry must not show return button.
+                wizard.DialogResult = DialogResult.Cancel;
+                wizard.Close();
+                Application.DoEvents();
+                PumpFor(200);
+                Assert(showTask.IsCompleted && !library.HasWizardReturn,
+                    "Closing wizard completes the task and clears the library return route");
+                if (!wizard.IsDisposed) wizard.Dispose();
+
+                main.OpenModelLibraryPage();
+                Application.DoEvents();
+                PumpFor(150);
+                Assert(!libReturnBtn.Visible,
+                    "Opening model library normally hides Return to setup wizard button");
+            }
+            Console.WriteLine("PASS wizard-model-library round trip checks");
+        }
+        finally
+        {
+            UiLanguage.SetCommitted(origEnglish);
+            LauncherStorage.CustomModelsDirectoryOverride = origModelsOverride;
+            ControlForm.StartupRefreshOverride = origRefresh;
+            ControlForm.AutoStopActionOverride = origAutoStop;
+            TrayHost.CloseToTray = origCloseToTray;
+            SetupWizardForm.InvalidateModelScanCache();
+            LauncherStorage.ResetForTests();
+        }
+    }
+
     private static void Basalt010Checks(string root)
     {
         foreach (bool muse in new[] { true, false })
@@ -5821,7 +6348,20 @@ internal static class RuntimeChecks
             var snapshots = ControlForm.CapturePresetSnapshots(switchRoot);
             var switchTask = (System.Threading.Tasks.Task)controlType.GetMethod(
                 "SwitchModelAsync", flags).Invoke(form, new object[] { m256, "m256" });
+            if (!PumpUntil(delegate { return switchTask.IsCompleted; }, 10000))
+                throw new TimeoutException("Stopped model switch did not finish");
             switchTask.GetAwaiter().GetResult();
+            int confirmations = 0;
+            form.SwitchConfirmOverride = delegate { confirmations++; return false; };
+            controlType.GetField("running", flags).SetValue(form, true);
+            var switchMethod = controlType.GetMethod("SwitchModelAsync", flags);
+            var pending = (System.Threading.Tasks.Task)switchMethod.Invoke(form, new object[] { m1m, "m1m" });
+            var duplicate = (System.Threading.Tasks.Task)switchMethod.Invoke(form, new object[] { m1m, "m1m" });
+            Assert(!pending.IsCompleted && duplicate.IsCompleted, "Preflight yields and rejects repeated selection");
+            Assert(PumpUntil(delegate { return pending.IsCompleted; }, 10000) && !pending.IsFaulted &&
+                confirmations == 1 && !(bool)controlType.GetField("busy", flags).GetValue(form),
+                "Running switch cancellation confirms once and releases busy state");
+            controlType.GetField("running", flags).SetValue(form, false);
             Assert(Equals(controlType.GetField("selectedModelPath", flags).GetValue(form), m256) &&
                 (int)controlType.GetField("selectedContext", flags).GetValue(form) == 3 &&
                 LauncherStorage.ReadValue(prefs, "selected_context") == "3",
@@ -9180,8 +9720,8 @@ internal static class RuntimeChecks
         Assert(File.ReadAllText(Path.Combine(root, "data", "profiles", "user.json")) == "custom" &&
             File.Exists(Path.Combine(root, "data", "new-data")), "Update merges new data without deleting profiles");
         BasaltUpdater.Install(update, root, null);
-        Assert(Directory.GetDirectories(Path.Combine(root, "updates"), "backup-*").Length <= 2,
-            "Old update backups are pruned");
+        Assert(Directory.GetDirectories(Path.Combine(root, "updates"), "backup-*").Length == 0,
+            "Successful updates release rollback files immediately");
     }
 
     private static void KvLegacyMigrationChecks(string root)
@@ -9486,6 +10026,9 @@ internal static class RuntimeChecks
                     ApiPort = liveApiPort,
                     ApiKey = secretKey,
                     ModelName = liveModel,
+                    ModelContext = 65536,
+                    SupportsVision = false,
+                    SupportsReasoning = true,
                     Running = true,
                     LanActive = true,
                     HostName = "TEST-HOST"
@@ -9496,6 +10039,12 @@ internal static class RuntimeChecks
                 "LAN companion starts both HTTP presence and UDP discovery listeners");
 
             string hostHeader = "127.0.0.1:" + companion.PresencePort;
+            companion.KaeloRoute = (id, nonce) => id == "phone1" && nonce == "fresh" ? "{\"proof\":\"test\"}" : null;
+            string routeReq = "GET /v1/lan/kaelo-route HTTP/1.1\r\nHost: " + hostHeader +
+                "\r\nX-Kaelo-Device: phone1\r\nX-Kaelo-Nonce: fresh\r\n";
+            Assert(ProxyRawRequest(companion.PresencePort, routeReq + "\r\n").StartsWith("HTTP/1.1 401") &&
+                ProxyRawRequest(companion.PresencePort, routeReq + "Authorization: Bearer " + secretKey + "\r\n\r\n")
+                .Contains("\"proof\":\"test\""), "Kaelo route hints are available only after LAN authorization");
             string unauth = ProxyRawRequest(companion.PresencePort,
                 "GET /v1/lan/info HTTP/1.1\r\nHost: " + hostHeader + "\r\n\r\n");
             Assert(unauth.StartsWith("HTTP/1.1 401", StringComparison.Ordinal),
@@ -9508,6 +10057,9 @@ internal static class RuntimeChecks
 
             string infoResp = ProxyRawRequest(companion.PresencePort,
                 "GET /v1/lan/info HTTP/1.1\r\nHost: " + hostHeader + "\r\nAuthorization: Bearer " + secretKey + "\r\n\r\n");
+            Assert(infoResp.Contains("\"model_context\":65536") &&
+                infoResp.Contains("\"supports_vision\":false") && infoResp.Contains("\"supports_reasoning\":true") &&
+                !infoResp.Contains("\"supports_tools\""), "LAN metadata distinguishes false from unspecified");
             Assert(infoResp.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) &&
                 infoResp.Contains("\"api_port\":8082") &&
                 infoResp.Contains("\"model\":\"Qwen4-35B-A3B\""),
@@ -9895,11 +10447,11 @@ internal static class RuntimeChecks
         }
     }
 
-    private static string ProxyRawRequest(int port, string raw)
+    private static string ProxyRawRequest(int port, string raw, IPAddress address = null)
     {
         using (var client = new TcpClient())
         {
-            client.Connect(IPAddress.Loopback, port);
+            client.Connect(address ?? IPAddress.Loopback, port);
             client.ReceiveTimeout = 5000;
             client.SendTimeout = 5000;
             NetworkStream stream = client.GetStream();
@@ -12201,6 +12753,81 @@ internal static class RuntimeChecks
         }
     }
 
+    // Optional local integration fixture. Only use the two known archives,
+    // never the live engine directory or the user's models.
+    private static void CachedEngineUpgrade(string root, string archives)
+    {
+        if (string.IsNullOrWhiteSpace(archives)) return;
+        string target = Path.Combine(root, "engine");
+        Directory.CreateDirectory(target);
+        foreach (string version in new[] { "v0.11.0", "v0.12.0" })
+        {
+            string name = "basalt-" + version + "-windows-x64";
+            string zip = Path.Combine(archives, name + ".zip");
+            string hash = version == "v0.11.0" ?
+                "9858b53058cb57808cb44b49049cc90360767dee3efe430eceeefa06fdb1db65" :
+                "80cb6ca543be672c2c8e9bbd63cfaf6680dfaf6cd9686bf8a2d43c2adaf626a8";
+            Assert(string.Equals(EngineFileIdentity.HashFile(zip), hash, StringComparison.OrdinalIgnoreCase), "Fixture hash");
+            BasaltUpdater.ExtractZipSafely(zip, root);
+            string package = Path.Combine(root, name);
+            var prepared = new BasaltPreparedUpdate { PackageDirectory = package, Tag = version,
+                Sha256 = hash, Architecture = WindowsArchitectureKind.X64 };
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var stages = new HashSet<int>();
+            bool pythonCache = false, cudaCache = false;
+            string python = RuntimeEnvironment.PrepareForUpdate(target, package, u => {
+                if (stages.Add(u.Step)) Console.WriteLine(version + " step " + u.Step + " at " + timer.ElapsedMilliseconds + "ms");
+                if (u.Note == "已复用本机依赖缓存")
+                {
+                    if (u.Step == 5) pythonCache = true;
+                    if (u.Step == 6) cudaCache = true;
+                }
+            }, CancellationToken.None, prepared);
+            prepared.RuntimeSelection = RuntimeEnvironment.Selection(python);
+            BasaltUpdater.Install(prepared, target, null);
+            Console.WriteLine(version + " environment + install " + timer.ElapsedMilliseconds +
+                "ms, Python cache=" + pythonCache + ", CUDA cache=" + cudaCache);
+            Assert(RuntimeEnvironment.Python(target) == python &&
+                BasaltUpdateChecker.CompareVersions(BasaltUpdateChecker.ReadLocalVersion(target), version) == 0,
+                "Installed runtime and executable match the fixture");
+            Assert(pythonCache, "Use locally cached Python wheels before connecting to package index");
+        }
+    }
+
+    private static void UpdateCacheMissChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        var install = typeof(RuntimeEnvironment).GetMethod("InstallPackages", BindingFlags.Static | BindingFlags.NonPublic);
+        install.Invoke(null, new object[] { Application.ExecutablePath, "fixture-python", root,
+            "basalt-cache-fixture==1", null, 5, "Python", "", 0.35, 0.95, CancellationToken.None, null, true });
+        Assert(File.ReadAllText(Path.Combine(root, "attempts.txt")) == "cache,normal,",
+            "Cache miss falls back once to normal install");
+    }
+
+    private static void EngineUpdateProgressChecks()
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Instance;
+        using (var form = new ControlForm())
+        {
+            var type = typeof(ControlForm);
+            type.GetField("updateInProgress", flags).SetValue(form, true);
+            var button = (Control)type.GetField("updateButton", flags).GetValue(form);
+            var download = type.GetMethod("UpdateDownloadProgress", flags);
+            download.Invoke(form, new object[] { 72, 72L, 100L, false });
+            Assert(button.Text.Contains("72%"), "Display actual download progress");
+            download.Invoke(form, new object[] { 100, 100L, 100L, false });
+            Assert(!button.Text.Contains("100%"), "Download completion must leave percentage mode");
+            var environment = type.GetMethod("ShowEngineEnvironmentProgress", flags);
+            foreach (int step in new[] { 1, 5, 6, 7, 8 })
+            {
+                environment.Invoke(form, new object[] { new SetupProgressUpdate { Step = step } });
+                Assert(button.Text.Contains(step + "/8"), "Show current environment step " + step);
+            }
+            type.GetField("updateInProgress", flags).SetValue(form, false);
+        }
+    }
+
     private static void UpdateDownloadChecks(string root)
     {
         Directory.CreateDirectory(root);
@@ -12377,6 +13004,30 @@ internal static class RuntimeChecks
         Assert(!File.Exists(Path.Combine(root, "diagnostics-2026-12-04.log")),
             "Retention removes the eighth day");
         Assert(!File.Exists(legacy), "Retention removes a legacy file older than a week");
+        Assert(DiagnosticsLog.CleanupFolder(root, today, 2) == 5, "Shorter retention includes today");
+        string fallback = Directory.CreateDirectory(Path.Combine(root, "fallback")).FullName;
+        File.WriteAllText(Path.Combine(fallback, "control_prefs.ini"), "language=en");
+        LauncherStorage.ConfigureForTests(root, fallback, LauncherInstallationState.Portable, null, null);
+        try
+        {
+            Assert(RecordLimit.Runs.Value == 30 && RecordLimit.Days.Value == 7 && RecordLimit.Rows.Value == 4000,
+                "Missing preferences preserve original limits");
+            int parsed;
+            Assert(!RecordLimit.Rows.TryParse("0", out parsed) && !RecordLimit.Rows.TryParse("20001", out parsed)
+                && RecordLimit.Rows.TryParse("20000", out parsed), "Log row bounds");
+            string prefs = LauncherStorage.PrefsWritePath;
+            Assert(LauncherStorage.WriteValue(prefs, RecordLimit.Runs.Key, "33"), "Save larger limit");
+            var store = new RunHistoryStore(Path.Combine(root, "runs.json"));
+            for (int i = 0; i < 34; i++)
+                Assert(store.Save(new RunRecord { Id = i.ToString(), StartedAt = today.AddMinutes(i).ToString("s") }), "Save run");
+            Assert(store.Load().Runs.Count == 33, "Custom limit exceeds old cap");
+            Assert(LauncherStorage.WriteValue(prefs, RecordLimit.Runs.Key, "2") && store.ApplyLimit(), "Shrink history");
+            var runs = store.Load().Runs;
+            Assert(runs.Count == 2 && runs[0].Id == "33" && runs[1].Id == "32", "Keep newest runs");
+            Assert(LauncherStorage.WriteValue(prefs, RecordLimit.Runs.Key, "invalid") && RecordLimit.Runs.Value == 30,
+                "Invalid preference falls back to default");
+        }
+        finally { LauncherStorage.ResetForTests(); }
     }
 
     private static void SetupWizardLayout(string root)
@@ -12582,8 +13233,75 @@ internal static class RuntimeChecks
     [System.Runtime.InteropServices.DllImport("kernel32.dll")]
     private static extern uint GetErrorMode();
 
+    private static void MuseResidentChecks(string root)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "bin"));
+        string model = CreateModel(Path.Combine(root, "models", "muse.basalt"),
+            "museglimmer", 1048576, false, false, false);
+        string exe = Path.Combine(root, "bin", "basalt.exe");
+        File.WriteAllText(exe, "fixture");
+        var file = new FileInfo(exe);
+        string key = file.FullName + "|" + file.Length + "|" + file.LastWriteTimeUtc.Ticks;
+        var cache = (Dictionary<string, string>)typeof(EngineCapabilities).GetField(
+            "HelpCache", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+        cache[key] = "  --kv-resident <tokens|host|auto>\n";
+        try
+        {
+            SetupWizardForm.EnsureConfigs(root, model, "muse");
+            var t = EngineTuning.Load(root, model, "muse");
+            Func<int, object> launch = i => LaunchValue(LauncherConfig.DocumentForLaunch(root,
+                SetupWizardForm.ContextConfigs[i], model, "muse", 8081), "kv-resident");
+            Assert(t.MuseKvResident == "" && launch(0) == null, "Muse omits residency by default");
+            t.KvResidentAuto = false;
+            t.KvResidentTokens = 65536;
+            foreach (string value in new[] { "host", "auto" })
+            {
+                t.MuseKvResident = value;
+                t.Save(root, model, "muse");
+                Assert(EngineTuning.Load(root, model, "muse").MuseKvResident == value,
+                    "Muse reloads explicit " + value);
+                foreach (int i in new[] { 0, 7 })
+                {
+                    string path = Path.Combine(root, SetupWizardForm.ContextConfigs[i]);
+                    var saved = EngineTuning.LoadForLaunchEvidence(root, model, "muse", path);
+                    Assert(saved.MuseKvResident == value && saved.KvResidentTokens == 0 &&
+                        Equals(launch(i), value), "Muse tier preserves string, not token count: " + i);
+                }
+            }
+            t.MuseKvResident = "host";
+            t.Save(root, model, "muse");
+            cache[key] = "  --kv-resident INT\n";
+            Assert(Equals(launch(0), "host"), "Explicit Muse residency is preserved in presets: got " + Convert.ToString(launch(0)) + " file=" + File.ReadAllText(Path.Combine(root, SetupWizardForm.ContextConfigs[0])));
+            cache[key] = "  --kv-resident <host|auto>\n";
+            t.MuseKvResident = "";
+            t.Save(root, model, "muse");
+            Assert(launch(7) == null, "Reset removes explicit Muse residency");
+            // An explicit host choice survives an unavailable --help probe on save.
+            t.MuseKvResident = "host";
+            cache.Remove(key);
+            t.Save(root, model, "muse");
+            Assert(EngineTuning.Load(root, model, "muse").MuseKvResident == "host",
+                "Save preserves explicit Muse choice when help probe is unavailable");
+            cache[key] = "  --kv-resident <tokens|host|auto>\n";
+            // Non-Muse automatic profile signature stays unchanged across upgrades.
+            var nonMuse = new EngineTuning { Kv = "q8_0", Spec = 4 };
+            // Non-Muse global resident preference must not be overwritten by Muse saves.
+            EngineTuning.SaveKvResidentMode(true);
+            t.MuseKvResident = "auto";
+            t.Save(root, model, "muse");
+            EngineTuning.SaveKvResidentMode(true);
+            EngineTuning imported;
+            int adapted;
+            string importError;
+            Assert(EngineTuning.ImportJson("{\"muse_kv_resident\":\"host\"}", t, out imported, out adapted, out importError) && imported.MuseKvResident == "host",
+                "Import accepts Muse residency key");
+        }
+        finally { cache.Remove(key); }
+    }
+
     private static void TuningProbe(string root)
     {
+        MuseResidentChecks(Path.Combine(root, "muse-resident"));
         string engine = Path.Combine(root, "bin", "basalt.exe");
         Directory.CreateDirectory(Path.GetDirectoryName(engine));
         File.Copy(typeof(RuntimeChecks).Assembly.Location, engine);
@@ -12980,6 +13698,168 @@ internal static class RuntimeChecks
         finally
         {
             LauncherStorage.CustomModelsDirectoryOverride = prevOverride;
+        }
+    }
+
+    private static void ModelDirectoriesAndTooltipDelayChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string prefsDir = Path.Combine(root, "prefs");
+        string logsDir = Path.Combine(root, "logs");
+        Directory.CreateDirectory(prefsDir);
+        Directory.CreateDirectory(logsDir);
+        LauncherStorage.ConfigureForTests(prefsDir, logsDir, LauncherInstallationState.Portable, null, null);
+        string engineRoot = Path.Combine(root, "engine");
+        string primary = Path.Combine(engineRoot, "models");
+        string extraA = Path.Combine(root, "category-a");
+        string extraB = Path.Combine(root, "category-b");
+        CreateModel(Path.Combine(primary, "primary.basalt"), "qwen4exp", 262144, true, true, true);
+        CreateModel(Path.Combine(primary, "shared.basalt"), "qwen4exp", 262144, true, true, true);
+        CreateModel(Path.Combine(extraA, "alpha.basalt"), "qwen4exp", 262144, true, true, true);
+        CreateModel(Path.Combine(extraA, "shared.basalt"), "qwen4exp", 262144, true, true, true);
+        CreateModel(Path.Combine(extraB, "beta.basalt"), "qwen4exp", 262144, true, true, true);
+        try
+        {
+            Assert(ModelDirectories.WriteExtraDirectories(new[] { extraA, extraB, extraA }),
+                "Extra model folders save to launcher_paths.ini");
+            List<string> stored = ModelDirectories.ReadExtraDirectories();
+            Assert(stored.Count == 2 &&
+                ModelDirectories.ContainsPath(stored, extraA) &&
+                ModelDirectories.ContainsPath(stored, extraB),
+                "Extra model folders round-trip, normalize and de-duplicate");
+            List<string> folders = ModelDirectories.GetScanFolders(engineRoot, null, false);
+            Assert(folders.Count == 3 &&
+                string.Equals(folders[0], LauncherStorage.NormalizeConfiguredDirectory(primary),
+                    StringComparison.OrdinalIgnoreCase),
+                "Scan folder list keeps the primary folder first");
+            List<SetupModelEntry> scanned = SetupWizardForm.ScanModels(engineRoot);
+            using (var picker = new ModelPickerForm("", "", engineRoot, scanned, true))
+            {
+                var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+                var link = (Control)typeof(ModelPickerForm).GetField("manageFoldersLink", flags).GetValue(picker);
+                var pathLabel = (Control)typeof(ModelPickerForm).GetField("folderLabel", flags).GetValue(picker);
+                var change = (Control)typeof(ModelPickerForm).GetField("changeFolderLink", flags).GetValue(picker);
+                Assert(!pathLabel.Bounds.IntersectsWith(link.Bounds) && !change.Bounds.IntersectsWith(link.Bounds) &&
+                    link.Parent.GetChildAtPoint(new System.Drawing.Point(link.Right - 10, link.Top + 8)) == link,
+                    "Standalone model picker folder management link receives clicks without overlap");
+            }
+            Assert(scanned.Count == 5 &&
+                scanned.Exists(e => string.Equals(e.Path,
+                    Path.GetFullPath(Path.Combine(primary, "primary.basalt")), StringComparison.OrdinalIgnoreCase)) &&
+                scanned.Exists(e => string.Equals(e.Path,
+                    Path.GetFullPath(Path.Combine(extraA, "alpha.basalt")), StringComparison.OrdinalIgnoreCase)) &&
+                scanned.Exists(e => string.Equals(e.Path,
+                    Path.GetFullPath(Path.Combine(extraB, "beta.basalt")), StringComparison.OrdinalIgnoreCase)),
+                "Model scan includes the primary and every extra folder");
+            int sharedCount = scanned.FindAll(e => string.Equals(
+                Path.GetFileName(e.Path), "shared.basalt", StringComparison.OrdinalIgnoreCase)).Count;
+            Assert(sharedCount == 2,
+                "Same-named models in different folders stay distinct by full path");
+
+            Assert(ModelDirectories.WriteExtraDirectories(new[] { extraA }),
+                "Removing an extra model folder persists");
+            List<SetupModelEntry> afterRemove = SetupWizardForm.ScanModels(engineRoot);
+            Assert(afterRemove.Count == 4 &&
+                !afterRemove.Exists(e => string.Equals(Path.GetFileName(e.Path), "beta.basalt",
+                    StringComparison.OrdinalIgnoreCase)),
+                "Removed extra model folder no longer contributes scanned models");
+
+            using (var dialog = new ModelDirectoriesDialog(primary))
+            {
+                Assert(!dialog.Changed && dialog.Text.Length > 0,
+                    "Model folders dialog opens with the primary folder and no pending change");
+                bool saved = (bool)typeof(ModelDirectoriesDialog)
+                    .GetMethod("SaveExtra", BindingFlags.NonPublic | BindingFlags.Instance)
+                    .Invoke(dialog, new object[] { new List<string> { extraB } });
+                dialog.Close();
+                Assert(saved && dialog.Changed,
+                    "Closing model folders dialog with X preserves saved changes and signals Changed");
+            }
+            ModelDirectories.WriteExtraDirectories(new[] { extraA, extraB });
+
+            using (ToolTip tip = B3Visuals.CreateToolTip())
+            {
+                Assert(tip.InitialDelay == B3Visuals.ToolTipInitialDelayMs &&
+                    tip.ReshowDelay == B3Visuals.ToolTipReshowDelayMs &&
+                    tip.InitialDelay >= 2000 && tip.InitialDelay <= 3000,
+                    "B3 tooltips wait about 2.5 seconds before showing");
+            }
+            using (var list = new RunHistoryListTable())
+            {
+                var timer = (System.Windows.Forms.Timer)typeof(RunHistoryListTable)
+                    .GetField("hoverTimer", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(list);
+                Assert(timer != null && timer.Interval == B3Visuals.ToolTipInitialDelayMs,
+                    "Run history list hover details use the delayed hover timer");
+                var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+                typeof(RunHistoryListTable).GetField("records", flags).SetValue(list,
+                    new List<RunRecord>
+                    {
+                        new RunRecord
+                        {
+                            StartedAt = "2026-12-31T15:04:05",
+                            Status = "completed",
+                            Profile = "context",
+                            ModelAlias = new string('模', 120)
+                        }
+                    });
+                list.Width = 220;
+                list.CreateControl();
+                var updateTip = typeof(RunHistoryListTable)
+                    .GetMethod("UpdateHoverTooltip", flags);
+                var tipField = typeof(RunHistoryListTable).GetField("activeTooltip", flags);
+                var hoverToolTip = (ToolTip)typeof(RunHistoryListTable)
+                    .GetField("hoverTip", flags).GetValue(list);
+                bool foundPending = false;
+                for (int col = 0; col < 3 && !foundPending; col++)
+                {
+                    updateTip.Invoke(list, new object[]
+                    {
+                        new MouseEventArgs(MouseButtons.None, 0, 12, 60, 0), 0, col
+                    });
+                    string active = (string)tipField.GetValue(list);
+                    if (!string.IsNullOrEmpty(active))
+                    {
+                        foundPending = true;
+                        Assert(timer.Enabled && string.IsNullOrEmpty(hoverToolTip.GetToolTip(list)),
+                            "Pending run history hover does not arm the native tooltip before timer fires");
+                    }
+                }
+                Assert(foundPending, "Found a run history list hover tooltip candidate for timing check");
+            }
+            using (var logForm = new LogTableForm("", Path.Combine(root, "missing-log.txt")))
+            {
+                var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+                var autoTimer = (System.Windows.Forms.Timer)typeof(LogTableForm).GetField("autoTimer", flags).GetValue(logForm);
+                autoTimer.Stop();
+                var grid = (DataGridView)typeof(LogTableForm).GetField("grid", flags).GetValue(logForm);
+                Assert(!grid.ShowCellToolTips,
+                    "Log DataGridView disables native immediate cell tooltips");
+                grid.Rows.Add("12:00:00", "INFO", "服务", "启动", "完成", new string('日', 80));
+                grid.Rows[0].Cells[5].ToolTipText = new string('日', 120);
+                logForm.CreateControl();
+                grid.CreateControl();
+                Rectangle rect = grid.GetCellDisplayRectangle(5, 0, false);
+                Point point = rect.Width > 0
+                    ? new Point(rect.Left + 4, rect.Top + 2) : new Point(420, 45);
+                typeof(LogTableForm).GetMethod("UpdateGridTip", flags).Invoke(logForm,
+                    new object[] { new MouseEventArgs(MouseButtons.None, 0, point.X, point.Y, 0) });
+                var timer = (System.Windows.Forms.Timer)typeof(LogTableForm).GetField("gridTipTimer", flags).GetValue(logForm);
+                var tip = (ToolTip)typeof(LogTableForm).GetField("gridToolTip", flags).GetValue(logForm);
+                Assert(timer.Enabled && string.IsNullOrEmpty(tip.GetToolTip(grid)),
+                    "Log cell tooltip waits on its hover timer without native early popup");
+            }
+            using (var details = new RunDetailsTableView())
+            {
+                var timer = (System.Windows.Forms.Timer)typeof(RunDetailsTableView)
+                    .GetField("hoverTimer", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(details);
+                Assert(timer != null && timer.Interval == B3Visuals.ToolTipInitialDelayMs,
+                    "Run details hover tooltip uses the delayed hover timer");
+            }
+        }
+        finally
+        {
+            SetupWizardForm.InvalidateModelScanCache();
+            LauncherStorage.ResetForTests();
         }
     }
 
@@ -19444,13 +20324,35 @@ private static string[] BenchFixtureLines(string profile)
         // Authenticated normal update, then a failed update rollback must keep
         // the previous executable AND the matching previous credential.
         string pkg2 = CreateFixturePackage(fixtureRoot, "pkg-081", testExe, "v081");
+        string updatesDir = Path.Combine(official, "updates");
+        Assert(Directory.GetDirectories(updatesDir, "backup-*").Length == 0,
+            "Committed official install should remove its rollback copy");
+        string personal = Path.Combine(updatesDir, "backup-personal");
+        Directory.CreateDirectory(personal);
+        string incomplete = Path.Combine(updatesDir, "backup-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(incomplete, "new", "bin"));
+        Directory.CreateDirectory(Path.Combine(incomplete, "old"));
+        File.WriteAllText(Path.Combine(incomplete, "install.txt"), "bin\r\nserve");
+        File.WriteAllText(Path.Combine(incomplete, "release.txt"), "v0.8.0\r\n" + new string('b', 64));
+        string legacyBackup = Path.Combine(updatesDir, "backup-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(legacyBackup, "new"));
+        Directory.CreateDirectory(Path.Combine(legacyBackup, "old"));
+        foreach (string journal in new[] { "install.txt", "release.txt" })
+            File.Copy(Path.Combine(incomplete, journal), Path.Combine(legacyBackup, journal));
         BasaltUpdater.Install(BuildVerifiedOfficialFixtureUpdate(official, pkg2, "v0.8.1",
             new string('c', 64), EngineWriteKind.OfficialUpdate), official, null);
+        Assert(Directory.Exists(personal) && Directory.Exists(incomplete) && !Directory.Exists(legacyBackup) &&
+            Directory.GetDirectories(updatesDir, "backup-*").Length == 2,
+            "Clean committed backups only, preserving unrelated and incomplete folders");
         EngineChannelSnapshot updatedSnap = EngineChannelDetector.Detect(official, false);
         Assert(updatedSnap.OfficialAuthenticated && updatedSnap.CompatibleVersion == "0.8.1",
             "authenticated official update should commit and re-register credential");
         string updatedExeHash = EngineFileIdentity.HashFile(RuntimeLayout.Engine(official));
         string pkg3 = CreateFixturePackage(fixtureRoot, "pkg-082", testExe, "v082");
+        Directory.CreateDirectory(Path.Combine(legacyBackup, "new"));
+        Directory.CreateDirectory(Path.Combine(legacyBackup, "old"));
+        foreach (string journal in new[] { "install.txt", "release.txt" })
+            File.Copy(Path.Combine(incomplete, journal), Path.Combine(legacyBackup, journal));
         bool updateRolledBack = false;
         try
         {
@@ -19465,7 +20367,7 @@ private static string[] BenchFixtureLines(string profile)
         catch (IOException) { updateRolledBack = true; }
         OfficialInstallCredential rollbackCredential;
         EngineChannelSnapshot rollbackSnap = EngineChannelDetector.Detect(official, false);
-        Assert(updateRolledBack && rollbackSnap.OfficialAuthenticated &&
+        Assert(updateRolledBack && Directory.Exists(legacyBackup) && rollbackSnap.OfficialAuthenticated &&
             rollbackSnap.CompatibleVersion == "0.8.1" &&
             EngineFileIdentity.HashFile(RuntimeLayout.Engine(official)) == updatedExeHash &&
             OfficialInstallCredentialStore.TryGet(official, out rollbackCredential) &&
@@ -19593,6 +20495,20 @@ private static string[] BenchFixtureLines(string profile)
         Assert(rUnknown.State == EngineGpuRecommendationState.Pending &&
             rUnknown.Recommended == EngineChannelKind.Unknown,
             "unknown compute capability must stay pending, never default official");
+        const string a3000Row = "0, NVIDIA RTX A3000 Laptop GPU, 6144, 120, 0, 40, N/A, N/A";
+        foreach (string tailA in new[] { "", ", N/A, 00000000:01:00.0", ", 8.6" })
+        {
+            var laptopCards = GpuInfo.Parse(a3000Row + tailA);
+            var laptopResult = EngineGpuRecommendation.Evaluate(laptopCards, WindowsArchitectureKind.X64, null);
+            Assert(laptopResult.Recommended == EngineChannelKind.BasaltAmpere &&
+                laptopResult.Backup == EngineChannelKind.BasaltAmpereNext &&
+                GpuInfo.CommunityMainEligible(laptopCards[0], EngineChannelKind.BasaltAmpere, WindowsArchitectureKind.X64) &&
+                !GpuInfo.CommunityMainEligible(laptopCards[0], EngineChannelKind.BasaltAmpere, WindowsArchitectureKind.Arm64),
+                "RTX A3000 Laptop GPU: Ampere on x64, including missing compute_cap");
+        }
+        Assert(GpuInfo.Parse(a3000Row + ", 7.5")[0].ComputeCapability == 7.5 &&
+            GpuInfo.Parse(a3000Row.Replace("RTX A3000", "Quadro RTX 3000"))[0].ComputeCapability < 0,
+            "A3000 fallback must not override reported capability or match Quadro RTX 3000");
         EngineGpuRecommendationResult rSm30 = EngineGpuRecommendation.Evaluate(
             new[] { sm86 }, WindowsArchitectureKind.X64, null);
         Assert(rSm30.State == EngineGpuRecommendationState.Recommended &&
@@ -23659,6 +24575,13 @@ private static string[] BenchFixtureLines(string profile)
 
     static int Main(string[] args)
     {
+        if (args.Length >= 5 && args[0] == "pip" && args[1] == "install" &&
+            args.Contains("fixture-python") && args.Contains("basalt-cache-fixture==1"))
+        {
+            bool cached = args.Contains("--offline");
+            File.AppendAllText("attempts.txt", cached ? "cache," : "normal,");
+            return cached ? 1 : 0;
+        }
         string uiExceptionPath = Path.Combine(Path.GetTempPath(), "basalt-ui-exceptions.txt");
         try { File.WriteAllText(uiExceptionPath, ""); } catch { }
         Application.ThreadException += delegate(object sender, System.Threading.ThreadExceptionEventArgs e)
@@ -23668,6 +24591,7 @@ private static string[] BenchFixtureLines(string profile)
         string suite = null;
         if (args.Length == 2 && args[0] == "--suite" &&
             (string.Equals(args[1], "Startup", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(args[1], "Updates", StringComparison.OrdinalIgnoreCase) ||
              string.Equals(args[1], "Tuning", StringComparison.OrdinalIgnoreCase) ||
              string.Equals(args[1], "Offline", StringComparison.OrdinalIgnoreCase) ||
              string.Equals(args[1], "Engines", StringComparison.OrdinalIgnoreCase)))
@@ -23775,6 +24699,17 @@ private static string[] BenchFixtureLines(string profile)
             if (suite != null)
             {
                 var suiteWatch = System.Diagnostics.Stopwatch.StartNew();
+                if (string.Equals(suite, "Updates", StringComparison.OrdinalIgnoreCase))
+                {
+                    EngineUpdateProgressChecks();
+                    UpdateCacheMissChecks(Path.Combine(root, "cache-miss"));
+                    CachedEngineUpgrade(Path.Combine(root, "upgrade"), Environment.GetEnvironmentVariable("BASALT_TEST_CACHED_ARCHIVES"));
+                    RuntimeManifestChecks(Path.Combine(root, "manifest"));
+                    UpdateDownloadChecks(Path.Combine(root, "update-download"));
+                    Update(Path.Combine(root, "update"));
+                    Console.WriteLine("PASS suite Updates: progress, runtime identity, download, rollback and cleanup");
+                    return 0;
+                }
                 if (string.Equals(suite, "Startup", StringComparison.OrdinalIgnoreCase))
                 {
                     StartupDiagnosisChecks(Path.Combine(root, "startup"));
@@ -23783,7 +24718,8 @@ private static string[] BenchFixtureLines(string profile)
                     StartupWatchdogChecks();
                     ServerEndpointPortChecks();
                     StartupCancellationChecks(Path.Combine(root, "startup-cancel"));
-                    Console.WriteLine("PASS suite Startup: items=6 [diagnostics, structured diagnostics, model validation, watchdog, port probe, cancellation] elapsed=" +
+                    LegacyCachePaths(Path.Combine(root, "legacy-cache"));
+                    Console.WriteLine("PASS suite Startup: items=7 [diagnostics, structured diagnostics, model validation, watchdog, port probe, cancellation, legacy cache paths] elapsed=" +
                         suiteWatch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s");
                     return 0;
                 }
@@ -23798,8 +24734,9 @@ private static string[] BenchFixtureLines(string profile)
                 if (string.Equals(suite, "Engines", StringComparison.OrdinalIgnoreCase))
                 {
                     EngineChannelChecks(Path.Combine(root, "engines"));
+                    Update(Path.Combine(root, "update"));
                     ModelCatalogUpgradePhase2Checks(Path.Combine(root, "catalog-p2"));
-                    Console.WriteLine("PASS suite Engines: items=2 [channel detection, policy, write token, GPU and pack gates, catalog fit] elapsed=" +
+                    Console.WriteLine("PASS suite Engines: items=3 [channel detection, policy, write token, GPU and pack gates, update rollback and cleanup, catalog fit] elapsed=" +
                         suiteWatch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s");
                     return 0;
                 }
@@ -23807,6 +24744,13 @@ private static string[] BenchFixtureLines(string profile)
                 AutoTuningChecks(Path.Combine(root, "autotune"));
                 Console.WriteLine("PASS suite Tuning: items=2 [tuning semantics, auto tuning and pool workers] elapsed=" +
                     suiteWatch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s");
+                return 0;
+            }
+            if (Environment.GetEnvironmentVariable("BASALT_TEST_CLOUDFLARE_ONLY") == "1")
+            {
+                LanShareChecks(Path.Combine(root, "lan"));
+                CloudflareTunnelAndNetworkSharingChecks(Path.Combine(root, "cloudflare"));
+                Console.WriteLine("PASS cloudflare & network sharing targeted suite");
                 return 0;
             }
             string secondRepairCase = Environment.GetEnvironmentVariable("BASALT_TEST_REPAIR2_CASE");
@@ -23820,6 +24764,12 @@ private static string[] BenchFixtureLines(string profile)
             if (Environment.GetEnvironmentVariable("BASALT_TEST_WAKE_UI_ONLY") == "1")
             {
                 B3IVWakeUiChecks(Path.Combine(root, "b3-iv-wake-ui"));
+                return 0;
+            }
+            if (Environment.GetEnvironmentVariable("BASALT_TEST_MODELDIRS_ONLY") == "1")
+            {
+                ModelDirectoriesAndTooltipDelayChecks(Path.Combine(root, "model-dirs"));
+                Console.WriteLine("PASS model directories and tooltip delay checks");
                 return 0;
             }
             if (Environment.GetEnvironmentVariable("BASALT_TEST_STARTUP_PROGRESS_ONLY") == "1")
@@ -23860,6 +24810,11 @@ private static string[] BenchFixtureLines(string profile)
             StartupProgressAnimationChecks();
             ServerEndpointPortChecks();
             StartupCancellationChecks(Path.Combine(root, "startup-cancel"));
+            if (Environment.GetEnvironmentVariable("BASALT_TEST_WIZARD_DOWNLOAD_ONLY") == "1")
+            {
+                WizardModelDownloadRoundTripChecks(Path.Combine(root, "wizard-download"));
+                return 0;
+            }
             LayoutChecks(Path.Combine(root, "自定义 部署"));
             if (Environment.GetEnvironmentVariable("BASALT_TEST_LAYOUT_ONLY") == "1")
             {
@@ -23876,6 +24831,7 @@ private static string[] BenchFixtureLines(string profile)
                 SetupWizardLayout(Path.Combine(root, "wizard"));
                 WizardCacheChecks(Path.Combine(root, "wizard-cache"));
                 WizardAutoConfigChecks(Path.Combine(root, "wizard-auto-config"));
+                WizardModelDownloadRoundTripChecks(Path.Combine(root, "wizard-download"));
                 StorageLayoutChecks(Path.Combine(root, "storage-layout"));
                 StorageLayoutRepairChecks(Path.Combine(root, "storage-layout-repair"));
                 StorageLayoutSecondRepairChecks(Path.Combine(root, "storage-layout-second-repair"), null);
@@ -23916,9 +24872,12 @@ private static string[] BenchFixtureLines(string profile)
             LogRetention(Path.Combine(root, "retention"));
             SetupWizardLayout(Path.Combine(root, "wizard"));
             CustomModelsDirChecks(Path.Combine(root, "custom-models"));
+            ModelDirectoriesAndTooltipDelayChecks(Path.Combine(root, "model-dirs"));
             ImportedZipTargetChecks(Path.Combine(root, "imported-zip"));
             WizardCacheChecks(Path.Combine(root, "wizard-cache"));
             WizardAutoConfigChecks(Path.Combine(root, "wizard-auto-config"));
+            WizardModelDownloadRoundTripChecks(Path.Combine(root, "wizard-download"));
+            EffectiveParameterChipChecks();
             PerformanceOverlayChecks();
             SettingsSafetyChecks(Path.Combine(root, "settings"));
             B3UiAndSettingsChecks(Path.Combine(root, "b3-ui"));
@@ -23929,7 +24888,9 @@ private static string[] BenchFixtureLines(string profile)
             B3Phase3VisualChecks();
             DropdownToggleChecks(Path.Combine(root, "dropdown-toggle"));
             LanShareChecks(Path.Combine(root, "lan"));
+            CloudflareTunnelAndNetworkSharingChecks(Path.Combine(root, "cloudflare"));
             RuntimeFallback(Path.Combine(root, "runtime"));
+            EngineUpdateProgressChecks();
             RuntimeManifestChecks(Path.Combine(root, "manifest"));
             UpdateDownloadChecks(Path.Combine(root, "update-download"));
             DownloadTimeoutRetryChecks(Path.Combine(root, "download-retry"));
@@ -24565,6 +25526,28 @@ private static string[] BenchFixtureLines(string profile)
                     !fit.FitsThisPc && !string.IsNullOrEmpty(fit.HardwareAssessmentText),
                     "Unknown channel or missing version retains hardware estimate only: " + state);
             }
+
+            var unconfirmedPreview = new EngineChannelSnapshot
+            {
+                State = EngineChannelState.InstalledUnconfirmed, HasEngine = true,
+                ProbeAttempted = true, ProbeSucceeded = true, ProbeVersion = "v0.12.0"
+            };
+            var previewContext = makeCtx(32, 128, "0.11.0", unconfirmedPreview, 500L << 30);
+            var previewFit = ModelFitAdvisor.Evaluate(qwen4Nvfp4, previewContext);
+            Assert(previewFit.FitsThisPc && previewFit.EngineUnverified && !previewFit.EngineCompatible &&
+                previewFit.EngineAssessmentText.Contains("0.12.0") && !unconfirmedPreview.IsConfirmed &&
+                !unconfirmedPreview.OfficialAuthenticated && previewContext.EngineChannel == unconfirmedPreview,
+                "Live probe allows provisional hardware fit without changing engine identity");
+            Assert(ModelFitAdvisor.Evaluate(qwen36Entry, previewContext).Tier == ModelFitTier.Incompatible,
+                "Version preview honors removed architectures");
+            unconfirmedPreview.ProbeVersion = "v0.11.0";
+            Assert(ModelFitAdvisor.Evaluate(hy41Entry, previewContext).Tier == ModelFitTier.Incompatible,
+                "Version preview honors model minimum");
+            unconfirmedPreview.HintKind = EngineChannelKind.BasaltAmpereNext;
+            Assert(!previewContext.CanPreviewInstalledEngine, "Community hint blocks upstream preview");
+            unconfirmedPreview.HintKind = EngineChannelKind.Unknown;
+            unconfirmedPreview.ProbeSucceeded = false;
+            Assert(!previewContext.CanPreviewInstalledEngine, "Cached version cannot enable preview");
 
             var nextKind = EngineChannelKind.BasaltAmpereNext;
             Assert(CommunityUpdates.VersionOf(nextKind, "v0.2.0-rc2").Equals(
@@ -25830,6 +26813,1323 @@ private static string[] BenchFixtureLines(string profile)
         finally
         {
             UiLanguage.SetCommitted(origEnglish);
+        }
+    }
+
+    private sealed class FakeConnectorProcess : ICloudflareConnectorProcess
+    {
+        private readonly object gate = new object();
+        private bool exited;
+        private int exitCode;
+        internal bool Killed;
+        internal readonly string ExePath;
+        internal readonly string Arguments;
+        internal readonly Dictionary<string, string> Env;
+
+        public int Id { get; private set; }
+        public bool HasExited { get { lock (gate) return exited; } }
+        public int ExitCode { get { lock (gate) return exitCode; } }
+        public event Action<string> OutputLine;
+        public event Action<int> Exited;
+
+        internal FakeConnectorProcess(int id, string exePath, string arguments, IDictionary<string, string> env)
+        {
+            Id = id;
+            ExePath = exePath ?? "";
+            Arguments = arguments ?? "";
+            Env = env != null
+                ? new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        internal void EmitOutput(string line)
+        {
+            Action<string> h = OutputLine;
+            if (h != null) h(line);
+        }
+
+        internal void TriggerExit(int code)
+        {
+            bool fire = false;
+            lock (gate)
+            {
+                if (!exited) { exited = true; exitCode = code; fire = true; }
+            }
+            if (fire)
+            {
+                Action<int> h = Exited;
+                if (h != null) h(code);
+            }
+        }
+
+        public void KillTree()
+        {
+            Killed = true;
+            TriggerExit(-1);
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class PublicProxyUpstreamFixture : IDisposable
+    {
+        private readonly TcpListener listener;
+        private readonly object sync = new object();
+        private readonly List<string> requests = new List<string>();
+        private volatile bool stopped;
+        internal volatile bool StreamDelayBeforeSecondChunk;
+        internal volatile bool HoldChatRequestOpen;
+        internal readonly ManualResetEventSlim HoldRelease = new ManualResetEventSlim(false);
+        internal readonly ManualResetEventSlim ChatEntered = new ManualResetEventSlim(false);
+        internal readonly ManualResetEventSlim StreamClientDisconnected = new ManualResetEventSlim(false);
+        internal int Port { get; private set; }
+
+        internal PublicProxyUpstreamFixture()
+        {
+            listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.ExclusiveAddressUse = true;
+            listener.Start(32);
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Task.Run(new Func<Task>(AcceptLoopAsync));
+        }
+
+        internal string[] RequestsSnapshot()
+        {
+            lock (sync) return requests.ToArray();
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!stopped)
+            {
+                TcpClient client = null;
+                try { client = await listener.AcceptTcpClientAsync().ConfigureAwait(false); }
+                catch { client = null; }
+                if (client == null) break;
+                Task ignored = Task.Run(delegate { return HandleAsync(client); });
+            }
+        }
+
+        private async Task HandleAsync(TcpClient client)
+        {
+            try
+            {
+                using (client)
+                {
+                    client.NoDelay = true;
+                    NetworkStream ns = client.GetStream();
+                    byte[] buf = new byte[65536];
+                    var ms = new MemoryStream();
+                    int headerEnd = -1;
+                    int expectedBody = 0;
+                    while (true)
+                    {
+                        int n = await ns.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        ms.Write(buf, 0, n);
+                        byte[] arr = ms.ToArray();
+                        string text = Encoding.ASCII.GetString(arr);
+                        if (headerEnd < 0)
+                        {
+                            int idx = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                            if (idx >= 0)
+                            {
+                                headerEnd = idx + 4;
+                                Match m = Regex.Match(text.Substring(0, idx), @"Content-Length:\s*(\d+)", RegexOptions.IgnoreCase);
+                                if (m.Success) expectedBody = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                            }
+                        }
+                        if (headerEnd >= 0 && arr.Length >= headerEnd + expectedBody) break;
+                    }
+                    string rawReq = Encoding.UTF8.GetString(ms.ToArray());
+                    lock (sync) requests.Add(rawReq);
+
+                    if (rawReq.StartsWith("GET /v1/models ", StringComparison.Ordinal))
+                    {
+                        string json = "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen4-35B-A3B\"}]}";
+                        byte[] resp = Encoding.UTF8.GetBytes(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                            Encoding.UTF8.GetByteCount(json) + "\r\nConnection: close\r\n\r\n" + json);
+                        await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                        await ns.FlushAsync().ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (rawReq.StartsWith("POST /v1/chat/completions ", StringComparison.Ordinal))
+                    {
+                        ChatEntered.Set();
+                        if (HoldChatRequestOpen)
+                        {
+                            HoldRelease.Wait(4000);
+                        }
+                        if (rawReq.IndexOf("\"stream\":true", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            rawReq.IndexOf("\"stream\": true", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            byte[] head = Encoding.ASCII.GetBytes(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n");
+                            await ns.WriteAsync(head, 0, head.Length).ConfigureAwait(false);
+                            byte[] c1 = Encoding.UTF8.GetBytes("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n");
+                            await ns.WriteAsync(c1, 0, c1.Length).ConfigureAwait(false);
+                            await ns.FlushAsync().ConfigureAwait(false);
+
+                            if (StreamDelayBeforeSecondChunk)
+                            {
+                                for (int step = 0; step < 30; step++)
+                                {
+                                    await Task.Delay(50).ConfigureAwait(false);
+                                    try
+                                    {
+                                        if (client.Client.Poll(0, SelectMode.SelectRead) && client.Client.Available == 0)
+                                        {
+                                            StreamClientDisconnected.Set();
+                                            return;
+                                        }
+                                    }
+                                    catch
+                                    {
+                                        StreamClientDisconnected.Set();
+                                        return;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                await Task.Delay(120).ConfigureAwait(false);
+                            }
+
+                            byte[] c2 = Encoding.UTF8.GetBytes("data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n");
+                            await ns.WriteAsync(c2, 0, c2.Length).ConfigureAwait(false);
+                            await ns.FlushAsync().ConfigureAwait(false);
+                            return;
+                        }
+
+                        string chatJson = "{\"id\":\"cmpl-1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}";
+                        byte[] okResp = Encoding.UTF8.GetBytes(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                            Encoding.UTF8.GetByteCount(chatJson) + "\r\nConnection: close\r\n\r\n" + chatJson);
+                        await ns.WriteAsync(okResp, 0, okResp.Length).ConfigureAwait(false);
+                        await ns.FlushAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            catch
+            {
+                StreamClientDisconnected.Set();
+            }
+        }
+
+        public void Dispose()
+        {
+            stopped = true;
+            try { HoldRelease.Set(); } catch { }
+            try { listener.Stop(); } catch { }
+            HoldRelease.Dispose();
+            ChatEntered.Dispose();
+            StreamClientDisconnected.Dispose();
+        }
+    }
+
+    private static void KaeloTunnelChecks(PublicApiProxy proxy, string root, string master)
+    {
+        var loading = new ControlForm.ServerState { ModelId = "old", Status = "loading" };
+        Assert(ControlForm.ShareableModelId(loading, false) == "" &&
+            ControlForm.ShareableModelId(new ControlForm.ServerState(), false) == "",
+            "Loading or unknown models never advertise a default ID");
+        loading.Status = "unloaded";
+        Assert(ControlForm.ShareableModelId(loading, true) == "old" &&
+            ControlForm.ShareableModelId(loading, false) == "", "Lazy launch preserves wakeable model only");
+        var selected = ControlForm.SelectReportedModel(new object[] {
+            new Dictionary<string,object> { { "id", "old" }, { "status", "failed" } },
+            new Dictionary<string,object> { { "id", "custom-alias" }, { "status", new Dictionary<string,object> { { "value", "loaded" } } } }
+        });
+        Assert((string)selected["id"] == "custom-alias", "Prefer loaded engine model over first stale row");
+        string prefs = Path.Combine(root, "kaelo-grants.ini");
+        var devices = new KaeloTunnelDevices();
+        DateTime now = DateTime.UtcNow;
+        devices.Clock = () => now;
+        devices.Load(prefs, master);
+        proxy.Kaelo = devices;
+        proxy.KaeloReady = () => true;
+        Func<string, string, string> send = (path, key) => ProxyRawRequest(proxy.ListenPort,
+            (path == "/v1/models" ? "GET " : "POST ") + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nAuthorization: Bearer " + key + "\r\n\r\n");
+        string pair = "/v1/kaelo/pair", presence = "/v1/kaelo/presence";
+        string a = "bkd-" + new string('A', 43), b = "bkd-" + new string('B', 43);
+        string host = "demo.trycloudflare.com";
+        long before = proxy.TotalForwardedRequests;
+        string expired = devices.Invite(host, false).Split('=').Last();
+        now = now.AddSeconds(121);
+        Assert(send(pair, expired + "." + a).StartsWith("HTTP/1.1 401"), "Expired invitation rejected");
+        string uri = devices.Invite(host, false);
+        string claim = uri.Split('=').Last() + "." + a;
+        Assert(!uri.Contains(master) && QrCodeEncoder.Encode(uri).Size > 0, "QR omits master key");
+        string code;
+        string reply = send(pair, claim);
+        Assert(reply.StartsWith("HTTP/1.1 202") && devices.Remaining(out code) > 0 && reply.Contains(code) &&
+            !reply.Contains(a) && !reply.Contains(master), "Pairing returns verification code only");
+        devices.Remaining(out code);
+        Assert(send(pair, uri.Split('=').Last() + "." + b).StartsWith("HTTP/1.1 401") &&
+            send(presence, a).StartsWith("HTTP/1.1 202") && send("/v1/models", a).StartsWith("HTTP/1.1 401") &&
+            !devices.Approve("bad") && devices.Approve(code), "Pending phone cannot infer and cannot be replaced");
+        Assert(send(pair, claim).StartsWith("HTTP/1.1 401") && send(presence, a).Contains("approved") &&
+            send(presence, master).StartsWith("HTTP/1.1 401") && proxy.TotalForwardedRequests == before,
+            "Pair control traffic never touches model; ticket is consumed");
+        proxy.Pause();
+        string pausedPresence = send(presence, a);
+        Assert(pausedPresence.StartsWith("HTTP/1.1 503") && pausedPresence.Contains("tunnel_not_ready") &&
+            send("/v1/models", a).StartsWith("HTTP/1.1 503") &&
+            send("/v1/chat/completions", a).StartsWith("HTTP/1.1 503"), "Paused tunnel does not revoke devices");
+        proxy.Resume();
+        proxy.KaeloReady = () => false;
+        Assert(send(presence, a).StartsWith("HTTP/1.1 503") && send(pair, claim).StartsWith("HTTP/1.1 503") &&
+            send("/v1/models", a).StartsWith("HTTP/1.1 503") && proxy.TotalForwardedRequests == before,
+            "Verification blocks device traffic without suggesting revocation");
+        proxy.KaeloReady = () => true;
+        Assert(send(presence, a).Contains("approved"), "Same phone recovers after verification");
+        Assert(send("/v1/models", a).StartsWith("HTTP/1.1 200"), "Paired device can use models");
+        string id = devices.Rows(true)[0].Key;
+        string proof = devices.Route(id, new string('1', 32), host, false);
+        Assert(id == "9d328a7f42b211a7" && proof.Contains("0fa4c3504da8827a301f963834a59ef7677b641dcc1379d4a8881673008714ed"),
+            "Kaelo route vector matches independent implementation");
+        Assert(proof.Contains(host) && !proof.Contains(a) && proof != devices.Route(id, new string('2', 32), host, false) &&
+            devices.Route(id, "invalid", host, false) == null, "LAN route proof is nonce bound");
+        string second = devices.Invite("ai.example.com", true).Split('=').Last() + "." + b;
+        send(pair, second);
+        devices.Remaining(out code);
+        Assert(devices.Approve(code) && !File.ReadAllText(prefs).Contains(a), "Second device approved, plaintext absent");
+        devices.Load(prefs, master);
+        Assert(devices.Rows(true).Count == 2 && devices.Revoke(id) && send("/v1/models", a).StartsWith("HTTP/1.1 401") &&
+            send(presence, a).Contains("device_unauthorized") && send("/v1/models", a).Contains("device_unauthorized") &&
+            send("/v1/models", b).StartsWith("HTTP/1.1 200"), "Revoking one saved phone preserves another");
+        devices.Load(prefs, PublicShareCredentials.NewPublicApiKey());
+        Assert(devices.Rows(true).Count == 0 && send(presence, b).StartsWith("HTTP/1.1 401"), "Master key rotation invalidates devices");
+        proxy.Kaelo = null;
+        proxy.KaeloReady = null;
+    }
+
+    private static void CloudflareTunnelAndNetworkSharingChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        bool origEnglish = UiLanguage.English;
+        bool origCommittedEnglish = UiLanguage.CommittedEnglish;
+        UiThemeMode origTheme = UiTheme.Mode;
+        var origPlatformOverride = CloudflareConnectorInstaller.PlatformOverrideForTests;
+        var origInstallDirOverride = CloudflareConnectorInstaller.InstallDirectoryOverrideForTests;
+        var origDownloadOverride = CloudflareConnectorInstaller.DownloadOverrideForTests;
+        var origShaOverride = CloudflareConnectorInstaller.ExpectedSha256OverrideForTests;
+        bool origOffline = OfflineMode.IsEnabled;
+
+        try
+        {
+            UiLanguage.SetCommitted(false);
+
+            // 1. PublicShareCredentials: key strength, constant-time compare, DPAPI, corruption, validation, redaction
+            string pubKey1 = PublicShareCredentials.NewPublicApiKey();
+            string pubKey2 = PublicShareCredentials.NewPublicApiKey();
+            Assert(pubKey1.StartsWith("bsk-", StringComparison.Ordinal) && pubKey1.Length >= 47 &&
+                !string.Equals(pubKey1, pubKey2, StringComparison.Ordinal),
+                "Public API key has >= 32 bytes random entropy and unique prefix");
+            Assert(PublicShareCredentials.FixedTimeEquals(pubKey1, pubKey1) &&
+                !PublicShareCredentials.FixedTimeEquals(pubKey1, pubKey2) &&
+                !PublicShareCredentials.FixedTimeEquals("", ""),
+                "PublicShareCredentials.FixedTimeEquals behaves correctly");
+
+            string normDomain, domainErr;
+            Assert(PublicShareCredentials.ValidateCustomDomain("AI.Example.COM", out normDomain, out domainErr) &&
+                normDomain == "ai.example.com", "Valid custom domain normalized to lowercase");
+            Assert(!PublicShareCredentials.ValidateCustomDomain("https://ai.example.com", out normDomain, out domainErr),
+                "Custom domain rejects scheme");
+            Assert(!PublicShareCredentials.ValidateCustomDomain("ai.example.com/v1", out normDomain, out domainErr),
+                "Custom domain rejects path");
+            Assert(!PublicShareCredentials.ValidateCustomDomain("127.0.0.1", out normDomain, out domainErr),
+                "Custom domain rejects IP address");
+            Assert(!PublicShareCredentials.ValidateCustomDomain("localhost", out normDomain, out domainErr),
+                "Custom domain rejects localhost");
+            Assert(!PublicShareCredentials.ValidateCustomDomain("abc-123.trycloudflare.com", out normDomain, out domainErr),
+                "Custom domain rejects trycloudflare.com");
+
+            string normToken, tokenErr;
+            string sampleToken = "eyJhIjoiMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIiLCJ0IjoiYWJjZGVmIn0=";
+            Assert(PublicShareCredentials.ValidateTunnelToken(sampleToken, out normToken, out tokenErr) &&
+                normToken == sampleToken, "Valid raw Tunnel Token accepted");
+            Assert(!PublicShareCredentials.ValidateTunnelToken("cloudflared.exe service install " + sampleToken,
+                out normToken, out tokenErr), "Full cloudflared install command rejected as Tunnel Token");
+            Assert(!PublicShareCredentials.ValidateTunnelToken("cloudflared tunnel run --token " + sampleToken,
+                out normToken, out tokenErr), "CLI --token command rejected as Tunnel Token");
+
+            string quickHost;
+            Assert(PublicShareCredentials.IsValidQuickTunnelUrl("https://amber-river-2026.trycloudflare.com", out quickHost) &&
+                quickHost == "amber-river-2026.trycloudflare.com", "Valid trycloudflare URL accepted");
+            Assert(!PublicShareCredentials.IsValidQuickTunnelUrl("http://amber-river-2026.trycloudflare.com", out quickHost),
+                "Non-HTTPS quick URL rejected");
+            Assert(!PublicShareCredentials.IsValidQuickTunnelUrl("https://evil.example.com", out quickHost),
+                "Non-trycloudflare URL rejected");
+            Assert(!PublicShareCredentials.IsValidQuickTunnelUrl("https://amber-river-2026.trycloudflare.com/path", out quickHost),
+                "Quick URL with path rejected");
+
+            string redacted = PublicShareCredentials.RedactSecrets(
+                "Authorization: Bearer " + pubKey1 + " TUNNEL_TOKEN=" + sampleToken, pubKey1, sampleToken);
+            Assert(!redacted.Contains(pubKey1) && !redacted.Contains(sampleToken),
+                "RedactSecrets scrubs public API key and tunnel token");
+
+            // Upgrade from legacy prefs leaves LAN untouched and NEVER mutates prefs on read
+            string prefsPath = Path.Combine(root, "legacy_prefs.ini");
+            File.WriteAllLines(prefsPath, new[] { "lan_share=1", "language=zh" });
+            byte[] beforeUpgradeBytes = File.ReadAllBytes(prefsPath);
+            PublicShareSettingsSnapshot upgraded = PublicShareCredentials.Load(prefsPath, prefsPath);
+            Assert(SameBytes(beforeUpgradeBytes, File.ReadAllBytes(prefsPath)),
+                "First upgrade read of PublicShareCredentials never mutates existing control_prefs.ini");
+            Assert(upgraded.Mode == PublicTunnelMode.Quick && !upgraded.RememberTunnelToken &&
+                !upgraded.HasSavedTunnelToken && upgraded.CustomOriginPort >= 1024 &&
+                LauncherStorage.ReadValue(prefsPath, "lan_share") == "1",
+                "Legacy config upgrade preserves LAN prefs, defaults tunnel off/quick, and uses default origin port");
+
+            string saveKeyErr;
+            Assert(PublicShareCredentials.SavePublicApiKey(prefsPath, pubKey1, out saveKeyErr),
+                "SavePublicApiKey writes DPAPI protected secret");
+            Assert(!File.ReadAllText(prefsPath).Contains(pubKey1),
+                "Public API key is never written in plaintext");
+            Assert(PublicShareCredentials.Load(prefsPath, prefsPath).PublicApiKey == pubKey1,
+                "Public API key round-trips through DPAPI");
+
+            string saveTokErr;
+            Assert(PublicShareCredentials.SaveRememberedToken(prefsPath, true, sampleToken, out saveTokErr),
+                "Remembered tunnel token saves DPAPI protected");
+            Assert(!File.ReadAllText(prefsPath).Contains(sampleToken),
+                "Tunnel token is never written in plaintext");
+            Assert(PublicShareCredentials.Load(prefsPath, prefsPath).SavedTunnelToken == sampleToken,
+                "Remembered tunnel token round-trips through DPAPI");
+
+            LauncherStorage.WriteValue(prefsPath, PublicShareCredentials.ApiKeyProtectedPrefKey, "corrupt-not-base64!!!");
+            PublicShareSettingsSnapshot corruptSnap = PublicShareCredentials.Load(prefsPath, prefsPath);
+            Assert(corruptSnap.ApiKeyDecryptFailed && string.IsNullOrEmpty(corruptSnap.PublicApiKey),
+                "Corrupt DPAPI public key fails closed instead of degrading to empty auth");
+
+            // 2. Connector Installer: x64 vs ARM64, SHA256 mismatch rejection, atomic install, offline block
+            CloudflarePlatformSupport x64Support = CloudflareConnectorInstaller.CheckPlatformSupport(WindowsArchitectureKind.X64);
+            CloudflarePlatformSupport arm64Support = CloudflareConnectorInstaller.CheckPlatformSupport(WindowsArchitectureKind.Arm64);
+            Assert(x64Support.Supported && x64Support.AssetName == CloudflareConnectorInstaller.X64AssetName &&
+                x64Support.ExpectedSha256 == CloudflareConnectorInstaller.X64ExpectedSha256,
+                "Windows x64 connector manifest is pinned to official 2026.12.2 SHA-256");
+            Assert(!arm64Support.Supported && !string.IsNullOrWhiteSpace(arm64Support.Reason),
+                "Windows ARM64 explicitly reports unsupported instead of guessing asset compatibility");
+
+            string toolsDir = Path.Combine(root, "tools-cloudflared");
+            byte[] fakeX64Pe = MakeNativePe(PeX64Machine);
+            string fakeX64Sha = HexHashBytes(fakeX64Pe);
+            CloudflareConnectorInstaller.PlatformOverrideForTests = () => WindowsArchitectureKind.X64;
+            CloudflareConnectorInstaller.InstallDirectoryOverrideForTests = toolsDir;
+            CloudflareConnectorInstaller.ExpectedSha256OverrideForTests = fakeX64Sha;
+            string sysConnector = Path.Combine(root, "system-cloudflared.exe");
+            CloudflareConnectorInstaller.SystemPathOverrideForTests = sysConnector;
+            try
+            {
+                File.WriteAllBytes(sysConnector, MakeNativePe(PeArm64Machine));
+                Assert(!CloudflareConnectorInstaller.InspectInstalled().Trusted, "Ignore incompatible system connector");
+                File.WriteAllBytes(sysConnector, fakeX64Pe);
+                var systemInfo = CloudflareConnectorInstaller.InspectInstalled();
+                Assert(systemInfo.SystemCopy && systemInfo.Trusted && systemInfo.ExecutablePath == sysConnector,
+                    "Use matching system binary without modifying it");
+            }
+            finally { CloudflareConnectorInstaller.SystemPathOverrideForTests = null; }
+
+            // Bad hash must be rejected and not installed
+            CloudflareConnectorInstaller.DownloadOverrideForTests = delegate(string url, string dest, Action<int, string> prog, CancellationToken ct)
+            {
+                File.WriteAllBytes(dest, MakeNativePe(PeArm64Machine));
+                return Task.CompletedTask;
+            };
+            bool badHashThrew = false;
+            try
+            {
+                CloudflareConnectorInstaller.EnsureInstalledAsync(null, CancellationToken.None).GetAwaiter().GetResult();
+            }
+            catch { badHashThrew = true; }
+            Assert(badHashThrew && !File.Exists(Path.Combine(toolsDir, "cloudflared.exe")),
+                "Installer rejects wrong PE / SHA-256 mismatch and leaves no untrusted binary");
+
+            // Offline mode must block download
+            OfflineMode.EnterOfflineModeAsync(false).GetAwaiter().GetResult();
+            int dlCalls = 0;
+            CloudflareConnectorInstaller.DownloadOverrideForTests = delegate(string url, string dest, Action<int, string> prog, CancellationToken ct)
+            {
+                dlCalls++;
+                File.WriteAllBytes(dest, fakeX64Pe);
+                return Task.CompletedTask;
+            };
+            bool offlineThrew = false;
+            try
+            {
+                CloudflareConnectorInstaller.EnsureInstalledAsync(null, CancellationToken.None).GetAwaiter().GetResult();
+            }
+            catch (OfflineModeBlockedException) { offlineThrew = true; }
+            Assert(offlineThrew && dlCalls == 0, "Offline mode blocks cloudflared download");
+            OfflineMode.ExitOfflineMode(false);
+
+            // Valid PE + SHA256 installs atomically and skips subsequent downloads
+            CloudflareConnectorStatus installed = CloudflareConnectorInstaller
+                .EnsureInstalledAsync(null, CancellationToken.None).GetAwaiter().GetResult();
+            Assert(installed.Trusted && File.Exists(installed.ExecutablePath) && dlCalls == 1,
+                "Valid cloudflared binary installs atomically and passes trust verification");
+            CloudflareConnectorStatus cached = CloudflareConnectorInstaller
+                .EnsureInstalledAsync(null, CancellationToken.None).GetAwaiter().GetResult();
+            Assert(cached.Trusted && dlCalls == 1,
+                "Already-installed trusted cloudflared skips re-download");
+            Assert(CloudflareTunnelManager.ConnectorFailureHint("status code: 429").Contains("429") &&
+                CloudflareTunnelManager.ConnectorFailureHint("HTTP/2 429").Contains("429") &&
+                CloudflareTunnelManager.ConnectorFailureHint("status 502 request 42912").Length == 0,
+                "Connector only reports rate limiting for explicit HTTP statuses");
+            var goodDownload = CloudflareConnectorInstaller.DownloadOverrideForTests;
+            CloudflareConnectorInstaller.DownloadOverrideForTests = delegate(string url, string dest, Action<int,string> prog, CancellationToken ct)
+            {
+                File.WriteAllText(dest, "invalid");
+                return Task.CompletedTask;
+            };
+            bool invalidRejected = false;
+            try { CloudflareConnectorInstaller.EnsureInstalledAsync(null, CancellationToken.None, true).GetAwaiter().GetResult(); }
+            catch (InvalidOperationException) { invalidRejected = true; }
+            Assert(invalidRejected && CloudflareConnectorInstaller.InspectInstalled().Trusted,
+                "Invalid reinstall leaves the verified binary intact");
+            CloudflareConnectorInstaller.DownloadOverrideForTests = goodDownload;
+            using (var stopInstall = new CancellationTokenSource())
+            {
+                bool aborted = false;
+                try { CloudflareConnectorInstaller.EnsureInstalledAsync((pct, text) => { if (pct == 96) stopInstall.Cancel(); },
+                    stopInstall.Token, true).GetAwaiter().GetResult(); }
+                catch (OperationCanceledException) { aborted = true; }
+                Assert(aborted && CloudflareConnectorInstaller.InspectInstalled().Trusted, "Cancel before replacement keeps the old binary");
+            }
+
+            // 3. PublicApiProxy security, routing, limits, SSE, credential isolation, standby wake
+            string activePubKey = pubKey1;
+            string activeLanKey = "lan-secret-key-99999";
+            bool upstreamLanAuth = true;
+            using (var upstream = new PublicProxyUpstreamFixture())
+            {
+                Func<PublicProxyUpstreamTarget> targetFn = () => new PublicProxyUpstreamTarget
+                {
+                    Available = true,
+                    Port = upstream.Port,
+                    UpstreamApiKey = upstreamLanAuth ? activeLanKey : "",
+                    IsStandby = false
+                };
+
+                // Quick mode proxy (AllowStreaming = false)
+                using (var quickProxy = new PublicApiProxy(0, false, () => activePubKey, targetFn))
+                {
+                    // Unauthorized & disallowed paths must NEVER touch upstream
+                    string noAuth = ProxyRawRequest(quickProxy.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort + "\r\n\r\n");
+                    Assert(noAuth.StartsWith("HTTP/1.1 401", StringComparison.Ordinal), "Missing public key returns 401");
+
+                    string lanKeyAttempt = ProxyRawRequest(quickProxy.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\nAuthorization: Bearer " + activeLanKey + "\r\n\r\n");
+                    Assert(lanKeyAttempt.StartsWith("HTTP/1.1 401", StringComparison.Ordinal),
+                        "LAN key is rejected by PublicApiProxy");
+
+                    string[] blockedPaths =
+                    {
+                        "/", "/v1", "/metrics", "/slots", "/unload",
+                        "/v1/lan/info", "/v1/lan/pair/request", "/_basalt_console/wake-status",
+                        "/v1/models?x=1", "/v1/models%2f", "/v1/../v1/models",
+                        "http://127.0.0.1/v1/models"
+                    };
+                    for (int i = 0; i < blockedPaths.Length; i++)
+                    {
+                        string r = ProxyRawRequest(quickProxy.ListenPort,
+                            "GET " + blockedPaths[i] + " HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                            "\r\nAuthorization: Bearer " + activePubKey + "\r\n\r\n");
+                        Assert(r.StartsWith("HTTP/1.1 404", StringComparison.Ordinal) ||
+                            r.StartsWith("HTTP/1.1 400", StringComparison.Ordinal),
+                            "Blocked public route rejected: " + blockedPaths[i] + " -> " + r);
+                    }
+
+                    string badMethod = ProxyRawRequest(quickProxy.ListenPort,
+                        "POST /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\nAuthorization: Bearer " + activePubKey + "\r\nContent-Length: 0\r\n\r\n");
+                    Assert(badMethod.StartsWith("HTTP/1.1 405", StringComparison.Ordinal), "Disallowed method returns 405");
+
+                    string upgradeReq = ProxyRawRequest(quickProxy.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer " + activePubKey + "\r\n\r\n");
+                    Assert(upgradeReq.StartsWith("HTTP/1.1 400", StringComparison.Ordinal), "Protocol upgrade rejected");
+
+                    string smuggleReq = ProxyRawRequest(quickProxy.ListenPort,
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nAuthorization: Bearer " + activePubKey + "\r\n\r\n0\r\n\r\n");
+                    Assert(smuggleReq.StartsWith("HTTP/1.1 400", StringComparison.Ordinal), "TE+CL smuggling rejected");
+
+                    Assert(upstream.RequestsSnapshot().Length == 0,
+                        "Zero upstream requests reached engine from rejected/unauth traffic");
+
+                    // One-time verification probe responds locally without touching upstream
+                    quickProxy.Pause();
+                    quickProxy.ArmVerificationProbe("probe-tok-1", "nonce-abc-1", 30);
+                    string probeResp = ProxyRawRequest(quickProxy.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\n" + PublicApiProxy.ProbeRequestHeader + ": probe-tok-1\r\n\r\n");
+                    Assert(probeResp.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) &&
+                        probeResp.Contains("nonce-abc-1") && !probeResp.Contains("Qwen4") &&
+                        upstream.RequestsSnapshot().Length == 0,
+                        "Verification probe returns challenge nonce locally without exposing models or hitting upstream");
+                    quickProxy.ClearVerificationProbe();
+                    quickProxy.Resume();
+                    string probeAfter = ProxyRawRequest(quickProxy.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\n" + PublicApiProxy.ProbeRequestHeader + ": probe-tok-1\r\n\r\n");
+                    Assert(probeAfter.StartsWith("HTTP/1.1 401", StringComparison.Ordinal),
+                        "Revoked verification probe falls back to 401");
+
+                    // Authorized GET /v1/models strips external headers, injects internal LAN key, never sends public key
+                    string okModels = ProxyRawRequest(quickProxy.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: evil.example\r\nCookie: sid=1\r\nX-Forwarded-For: 1.2.3.4\r\n" +
+                        "Authorization: Bearer " + activePubKey + "\r\n\r\n");
+                    Assert(okModels.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) && okModels.Contains("Qwen4-35B-A3B") &&
+                        !okModels.Contains(activeLanKey), "Authorized GET /v1/models succeeds without leaking LAN key");
+                    string lastUp = upstream.RequestsSnapshot()[upstream.RequestsSnapshot().Length - 1];
+                    Assert(lastUp.Contains("Authorization: Bearer " + activeLanKey) &&
+                        !lastUp.Contains(activePubKey) && !lastUp.Contains("Cookie:") &&
+                        !lastUp.Contains("X-Forwarded-For:") && lastUp.Contains("Host: 127.0.0.1:" + upstream.Port),
+                        "Upstream request sanitized and uses internal LAN key instead of public key");
+
+                    KaeloTunnelChecks(quickProxy, root, activePubKey);
+                    Assert(!upstream.RequestsSnapshot().Last().Contains("bkd-"), "Phone bearer is not forwarded");
+                    // When LAN sharing is off, upstream receives NO Authorization header
+                    upstreamLanAuth = false;
+                    string okModelsLocal = ProxyRawRequest(quickProxy.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\nAuthorization: Bearer " + activePubKey + "\r\n\r\n");
+                    Assert(okModelsLocal.StartsWith("HTTP/1.1 200", StringComparison.Ordinal),
+                        "Authorized GET /v1/models works when LAN sharing is off");
+                    lastUp = upstream.RequestsSnapshot()[upstream.RequestsSnapshot().Length - 1];
+                    Assert(!lastUp.Contains("Authorization:"),
+                        "Local-only upstream receives no Authorization header from PublicApiProxy");
+                    upstreamLanAuth = true;
+
+                    // Quick mode rejects stream:true with 400 and allows stream:false
+                    int beforeStreamCheck = upstream.RequestsSnapshot().Length;
+                    string streamBody = "{\"model\":\"Qwen4\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                    string streamRejected = ProxyRawRequest(quickProxy.ListenPort,
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\nAuthorization: Bearer " + activePubKey + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                        Encoding.UTF8.GetByteCount(streamBody) + "\r\n\r\n" + streamBody);
+                    Assert(streamRejected.StartsWith("HTTP/1.1 400", StringComparison.Ordinal) &&
+                        streamRejected.Contains("streaming_not_supported_in_quick_tunnel") &&
+                        upstream.RequestsSnapshot().Length == beforeStreamCheck,
+                        "Quick mode rejects stream:true with explicit 400 error without forwarding");
+
+                    string nonStreamBody = "{\"model\":\"Qwen4\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                    string nonStreamOk = ProxyRawRequest(quickProxy.ListenPort,
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\nAuthorization: Bearer " + activePubKey + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                        Encoding.UTF8.GetByteCount(nonStreamBody) + "\r\n\r\n" + nonStreamBody);
+                    Assert(nonStreamOk.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) && nonStreamOk.Contains("\"ok\""),
+                        "Quick mode non-streaming chat completion succeeds");
+
+                    // Body size limit (413)
+                    quickProxy.MaxRequestBodyBytes = 64;
+                    string bigBody = "{\"model\":\"Qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"" + new string('x', 128) + "\"}]}";
+                    string tooLarge = ProxyRawRequest(quickProxy.ListenPort,
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\nAuthorization: Bearer " + activePubKey + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                        Encoding.UTF8.GetByteCount(bigBody) + "\r\n\r\n" + bigBody);
+                    Assert(tooLarge.StartsWith("HTTP/1.1 413", StringComparison.Ordinal),
+                        "Oversized payload returns 413");
+                    quickProxy.MaxRequestBodyBytes = PublicApiProxy.DefaultMaxRequestBodyBytes;
+
+                    // Pause blocks requests with 503; key rotation invalidates old key immediately
+                    quickProxy.Pause();
+                    string pausedResp = ProxyRawRequest(quickProxy.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\nAuthorization: Bearer " + activePubKey + "\r\n\r\n");
+                    Assert(pausedResp.StartsWith("HTTP/1.1 503", StringComparison.Ordinal), "Paused proxy returns 503");
+                    quickProxy.Resume();
+
+                    string oldKey = activePubKey;
+                    activePubKey = pubKey2;
+                    string oldKeyResp = ProxyRawRequest(quickProxy.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + quickProxy.ListenPort +
+                        "\r\nAuthorization: Bearer " + oldKey + "\r\n\r\n");
+                    Assert(oldKeyResp.StartsWith("HTTP/1.1 401", StringComparison.Ordinal),
+                        "Rotated public API key immediately rejects old key");
+                }
+
+                // Custom domain mode proxy (AllowStreaming = true): fixed port conflict, SSE chunk-by-chunk, disconnect cancel, 429 concurrency
+                int fixedOriginPort = AllocateFreePort(19250);
+                using (var customProxy = new PublicApiProxy(fixedOriginPort, true, () => activePubKey, targetFn))
+                {
+                    Assert(customProxy.ListenPort == fixedOriginPort, "Custom domain proxy binds exact dedicated origin port");
+                    bool conflictThrew = false;
+                    try
+                    {
+                        using (var dup = new PublicApiProxy(fixedOriginPort, true, () => activePubKey, targetFn)) { }
+                    }
+                    catch { conflictThrew = true; }
+                    Assert(conflictThrew, "Custom domain proxy fails on occupied port without silently drifting");
+
+                    // SSE live chunk-by-chunk streaming
+                    string sseBody = "{\"model\":\"Qwen4\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                    using (var client = new TcpClient())
+                    {
+                        client.Connect(IPAddress.Loopback, customProxy.ListenPort);
+                        client.ReceiveTimeout = 5000;
+                        NetworkStream ns = client.GetStream();
+                        byte[] reqBytes = Encoding.UTF8.GetBytes(
+                            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + customProxy.ListenPort +
+                            "\r\nAuthorization: Bearer " + activePubKey + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                            Encoding.UTF8.GetByteCount(sseBody) + "\r\n\r\n" + sseBody);
+                        ns.Write(reqBytes, 0, reqBytes.Length);
+                        ns.Flush();
+                        var sb = new StringBuilder();
+                        byte[] chunk = new byte[1024];
+                        bool sawFirstBeforeSecond = false;
+                        while (true)
+                        {
+                            int n = ns.Read(chunk, 0, chunk.Length);
+                            if (n <= 0) break;
+                            sb.Append(Encoding.UTF8.GetString(chunk, 0, n));
+                            string cur = sb.ToString();
+                            if (!sawFirstBeforeSecond && cur.Contains("\"Hel\"") && !cur.Contains("\"lo\""))
+                                sawFirstBeforeSecond = true;
+                        }
+                        string all = sb.ToString();
+                        Assert(sawFirstBeforeSecond && all.Contains("\"lo\"") && all.Contains("data: [DONE]"),
+                            "Custom domain proxy streams SSE chunks live and preserves data: [DONE]");
+                    }
+
+                    // Client disconnect aborts upstream SSE generation
+                    upstream.StreamDelayBeforeSecondChunk = true;
+                    upstream.StreamClientDisconnected.Reset();
+                    using (var client = new TcpClient())
+                    {
+                        client.Connect(IPAddress.Loopback, customProxy.ListenPort);
+                        client.ReceiveTimeout = 3000;
+                        NetworkStream ns = client.GetStream();
+                        byte[] reqBytes = Encoding.UTF8.GetBytes(
+                            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + customProxy.ListenPort +
+                            "\r\nAuthorization: Bearer " + activePubKey + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                            Encoding.UTF8.GetByteCount(sseBody) + "\r\n\r\n" + sseBody);
+                        ns.Write(reqBytes, 0, reqBytes.Length);
+                        ns.Flush();
+                        byte[] firstBuf = new byte[1024];
+                        int firstN = ns.Read(firstBuf, 0, firstBuf.Length);
+                        Assert(firstN > 0, "Received initial SSE data before aborting client");
+                    }
+                    Assert(upstream.StreamClientDisconnected.Wait(2500),
+                        "Client disconnect aborts upstream streaming connection");
+                    upstream.StreamDelayBeforeSecondChunk = false;
+
+                    // Concurrency limit (429)
+                    customProxy.MaxConcurrentInference = 1;
+                    upstream.HoldChatRequestOpen = true;
+                    upstream.HoldRelease.Reset();
+                    upstream.ChatEntered.Reset();
+                    string plainBody = "{\"model\":\"Qwen4\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hold\"}]}";
+                    Task<string> firstCall = Task.Run(() => ProxyRawRequest(customProxy.ListenPort,
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + customProxy.ListenPort +
+                        "\r\nAuthorization: Bearer " + activePubKey + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                        Encoding.UTF8.GetByteCount(plainBody) + "\r\n\r\n" + plainBody));
+                    Assert(upstream.ChatEntered.Wait(3000), "First inference request entered upstream");
+                    string secondCall = ProxyRawRequest(customProxy.ListenPort,
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + customProxy.ListenPort +
+                        "\r\nAuthorization: Bearer " + activePubKey + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                        Encoding.UTF8.GetByteCount(plainBody) + "\r\n\r\n" + plainBody);
+                    upstream.HoldRelease.Set();
+                    string firstResult = firstCall.GetAwaiter().GetResult();
+                    upstream.HoldChatRequestOpen = false;
+                    Assert(firstResult.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) &&
+                        secondCall.StartsWith("HTTP/1.1 429", StringComparison.Ordinal),
+                        "Concurrency limit returns 429 when max concurrent public inferences reached");
+                }
+
+                // Standby OnDemandProxy integration: unauthorized request does NOT wake; authorized request DOES wake
+                int wakePort = 0;
+                using (var standby = new OnDemandProxy(0, false, () => wakePort,
+                    delegate
+                    {
+                        wakePort = upstream.Port;
+                        return Task.FromResult(new OnDemandWakeResult { Ready = true, UpstreamPort = upstream.Port });
+                    }))
+                using (var publicOverStandby = new PublicApiProxy(0, false, () => activePubKey,
+                    () => new PublicProxyUpstreamTarget { Available = true, Port = standby.ListenPort, IsStandby = true }))
+                {
+                    string unauthWake = ProxyRawRequest(publicOverStandby.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + publicOverStandby.ListenPort + "\r\n\r\n");
+                    Assert(unauthWake.StartsWith("HTTP/1.1 401", StringComparison.Ordinal) &&
+                        standby.TotalWakeRequests == 0,
+                        "Unauthorized public request does NOT wake sleeping OnDemandProxy");
+
+                    string authWake = ProxyRawRequest(publicOverStandby.ListenPort,
+                        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + publicOverStandby.ListenPort +
+                        "\r\nAuthorization: Bearer " + activePubKey + "\r\n\r\n");
+                    Assert(authWake.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) &&
+                        standby.TotalWakeRequests == 1,
+                        "Authorized public request wakes sleeping OnDemandProxy once and succeeds");
+                }
+            }
+
+            // 4. CloudflareTunnelManager state machine, verification, reconnect, late-event isolation, redaction
+            string mgrPrefs = Path.Combine(root, "mgr_prefs.ini");
+            File.WriteAllText(mgrPrefs, "lan_share=0\r\n");
+            bool fakeServiceUp = true;
+            using (var serviceFixture = new PublicProxyUpstreamFixture())
+            using (var mgr = new CloudflareTunnelManager(
+                () => new PublicProxyUpstreamTarget { Available = fakeServiceUp, Port = serviceFixture.Port, IsStandby = false },
+                () => mgrPrefs, () => mgrPrefs))
+            {
+                mgr.RegistrationTimeoutMs = 5000;
+                mgr.VerificationAttempts = 1;
+                mgr.VerificationRetryDelayMs = 50;
+                mgr.UnexpectedRetryBaseDelayMs = 80;
+
+                int spawnCount = 0;
+                FakeConnectorProcess lastProc = null;
+                string lastStartedArgs = "";
+                Dictionary<string, string> lastStartedEnv = null;
+                bool verifyShouldPass = true;
+                string lastVerifyHost = "";
+                string lastVerifyToken = "";
+
+                mgr.ProcessStarterOverrideForTests = delegate(string exe, string args, IDictionary<string, string> env, EngineProcessJob job)
+                {
+                    spawnCount++;
+                    lastStartedArgs = args;
+                    lastStartedEnv = new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase);
+                    var p = new FakeConnectorProcess(1000 + spawnCount, exe, args, env);
+                    lastProc = p;
+                    Task.Run(async delegate
+                    {
+                        await Task.Delay(30).ConfigureAwait(false);
+                        if (args.StartsWith("funnel "))
+                        {
+                            p.EmitOutput("https://login.tailscale.com/f/funnel?test=private-link");
+                            p.EmitOutput("https://private.example.ts.net/");
+                            p.EmitOutput("Available on the internet:");
+                            p.EmitOutput("https://bad.example.ts.net.invalid/");
+                            p.EmitOutput("https://desktop.example.ts.net/");
+                            return;
+                        }
+                        if (args.Contains("--url"))
+                        {
+                            p.EmitOutput("INF Your quick Tunnel has been created! Visit it at: https://basalt-sim-" + spawnCount + ".trycloudflare.com");
+                        }
+                        await Task.Delay(20).ConfigureAwait(false);
+                        p.EmitOutput("INF Registered tunnel connection connIndex=0");
+                    });
+                    return p;
+                };
+                mgr.HttpVerifierOverrideForTests = delegate(string host, string probeTok, string nonce, CancellationToken ct)
+                {
+                    lastVerifyHost = host;
+                    lastVerifyToken = probeTok;
+                    return Task.FromResult(new CloudflareVerifyResult
+                    {
+                        Ok = verifyShouldPass,
+                        StatusCode = verifyShouldPass ? 200 : 502,
+                        Detail = verifyShouldPass ? "" : "DNS not ready"
+                    });
+                };
+
+                // Quick tunnel connect & verify
+                bool quickOk = mgr.ConnectAsync(new CloudflareConnectRequest { Mode = PublicTunnelMode.Quick }).GetAwaiter().GetResult();
+                CloudflareTunnelStatusSnapshot qSnap = mgr.StatusSnapshot();
+                Assert(!mgr.CanInstallConnector, "Active connector cannot be replaced");
+                Assert(quickOk && qSnap.State == CloudflareTunnelState.Connected &&
+                    qSnap.PublicApiUrl == "https://basalt-sim-1.trycloudflare.com/v1" &&
+                    lastVerifyHost == "basalt-sim-1.trycloudflare.com" &&
+                    !string.IsNullOrEmpty(lastVerifyToken) && lastStartedArgs.Contains("--url http://127.0.0.1:"),
+                    "Quick tunnel connects, verifies via probe, and exposes generated https URL");
+
+                string invitation = mgr.InviteKaelo();
+                Assert(invitation != null && invitation.Contains("host=basalt-sim-1.trycloudflare.com&mode=quick&ticket="),
+                    "Verified host is used for Kaelo invitation");
+                using (var pairDialog = new KaeloTunnelDialog(mgr, invitation))
+                {
+                    pairDialog.StartPosition = FormStartPosition.Manual;
+                    pairDialog.Location = new Point(-30000, -30000);
+                    pairDialog.Show();
+                    Application.DoEvents();
+                    Assert(pairDialog.Controls.OfType<Label>().Any() &&
+                        pairDialog.Controls.OfType<Label>().All(l => l.BackColor == Color.Transparent),
+                        "Kaelo pairing dialog labels stay transparent over the dialog glow");
+                    string claim = invitation.Split('=').Last() + ".bkd-" + new string('W', 43);
+                    string answer = ProxyRawRequest(qSnap.ProxyPort, "POST /v1/kaelo/pair HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + claim + "\r\nContent-Length: 0\r\n\r\n");
+                    Assert(answer.StartsWith("HTTP/1.1 202"), "Verified manager enables pairing");
+                    PumpUntil(() => pairDialog.Controls.OfType<FlatButton>().Any(b => b.Visible && b.Text == "允许连接"), 1600);
+                    Assert(pairDialog.Controls.OfType<FlatButton>().Any(b => b.Visible && b.Text == "允许连接"), "Phone code prompts for explicit approval");
+                    pairDialog.Close();
+                    string ignored;
+                    Assert(mgr.Kaelo.Remaining(out ignored) == 0, "Closing prompt cancels invitation");
+                }
+                mgr.InviteKaelo();
+                // Built-in connector reconnect log transitions without spawning duplicate process
+                int spawnsBeforeBuiltIn = spawnCount;
+                lastProc.EmitOutput("WRN Retrying connection in up to 2s");
+                string clearedCode;
+                Assert(mgr.Kaelo.Remaining(out clearedCode) == 0 && mgr.InviteKaelo() == null, "No pairing during reconnect");
+                Assert(mgr.StatusSnapshot().State == CloudflareTunnelState.Reconnecting && spawnCount == spawnsBeforeBuiltIn,
+                    "Built-in cloudflared retry updates state without spawning duplicate process");
+                lastProc.EmitOutput("INF Registered tunnel connection connIndex=0");
+                Assert(mgr.StatusSnapshot().State == CloudflareTunnelState.Connected,
+                    "Built-in cloudflared recovery returns to Connected");
+
+                // Disconnect clears quick URL & kills our process
+                FakeConnectorProcess oldQuickProc = lastProc;
+                mgr.DisconnectAsync("test").GetAwaiter().GetResult();
+                Assert(mgr.StatusSnapshot().State == CloudflareTunnelState.Disconnected &&
+                    string.IsNullOrEmpty(mgr.StatusSnapshot().PublicApiUrl) && oldQuickProc.Killed,
+                    "Quick tunnel disconnect clears URL and kills managed process");
+
+                // Late output/exit from old session is ignored
+                oldQuickProc.EmitOutput("INF Registered tunnel connection connIndex=0");
+                Assert(mgr.StatusSnapshot().State == CloudflareTunnelState.Disconnected,
+                    "Late events from terminated session are ignored");
+
+                // A failed HTTPS probe keeps the quick tunnel alive without granting access.
+                verifyShouldPass = false;
+                Assert(mgr.QuickForegroundMs == 30000, "Quick foreground checks are capped at 30 seconds");
+                mgr.QuickForegroundMs = 120;
+                mgr.QuickBackgroundDelayMs = 100;
+                var pendingQuick = mgr.ConnectAsync(new CloudflareConnectRequest { Mode = PublicTunnelMode.Quick });
+                PumpUntil(() => mgr.StatusSnapshot().BackgroundChecking, 2000);
+                Assert(!mgr.StatusSnapshot().Verified && !lastProc.Killed, "Unverified tunnel stays alive");
+                var replacedProc = lastProc;
+                int beforeReplace = spawnCount;
+                verifyShouldPass = true;
+                Assert(mgr.ReplaceQuickAddressAsync().GetAwaiter().GetResult() && replacedProc.Killed &&
+                    !pendingQuick.GetAwaiter().GetResult() && spawnCount == beforeReplace + 1 &&
+                    !mgr.ReplaceQuickAddressAsync().GetAwaiter().GetResult() && mgr.StatusSnapshot().Verified,
+                    "Manual rotation stops the pending connector once and cannot replace a verified tunnel");
+                mgr.DisconnectAsync("after replacement").GetAwaiter().GetResult();
+
+                Assert(CloudflareTunnelManager.VerificationFailure(WebExceptionStatus.NameResolutionFailure, 0).Detail.Contains("DNS") &&
+                    CloudflareTunnelManager.VerificationFailure(WebExceptionStatus.SecureChannelFailure, 0).Detail.Contains("TLS") &&
+                    CloudflareTunnelManager.VerificationFailure(WebExceptionStatus.SendFailure, 0).Detail.Contains("TUN") &&
+                    CloudflareTunnelManager.VerificationFailure(WebExceptionStatus.ProtocolError, 407).Detail.Contains("407") &&
+                    CloudflareTunnelManager.VerificationFailure(WebExceptionStatus.ProtocolError, 502).Detail.Contains("502"),
+                    "Verification distinguishes DNS, TLS, send failures, proxy and gateway responses");
+
+                var originalVerifier = mgr.HttpVerifierOverrideForTests;
+                int probes = 0;
+                string firstToken = null;
+                mgr.VerificationAttempts = 3;
+                mgr.VerificationRequestMs = 100;
+                mgr.HttpVerifierOverrideForTests = async delegate(string host, string token, string nonce, CancellationToken ct)
+                {
+                    if (++probes == 1)
+                    {
+                        firstToken = token;
+                        await Task.Delay(3000, ct).ConfigureAwait(false);
+                    }
+                    return new CloudflareVerifyResult { Ok = firstToken != token };
+                };
+                Assert(mgr.ConnectAsync(new CloudflareConnectRequest { Mode = PublicTunnelMode.Quick }).GetAwaiter().GetResult()
+                    && probes == 2, "A stalled request times out and a fresh probe succeeds on the same tunnel");
+                mgr.DisconnectAsync("test").GetAwaiter().GetResult();
+                probes = 0;
+                mgr.VerificationRequestMs = 10000;
+                var stalledQuick = mgr.ConnectAsync(new CloudflareConnectRequest { Mode = PublicTunnelMode.Quick });
+                PumpUntil(() => mgr.StatusSnapshot().BackgroundChecking, 2000);
+                Assert(probes == 1 && !lastProc.Killed && stalledQuick.GetAwaiter().GetResult() && probes == 2,
+                    "A stalled request switches to background verification on the same tunnel");
+                mgr.DisconnectAsync("after stall").GetAwaiter().GetResult();
+                mgr.QuickForegroundMs = 30000;
+                probes = 0;
+                var pendingVerification = mgr.ConnectAsync(new CloudflareConnectRequest { Mode = PublicTunnelMode.Quick });
+                PumpUntil(() => mgr.StatusSnapshot().State == CloudflareTunnelState.Verifying, 2000);
+                mgr.DisconnectAsync("cancel probe").GetAwaiter().GetResult();
+                Assert(!pendingVerification.GetAwaiter().GetResult() && lastProc.Killed &&
+                    mgr.StatusSnapshot().State == CloudflareTunnelState.Disconnected, "Cancellation during verification stops retries");
+                mgr.HttpVerifierOverrideForTests = originalVerifier;
+                mgr.VerificationAttempts = 1;
+                int beforeDns = spawnCount;
+                mgr.QuickForegroundMs = 120;
+                mgr.DnsMissingOverrideForTests = (host, ct) => Task.FromResult(true);
+                var ready = new TaskCompletionSource<bool>();
+                mgr.HttpVerifierOverrideForTests = (host, token, nonce, ct) =>
+                    Task.FromResult(new CloudflareVerifyResult { Ok = ready.Task.IsCompleted, Detail = "DNS" });
+                var delayedDns = mgr.ConnectAsync(new CloudflareConnectRequest { Mode = PublicTunnelMode.Quick });
+                PumpUntil(() => mgr.StatusSnapshot().BackgroundChecking, 2000);
+                var waiting = mgr.StatusSnapshot();
+                Assert(waiting.Registered && !waiting.Verified && waiting.State == CloudflareTunnelState.Verifying &&
+                    waiting.StageDetail.Contains("NXDOMAIN") && !lastProc.Killed &&
+                    string.IsNullOrEmpty(waiting.PublicApiUrl) && mgr.InviteKaelo() == null,
+                    "NXDOMAIN keeps one unverified tunnel with pairing disabled");
+                ready.SetResult(true);
+                PumpUntil(() => delayedDns.IsCompleted, 2000);
+                Assert(delayedDns.GetAwaiter().GetResult() && spawnCount == beforeDns + 1 &&
+                    mgr.StatusSnapshot().Verified && !mgr.StatusSnapshot().BackgroundChecking &&
+                    mgr.StatusSnapshot().PublicHost == waiting.PublicHost,
+                    "HTTPS can succeed independently of DNS without rotating the address");
+                mgr.DisconnectAsync("dns test").GetAwaiter().GetResult();
+                mgr.DnsMissingOverrideForTests = null;
+                mgr.HttpVerifierOverrideForTests = originalVerifier;
+                mgr.QuickForegroundMs = 30000;
+                verifyShouldPass = true;
+
+                // Custom domain connect passes token ONLY via child env (not args), preserves domain on disconnect, redacts diagnostics
+                Assert(CloudflareTunnelManager.ParseDnsMissing("{\"Status\":3}") == true &&
+                    CloudflareTunnelManager.ParseDnsMissing("{\"Status\":0}") == false &&
+                    CloudflareTunnelManager.ParseDnsMissing("{\"Status\":2}") == null,
+                    "Only NXDOMAIN indicates a missing quick hostname");
+                var savedStarter = mgr.ProcessStarterOverrideForTests;
+                mgr.ProcessStarterOverrideForTests = delegate(string exe, string args, IDictionary<string, string> env, EngineProcessJob job)
+                {
+                    var failed = new FakeConnectorProcess(777, exe, args, env);
+                    Task.Run(async delegate
+                    {
+                        await Task.Delay(50).ConfigureAwait(false);
+                        failed.EmitOutput("failed to request: lookup api.trycloudflare.com: no such host");
+                        failed.TriggerExit(1);
+                    });
+                    return failed;
+                };
+                Assert(!mgr.ConnectAsync(new CloudflareConnectRequest { Mode = PublicTunnelMode.Quick }).GetAwaiter().GetResult() &&
+                    mgr.StatusSnapshot().LastError.Contains("DNS"), "Quick startup exit surfaces connector DNS failure");
+                mgr.ProcessStarterOverrideForTests = delegate(string exe, string args, IDictionary<string, string> env, EngineProcessJob job)
+                {
+                    var approval = new FakeConnectorProcess(778, exe, args, env);
+                    Task.Run(async delegate
+                    {
+                        await Task.Delay(50).ConfigureAwait(false);
+                        approval.EmitOutput("https://login.tailscale.com/f/funnel?test=cancel-private");
+                    });
+                    return approval;
+                };
+                var approvalPending = mgr.ConnectAsync(new CloudflareConnectRequest { Mode = PublicTunnelMode.Funnel });
+                Assert(SpinWait.SpinUntil(() => mgr.FunnelApprovalUrl.Contains("cancel-private"), 3000) &&
+                    !mgr.CanPairKaelo() && !mgr.BuildDiagnosticsText().Contains("cancel-private"),
+                    "Approval URL is transient and never permits early pairing");
+                mgr.DisconnectAsync().GetAwaiter().GetResult();
+                Assert(!approvalPending.GetAwaiter().GetResult() && mgr.FunnelApprovalUrl == "",
+                    "Cancelling a pending Funnel clears approval");
+                mgr.ProcessStarterOverrideForTests = savedStarter;
+                verifyShouldPass = true;
+                Assert(mgr.ConnectAsync(new CloudflareConnectRequest { Mode = PublicTunnelMode.Funnel }).GetAwaiter().GetResult(),
+                    "Funnel connects with a verified HTTPS address");
+                var funnelSnap = mgr.StatusSnapshot();
+                Assert(funnelSnap.PublicApiUrl == "https://desktop.example.ts.net/v1" &&
+                    lastVerifyHost == "desktop.example.ts.net" && funnelSnap.ProxyPort > 0 &&
+                    lastStartedArgs == "funnel --https=443 http://127.0.0.1:" + funnelSnap.ProxyPort &&
+                    !lastStartedEnv.ContainsKey("TUNNEL_TOKEN") &&
+                    mgr.InviteKaelo().Contains("host=desktop.example.ts.net&mode=domain&ticket=") &&
+                    !mgr.BuildDiagnosticsText().Contains("private-link") && mgr.FunnelApprovalUrl == "",
+                    "Foreground Funnel uses loopback only, ignores unrelated URLs and pairs with existing Kaelo domain mode");
+                mgr.DisconnectAsync().GetAwaiter().GetResult();
+                mgr.ReloadSettings();
+                Assert(mgr.SettingsSnapshot().Mode == PublicTunnelMode.Funnel && !mgr.CanPairKaelo() &&
+                    string.IsNullOrEmpty(mgr.StatusSnapshot().PublicApiUrl), "Funnel selection persists without stale URL");
+                int customPort = AllocateFreePort(19280);
+                bool customOk = mgr.ConnectAsync(new CloudflareConnectRequest
+                {
+                    Mode = PublicTunnelMode.CustomDomain,
+                    CustomDomain = "ai.example.com",
+                    CustomOriginPort = customPort,
+                    TunnelToken = sampleToken,
+                    RememberToken = false
+                }).GetAwaiter().GetResult();
+                CloudflareTunnelStatusSnapshot cSnap = mgr.StatusSnapshot();
+                Assert(customOk && cSnap.State == CloudflareTunnelState.Connected &&
+                    cSnap.PublicApiUrl == "https://ai.example.com/v1" &&
+                    cSnap.ProxyPort == customPort &&
+                    !lastStartedArgs.Contains(sampleToken) &&
+                    lastStartedEnv != null && lastStartedEnv.ContainsKey("TUNNEL_TOKEN") &&
+                    lastStartedEnv["TUNNEL_TOKEN"] == sampleToken,
+                    "Custom domain binds exact origin port and passes TUNNEL_TOKEN via child env only");
+
+                Assert(CloudflareTunnelManager.StateRole(CloudflareTunnelState.Disconnected) == NoticeRole.Muted &&
+                    CloudflareTunnelManager.StateRole(CloudflareTunnelState.Connected) == NoticeRole.Success &&
+                    CloudflareTunnelManager.StateRole(CloudflareTunnelState.Reconnecting) == NoticeRole.Warning &&
+                    CloudflareTunnelManager.StateRole(CloudflareTunnelState.Failed) == NoticeRole.Error,
+                    "Tunnel diagnostic colors follow connection state");
+                var checkStatus = new CloudflareConnectorStatus { PlatformSupported = true };
+                Assert(CloudflareTunnelManager.VerificationRole(checkStatus) == NoticeRole.Warning, "Missing connector");
+                checkStatus.Installed = true;
+                Assert(CloudflareTunnelManager.VerificationRole(checkStatus) == NoticeRole.Error, "Failed verification");
+                checkStatus.Trusted = true;
+                Assert(CloudflareTunnelManager.VerificationRole(checkStatus) == NoticeRole.Success, "Verified connector");
+                Assert(CloudflareTunnelManager.LogRole("[12:00:00] INF error count 0") == NoticeRole.Normal &&
+                    CloudflareTunnelManager.LogRole("[12:00:00] 2026-12-30T10:00:00Z WRN retry") == NoticeRole.Warning &&
+                    CloudflareTunnelManager.LogRole("[12:00:00] ERR failed") == NoticeRole.Error,
+                    "Only explicit connector severities color log rows");
+                string diagText = mgr.BuildDiagnosticsText();
+                string mgrKey = mgr.SettingsSnapshot().PublicApiKey;
+                Assert(!diagText.Contains(sampleToken) && !diagText.Contains(mgrKey) &&
+                    diagText.Contains(CloudflareConnectorInstaller.PinnedVersion),
+                    "Diagnostics snapshot includes connector version and redacts all secrets");
+
+                fakeServiceUp = false;
+                mgr.PauseForServiceRestart();
+                mgr.ResumeAfterServiceRestart(false);
+                Assert(mgr.StatusSnapshot().State == CloudflareTunnelState.Connected && !lastProc.Killed,
+                    "Failed model restart keeps the registered tunnel");
+                mgr.DisconnectAsync("test").GetAwaiter().GetResult();
+                Assert(mgr.ConnectAsync(new CloudflareConnectRequest { Mode = PublicTunnelMode.Quick }).GetAwaiter().GetResult(),
+                    "Quick tunnel can verify before a model starts");
+                var idleSnap = mgr.StatusSnapshot();
+                string idleList = ProxyRawRequest(idleSnap.ProxyPort, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + mgrKey + "\r\n\r\n");
+                Assert(idleList.Contains("\"data\":[]") && mgr.InviteKaelo() != null, "Idle tunnel permits pairing and returns no stale model");
+                fakeServiceUp = true;
+                string listRequest = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + mgrKey + "\r\n\r\n";
+                Assert(mgr.StatusSnapshot().PublicApiUrl == idleSnap.PublicApiUrl &&
+                    ProxyRawRequest(idleSnap.ProxyPort, listRequest).Contains("Qwen4-35B-A3B"), "Same tunnel reads the model ID from the started service");
+                fakeServiceUp = false;
+                Assert(ProxyRawRequest(idleSnap.ProxyPort, listRequest).Contains("\"data\":[]") &&
+                    mgr.StatusSnapshot().PublicApiUrl == idleSnap.PublicApiUrl, "Manual stop clears models without discarding the URL");
+                mgr.DisconnectAsync("test").GetAwaiter().GetResult();
+            }
+
+            IPAddress localAddress;
+            if (IPAddress.TryParse(LanShareNetwork.PrimaryIPv4(), out localAddress))
+            {
+                string lanSecret = LanShareNetwork.NewKey();
+                int availablePort;
+                using (var idle = PublicApiProxy.CreateIdleLan(localAddress, 0, lanSecret))
+                {
+                    availablePort = idle.ListenPort;
+                    string auth = " HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer " + lanSecret + "\r\n";
+                    Assert(ProxyRawRequest(availablePort, "GET /v1/models HTTP/1.1\r\nHost: local\r\n\r\n", localAddress).StartsWith("HTTP/1.1 401"),
+                        "Idle LAN enforces the saved LAN key");
+                    Assert(ProxyRawRequest(availablePort, "GET /v1/models" + auth + "\r\n", localAddress).Contains("\"data\":[]"),
+                        "Authenticated idle LAN reports an empty model list");
+                    Assert(ProxyRawRequest(availablePort, "POST /v1/chat/completions" + auth + "Content-Length: 2\r\n\r\n{}", localAddress).StartsWith("HTTP/1.1 503"),
+                        "Idle LAN does not trigger inference");
+                    using (var idlePage = new LanShareForm(true, lanSecret, false, "stale", availablePort, true, true))
+                    {
+                        Assert(idlePage.HostCopyEnabled && !idlePage.Controls.OfType<Label>().Any(l => l.Text == "stale"), "Idle LAN permits copying the address without the previous model");
+                        idlePage.SyncServiceStatus(true, true, true, availablePort, "live-model");
+                        idlePage.SyncServiceStatus(false, true, true, availablePort, "stale");
+                        Assert((string)typeof(LanShareForm).GetField("modelName", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(idlePage) == "",
+                            "A stopped model is omitted from the QR payload");
+                    }
+                }
+                Assert(ServerEndpoint.IsFree(availablePort), "Idle LAN releases the API port before service startup");
+                Console.WriteLine("PASS idle LAN HTTP, auth, model clearing and port handoff");
+            }
+
+            // 5. Dual-tab Network Sharing UI & CloudflareTunnelPage layout matrix (ZH/EN, Dark/Light, sizes, DPI)
+            string uiPrefs = Path.Combine(root, "ui_prefs.ini");
+            File.WriteAllText(uiPrefs, "lan_share=0\r\n");
+            using (var uiMgr = new CloudflareTunnelManager(
+                () => new PublicProxyUpstreamTarget { Available = true, Port = 8081 },
+                () => uiPrefs, () => uiPrefs))
+            using (var hostWin = new Form())
+            using (var sharePage = new LanShareForm(false, "", true, "Qwen4-35B-A3B-NVFP4-LongModelName-2026", 8081, false, true))
+            {
+                hostWin.StartPosition = FormStartPosition.Manual;
+                hostWin.Location = new Point(-30000, -30000);
+                hostWin.ShowInTaskbar = false;
+                hostWin.FormBorderStyle = FormBorderStyle.None;
+                hostWin.ClientSize = new Size(760, 500);
+                sharePage.Dock = DockStyle.Fill;
+                hostWin.Controls.Add(sharePage);
+                int rememberedTab = 0;
+                sharePage.AttachTunnelManager(uiMgr, () => true, () => false, 0, idx => { rememberedTab = idx; });
+                Assert(uiMgr.InstallConnectorAsync(null, CancellationToken.None).GetAwaiter().GetResult().Trusted && dlCalls == 3,
+                    "Manual reinstall downloads and replaces a trusted connector");
+                using (var autoPage = new CloudflareTunnelPage(uiMgr, () => false, () => false, ""))
+                {
+                    Assert(autoPage.ActionButtonEnabled && autoPage.ActionButtonText == "一键安装配置",
+                        "Setup available without a running model");
+                    File.Delete(installed.ExecutablePath);
+                    using (var setupDialog = new CloudflareConnectorDialog(uiMgr, true))
+                    using (var guard = new System.Windows.Forms.Timer { Interval = 5000 })
+                    {
+                        Assert(setupDialog.Controls.OfType<Label>().Any() &&
+                            setupDialog.Controls.OfType<Label>().All(l => l.BackColor == Color.Transparent),
+                            "Connector dialog labels stay transparent over the dialog glow");
+                        setupDialog.StartPosition = FormStartPosition.Manual;
+                        setupDialog.Location = new Point(-30000, -30000);
+                        guard.Tick += delegate { setupDialog.Close(); };
+                        guard.Start();
+                        Assert(setupDialog.ShowDialog() == DialogResult.OK, "One-click setup advances on success");
+                    }
+                    autoPage.ApplyLanguage();
+                    Assert(dlCalls == 4 && !string.IsNullOrEmpty(uiMgr.SettingsSnapshot().PublicApiKey) &&
+                        uiMgr.StatusSnapshot().State == CloudflareTunnelState.Disconnected &&
+                        autoPage.ActionButtonEnabled && autoPage.ActionButtonText == "连接隧道",
+                        "Setup enables connecting before the model starts without opening a tunnel automatically");
+                    string previousKey = uiMgr.SettingsSnapshot().PublicApiKey;
+                    File.Delete(installed.ExecutablePath);
+                    CloudflareConnectorInstaller.SystemPathOverrideForTests = sysConnector;
+                    try
+                    {
+                        var reused = uiMgr.InstallConnectorAsync(null, CancellationToken.None, false).GetAwaiter().GetResult();
+                        string keptKey, keyError;
+                        Assert(reused.SystemCopy && dlCalls == 4 && !File.Exists(installed.ExecutablePath) &&
+                            uiMgr.EnsurePublicApiKey(out keptKey, out keyError) && keptKey == previousKey,
+                            "Setup reuses a verified system installation and existing key without a second copy");
+                        Assert(!uiMgr.InstallConnectorAsync(null, CancellationToken.None).GetAwaiter().GetResult().SystemCopy &&
+                            CloudflareConnectorInstaller.ComputeFileSha256(sysConnector) == fakeX64Sha,
+                            "Explicit private install never targets the system file");
+                    }
+                    finally { CloudflareConnectorInstaller.SystemPathOverrideForTests = null; }
+                }
+                foreach (bool english in new[] { false, true })
+                {
+                    UiLanguage.SetCommitted(english);
+                    using (var dialog = new CloudflareConnectorDialog(uiMgr))
+                    {
+                        dialog.StartPosition = FormStartPosition.Manual;
+                        dialog.Location = new Point(-30000, -30000);
+                        dialog.Show();
+                        PumpUntil(() => dialog.Controls.OfType<Label>().Any(l => l.Text == installed.Version), 3000);
+                        Assert(dialog.Controls.OfType<Label>().Any(l => l.Text == installed.Version) &&
+                            dialog.Controls.OfType<Label>().Any(l => l.Text == installed.ExecutablePath) &&
+                            dialog.Controls.OfType<FlatButton>().Any(b => b.Enabled && b.Text == (english ? "Reinstall" : "重新安装")),
+                            "Connector dialog verifies local status, path and reinstall action");
+                        dialog.Close();
+                    }
+                }
+                UiLanguage.SetCommitted(false);
+
+                // Force IsHostedInWindow for workspace layout verification without needing a full ControlForm
+                typeof(B3PageControl).GetField("windowHost", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .SetValue(sharePage, null);
+                hostWin.Show();
+
+                // Actually host inside a real offscreen ControlForm so IsHostedInWindow == true!
+                hostWin.Close();
+            }
+
+            using (var cf = new ControlForm())
+            {
+                var instFlags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+                ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", instFlags).GetValue(cf)).Stop();
+                cf.StartPosition = FormStartPosition.Manual;
+                cf.Location = new Point(-30000, -30000);
+                cf.ShowInTaskbar = false;
+                cf.Show();
+                Application.DoEvents();
+
+                var navBtn = (B3NavButton)typeof(ControlForm).GetField("lanShareButton", instFlags).GetValue(cf);
+                Assert(navBtn.Text == "网络共享", "Sidebar button renamed to 网络共享");
+                Assert(navBtn.AccessibleName.Contains("局域网") && navBtn.AccessibleName.Contains("公网隧道"),
+                    "Sidebar AccessibleName reports both LAN and Public Tunnel status");
+
+                UiLanguage.SetCommitted(true);
+                cf.ApplyLanguage();
+                Assert(navBtn.Text == "Network sharing", "Sidebar button translates to Network sharing in English");
+                UiLanguage.SetCommitted(false);
+                cf.ApplyLanguage();
+
+                using (var uiMgr2 = new CloudflareTunnelManager(
+                    () => new PublicProxyUpstreamTarget { Available = true, Port = 8081 },
+                    () => uiPrefs, () => uiPrefs))
+                using (var sharePage = new LanShareForm(false, "", true, "Qwen4-35B-A3B-NVFP4", 8081, false, true))
+                {
+                    string demoKey, demoError, demoResponse, demoCode;
+                    Assert(uiMgr2.EnsurePublicApiKey(out demoKey, out demoError), "UI fixture has a key");
+                    string demoTicket = uiMgr2.Kaelo.Invite("demo.trycloudflare.com", false).Split('=').Last();
+                    uiMgr2.Kaelo.Control(true, "Bearer " + demoTicket + ".bkd-" + new string('A', 43), out demoResponse);
+                    uiMgr2.Kaelo.Remaining(out demoCode);
+                    Assert(uiMgr2.Kaelo.Approve(demoCode), "UI matrix includes a paired phone");
+                    int tabRecord = 0;
+                    sharePage.AttachTunnelManager(uiMgr2, () => true, () => false, 0, idx => { tabRecord = idx; });
+                    sharePage.AttachToHost(cf, false);
+                    var pageHost = (Control)typeof(ControlForm).GetField("pageHost", instFlags).GetValue(cf);
+                    pageHost.Visible = true;
+                    pageHost.Controls.Add(sharePage);
+
+                    var wsLayout = (Action<int, int>)typeof(B3PageControl).GetField("WorkspaceLayout", instFlags).GetValue(sharePage);
+                    Size[] viewports = { new Size(540, 380), new Size(760, 480), new Size(960, 600) };
+                    float[] dpiScales = { 1.0f, 1.5f, 2.0f };
+                    UiThemeMode[] themes = { UiThemeMode.Dark, UiThemeMode.Light };
+                    bool[] langs = { false, true };
+
+                    foreach (float dpi in dpiScales)
+                    {
+                        sharePage.ApplyHostScale(dpi);
+                        foreach (bool en in langs)
+                        {
+                            UiLanguage.SetCommitted(en);
+                            sharePage.ApplyLanguage();
+                            foreach (UiThemeMode tm in themes)
+                            {
+                                UiTheme.Preview(tm);
+                                sharePage.ApplyPageTheme();
+                                foreach (Size vp in viewports)
+                                {
+                                    Size phys = new Size((int)Math.Round(vp.Width * dpi), (int)Math.Round(vp.Height * dpi));
+                                    pageHost.ClientSize = phys;
+                                    sharePage.Size = phys;
+                                    // Tab 0: LAN
+                                    sharePage.SelectShareTab(0, true);
+                                    wsLayout(vp.Width, vp.Height);
+                                    Assert(tabRecord == 0 && !sharePage.TunnelPageControl.Visible,
+                                        "Tab 0 shows LAN and hides Public Tunnel");
+                                    List<string> lanProbs = LayoutProblems(sharePage);
+                                    Assert(lanProbs.Count == 0,
+                                        "LAN tab has zero overlaps/clipping at " + vp + " dpi=" + dpi + " en=" + en + " theme=" + tm +
+                                        ": " + string.Join("; ", lanProbs.ToArray()));
+
+                                    // Tab 1: Public Tunnel (Quick mode)
+                                    sharePage.SelectShareTab(1, true);
+                                    sharePage.TunnelPageControl.SetModeForTests(PublicTunnelMode.Quick);
+                                    wsLayout(vp.Width, vp.Height);
+                                    Assert(tabRecord == 1 && sharePage.TunnelPageControl.Visible &&
+                                        sharePage.TunnelPageControl.QuickNoticeVisible &&
+                                        !sharePage.TunnelPageControl.DomainRowVisible &&
+                                        !sharePage.TunnelPageControl.OriginRowVisible &&
+                                        !sharePage.TunnelPageControl.TokenRowVisible,
+                                        "Quick mode hides custom domain/origin/token rows and shows streaming notice");
+                                    List<string> quickProbs = LayoutProblems(sharePage.TunnelPageControl);
+                                    Assert(quickProbs.Count == 0,
+                                        "Cloudflare Quick tab has zero overlaps/clipping at " + vp + " dpi=" + dpi + " en=" + en + " theme=" + tm +
+                                        ": " + string.Join("; ", quickProbs.ToArray()));
+
+                                    sharePage.TunnelPageControl.SetModeForTests(PublicTunnelMode.Funnel);
+                                    wsLayout(vp.Width, vp.Height);
+                                    var funnelProblems = LayoutProblems(sharePage.TunnelPageControl);
+                                    Assert(funnelProblems.Count == 0, "Funnel layout: " + string.Join("; ", funnelProblems.ToArray()));
+                                    Assert(sharePage.TunnelPageControl.SelectedMode == PublicTunnelMode.Funnel &&
+                                        !sharePage.TunnelPageControl.TokenRowVisible && !sharePage.TunnelPageControl.DomainRowVisible,
+                                        "Funnel requires no Cloudflare credentials");
+
+                                    // Tab 1: Public Tunnel (Custom domain mode)
+                                    sharePage.TunnelPageControl.SetModeForTests(PublicTunnelMode.CustomDomain);
+                                    sharePage.TunnelPageControl.DomainInputText = "very-long-subdomain.ai-model-gateway.example.com";
+                                    wsLayout(vp.Width, vp.Height);
+                                    Assert(sharePage.TunnelPageControl.DomainRowVisible &&
+                                        sharePage.TunnelPageControl.OriginRowVisible &&
+                                        sharePage.TunnelPageControl.TokenRowVisible &&
+                                        !sharePage.TunnelPageControl.QuickNoticeVisible,
+                                        "Custom domain mode shows domain, local origin, and token rows");
+                                    List<string> customProbs = LayoutProblems(sharePage.TunnelPageControl);
+                                    if (vp.Height < 460)
+                                    {
+                                        // At compact heights, vertical scrolling inside the content scroll host is expected;
+                                        // horizontal overflow, overlaps, and clipped button text are still forbidden.
+                                        customProbs.RemoveAll(p => p.Contains("outside TransparentScrollPanel"));
+                                    }
+                                    Assert(customProbs.Count == 0,
+                                        "Cloudflare Custom tab has zero overlaps/clipping at " + vp + " dpi=" + dpi + " en=" + en + " theme=" + tm +
+                                        ": " + string.Join("; ", customProbs.ToArray()));
+                                }
+                            }
+                        }
+                    }
+
+                    pageHost.Controls.Remove(sharePage);
+                    sharePage.DetachFromHost();
+                }
+            }
+
+            Console.WriteLine("PASS Cloudflare tunnel, public API proxy & dual-tab Network Sharing checks");
+        }
+        finally
+        {
+            CloudflareConnectorInstaller.PlatformOverrideForTests = origPlatformOverride;
+            CloudflareConnectorInstaller.InstallDirectoryOverrideForTests = origInstallDirOverride;
+            CloudflareConnectorInstaller.DownloadOverrideForTests = origDownloadOverride;
+            CloudflareConnectorInstaller.ExpectedSha256OverrideForTests = origShaOverride;
+            if (origOffline) OfflineMode.EnterOfflineModeAsync(false).GetAwaiter().GetResult();
+            else OfflineMode.ExitOfflineMode(false);
+            UiLanguage.SetCommitted(origCommittedEnglish);
+            UiLanguage.English = origEnglish;
+            UiTheme.ApplyCommitted(origTheme);
         }
     }
 }

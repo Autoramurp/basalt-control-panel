@@ -27,6 +27,7 @@ namespace BasaltLauncher
         public bool SupportsPrefillCpuShare;
         public bool KvResidentAuto = true;
         public int KvResidentTokens = -1;
+        public string MuseKvResident = "";
         public string Drafter = "";
         public bool SupportsDrafterChoice;
         public int DraftExperts;
@@ -72,7 +73,8 @@ namespace BasaltLauncher
 
         internal bool SameSettings(EngineTuning other)
         {
-            return other != null && Kv == other.Kv && VramReserveMib == other.VramReserveMib &&
+            return other != null && Kv == other.Kv && MuseKvResident == other.MuseKvResident &&
+                VramReserveMib == other.VramReserveMib &&
                 RamReserveMib == other.RamReserveMib && Spec == other.Spec &&
                 SuffixDraft == other.SuffixDraft && Prefill == other.Prefill &&
                 MaxRunning == other.MaxRunning && PrefillCpuSharePercent == other.PrefillCpuSharePercent &&
@@ -94,6 +96,7 @@ namespace BasaltLauncher
         internal bool SameAutoTunedSettings(EngineTuning other)
         {
             return other != null &&
+                string.Equals(MuseKvResident ?? "", other.MuseKvResident ?? "", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(Kv ?? "", other.Kv ?? "", StringComparison.OrdinalIgnoreCase) &&
                 VramReserveMib == other.VramReserveMib &&
                 RamReserveMib == other.RamReserveMib &&
@@ -133,6 +136,7 @@ namespace BasaltLauncher
             tuningSection["kv"] = Kv ?? "int8";
             tuningSection["kv_resident_auto"] = KvResidentAuto;
             tuningSection["kv_resident_tokens"] = KvResidentAuto ? -1 : Math.Max(0, KvResidentTokens);
+            tuningSection["muse_kv_resident"] = MuseKvResident ?? "";
             tuningSection["vram_reserve_mib"] = VramReserveMib;
             tuningSection["ram_reserve_mib"] = RamReserveMib;
             tuningSection["spec"] = Spec;
@@ -226,7 +230,7 @@ namespace BasaltLauncher
 
             string[] recognizedKeys =
             {
-                "kv", "kv_resident_auto", "kv_resident_tokens", "kv_resident",
+                "kv", "kv_resident_auto", "kv_resident_tokens", "kv_resident", "muse_kv_resident",
                 "vram_reserve_mib", "ram_reserve_mib", "spec", "suffix_draft",
                 "prefill", "prefill_cpu_share_percent", "prefill_cpu_share",
                 "max_running", "drafter", "draft_experts", "mtp_max_t", "mtp_window",
@@ -251,6 +255,24 @@ namespace BasaltLauncher
             EngineTuning next = baseline.Copy();
             BasaltModelInfo info = baseline.ModelInfo;
             bool known = info != null && info.Valid;
+
+            object museResidentRaw;
+            if (normalized.TryGetValue("muse_kv_resident", out museResidentRaw))
+            {
+                string museResident = Convert.ToString(museResidentRaw, CultureInfo.InvariantCulture);
+                if (string.Equals(museResident, "host", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(museResident, "auto", StringComparison.OrdinalIgnoreCase))
+                    next.MuseKvResident = museResident.ToLowerInvariant();
+                else if (string.IsNullOrWhiteSpace(museResident)) next.MuseKvResident = "";
+                else adaptedCount++;
+            }
+            if (normalized.TryGetValue("kv_resident", out museResidentRaw))
+            {
+                string museResident = Convert.ToString(museResidentRaw, CultureInfo.InvariantCulture);
+                if (string.Equals(museResident, "host", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(museResident, "auto", StringComparison.OrdinalIgnoreCase))
+                    next.MuseKvResident = museResident.ToLowerInvariant();
+            }
 
             object raw;
             if (normalized.TryGetValue("kv", out raw))
@@ -1008,11 +1030,13 @@ namespace BasaltLauncher
         public static void SaveAutoStopMinutes(int minutes)
         {
             int value = Math.Max(0, Math.Min(MaxAutoStopMinutes, minutes));
-            if (!LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+            var updates = new List<KeyValuePair<string, string>>
             {
                 new KeyValuePair<string, string>("auto_stop_minutes", value.ToString(CultureInfo.InvariantCulture)),
                 new KeyValuePair<string, string>("auto_stop_seconds", (value * 60).ToString(CultureInfo.InvariantCulture))
-            }))
+            };
+            if (value == 0) updates.Add(new KeyValuePair<string, string>("on_demand_wake", "0"));
+            if (!LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, updates))
             {
                 throw new IOException("无法保存自动停止设置，请检查控制台目录写入权限。");
             }
@@ -1020,6 +1044,7 @@ namespace BasaltLauncher
 
         public static bool LoadOnDemandWake()
         {
+            if (LoadAutoStopSeconds() <= 0) return false;
             string raw = (LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "on_demand_wake") ?? "").Trim();
             return raw == "1" || raw.Equals("true", StringComparison.OrdinalIgnoreCase);
         }
@@ -1027,7 +1052,7 @@ namespace BasaltLauncher
         public static void SaveOnDemandWake(bool enabled)
         {
             if (!LauncherStorage.WriteValue(LauncherStorage.PrefsWritePath,
-                    "on_demand_wake", enabled ? "1" : "0"))
+                    "on_demand_wake", enabled && LoadAutoStopSeconds() > 0 ? "1" : "0"))
             {
                 throw new IOException("无法保存请求自动唤醒设置，请检查控制台目录写入权限。");
             }
@@ -1622,6 +1647,8 @@ namespace BasaltLauncher
             tuning.SupportsLossyRouting = SupportsLossyRoutingFlags(modelInfo, root);
             var effective = new Dictionary<string, object>(engine);
             foreach (var pair in model) effective[pair.Key] = pair.Value;
+            bool muse = IsMuse(modelInfo);
+            if (muse) applySavedKvResident = false;
             bool savedAuto = false;
             int savedTokens = 0;
             bool hasSavedMode = applySavedKvResident && ReadSavedKvResident(root, modelInfo,
@@ -1645,7 +1672,13 @@ namespace BasaltLauncher
             }
             object residentValue;
             bool hasResident = effective.TryGetValue("kv-resident", out residentValue);
-            if (string.Equals(residentMode, "auto", StringComparison.OrdinalIgnoreCase))
+            if (muse)
+            {
+                tuning.MuseKvResident = NormalizeMuseResident(residentValue);
+                tuning.KvResidentAuto = false;
+                tuning.KvResidentTokens = 0;
+            }
+            else if (string.Equals(residentMode, "auto", StringComparison.OrdinalIgnoreCase))
             {
                 tuning.KvResidentAuto = true;
                 tuning.KvResidentTokens = -1;
@@ -2176,6 +2209,26 @@ namespace BasaltLauncher
             }
         }
 
+        internal static bool IsMuse(BasaltModelInfo info)
+        {
+            return info != null && info.Valid && string.Equals((info.Architecture ?? "").Trim(),
+                "museglimmer", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string NormalizeMuseResident(object raw)
+        {
+            string value = (raw as string ?? "").Trim().ToLowerInvariant();
+            return value == "host" || value == "auto" ? value : "";
+        }
+
+        internal static bool SupportsMuseResident(string root)
+        {
+            // Older engines advertise the same flag with a numeric argument only.
+            string help = EngineCapabilities.ReadHelpText(root) ?? "";
+            return Regex.IsMatch(help, @"(?im)(?<!\S)--kv-resident(?=[\s=:])(?:(?![ \t]--)[^\r\n]|\r?\n[ \t]+(?![ \t-]))*?\bhost\b") &&
+                Regex.IsMatch(help, @"(?im)(?<!\S)--kv-resident(?=[\s=:])(?:(?![ \t]--)[^\r\n]|\r?\n[ \t]+(?![ \t-]))*?\bauto\b");
+        }
+
         internal static bool SupportsPoolWorkers(BasaltModelInfo info, string root)
         {
             return BasaltModelInspector.IsKnownArchitecture(info) && info.HasExperts &&
@@ -2269,13 +2322,13 @@ namespace BasaltLauncher
             {
                 try
                 {
-                    if (ModelInfo != null && ModelInfo.Valid)
+                    if (ModelInfo != null && ModelInfo.Valid && !IsMuse(ModelInfo))
                     {
                         SaveKvResidentSelection(root, ModelInfo,
                             EffectiveAlias(root, ModelInfo, ModelAlias),
                             KvResidentAuto, KvResidentTokens);
                     }
-                    else
+                    else if (ModelInfo == null || !ModelInfo.Valid)
                     {
                         SaveKvResidentMode(KvResidentAuto);
                     }
@@ -2536,7 +2589,12 @@ namespace BasaltLauncher
             {
                 resident = (int)Math.Min((long)resident, cap);
             }
-            if (canResident && resident > 0 && (minimum <= 0 || resident >= minimum))
+            if (IsMuse(info))
+            {
+                string mode = NormalizeMuseResident(MuseKvResident);
+                target.Set("kv-resident", mode.Length > 0 ? mode : null);
+            }
+            else if (canResident && resident > 0 && (minimum <= 0 || resident >= minimum))
             {
                 target.Set("kv-resident", resident);
             }
@@ -2987,6 +3045,11 @@ namespace BasaltLauncher
         private readonly Label statusLabel;
         private int kvIndex;
         private int residentIndex;
+        private readonly bool museResident;
+        private readonly string[] museModes = { "", "host", "auto" };
+        private readonly string[] museLabels = { UiLanguage.T("默认（不传）", "Default (omit)"), "host", "auto" };
+        private readonly string[] museDetails = { UiLanguage.T("使用引擎默认值", "Engine default"),
+            UiLanguage.T("驻留主机内存", "Host memory"), UiLanguage.T("由引擎自动选择", "Engine selects") };
         private int autoResidentTokens;
         private int specIndex;
         private int prefillIndex;
@@ -3104,7 +3167,9 @@ namespace BasaltLauncher
             suffixValues = suffixValuesList.ToArray();
             specLabels = specLabelsList.ToArray();
             kvIndex = IndexOf(kvValues, tuning.Kv);
-            residentIndex = IndexOfResident(tuning.KvResidentTokens, tuning.KvResidentAuto);
+            museResident = EngineTuning.IsMuse(modelInfo);
+            residentIndex = museResident ? Math.Max(0, Array.IndexOf(museModes, tuning.MuseKvResident))
+                : IndexOfResident(tuning.KvResidentTokens, tuning.KvResidentAuto);
             specIndex = IndexOfSpec(tuning.Spec, tuning.SuffixDraft);
             prefillIndex = IndexOfPrefill(tuning.Prefill);
             drafter = tuning.Drafter ?? "";
@@ -3182,7 +3247,7 @@ namespace BasaltLauncher
                 {
                     return;
                 }
-                ShowChoiceMenu(residentSelect, ResidentLabelsForMenu(),
+                ShowChoiceMenu(residentSelect, museResident ? museLabels : ResidentLabelsForMenu(),
                     delegate(int i)
                     {
                         residentIndex = i;
@@ -4012,8 +4077,8 @@ namespace BasaltLauncher
             {
                 kvIndex = IndexOf(kvValues, target.Kv);
                 EnsureResidentOption(target.KvResidentAuto ? -1 : target.KvResidentTokens);
-                residentIndex = IndexOfResidentForPlan(
-                    target.KvResidentTokens, target.KvResidentAuto);
+                residentIndex = museResident ? Math.Max(0, Array.IndexOf(museModes, target.MuseKvResident))
+                    : IndexOfResidentForPlan(target.KvResidentTokens, target.KvResidentAuto);
                 autoResidentTokens = autoResTokens;
 
                 EnsureSpecOption(target.Spec, target.SuffixDraft);
@@ -4377,8 +4442,9 @@ namespace BasaltLauncher
             tuning.MaxRunning = maxRunning;
             tuning.PrefillCpuSharePercent = supportsPrefillCpuShare ? prefillCpuShare : 0;
             tuning.SupportsPrefillCpuShare = supportsPrefillCpuShare;
-            tuning.KvResidentAuto = residentIndex == 0;
-            tuning.KvResidentTokens = residentIndex == 0
+            if (museResident) tuning.MuseKvResident = museModes[residentIndex];
+            tuning.KvResidentAuto = !museResident && residentIndex == 0;
+            tuning.KvResidentTokens = museResident ? 0 : residentIndex == 0
                 ? -1
                 : residentValues[Math.Max(0, Math.Min(residentValues.Length - 1, residentIndex))];
             tuning.Drafter = drafter;
@@ -4693,6 +4759,7 @@ namespace BasaltLauncher
 
         private string ResidentDisplayLabel(int index)
         {
+            if (museResident) return museLabels[index];
             int normalized = Math.Max(0, Math.Min(residentLabels.Length - 1, index));
             if (normalized == 0)
             {
@@ -4783,7 +4850,7 @@ namespace BasaltLauncher
             }
             string precision = kvValues[Math.Max(0, Math.Min(kvValues.Length - 1, kvIndex))];
             bool packed = BasaltModelInspector.IsPackedKv(precision);
-            bool usable = ResidentUsable();
+            bool usable = museResident ? EngineTuning.SupportsMuseResident(root) : ResidentUsable();
             residentSelect.Enabled = usable;
             residentSelect.Cursor = usable ? Cursors.Hand : Cursors.Default;
             residentSelect.Text = usable
@@ -4801,6 +4868,13 @@ namespace BasaltLauncher
                 return;
             }
             string precision = kvValues[Math.Max(0, Math.Min(kvValues.Length - 1, kvIndex))];
+            if (museResident)
+            {
+                residentDetailLabel.Text = residentSelect.Enabled ? museDetails[residentIndex]
+                    : UiLanguage.T("引擎未声明支持", "Engine support unknown");
+                residentDetailLabel.ForeColor = DashboardPalette.Muted;
+                return;
+            }
             if (!ResidentUsable())
             {
                 residentDetailLabel.Text = BasaltModelInspector.IsPackedKv(precision)
@@ -5247,7 +5321,7 @@ namespace BasaltLauncher
             }
             else if (anchor == residentSelect)
             {
-                details = ResidentDetails();
+                details = museResident ? museDetails : ResidentDetails();
             }
             else if (anchor == specSelect)
             {

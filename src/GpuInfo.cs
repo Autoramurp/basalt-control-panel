@@ -1013,6 +1013,12 @@ namespace BasaltLauncher
                         gpu.ComputeCapability = Number(parts[computePosition]);
                     }
                 }
+                // Older laptop drivers can omit compute_cap or report N/A / 0.0.
+                // Match only the Ampere workstation SKU, not Quadro RTX 3000 or RTX 3000 Ada.
+                if (gpu.ComputeCapability <= 0 && Regex.IsMatch(gpu.Name,
+                    @"^(?:NVIDIA\s+)?RTX\s*A3000(?:\s+(?:6|12)GB)?(?:\s+Laptop GPU)?$",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                    gpu.ComputeCapability = 8.6;
                 rows.Add(gpu);
             }
             rows.Sort(delegate(GpuReading a, GpuReading b)

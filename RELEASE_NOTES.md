@@ -1,13 +1,14 @@
-# Basalt 控制台 3.1.31
+# Basalt 控制台 3.1.32
 
-- **模型库全面升级**：支持同系列量化分组、搜索筛选与排序，新增引擎渠道与硬件联合适配评估（支持 `Basalt-Ampere-Next` 等社区渠道识别）、模型详情与性能参考弹窗以及本地备份回退。
-- **默认思考强度与主窗口置顶**：概览页新增默认思考强度快捷选择（按引擎与模型能力自动探测支持档位，运行中修改支持重启生效）；展开侧栏顶部新增主窗口置顶按钮并支持跨重启记忆。
-- **离线部署与自定义服务端口**：支持离线模式开关与离线部署包导入（含完整性/签名复验与离线环境构建）；设置页新增服务端口自动（8081–8089）与手动固定模式切换。
-- **休眠保留会话缓存与交互优化**：自动休眠前优先请求引擎 `POST /unload` 正常卸载以保留会话缓存；统一全应用下拉弹层开关交互，并优化启动进度动画与依赖升级链路。
+- **模型切换与 KV 卸载**：首页模型改为下拉单击直接切换，复用元数据缓存并将兼容性预检移至后台，减少切换卡顿；性能调优新增 Muse Glimmer 1.5 的 KV 缓存卸载选项（`--kv-resident host / auto`，默认不传）。
+- **首页生效参数**：思考强度旁新增「生效参数 ›」入口，点击悬浮窗查看 KV、上下文 Token、最大并发、投机解码、显存预留与实际监听端口，运行中显示实时上下文与并发。
+- **请求唤醒与自动休眠**：请求唤醒可直接开启并自动开启空闲自动休眠；休眠到点保留监听端口待命唤醒，关闭请求唤醒后自动休眠到点完全停止并释放端口。
+- **公网隧道与多模型目录**：网络共享新增 Cloudflare Tunnel（临时地址 / 自有域名）与 Tailscale Funnel，支持独立公网 API Key 与 Kaelo 扫码连接（Cloudflare 隧道暂仅支持 x64）；新增附加模型目录，可统一扫描管理多个目录。
+- **设置页反馈**：左下角新增 GitHub 问题反馈入口。
 
-适配 Windows 10/11 x64 与 Windows ARM64，以及 NVIDIA RTX 50 系（Blackwell）、RTX 40 系 / RTX 30 系社区渠道。
+适配 Windows 10/11 x64 与 Windows ARM64，以及 NVIDIA RTX 50 系（Blackwell）、RTX 40 系 / RTX 30 系社区渠道（含 RTX A3000 笔记本）。
 
 ## 安装包选择
 
-- **`BasaltControlPanel-Setup-3.1.31.exe`**：Windows 10 / Windows 11 **x64** 用户（绝大多数 Intel / AMD 处理器电脑）。
-- **`BasaltControlPanel-Install-3.1.31-arm64.exe`**：Windows 11 **ARM64** 用户（ARM 架构处理器设备，如 NVIDIA N1X / GB10 等）。
+- **`BasaltControlPanel-Setup-3.1.32.exe`**：Windows 10 / Windows 11 **x64** 用户（绝大多数 Intel / AMD 处理器电脑）。
+- **`BasaltControlPanel-Install-3.1.32-arm64.exe`**：Windows 11 **ARM64** 用户（ARM 架构处理器设备，如 NVIDIA N1X / GB10 等）。

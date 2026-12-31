@@ -109,7 +109,9 @@ namespace BasaltLauncher
             body.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point);
             body.ForeColor = Color.FromArgb(166, 178, 191);
             body.BackColor = Color.Transparent;
-            body.Text = UiLanguage.T(
+            body.Text = string.IsNullOrWhiteSpace(modelName)
+                ? UiLanguage.T("允许后将发送局域网密钥。模型启动后可在客户端刷新模型列表。", "Shares the LAN key. Refresh the model list after the model starts.")
+                : UiLanguage.T(
                 "允许后自动下发当前 API Key 并导入模型，无需手动输入。",
                 "Allow access and kaelo receives the live API key automatically.");
             Controls.Add(body);

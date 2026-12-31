@@ -325,8 +325,9 @@ namespace BasaltLauncher
                     : DashboardPalette.Text;
             }
 
-            float iconSize = (compact ? 17f : 15.5f) * scale;
-            float iconX = compact ? (Width - iconSize) / 2f : 9f * scale;
+            bool compactEnglishBadge = UiLanguage.English && !compact && !string.IsNullOrEmpty(badgeText);
+            float iconSize = (compact ? 17f : (compactEnglishBadge ? 14.5f : 15.5f)) * scale;
+            float iconX = compact ? (Width - iconSize) / 2f : (compactEnglishBadge ? 7f : 9f) * scale;
             float iconY = (Height - iconSize) / 2f;
             if (icon != B3Icon.None)
             {
@@ -349,8 +350,8 @@ namespace BasaltLauncher
                 return;
             }
 
-            int textX = (int)Math.Round(iconX + iconSize + 6f * scale);
-            int rightLimit = Width - (int)Math.Round(4f * scale);
+            int textX = (int)Math.Round(iconX + iconSize + (compactEnglishBadge ? 4.5f : 6f) * scale);
+            int rightLimit = Width - (int)Math.Round((compactEnglishBadge ? 3f : 4f) * scale);
 
             if (!string.IsNullOrEmpty(badgeText))
             {
@@ -386,12 +387,24 @@ namespace BasaltLauncher
             }
 
             float textPx = UiLanguage.English
-                ? (string.IsNullOrEmpty(badgeText) ? (12f + 1f * LayoutInterpolation) : (11.5f + 0.5f * LayoutInterpolation))
+                ? (string.IsNullOrEmpty(badgeText) ? (12f + 1f * LayoutInterpolation) : (11.2f + 0.4f * LayoutInterpolation))
                 : (13f + 1f * LayoutInterpolation);
+            int availTextW = Math.Max(1, rightLimit - textX);
             Font tf = B3Fonts.ScaledTextPx(textPx, selected ? FontStyle.Bold : FontStyle.Regular, scale);
             try
             {
-                Rectangle textRect = new Rectangle(textX, 0, Math.Max(1, rightLimit - textX), Height);
+                if (UiLanguage.English && !string.IsNullOrEmpty(Text))
+                {
+                    Size measured = TextRenderer.MeasureText(g, Text, tf,
+                        new Size(1000, Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                    if (measured.Width > availTextW && textPx > 8.6f)
+                    {
+                        tf.Dispose();
+                        float shrunk = Math.Max(8.6f, textPx * ((float)availTextW / Math.Max(1, measured.Width)) * 0.94f);
+                        tf = B3Fonts.ScaledTextPx(shrunk, selected ? FontStyle.Bold : FontStyle.Regular, scale);
+                    }
+                }
+                Rectangle textRect = new Rectangle(textX, 0, availTextW, Height);
                 TextRenderer.DrawText(g, Text, tf, textRect, fg,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                     TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);

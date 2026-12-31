@@ -209,12 +209,11 @@ namespace BasaltLauncher
             try
             {
                 if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(modelPath)) return "";
-                string modelsFolder = SetupWizardForm.FindModelsFolder(root, false);
-                if (string.IsNullOrWhiteSpace(modelsFolder)) return "";
                 string fullPath = Path.GetFullPath(modelPath);
                 string directory = Path.GetDirectoryName(fullPath);
-                if (!string.Equals(Path.GetFullPath(modelsFolder), directory,
-                        StringComparison.OrdinalIgnoreCase))
+                List<string> scanFolders = ModelDirectories.GetScanFolders(root, null, false);
+                if (string.IsNullOrWhiteSpace(directory) ||
+                    !ModelDirectories.ContainsPath(scanFolders, directory))
                 {
                     return "";
                 }

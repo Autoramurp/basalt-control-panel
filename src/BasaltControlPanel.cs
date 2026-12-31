@@ -24,8 +24,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.31.0")]
-[assembly: AssemblyFileVersion("3.1.31.0")]
+[assembly: AssemblyVersion("3.1.32.0")]
+[assembly: AssemblyFileVersion("3.1.32.0")]
 
 namespace BasaltLauncher
 {
@@ -460,6 +460,13 @@ namespace BasaltLauncher
         internal static Func<CancellationToken, LauncherReleaseInfo> LauncherUpdateFetchOverride;
         private readonly ContextChip contextChip;
         private readonly ReasoningChip reasoningChip;
+        private readonly EffectiveParamsChip effectiveParamsChip;
+        private string effectiveParamsKey;
+        private EngineTuning effectiveParamsProfile;
+        private string[] effectiveParamsValues;
+        private string[] effectiveParamsDetails;
+        private EffectiveParamsPopup effectiveParamsPopup;
+        private string effectiveParamsTip = "";
         private readonly B3ModelButton modelButton;
         private readonly B3QuantBadge quantChip;
         private ContextSelectorPopup contextPopup;
@@ -489,6 +496,8 @@ namespace BasaltLauncher
         private LauncherReleaseInfo pendingLauncherUpdate;
         private bool updateCheckRunning;
         private bool updateInProgress;
+        private readonly Stopwatch environmentWatch = new Stopwatch();
+        private string environmentStatus;
         private bool launcherUpdateCheckRunning;
         private bool launcherUpdateInProgress;
         private bool launcherUpdateButtonActive;
@@ -553,8 +562,14 @@ namespace BasaltLauncher
         private bool autoWakeInProgress;
         private string lastWakeFailureMessage;
         private LanCompanionService lanCompanion;
+        private PublicApiProxy idleLan;
+        private string idleLanAddress, idleLanKey;
+        private DateTime nextLanCheck;
+        private string lastReportedModel = "";
         private readonly object lanCompanionGate = new object();
         private bool lanPairPromptOpen;
+        private CloudflareTunnelManager cloudflareTunnelManager;
+        private int lastNetworkSharingTabIndex;
         private Func<string> openBrowserUrlHandler;
         private string selectedModelAlias;
         private int autoStopMinutes;
@@ -607,8 +622,8 @@ namespace BasaltLauncher
         private bool pageShellBoundsValid;
         private bool pageBackArrowVisible = true;
         private bool pageShellReady;
-        internal const int DefaultWindowClientWidth = 800;
-        internal const int DefaultWindowClientHeight = 548;
+        internal const int DefaultWindowClientWidth = 912;
+        internal const int DefaultWindowClientHeight = 608;
         private bool startMaximized;
         private int lastNormalClientWidth = DefaultWindowClientWidth;
         private int lastNormalClientHeight = DefaultWindowClientHeight;
@@ -946,7 +961,7 @@ namespace BasaltLauncher
             lanShareButton.Icon = B3Icon.Lan;
             lanShareButton.Location = new Point(11, 265);
             lanShareButton.Size = new Size(128, 34);
-            lanShareButton.Text = UiLanguage.T("局域网共享", "LAN sharing");
+            lanShareButton.Text = UiLanguage.T("网络共享", "Network sharing");
             lanShareButton.AccessibleName = lanShareButton.Text;
             lanShareButton.Click += async delegate { await ShowLanShareDialogAsync(); };
             Controls.Add(lanShareButton);
@@ -1089,6 +1104,14 @@ namespace BasaltLauncher
             reasoningChip.Cursor = Cursors.Hand;
             reasoningChip.Click += delegate { ShowReasoningMenu(); };
             Controls.Add(reasoningChip);
+
+            effectiveParamsChip = new EffectiveParamsChip();
+            effectiveParamsChip.Name = "effectiveParamsChip";
+            effectiveParamsChip.Location = new Point(604, 49);
+            effectiveParamsChip.Size = new Size(132, 20);
+            effectiveParamsChip.Cursor = Cursors.Hand;
+            effectiveParamsChip.Click += delegate { ShowEffectiveParamsChipPopup(); };
+            Controls.Add(effectiveParamsChip);
 
             startButton = MakeButton(UiLanguage.T("启动服务", "Start service"), 657, 24, 122, Color.Empty, Color.Empty);
             startButton.Name = "startButton";
@@ -1381,9 +1404,28 @@ namespace BasaltLauncher
                 footerTip.SetToolTip(footerLabel, footerLabel.Text);
             };
 
+            cloudflareTunnelManager = new CloudflareTunnelManager(BuildPublicProxyUpstreamTarget);
+            cloudflareTunnelManager.StateChanged += delegate
+            {
+                if (IsDisposed || Disposing) return;
+                Action refresh = delegate
+                {
+                    if (!IsDisposed && !Disposing) UpdateLanShareButton();
+                };
+                if (IsHandleCreated && InvokeRequired)
+                {
+                    try { BeginInvoke(refresh); } catch { }
+                }
+                else if (!InvokeRequired)
+                {
+                    refresh();
+                }
+            };
+
             UpdateLanShareButton();
             UpdateAutoStopButton();
             RefreshModelHeaderText();
+            RefreshEffectiveParamsChip(true);
 
             // §9.1 Tab order: sidebar collapse toggle -> model -> context -> start -> gpuMonitor -> address -> openWeb -> sidebar top-to-bottom.
             // Hidden sidebar rows drop out of the tab order automatically (Visible/TabStop false).
@@ -1408,6 +1450,7 @@ namespace BasaltLauncher
             settingsButton.TabIndex = 17;
             launcherUpdateButton.TabIndex = 18;
             updateButton.TabIndex = 19;
+            effectiveParamsChip.TabIndex = 21;
 
             pollTimer = new System.Windows.Forms.Timer();
             // Match the web UI's cadence: about one refreshed frame a second.
@@ -1415,6 +1458,12 @@ namespace BasaltLauncher
             pollTimer.Interval = 1000;
             pollTimer.Tick += async delegate
             {
+                if (updateInProgress && environmentWatch.IsRunning)
+                    footerLabel.Text = environmentStatus + " · " +
+                        (long)environmentWatch.Elapsed.TotalSeconds + UiLanguage.T(" 秒", "s");
+                if (initialRefreshComplete && !busy && !running && lanShareEnabled &&
+                    !IsOnDemandProxyActive() && DateTime.UtcNow >= nextLanCheck)
+                    UpdateLanShareButton();
                 PollLanPairingPrompt();
                 if (!OfflineMode.IsEnabled && initialRefreshComplete && !checkingModels && !IsSetupBlocking && !busy &&
                     DateTime.UtcNow >= nextModelCheckUtc)
@@ -1626,6 +1675,7 @@ namespace BasaltLauncher
                 finally
                 {
                     initialRefreshComplete = true;
+                    if (!IsDisposed && !Disposing) UpdateLanShareButton();
                 }
                 StartBackgroundCacheWarmup();
                 if (!OfflineMode.IsEnabled)
@@ -1903,6 +1953,7 @@ namespace BasaltLauncher
             }
             overviewHiddenForPage.Clear();
             // Background checks may have completed while the dashboard was hidden.
+            RefreshEffectiveParamsChip(true);
             RefreshUpdateNotice();
         }
 
@@ -2106,7 +2157,7 @@ namespace BasaltLauncher
             if (page is SetupWizardForm) return UiLanguage.T("配置向导", "Setup wizard");
             if (page is GpuConfigForm) return UiLanguage.T("多卡配置", "Multi-GPU");
             if (page is AgentConfigForm) return UiLanguage.T("Agent 配置", "Agent settings");
-            if (page is LanShareForm) return UiLanguage.T("局域网共享", "LAN sharing");
+            if (page is LanShareForm) return UiLanguage.T("网络共享", "Network sharing");
             if (page is SettingsForm) return UiLanguage.T("设置", "Settings");
             string text = (page.Text ?? "").Trim();
             return text;
@@ -2181,6 +2232,7 @@ namespace BasaltLauncher
                 PageEntry entry = closing[i];
                 B3PageControl page = entry.Page;
                 if (page == null) continue;
+                if (page is SetupWizardForm) EndWizardLibraryVisit();
                 if (ReferenceEquals(activePageEntry, entry)) activePageEntry = null;
                 try
                 {
@@ -2570,6 +2622,7 @@ namespace BasaltLauncher
             found.Closed = true;
             bool wasModal = found.Modal;
             foundBranch.Stack.Remove(found);
+            if (page is SetupWizardForm) EndWizardLibraryVisit();
             if (!page.IsDisposed)
             {
                 page.Visible = false;
@@ -2722,6 +2775,69 @@ namespace BasaltLauncher
                 };
                 return library;
             }, UiLanguage.T("模型库", "Model library"), modelLibraryButton);
+            ModelLibraryForm currentLibrary = ModelLibraryRootPage();
+            if (currentLibrary != null && !HasOpenPrimaryPage("setup"))
+                currentLibrary.SetWizardReturnContext(null);
+        }
+
+        private ModelLibraryForm ModelLibraryRootPage()
+        {
+            PageBranch branch;
+            if (pageBranches.TryGetValue("modelLibrary", out branch) &&
+                branch != null && branch.Stack.Count > 0 &&
+                branch.Stack[0] != null && !branch.Stack[0].Closed)
+                return branch.Stack[0].Page as ModelLibraryForm;
+            return null;
+        }
+
+        // Opens the shared model library without closing the setup wizard.
+        // The wizard branch root is only hidden, so all in-progress inputs stay
+        // intact; the library offers a direct button back to it.
+        internal bool OpenModelLibraryFromWizard(string modelsFolder, string engineRoot)
+        {
+            if (!pageShellReady || IsDisposed || Disposing) return false;
+            string targetEngineRoot = !string.IsNullOrWhiteSpace(engineRoot) ? engineRoot : root;
+            string targetFolder = !string.IsNullOrWhiteSpace(modelsFolder)
+                ? modelsFolder : SetupWizardForm.FindModelsFolder(root, false);
+            string normalizedTarget = LauncherStorage.NormalizeConfiguredDirectory(targetEngineRoot);
+            string normalizedRoot = LauncherStorage.NormalizeConfiguredDirectory(root);
+            bool sameEngineRoot = !string.IsNullOrEmpty(normalizedTarget) &&
+                string.Equals(normalizedTarget, normalizedRoot, StringComparison.OrdinalIgnoreCase);
+            EngineChannelSnapshot knownChannel = sameEngineRoot ? engineChannel : null;
+            string knownVersion = sameEngineRoot ? localBasaltVersion : null;
+
+            ModelLibraryForm library;
+            if (HasOpenPrimaryPage("modelLibrary"))
+            {
+                if (!NavigateToPrimary("modelLibrary", null,
+                    UiLanguage.T("模型库", "Model library"), modelLibraryButton)) return false;
+                library = ModelLibraryRootPage();
+                if (library == null || library.IsDisposed) return false;
+                library.RefreshForEngineChange(targetEngineRoot, targetFolder,
+                    knownChannel, knownVersion);
+            }
+            else
+            {
+                library = ModelLibraryForm.CreateHosted(targetFolder, null,
+                    targetEngineRoot, knownChannel, knownVersion);
+                library.FormClosed += delegate { RefreshUpdateNotice(); };
+                bool opened = NavigateToPrimary("modelLibrary", delegate { return library; },
+                    UiLanguage.T("模型库", "Model library"), modelLibraryButton);
+                if (!opened)
+                {
+                    if (!library.IsDisposed) { try { library.Dispose(); } catch { } }
+                    return false;
+                }
+            }
+
+            library.SetWizardReturnContext(delegate
+            {
+                if (HasOpenPrimaryPage("setup"))
+                    NavigateToPrimary("setup", null, UiLanguage.T("配置向导", "Setup wizard"), setupButton);
+                else
+                    library.SetWizardReturnContext(null);
+            });
+            return true;
         }
 
         internal void OpenSetupWizardFromChild()
@@ -2730,10 +2846,18 @@ namespace BasaltLauncher
             Task _ = ShowSetupWizardAsync();
         }
 
+        private void EndWizardLibraryVisit()
+        {
+            ModelLibraryForm library = ModelLibraryRootPage();
+            if (library == null || !library.HasWizardReturn) return;
+            library.SetWizardReturnContext(null);
+            NotifyModelLibraryEngineChanged();
+        }
+
         private void NotifyModelLibraryEngineChanged()
         {
             ModelLibraryForm library = ModelLibraryForm.Current;
-            if (library == null || library.IsDisposed || library.Disposing) return;
+            if (library == null || library.IsDisposed || library.Disposing || library.HasWizardReturn) return;
             try
             {
                 string folder = SetupWizardForm.FindModelsFolder(root, false);
@@ -2832,12 +2956,12 @@ namespace BasaltLauncher
             {
                 NavigateToPrimary("modelLibrary", null,
                     UiLanguage.T("模型库", "Model library"), modelLibraryButton);
-                if (onClosed != null)
+                ModelLibraryForm existingLibrary = ModelLibraryRootPage();
+                if (existingLibrary != null)
                 {
-                    PageBranch branch;
-                    if (pageBranches.TryGetValue("modelLibrary", out branch) &&
-                        branch != null && branch.Stack.Count > 0)
-                        branch.Stack[0].Page.FormClosed += delegate { onClosed(); };
+                    if (!HasOpenPrimaryPage("setup")) existingLibrary.SetWizardReturnContext(null);
+                    if (onClosed != null)
+                        existingLibrary.FormClosed += delegate { onClosed(); };
                 }
                 return true;
             }
@@ -3212,6 +3336,10 @@ namespace BasaltLauncher
                 int ctxMaxW = Math.Max(Px(60), maxHeaderRight - ctxX);
                 int ctxW = Math.Min(ctxMaxW, contextChip.MeasureB3Width(scale));
                 contextChip.SetBounds(ctxX, subY, ctxW, subH);
+                if (effectiveParamsChip != null)
+                {
+                    effectiveParamsChip.Visible = false;
+                }
                 if (reasoningChip != null)
                 {
                     int row2Gap = Px(10);
@@ -3235,6 +3363,15 @@ namespace BasaltLauncher
                     reasoningChip.Compact = rCompact;
                     reasoningChip.Visible = rW >= Px(28);
                     reasoningChip.SetBounds(contextChip.Right + row2Gap, subY, Math.Max(0, rW), subH);
+                }
+                if (effectiveParamsChip != null)
+                {
+                    Control after = (reasoningChip != null && reasoningChip.Visible) ? (Control)reasoningChip : contextChip;
+                    int paramsGap = Px(10);
+                    int paramsAvail = Math.Max(0, maxHeaderRight - after.Right - paramsGap);
+                    int paramsW = Math.Min(paramsAvail, effectiveParamsChip.MeasureB3Width(scale));
+                    effectiveParamsChip.Visible = paramsW >= Px(40);
+                    effectiveParamsChip.SetBounds(after.Right + paramsGap, subY, Math.Max(0, paramsW), subH);
                 }
 
                 // Speed card
@@ -3443,6 +3580,8 @@ namespace BasaltLauncher
             }
         }
 
+
+
         private static void SetMetricBounds(Control control, int x, int y, int width, int height)
         {
             if (control != null)
@@ -3459,9 +3598,16 @@ namespace BasaltLauncher
             }
         }
 
+        // Standby sleep + wake-on-request only applies when BOTH idle auto-stop
+        // and wake-on-request are enabled. Auto-stop alone is a real stop.
+        private bool IsSleepWakePolicyActive()
+        {
+            return onDemandWakeEnabled && EffectiveAutoStopSeconds() > 0;
+        }
+
         private bool IsStandbySleeping()
         {
-            return onDemandWakeEnabled && IsOnDemandProxyActive() && !running && !busy;
+            return IsSleepWakePolicyActive() && IsOnDemandProxyActive() && !running && !busy;
         }
 
         // True only while StopServiceAsync(true) is tearing down the engine into
@@ -3557,7 +3703,7 @@ namespace BasaltLauncher
 
         private bool EnsureOnDemandProxyRunning(bool forceRebind = false)
         {
-            if (!onDemandWakeEnabled || IsDisposed || Disposing) return false;
+            if (!IsSleepWakePolicyActive() || IsDisposed || Disposing) return false;
             OnDemandProxy oldToDispose = null;
             lock (onDemandProxyGate)
             {
@@ -3580,6 +3726,7 @@ namespace BasaltLauncher
                 try { EnsureLanApiKey(true); } catch { }
             }
 
+            StopIdleLan();
             if (!running && !ServerEndpoint.IsFree(ServerEndpoint.Port))
             {
                 int free = ServerEndpoint.AvailablePort();
@@ -3606,7 +3753,7 @@ namespace BasaltLauncher
                     OnProxyActivity);
                 lock (onDemandProxyGate)
                 {
-                    if (IsDisposed || Disposing || !onDemandWakeEnabled)
+                    if (IsDisposed || Disposing || !IsSleepWakePolicyActive())
                     {
                         try { created.Dispose(); } catch { }
                         return false;
@@ -3651,6 +3798,7 @@ namespace BasaltLauncher
             }
             if (!running)
             {
+                engineInternalPort = 0;
                 ClearActualLanState();
                 UpdateLanShareButton();
             }
@@ -3659,7 +3807,7 @@ namespace BasaltLauncher
         private void ApplyOnDemandWakePreferenceChange()
         {
             if (busy || IsDisposed || Disposing) return;
-            if (onDemandWakeEnabled)
+            if (IsSleepWakePolicyActive())
             {
                 if (!running && !IsStandbySleeping())
                 {
@@ -3685,18 +3833,12 @@ namespace BasaltLauncher
                         StopOnDemandProxy();
                         SetStopped();
                     }
-                    footerLabel.Text = UiLanguage.T(
-                        "已关闭请求自动唤醒",
-                        "Wake-on-request disabled");
-                    footerLabel.ForeColor = DashboardPalette.Muted;
                 }
-                else if (engineInternalPort > 0)
-                {
-                    footerLabel.Text = UiLanguage.T(
-                        "已关闭请求自动唤醒 · 当前会话将在停止服务后切回直连模式",
-                        "Wake-on-request disabled · current session will return to direct mode after stop");
-                    footerLabel.ForeColor = DashboardPalette.Muted;
-                }
+                footerLabel.Text = running && engineInternalPort > 0
+                    ? UiLanguage.T("已关闭请求自动唤醒 · 当前会话将在停止服务后切回直连模式",
+                        "Wake-on-request disabled · current session will return to direct mode after stop")
+                    : UiLanguage.T("已关闭请求自动唤醒", "Wake-on-request disabled");
+                footerLabel.ForeColor = DashboardPalette.Muted;
             }
             UpdatePageHeaderStatus();
         }
@@ -3789,7 +3931,7 @@ namespace BasaltLauncher
                             });
                             return;
                         }
-                        if (!onDemandWakeEnabled || !IsOnDemandProxyActive())
+                        if (!IsSleepWakePolicyActive() || !IsOnDemandProxyActive())
                         {
                             tcs.TrySetResult(new OnDemandWakeResult
                             {
@@ -3876,19 +4018,19 @@ namespace BasaltLauncher
             double remainingSec = limitSec - (DateTime.UtcNow - lastServiceActivityUtc).TotalSeconds;
             if (remainingSec <= 0)
             {
-                return onDemandWakeEnabled
+                return IsSleepWakePolicyActive()
                     ? UiLanguage.T(" · 即将休眠", " · sleeping soon")
                     : UiLanguage.T(" · 即将停止", " · stopping soon");
             }
             if (remainingSec < 60.0)
             {
                 int secs = Math.Max(1, (int)Math.Ceiling(remainingSec));
-                return onDemandWakeEnabled
+                return IsSleepWakePolicyActive()
                     ? UiLanguage.T(" · " + secs + " 秒后休眠", " · sleeps in " + secs + "s")
                     : UiLanguage.T(" · " + secs + " 秒后停止", " · stops in " + secs + "s");
             }
             int mins = (int)Math.Ceiling(remainingSec / 60.0);
-            return onDemandWakeEnabled
+            return IsSleepWakePolicyActive()
                 ? UiLanguage.T(" · 约 " + mins + " 分钟后休眠", " · sleeps in ~" + mins + "m")
                 : UiLanguage.T(" · 约 " + mins + " 分钟后停止", " · stops in ~" + mins + "m");
         }
@@ -3903,7 +4045,7 @@ namespace BasaltLauncher
 
         private TrayServiceAction BuildTrayServiceAction()
         {
-            if (IsDisposed || Disposing || !onDemandWakeEnabled) return null;
+            if (IsDisposed || Disposing || !IsSleepWakePolicyActive()) return null;
             if (running)
             {
                 return new TrayServiceAction
@@ -3945,6 +4087,99 @@ namespace BasaltLauncher
             return null;
         }
 
+        private PublicProxyUpstreamTarget BuildPublicProxyUpstreamTarget()
+        {
+            bool standby = IsStandbySleeping();
+            bool live = running || standby;
+            if (!live)
+            {
+                return new PublicProxyUpstreamTarget
+                {
+                    Available = false,
+                    Port = 0,
+                    UnavailableReason = "Basalt local service is not running."
+                };
+            }
+            bool lanAuthActive = lanServiceStateKnown ? lanServiceShareEnabled : lanShareEnabled;
+            string internalKey = lanAuthActive ? ((lanServiceApiKey ?? lanApiKey ?? "").Trim()) : "";
+            return new PublicProxyUpstreamTarget
+            {
+                Available = true,
+                Port = ServerEndpoint.Port,
+                UpstreamApiKey = internalKey,
+                IsStandby = standby && !running
+            };
+        }
+
+        internal static Dictionary<string, object> SelectReportedModel(IList rows)
+        {
+            Dictionary<string, object> best = null;
+            int rank = -1;
+            foreach (object row in rows)
+            {
+                var item = row as Dictionary<string, object>;
+                if (item == null || string.IsNullOrWhiteSpace(Get(item, "id") as string)) continue;
+                string status = ReportedStatus(item);
+                int priority = status == "loaded" ? 4 : status == "loading" ? 3 :
+                    status == "unloaded" || status == "" ? 2 : 1;
+                if (priority > rank) { best = item; rank = priority; }
+            }
+            return best;
+        }
+
+        private static string ReportedStatus(object item)
+        {
+            return (Get(item, "status") as string ?? Str(Get(item, "status"), "value")).Trim().ToLowerInvariant();
+        }
+
+        internal static string ShareableModelId(ServerState state, bool lazy)
+        {
+            if (state == null || (!string.IsNullOrEmpty(state.Status) &&
+                !IsReadyForLaunch(state.Status, state.Asleep, lazy))) return "";
+            return (state.ModelId ?? "").Trim();
+        }
+
+        private string SharingModel()
+        {
+            if (running) return ShareableModelId(lastState, lazyLaunch);
+            return IsStandbySleeping() || stoppingToStandby ? lastReportedModel : "";
+        }
+
+        private void StopIdleLan()
+        {
+            var old = idleLan;
+            idleLan = null;
+            idleLanAddress = idleLanKey = null;
+            if (old != null) old.Dispose();
+        }
+
+        private void SyncIdleLan()
+        {
+            if (!initialRefreshComplete || running || IsOnDemandProxyActive() || !lanShareEnabled ||
+                IsDisposed || Disposing || unreadableLanKey || LanShareNetwork.KeyProblem(lanApiKey) != null)
+            {
+                StopIdleLan();
+                return;
+            }
+            if (busy) return;
+            if (idleLan != null && idleLan.ListenPort == ServerEndpoint.Port && idleLanKey == lanApiKey &&
+                DateTime.UtcNow < nextLanCheck) return;
+            nextLanCheck = DateTime.UtcNow.AddSeconds(10);
+            string address = LanShareNetwork.PrimaryIPv4();
+            if (idleLan != null && idleLan.ListenPort == ServerEndpoint.Port && idleLanKey == lanApiKey &&
+                idleLanAddress == address) return;
+            StopIdleLan();
+            IPAddress ip;
+            if (!IPAddress.TryParse(address, out ip) || !ServerEndpoint.IsFree(ServerEndpoint.Port)) return;
+            try
+            {
+                idleLan = PublicApiProxy.CreateIdleLan(ip, ServerEndpoint.Port, lanApiKey);
+                idleLanAddress = address;
+                idleLanKey = lanApiKey;
+            }
+            catch (SocketException) { StopIdleLan(); }
+        }
+
         private void UpdateLanShareButton()
         {
             if (lanShareButton == null)
@@ -3952,13 +4187,28 @@ namespace BasaltLauncher
                 return;
             }
             bool standbyProxy = IsStandbySleeping() || stoppingToStandby;
-            bool known = (running || standbyProxy) && lanServiceStateKnown;
-            bool effective = known && lanServiceShareEnabled;
-            bool pending = known ? lanServiceShareEnabled != lanShareEnabled : lanShareEnabled;
+            SyncIdleLan();
+            bool known = idleLan != null || ((running || standbyProxy) && lanServiceStateKnown);
+            bool effective = idleLan != null || (known && lanServiceShareEnabled);
+            bool pending = effective != lanShareEnabled;
             bool lanClosing = effective && pending;
             bool lanWaiting = pending && !effective;
 
-            lanShareButton.Text = UiLanguage.T("局域网共享", "LAN sharing");
+            if (cloudflareTunnelManager != null)
+            {
+                cloudflareTunnelManager.UpdateModelStandby(standbyProxy && !running);
+            }
+            CloudflareTunnelStatusSnapshot tunnelSnap = cloudflareTunnelManager != null
+                ? cloudflareTunnelManager.StatusSnapshot()
+                : new CloudflareTunnelStatusSnapshot();
+            bool tunnelConnected = tunnelSnap.State == CloudflareTunnelState.Connected;
+            bool tunnelBusy = tunnelSnap.State == CloudflareTunnelState.Preparing ||
+                tunnelSnap.State == CloudflareTunnelState.Connecting ||
+                tunnelSnap.State == CloudflareTunnelState.Verifying ||
+                tunnelSnap.State == CloudflareTunnelState.Reconnecting ||
+                tunnelSnap.State == CloudflareTunnelState.Disconnecting;
+
+            lanShareButton.Text = UiLanguage.T("网络共享", "Network sharing");
 
             string lanText;
             if (effective && !pending) lanText = UiLanguage.T("局域网已开启", "LAN on");
@@ -3966,19 +4216,41 @@ namespace BasaltLauncher
             else if (lanWaiting) lanText = UiLanguage.T("局域网待应用", "LAN pending");
             else lanText = UiLanguage.T("局域网已关闭", "LAN off");
 
-            lanShareButton.AccessibleName = lanText;
+            string tunnelText;
+            if (tunnelConnected)
+            {
+                tunnelText = tunnelSnap.ModelStandby
+                    ? UiLanguage.T("公网隧道已连接（模型待命）", "Public Tunnel connected (standby)")
+                    : UiLanguage.T("公网隧道已连接", "Public Tunnel connected");
+            }
+            else if (tunnelSnap.State == CloudflareTunnelState.Reconnecting)
+                tunnelText = UiLanguage.T("公网隧道正在重连", "Public Tunnel reconnecting");
+            else if (tunnelSnap.BackgroundChecking)
+                tunnelText = UiLanguage.T("公网隧道已连接，公网暂不可用", "Public Tunnel connected, public access pending");
+            else if (tunnelSnap.State == CloudflareTunnelState.Verifying)
+                tunnelText = UiLanguage.T("公网隧道已连接，正在验证公网访问", "Public Tunnel connected, verifying access");
+            else if (tunnelBusy)
+                tunnelText = UiLanguage.T("公网隧道连接中", "Public Tunnel connecting");
+            else if (tunnelSnap.State == CloudflareTunnelState.Failed)
+                tunnelText = UiLanguage.T("公网隧道连接失败", "Public Tunnel failed");
+            else
+                tunnelText = UiLanguage.T("公网隧道未连接", "Public Tunnel off");
 
-            if (effective && !pending)
+            lanShareButton.AccessibleName = lanText + " · " + tunnelText;
+
+            bool anyActive = (effective && !pending) || tunnelConnected;
+            bool anyPending = lanWaiting || lanClosing || tunnelBusy;
+            if (anyActive)
             {
                 lanShareButton.BadgeText = UiLanguage.T("开", "ON");
                 lanShareButton.BadgeColor = DashboardPalette.Green;
             }
-            else if (lanClosing)
+            else if (lanClosing && !tunnelBusy)
             {
                 lanShareButton.BadgeText = UiLanguage.T("待关闭", "Off");
                 lanShareButton.BadgeColor = DashboardPalette.Warning;
             }
-            else if (lanWaiting)
+            else if (anyPending)
             {
                 lanShareButton.BadgeText = UiLanguage.T("待", "···");
                 lanShareButton.BadgeColor = DashboardPalette.Warning;
@@ -3997,7 +4269,7 @@ namespace BasaltLauncher
                 var lanPage = lanBranch.Stack[0].Page as LanShareForm;
                 if (lanPage != null && !lanPage.IsDisposed)
                 {
-                    lanPage.SyncServiceStatus(running || standbyProxy, effective, known, ServerEndpoint.Port, modelId);
+                    lanPage.SyncServiceStatus(running || standbyProxy, effective, known, ServerEndpoint.Port, SharingModel(), standbyProxy && !running, idleLanAddress);
                 }
             }
         }
@@ -4014,11 +4286,11 @@ namespace BasaltLauncher
         {
             bool standbyProxy = IsStandbySleeping() || stoppingToStandby;
             bool known = (running || standbyProxy) && lanServiceStateKnown;
-            bool active = known && lanServiceShareEnabled;
-            string key = active ? ((lanServiceApiKey ?? lanApiKey ?? "").Trim()) : "";
-            string model = !string.IsNullOrWhiteSpace(modelId)
-                ? modelId.Trim()
-                : (selectedModelAlias ?? "").Trim();
+            bool active = idleLan != null || (known && lanServiceShareEnabled);
+            string key = active ? ((idleLanKey ?? lanServiceApiKey ?? lanApiKey ?? "").Trim()) : "";
+            ServerState snapshot = running ? lastState : null;
+            string model = running ? ShareableModelId(snapshot, lazyLaunch) : SharingModel();
+            bool details = snapshot != null && model.Length > 0;
             string hostName = "";
             try { hostName = Environment.MachineName; } catch { }
             return new LanCompanionState
@@ -4026,6 +4298,11 @@ namespace BasaltLauncher
                 ApiPort = ServerEndpoint.Port,
                 ApiKey = key,
                 ModelName = model,
+                ModelContext = details ? snapshot.Context : 0,
+                SupportsVision = details ? snapshot.Vision : null,
+                SupportsTools = details ? snapshot.Tools : null,
+                SupportsReasoning = details ? (snapshot.Reasoning ??
+                    (snapshot.SupportedReasoningEfforts != null ? (bool?)true : null)) : null,
                 Running = running || standbyProxy,
                 LanActive = active,
                 HostName = hostName
@@ -4052,9 +4329,7 @@ namespace BasaltLauncher
                 if (!Visible) Show();
                 if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                 Activate();
-                string currentModel = !string.IsNullOrWhiteSpace(modelId)
-                    ? modelId.Trim()
-                    : (selectedModelAlias ?? "").Trim();
+                string currentModel = SharingModel();
                 using (var dialog = new LanPairDialog(request, currentModel))
                 {
                     allow = dialog.ShowDialog(this) == DialogResult.OK;
@@ -4073,7 +4348,7 @@ namespace BasaltLauncher
 
         private void SyncLanCompanionService(bool lanActive)
         {
-            string activeKey = (lanServiceApiKey ?? lanApiKey ?? "").Trim();
+            string activeKey = (idleLanKey ?? lanServiceApiKey ?? lanApiKey ?? "").Trim();
             bool shouldRun = lanActive && activeKey.Length > 0 && !IsDisposed && !Disposing;
             LanCompanionService toDispose = null;
             lock (lanCompanionGate)
@@ -4087,6 +4362,8 @@ namespace BasaltLauncher
                         try
                         {
                             lanCompanion = new LanCompanionService(BuildLanCompanionState);
+                            lanCompanion.KaeloRoute = (id, nonce) => cloudflareTunnelManager == null
+                                ? null : cloudflareTunnelManager.KaeloRoute(id, nonce);
                         }
                         catch
                         {
@@ -4496,6 +4773,7 @@ namespace BasaltLauncher
             finally
             {
                 engineTuningOpening = false;
+                RefreshEffectiveParamsChip(true);
             }
         }
 
@@ -4645,6 +4923,7 @@ namespace BasaltLauncher
                 deviceSummaryLabel.BackColor = Color.Transparent;
                 deviceSummaryLabel.ForeColor = DashboardPalette.Muted;
             }
+            if (effectiveParamsChip != null) effectiveParamsChip.Invalidate();
             if (footerLabel != null) footerLabel.BackColor = Color.Transparent;
             if (detailLabel != null) detailLabel.ForeColor = DashboardPalette.Muted;
             if (prefillNoteLabel != null) prefillNoteLabel.ForeColor = DashboardPalette.Muted;
@@ -4733,6 +5012,7 @@ namespace BasaltLauncher
                         }
                         int previousAutoStopSec = EffectiveAutoStopSeconds();
                         bool previousWake = onDemandWakeEnabled;
+                        bool previousSleepWakePolicy = IsSleepWakePolicyActive();
                         openWebOnStart = saved.SelectedOpenWebOnStart;
                         onDemandWakeEnabled = saved.SelectedOnDemandWake;
                         if (saved.SelectedAutoStopSeconds != previousAutoStopSec)
@@ -4740,7 +5020,8 @@ namespace BasaltLauncher
                             LoadAutoStopPreference();
                             lastServiceActivityUtc = DateTime.UtcNow;
                         }
-                        if (onDemandWakeEnabled != previousWake)
+                        bool sleepWakePolicyChanged = IsSleepWakePolicyActive() != previousSleepWakePolicy;
+                        if (onDemandWakeEnabled != previousWake || sleepWakePolicyChanged)
                         {
                             ApplyOnDemandWakePreferenceChange();
                         }
@@ -5547,13 +5828,164 @@ namespace BasaltLauncher
                 ? Contexts[selectedContext].Tokens : ContextPresets.EffectiveTokens(info, selectedContext);
         }
 
+        internal static string FormatReserveMib(int mib)
+        {
+            if (mib <= 0) return "0";
+            if (mib % 1024 == 0) return (mib / 1024).ToString(CultureInfo.InvariantCulture) + "G";
+            return mib.ToString(CultureInfo.InvariantCulture) + "M";
+        }
+
+        internal static string[] EffectiveParameterValues(EngineTuning profile, long requestedContext,
+            bool isRunning, ServerState state, int port)
+        {
+            bool missing = profile == null;
+            EngineTuning effective = profile ?? new EngineTuning();
+            bool liveContext = isRunning && state != null && state.Context > 0;
+            long context = liveContext ? state.Context : requestedContext;
+            long parallel = isRunning && state != null && state.MaxRunningSlots > 0
+                ? state.MaxRunningSlots : Math.Max(1, effective.MaxRunning);
+            string contextText = context > 0 ? ContextPresets.FormatTokens(context) : "";
+            if (string.IsNullOrEmpty(contextText) && context > 0)
+                contextText = context.ToString(CultureInfo.InvariantCulture);
+            string kv = missing || string.IsNullOrWhiteSpace(effective.Kv) ? "—" : effective.Kv;
+            string par = missing && !(isRunning && state != null && state.MaxRunningSlots > 0)
+                ? "—" : parallel.ToString(CultureInfo.InvariantCulture);
+            string spec = missing ? "—"
+                : (effective.Spec < 0 ? UiLanguage.T("默认", "Default")
+                    : (effective.Spec == 0 ? UiLanguage.T("关", "Off")
+                        : effective.Spec.ToString(CultureInfo.InvariantCulture)));
+            return new[] { kv, string.IsNullOrEmpty(contextText) ? "—" : contextText, par, spec,
+                missing ? "—" : FormatReserveMib(effective.VramReserveMib),
+                Math.Max(0, port).ToString(CultureInfo.InvariantCulture) };
+        }
+
+        private void CloseEffectiveParamsPopup()
+        {
+            EffectiveParamsPopup open = effectiveParamsPopup;
+            effectiveParamsPopup = null;
+            if (open != null && !open.IsDisposed)
+            {
+                try { open.Close(); } catch { }
+            }
+        }
+
+        private void ShowEffectiveParamsChipPopup()
+        {
+            if (effectiveParamsPopup != null && !effectiveParamsPopup.IsDisposed && effectiveParamsPopup.Visible)
+            {
+                CloseEffectiveParamsPopup();
+                return;
+            }
+            string[] values = effectiveParamsDetails ?? new[] { "—", "—", "—", "—", "—", "—" };
+            string title = running
+                ? UiLanguage.T("运行中 · 当前生效参数", "Running · Effective parameters")
+                : UiLanguage.T("未运行 · 当前生效配置", "Not running · Effective configuration");
+            string[] labels =
+            {
+                UiLanguage.T("KV 格式", "KV format"),
+                UiLanguage.T("上下文 Token", "Context tokens"),
+                UiLanguage.T("最大并发", "Max parallel"),
+                UiLanguage.T("投机解码", "Speculative decode"),
+                UiLanguage.T("显存预留", "VRAM reserve"),
+                UiLanguage.T("实际监听端口", "Listening port")
+            };
+            string note = running
+                ? UiLanguage.T("上下文与并发显示服务实时值", "Context and parallelism show live service values")
+                : UiLanguage.T("服务未运行，显示下次启动使用的配置", "Service is stopped; showing saved settings for next start");
+            var popup = new EffectiveParamsPopup(effectiveParamsChip, title, labels, values, note);
+            effectiveParamsPopup = popup;
+            popup.FormClosed += delegate
+            {
+                if (ReferenceEquals(effectiveParamsPopup, popup)) effectiveParamsPopup = null;
+            };
+            popup.Show(this);
+        }
+
+        private void RefreshEffectiveParamsChip(bool forceProfile = false)
+        {
+            if (effectiveParamsChip == null || effectiveParamsChip.IsDisposed) return;
+            string key = (root ?? "") + "|" + (selectedModelPath ?? "") + "|" +
+                (selectedModelAlias ?? "") + "|" + selectedContext;
+            if (forceProfile || !string.Equals(effectiveParamsKey, key, StringComparison.Ordinal))
+            {
+                effectiveParamsKey = key;
+                effectiveParamsProfile = null;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(root) && !string.IsNullOrWhiteSpace(selectedModelPath) &&
+                        File.Exists(selectedModelPath))
+                    {
+                        string preset = Path.Combine(root, Contexts[selectedContext].Config);
+                        effectiveParamsProfile = File.Exists(preset)
+                            ? EngineTuning.LoadForLaunchEvidence(root, selectedModelPath, selectedModelAlias, preset)
+                            : EngineTuning.Load(root, selectedModelPath, selectedModelAlias);
+                    }
+                }
+                catch { effectiveParamsProfile = null; }
+            }
+            long requested = effectiveParamsProfile == null
+                ? 0 : SelectedTokens(effectiveParamsProfile.ModelInfo);
+            int port = Math.Max(0, ServerEndpoint.Port);
+            string[] next = EffectiveParameterValues(effectiveParamsProfile, requested,
+                running, lastState, port);
+            bool changed = effectiveParamsValues == null || effectiveParamsValues.Length != next.Length;
+            if (!changed)
+            {
+                for (int i = 0; i < next.Length; i++)
+                    if (!string.Equals(effectiveParamsValues[i], next[i], StringComparison.Ordinal)) { changed = true; break; }
+            }
+            if (!changed && !forceProfile) return;
+            effectiveParamsValues = next;
+
+            bool hasModel = effectiveParamsProfile != null;
+            effectiveParamsChip.DisplayText = UiLanguage.T("生效参数 ›", "Params ›");
+
+            bool liveContext = running && lastState != null && lastState.Context > 0;
+            long context = liveContext ? lastState.Context : requested;
+            string contextDetail = context > 0
+                ? context.ToString("N0", CultureInfo.InvariantCulture) + " tokens" +
+                    (next[1] != "—" ? "（" + next[1] + "）" : "")
+                : "—";
+            string specDetail = !hasModel ? "—"
+                : (effectiveParamsProfile.Spec < 0
+                    ? UiLanguage.T("跟随引擎（不写入 spec）", "Follow engine (omit spec)")
+                    : (effectiveParamsProfile.Spec == 0
+                        ? UiLanguage.T("关闭", "Off")
+                        : effectiveParamsProfile.Spec.ToString(CultureInfo.InvariantCulture) +
+                            (effectiveParamsProfile.SuffixDraft > 0
+                                ? UiLanguage.T("（草稿 " + effectiveParamsProfile.SuffixDraft + "）",
+                                    " (draft " + effectiveParamsProfile.SuffixDraft + ")")
+                                : "")));
+            string reserveDetail = !hasModel ? "—"
+                : Math.Max(0, effectiveParamsProfile.VramReserveMib).ToString(CultureInfo.InvariantCulture) + " MiB";
+            effectiveParamsDetails = new[]
+            {
+                next[0], contextDetail, next[2], specDetail, reserveDetail,
+                port.ToString(CultureInfo.InvariantCulture)
+            };
+
+            string tip = UiLanguage.T("点击查看当前生效参数", "Click to view effective parameters");
+            effectiveParamsTip = tip;
+            effectiveParamsChip.AccessibleName = UiLanguage.T("当前生效参数 ", "Effective parameters ") +
+                string.Join(", ", next);
+            effectiveParamsChip.AccessibleDescription = tip;
+            if (footerTip != null) footerTip.SetToolTip(effectiveParamsChip, tip);
+            if (effectiveParamsPopup != null && !effectiveParamsPopup.IsDisposed && effectiveParamsPopup.Visible)
+                CloseEffectiveParamsPopup();
+            if (mainLayoutReady && IsHandleCreated && !busy)
+            {
+                ApplyResponsiveLayout();
+            }
+            effectiveParamsChip.Invalidate();
+        }
+
         private void UpdateContextSelection()
         {
             if (contextChip == null)
             {
                 return;
             }
-            BasaltModelInfo info = ContextPresets.Inspect(selectedModelPath);
+            BasaltModelInfo info = BasaltModelInspector.InspectCached(selectedModelPath);
             int corrected = CorrectSelectedContext(info);
             if (corrected != selectedContext)
             {
@@ -5564,6 +5996,7 @@ namespace BasaltLauncher
                 selectedContext, liveContextTokens);
             contextChip.Invalidate();
             UpdateReasoningSelection(false);
+            RefreshEffectiveParamsChip();
         }
 
         private void CloseReasoningPopup()
@@ -5624,7 +6057,7 @@ namespace BasaltLauncher
         private void UpdateReasoningSelection(bool showFallbackNotice)
         {
             if (reasoningChip == null || reasoningChip.IsDisposed) return;
-            BasaltModelInfo info = ContextPresets.Inspect(selectedModelPath);
+            BasaltModelInfo info = BasaltModelInspector.InspectCached(selectedModelPath);
             ReasoningCapabilities caps = ReasoningEffort.ResolveCapabilities(root, info, selectedModelAlias);
             bool hasModel = info != null && info.Valid;
             string saved = hasModel ? (selectedReasoningEffort ?? "") : "";
@@ -6180,7 +6613,7 @@ namespace BasaltLauncher
                     {
                         StopOnDemandProxy();
                     }
-                    else if (!onDemandWakeEnabled && IsOnDemandProxyActive())
+                    else if (!IsSleepWakePolicyActive() && IsOnDemandProxyActive())
                     {
                         StopOnDemandProxy();
                     }
@@ -6302,6 +6735,7 @@ namespace BasaltLauncher
                 lastServiceActivityUtc = activeProxy.LastActivityUtc;
             }
             modelId = state.ModelId;
+            lastReportedModel = ShareableModelId(state, lazyLaunch);
             bool completed = lastState != null && lastState.CompletedRequests != state.CompletedRequests;
             if (state.DecodeLive)
             {
@@ -7331,6 +7765,7 @@ namespace BasaltLauncher
         private void SetOperationBusy(bool value)
         {
             busy = value;
+            if (!value && !running && initialRefreshComplete && !IsDisposed && !Disposing) UpdateLanShareButton();
             if (settingsButton != null) settingsButton.Enabled = !value;
             if (autoStopButton != null) autoStopButton.Enabled = !value;
             if (lanShareButton != null) lanShareButton.Enabled = !value;
@@ -9218,7 +9653,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         UiLanguage.T("正在启动引擎", "Starting engine"),
                         UiLanguage.T("环境检查已通过，正在启动引擎", "Environment checked; starting the engine"), true);
                     lastServiceActivityUtc = DateTime.UtcNow;
-                    bool useProxyMode = onDemandWakeEnabled && StartupLaunchOverride == null;
+                    StopIdleLan();
+                    bool useProxyMode = IsSleepWakePolicyActive() && StartupLaunchOverride == null;
                     if (useProxyMode)
                     {
                         if (!EnsureOnDemandProxyRunning())
@@ -9228,7 +9664,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                                     "Could not bind the on-demand wake proxy on port " + ServerEndpoint.Port + "."));
                         }
                     }
-                    else if (!onDemandWakeEnabled)
+                    else if (!IsSleepWakePolicyActive())
                     {
                         StopOnDemandProxy();
                         engineInternalPort = 0;
@@ -9777,7 +10213,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 return;
             }
             stopReasonHint = "auto_stop";
-            bool wantStandby = onDemandWakeEnabled && !NeedsSetup();
+            bool wantStandby = IsSleepWakePolicyActive() && !NeedsSetup();
             if (AutoStopActionOverride != null) await AutoStopActionOverride();
             else await StopServiceAsync(wantStandby);
             stopReasonHint = "manual_stop";
@@ -9874,7 +10310,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             RunHistoryRecorder stoppedRun;
             lock (runHistoryGate)
                 stoppedRun = !enterStandby && stopReasonHint == "manual_stop" ? runHistoryRecorder : null;
-            stoppingToStandby = enterStandby && onDemandWakeEnabled;
+            stoppingToStandby = enterStandby && IsSleepWakePolicyActive();
             SetOperationBusy(true);
             try
             {
@@ -9914,7 +10350,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 loaded = false;
                 requestBusy = false;
                 ClearAppliedReasoningState();
-                if (enterStandby && onDemandWakeEnabled && !NeedsSetup())
+                if (enterStandby && IsSleepWakePolicyActive() && !NeedsSetup())
                 {
                     EnsureOnDemandProxyRunning();
                 }
@@ -9979,7 +10415,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private void PreserveOrClearLanStateForStop(bool preserveLanStandby)
         {
-            if (preserveLanStandby && onDemandWakeEnabled && IsOnDemandProxyActive())
+            if (preserveLanStandby && IsSleepWakePolicyActive() && IsOnDemandProxyActive())
             {
                 // Proxy keeps listening during standby; keep LAN companion
                 // service and topology state alive so phone presence survives.
@@ -10432,10 +10868,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             try
             {
-                string folder = SetupWizardForm.FindModelsFolder(root, false);
-                if (Directory.Exists(folder))
+                List<string> folders = ModelDirectories.GetScanFolders(root, null, false);
+                for (int fi = 0; fi < folders.Count; fi++)
                 {
-                    string[] files = Directory.GetFiles(folder, "*.basalt");
+                    if (!Directory.Exists(folders[fi])) continue;
+                    string[] files = Directory.GetFiles(folders[fi], "*.basalt");
                     Array.Sort(files, StringComparer.OrdinalIgnoreCase);
                     foreach (string file in files)
                     {
@@ -10554,21 +10991,48 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 SetError("模型路径无效，无法切换。");
                 return;
             }
-            BasaltModelInfo info;
+            UiSyncContext.Ensure();
+            string targetRoot = root, version = localBasaltVersion;
+            string oldPath = selectedModelPath, oldAlias = selectedModelAlias;
+            int revision = navigationRevision;
+            SetOperationBusy(true);
             try
             {
-                info = ContextPresets.Inspect(path);
+                await Task.Yield();
+                var check = await Task.Run(delegate
+                {
+                    var metadata = BasaltModelInspector.InspectFresh(path);
+                    if (string.IsNullOrWhiteSpace(version))
+                    {
+                        try { version = BasaltUpdateChecker.ReadLocalVersion(targetRoot); }
+                        catch { }
+                    }
+                    var channel = string.IsNullOrWhiteSpace(targetRoot) ? null :
+                        EngineChannelDetector.Detect(targetRoot, false);
+                    return new { Info = metadata, Validation = ModelValidation.Describe(
+                        metadata, targetRoot, path, version, channel) };
+                });
+                if (IsDisposed || Disposing || revision != navigationRevision || root != targetRoot ||
+                    selectedModelPath != oldPath || selectedModelAlias != oldAlias) return;
+                await ApplyCheckedModelAsync(path, alias, check.Info, check.Validation);
             }
             catch (Exception ex)
             {
-                info = new BasaltModelInfo
-                {
-                    Path = path, Valid = false, Problem = BasaltModelProblem.ReadFailed,
-                    Error = ex.Message, ProblemFile = Path.GetFileName(path)
-                };
+                if (!IsDisposed && !Disposing) SetError("切换模型失败：" + ex.Message);
             }
-            ModelValidationResult switchCheck = ModelValidation.Describe(info, root, path,
-                ValidationEngineVersion(), ValidationEngineChannel());
+            finally
+            {
+                if (!IsDisposed && !Disposing)
+                {
+                    SetOperationBusy(false);
+                    SetContextButtonsEnabled(true);
+                }
+            }
+        }
+
+        private async Task ApplyCheckedModelAsync(string path, string alias, BasaltModelInfo info,
+            ModelValidationResult switchCheck)
+        {
             if (!switchCheck.Usable)
             {
                 ShowModelValidationFailure(switchCheck, "无法切换模型");
@@ -10671,7 +11135,6 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
             bool unexpectedShown = false;
             Exception unexpected = null;
-            SetOperationBusy(true);
             try
             {
                 if (wasRunning) ShowServiceRestart(false);
@@ -10857,9 +11320,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             finally
             {
-                // Keep the serial lock until any restoration has completed.
-                SetOperationBusy(false);
-                SetContextButtonsEnabled(true);
+                if (!IsDisposed && !Disposing) SetContextButtonsEnabled(true);
             }
             if (unexpected != null && !unexpectedShown)
             {
@@ -10953,32 +11414,72 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             modelPickerOpening = true;
             try
             {
+                string menuRoot = root;
                 string currentPath = GetCurrentModelPath();
                 string currentAlias = selectedModelAlias ?? modelId;
                 List<SetupModelEntry> preloaded;
                 bool hadBasaltFile;
-                if (!SetupWizardForm.TryGetCachedModels(root, out preloaded, out hadBasaltFile))
+                if (!SetupWizardForm.TryGetCachedModels(menuRoot, out preloaded, out hadBasaltFile))
                 {
                     await Task.Run(delegate
                     {
-                        string folder = SetupWizardForm.FindModelsFolder(root, false);
                         hadBasaltFile = false;
-                        if (!string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder))
+                        try
                         {
-                            try
+                            List<string> scanFolders = ModelDirectories.GetScanFolders(menuRoot, null, false);
+                            for (int fi = 0; fi < scanFolders.Count && !hadBasaltFile; fi++)
                             {
-                                foreach (string p in Directory.GetFiles(folder, "*.basalt", SearchOption.TopDirectoryOnly))
+                                if (!Directory.Exists(scanFolders[fi])) continue;
+                                foreach (string p in Directory.GetFiles(scanFolders[fi], "*.basalt", SearchOption.TopDirectoryOnly))
                                 {
                                     hadBasaltFile = true;
                                     break;
                                 }
                             }
-                            catch { }
                         }
-                        preloaded = SetupWizardForm.ScanModels(root);
+                        catch { }
+                        preloaded = SetupWizardForm.ScanModels(menuRoot);
                     });
                     if (IsDisposed || Disposing || navRevision != navigationRevision) return;
                 }
+                if (busy || anchor.IsDisposed || !anchor.Visible || root != menuRoot) return;
+                int count = preloaded.Count;
+                var labels = new string[count + 1];
+                var details = new string[count + 1];
+                int selected = -1;
+                for (int i = 0; i < count; i++)
+                {
+                    var entry = preloaded[i];
+                    labels[i] = entry.ToString();
+                    details[i] = Path.GetDirectoryName(entry.Path) ?? "";
+                    if (string.Equals(entry.Path, currentPath, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(entry.Alias, currentAlias, StringComparison.OrdinalIgnoreCase)) selected = i;
+                }
+                labels[count] = UiLanguage.T("管理模型目录…", "Manage model folders…");
+                details[count] = "";
+                OptionPopup.ShowToggle(anchor, labels, details, selected, async delegate(int index)
+                {
+                    if (index < 0 || index > count || busy || IsDisposed || Disposing ||
+                        navigationRevision != navRevision || root != menuRoot) return;
+                    if (index == count)
+                        await ManageModelFoldersAsync(currentPath, currentAlias, preloaded, hadBasaltFile);
+                    else
+                        await SwitchModelAsync(preloaded[index].Path, preloaded[index].Alias);
+                }, this);
+            }
+            finally
+            {
+                modelPickerOpening = false;
+            }
+        }
+
+        private async Task ManageModelFoldersAsync(string currentPath, string currentAlias,
+            List<SetupModelEntry> preloaded, bool hadBasaltFile)
+        {
+            if (modelPickerOpening || busy) return;
+            modelPickerOpening = true;
+            try
+            {
                 using (var picker = new ModelPickerForm(currentPath,
                     currentAlias, root, preloaded, hadBasaltFile))
                 {
@@ -11007,6 +11508,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             modelNoticeFolder = SetupWizardForm.FindModelsFolder(root, false);
                             nextModelCheckUtc = DateTime.MinValue;
                             RefreshUpdateNotice();
+                            NotifyModelLibraryEngineChanged();
                         }
                     }
                 }
@@ -12890,6 +13392,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
                 var engineSpeed = new DownloadSpeedMonitor();
                 engineSpeed.Reset(0);
+                bool preparing = true;
                 Action<int, long, long> progress = delegate(int percent, long received, long total)
                 {
                     if (IsDisposed)
@@ -12900,6 +13403,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     {
                         BeginInvoke(new Action(delegate
                         {
+                            if (!preparing || !updateInProgress) return;
                             engineSpeed.Report(received);
                             DownloadSlowState slow = engineSpeed.Evaluate(percent >= 0, received >= 0);
                             UpdateDownloadProgress(percent, received, total,
@@ -12921,25 +13425,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     {
                         BeginInvoke(new Action(delegate
                         {
-                            string text = "第 " + update.Step + " / " + SetupSteps.Count +
-                                " 步 · " + (string.IsNullOrWhiteSpace(update.Action)
-                                    ? SetupSteps.Action(update.Step) : update.Action);
-                            if (!string.IsNullOrWhiteSpace(update.Component))
-                            {
-                                text += " · " + update.Component;
-                            }
-                            if (update.Slow)
-                            {
-                                footerLabel.Text = "下载较慢。可换网络或开启加速后重试。";
-                                footerLabel.ForeColor = Color.FromArgb(224, 158, 126);
-                            }
-                            else
-                            {
-                                footerLabel.Text = "正在配置 Python 与 CUDA 环境…";
-                                footerLabel.ForeColor = DashboardPalette.Warning;
-                            }
-                            detailLabel.Text = text;
-                            TrayHost.Update(this, text);
+                            if (preparing && updateInProgress) ShowEngineEnvironmentProgress(update);
                         }));
                     }
                     catch
@@ -12947,10 +13433,18 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     }
                 };
 
-                prepared = await Task.Run(
-                    () => community != null ? BasaltUpdater.PrepareCommunity(community, progress, root, dependencies, cancelToken) :
-                    BasaltUpdater.PrepareForChannel(tag, progress, root, dependencies, cancelToken,
-                        EngineWriteKind.OfficialUpdate));
+                try
+                {
+                    prepared = await Task.Run(
+                        () => community != null ? BasaltUpdater.PrepareCommunity(community, progress, root, dependencies, cancelToken) :
+                        BasaltUpdater.PrepareForChannel(tag, progress, root, dependencies, cancelToken,
+                            EngineWriteKind.OfficialUpdate));
+                }
+                finally
+                {
+                    preparing = false;
+                    environmentWatch.Reset();
+                }
 
                 updateCancelAllowed = false;
                 if (closeAfterUpdateCancel)
@@ -12966,6 +13460,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 if (wasRunning)
                 {
                     TrayHost.RestoreIfBackground();
+                    updateButton.Text = UiLanguage.T("Basalt 停服中…", "Basalt Stop…");
+                    footerLabel.Text = UiLanguage.T("环境已就绪，正在停止旧服务…", "Environment ready. Stopping service…");
                     SetUpdateBusy("正在停止旧服务", "更新完成后会自动重启 " +
                         Contexts[selectedContext].Label + "。");
                     stopReasonHint = "restart";
@@ -12983,6 +13479,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
                 SetUpdateBusy("正在安装更新", "正在替换 " + tag + " 引擎文件…");
                 updateButton.Text = "Basalt 安装中…";
+                footerLabel.Text = UiLanguage.T("正在安装引擎 ", "Installing engine ") + tag;
                 TrayHost.Update(this, updateButton.Text);
                 await Task.Run(() => BasaltUpdater.Install(
                     prepared,
@@ -13174,10 +13671,36 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             ApplyResponsiveLayout();
         }
 
+        private void ShowEngineEnvironmentProgress(SetupProgressUpdate update)
+        {
+            string step = SetupSteps.Clamp(update.Step) + "/" + SetupSteps.Count;
+            string action = string.IsNullOrWhiteSpace(update.Action) ? SetupSteps.Action(update.Step) : update.Action;
+            string text = UiLanguage.T("环境 ", "Setup ") + step + " · " + action;
+            if (!string.IsNullOrWhiteSpace(update.Component)) text += " · " + update.Component;
+            updateButton.Text = UiLanguage.T("Basalt 环境 ", "Basalt Env ") + step;
+            detailLabel.Text = text;
+            if (!environmentWatch.IsRunning) environmentWatch.Start();
+            environmentStatus = update.Slow ? UiLanguage.T("下载较慢 · ", "Slow download · ") + action : action;
+            footerLabel.Text = environmentStatus;
+            footerLabel.ForeColor = update.Slow ? Color.FromArgb(224, 158, 126) : DashboardPalette.Warning;
+            footerTip.SetToolTip(footerLabel, text);
+            TrayHost.Update(this, text);
+        }
+
         private void UpdateDownloadProgress(int percent, long received, long total, bool slow)
         {
             if (!updateInProgress)
             {
+                return;
+            }
+            if (percent >= 100)
+            {
+                updateButton.Text = UiLanguage.T("Basalt 校验中…", "Basalt Verify…");
+                detailLabel.Text = footerLabel.Text = UiLanguage.T("下载完成，正在校验并解压更新包…",
+                    "Download complete. Verifying and extracting package…");
+                footerLabel.ForeColor = DashboardPalette.Warning;
+                footerTip.SetToolTip(footerLabel, "");
+                TrayHost.Update(this, detailLabel.Text);
                 return;
             }
             string receivedText = (received / 1048576.0).ToString("0.0");
@@ -13372,7 +13895,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             UiSyncContext.Ensure();
             if (HasOpenPrimaryPage("lanShare"))
             {
-                NavigateToPrimary("lanShare", null, UiLanguage.T("局域网共享", "LAN sharing"), lanShareButton);
+                NavigateToPrimary("lanShare", null, UiLanguage.T("网络共享", "Network sharing"), lanShareButton);
                 return;
             }
             if (lanDialogOpening)
@@ -13395,18 +13918,28 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     UiPrompt.Show(this, lanCredentialWarning, "API Key 保护",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
-                bool actualKnown = running && lanServiceStateKnown;
+                UpdateLanShareButton();
+                bool actualKnown = (running || IsStandbySleeping()) && lanServiceStateKnown;
                 bool initialShare = actualKnown ? lanServiceShareEnabled : lanShareEnabled;
                 string key = actualKnown && lanServiceShareEnabled
                     ? (lanServiceApiKey ?? "")
                     : (lanShareEnabled ? (lanApiKey ?? "") : (lanApiKey ?? ""));
                 string initialKey = key;
-                using (var dialog = new LanShareForm(initialShare, key, running, modelId,
-                           ServerEndpoint.Port, actualKnown && lanServiceShareEnabled,
-                           actualKnown, GetLanCompanionService))
+                using (var dialog = new LanShareForm(initialShare, key, running || IsStandbySleeping(), SharingModel(),
+                           ServerEndpoint.Port, idleLan != null || (actualKnown && lanServiceShareEnabled),
+                           idleLan != null || actualKnown, GetLanCompanionService))
                 {
+                    if (cloudflareTunnelManager != null)
+                    {
+                        dialog.AttachTunnelManager(
+                            cloudflareTunnelManager,
+                            delegate { return running || IsStandbySleeping(); },
+                            delegate { return IsStandbySleeping(); },
+                            lastNetworkSharingTabIndex,
+                            delegate(int idx) { lastNetworkSharingTabIndex = idx; });
+                    }
                     DialogResult lanResult = await ShowPageForResultAsync(dialog, "lanShare",
-                        UiLanguage.T("局域网共享", "LAN sharing"), lanShareButton);
+                        UiLanguage.T("网络共享", "Network sharing"), lanShareButton);
                     if (lanResult != DialogResult.OK)
                     {
                         return;
@@ -13478,8 +14011,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
                     if (!wasRunning)
                     {
-                        // No service to restart: commit the saved startup choice,
-                        // but never claim it is already reachable.
+                        // Bind the authenticated LAN endpoint only after saving the key.
                         lanShareEnabled = dialog.ShareEnabled;
                         lanApiKey = pendingKey;
                         if (!SavePreferencesCore(keyChanged))
@@ -13509,11 +14041,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                                 : UiLanguage.T("局域网共享已关闭 · 休眠待命仅本机可访问",
                                     "LAN sharing is off · standby port is local-only"))
                             : (lanShareEnabled
-                                ? UiLanguage.T("局域网共享已保存 · 启动服务后生效",
-                                    "LAN sharing saved · start the service to apply")
+                                ? (idleLan != null
+                                    ? UiLanguage.T("局域网共享已开启 · 启动模型后即可调用 API", "LAN ready · start the model to use the API")
+                                    : UiLanguage.T("共享已保存，尚未监听。请检查局域网地址、端口和密钥。", "LAN saved but not listening. Check address, port and key."))
                                 : UiLanguage.T("局域网共享已关闭", "LAN sharing is off"));
                         footerLabel.ForeColor = lanShareEnabled
-                            ? DashboardPalette.Warning
+                            ? (idleLan != null || IsStandbySleeping() ? DashboardPalette.Green : DashboardPalette.Warning)
                             : Color.FromArgb(88, 101, 116);
                         if (shouldPrompt)
                         {
@@ -13524,8 +14057,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     }
 
                     SetOperationBusy(true);
+                    bool tunnelPausedForRestart = false;
                     try
                     {
+                        if (cloudflareTunnelManager != null && cloudflareTunnelManager.IsBusyOrActive)
+                        {
+                            cloudflareTunnelManager.PauseForServiceRestart();
+                            tunnelPausedForRestart = true;
+                        }
                         ShowServiceRestart(false);
                         stopReasonHint = "restart";
                         bool stopped = await StopServerInternalAsync();
@@ -13540,6 +14079,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             lanServiceStateKnown = previousServiceKnown && running;
                             lanServiceShareEnabled = previousServiceEnabled;
                             lanServiceApiKey = previousServiceKey;
+                            if (tunnelPausedForRestart && cloudflareTunnelManager != null)
+                            {
+                                cloudflareTunnelManager.ResumeAfterServiceRestart(running);
+                                tunnelPausedForRestart = false;
+                            }
                             UpdateLanShareButton();
                             SetError("停止服务失败，局域网共享设置未应用。旧服务仍在运行，当前共享状态" +
                                 (lanServiceStateKnown
@@ -13643,6 +14187,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         lanServiceStateKnown = true;
                         lanServiceShareEnabled = dialog.ShareEnabled;
                         lanServiceApiKey = dialog.ShareEnabled ? pendingKey : null;
+                        if (tunnelPausedForRestart && cloudflareTunnelManager != null)
+                        {
+                            cloudflareTunnelManager.ResumeAfterServiceRestart(true);
+                            tunnelPausedForRestart = false;
+                        }
                         UpdateLanShareButton();
                         footerLabel.Text = dialog.ShareEnabled
                             ? UiLanguage.T("局域网共享已开启 · 已通过监听与鉴权检查",
@@ -13655,6 +14204,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     }
                     finally
                     {
+                        if (tunnelPausedForRestart && cloudflareTunnelManager != null)
+                        {
+                            cloudflareTunnelManager.ResumeAfterServiceRestart(running && lanServiceStateKnown);
+                            tunnelPausedForRestart = false;
+                        }
                         SetOperationBusy(false);
                         SetContextButtonsEnabled(true);
                     }
@@ -14004,7 +14558,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 var models = ReadJson(baseUrl + "/v1/models", key, 1800);
                 var data = models == null ? null : AsList(Get(models, "data"));
                 if (data == null || data.Count == 0) return null;
-                var first = data[0] as Dictionary<string, object>;
+                var first = SelectReportedModel(data);
                 if (first == null) return null;
                 return new ServerState { ModelId = Str(first, "id") };
             }
@@ -14788,7 +15342,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     LogDebug("data null");
                     return null;
                 }
-                var first = data[0] as Dictionary<string, object>;
+                var first = SelectReportedModel(data);
                 if (first == null)
                 {
                     LogDebug("first null");
@@ -14805,7 +15359,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
                 var state = new ServerState();
                 state.ModelId = Str(first, "id");
-                state.Status = Str(Get(first, "status"), "value");
+                state.Status = ReportedStatus(first);
+                state.Vision = Get(first, "vision") as bool? ?? Get(first, "images") as bool? ??
+                    Get(first, "capabilities", "vision") as bool?;
+                state.Tools = Get(first, "supports_tools") as bool? ?? Get(first, "capabilities", "tools") as bool?;
+                state.Reasoning = Get(first, "supports_reasoning") as bool? ?? Get(first, "capabilities", "reasoning") as bool?;
                 state.LoadError = Str(Get(first, "status"), "error");
                 state.Asleep = Bool(first, "asleep");
                 state.Context = Long(Get(first, "meta"), "n_ctx");
@@ -15903,7 +16461,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     ? modelDisplayName
                     : (!string.IsNullOrWhiteSpace(selectedModelAlias) ? selectedModelAlias : Path.GetFileNameWithoutExtension(selectedModelPath));
                 BasaltModelInfo info = null;
-                try { info = ContextPresets.Inspect(selectedModelPath); } catch { }
+                try { info = BasaltModelInspector.InspectCached(selectedModelPath); } catch { }
                 SplitModelNameAndQuant(raw, info, out cachedModelBaseName, out cachedModelQuant);
                 if (string.IsNullOrEmpty(cachedModelBaseName)) cachedModelBaseName = raw;
             }
@@ -15923,6 +16481,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 ApplyResponsiveLayout();
             }
+            RefreshEffectiveParamsChip(true);
         }
 
         private string ModelSubtitleText()
@@ -16143,7 +16702,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 values.Add(new KeyValuePair<string, string>("auto_stop_seconds",
                     savedSec.ToString(CultureInfo.InvariantCulture)));
                 values.Add(new KeyValuePair<string, string>("on_demand_wake",
-                    onDemandWakeEnabled ? "1" : "0"));
+                    savedSec > 0 && onDemandWakeEnabled ? "1" : "0"));
                 values.Add(new KeyValuePair<string, string>("local_basalt_version",
                     localBasaltVersion ?? ""));
                 values.Add(new KeyValuePair<string, string>("last_engine_check_key", lastEngineCheckKey));
@@ -16176,6 +16735,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private void UpdateEndpointText()
         {
+            RefreshEffectiveParamsChip();
             if (settingsPage != null && !settingsPage.IsDisposed) settingsPage.RefreshAutomaticPort();
             if (addressLabel == null)
             {
@@ -16225,7 +16785,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             footerTip.SetToolTip(agentButton, UiLanguage.T("配置编程 Agent 接入", "Configure coding agents"));
             footerTip.SetToolTip(tuningButton, UiLanguage.T(
                 "调整模型显存与推理性能参数", "Tune VRAM and inference performance"));
-            footerTip.SetToolTip(lanShareButton, UiLanguage.T("局域网共享", "LAN sharing"));
+            footerTip.SetToolTip(effectiveParamsChip, effectiveParamsTip);
+            footerTip.SetToolTip(lanShareButton, UiLanguage.T("网络共享", "Network sharing"));
             if (sidebarToggle != null)
             {
                 string toggleLabel = sidebarCollapsed
@@ -16287,6 +16848,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             }
             if (modeLabel != null) modeLabel.Text = UiLanguage.T("本地推理", "Local inference");
             if (resourcesTitleLabel != null) resourcesTitleLabel.Text = UiLanguage.T("资源监控", "Resources");
+            RefreshEffectiveParamsChip(true);
             if (openButton != null) openButton.Text = UiLanguage.T("打开 Web UI", "Open Web UI");
             if (gpuTempMetric != null) gpuTempMetric.Text = UiLanguage.T("GPU 温度", "GPU Temp");
             if (gpuPowerMetric != null) gpuPowerMetric.Text = UiLanguage.T("GPU 功耗", "GPU Power");
@@ -16369,6 +16931,22 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     }
                 }
             }
+            if (pageBranches != null)
+            {
+                foreach (PageBranch branch in pageBranches.Values)
+                {
+                    if (branch == null) continue;
+                    for (int i = 0; i < branch.Stack.Count; i++)
+                    {
+                        PageEntry entry = branch.Stack[i];
+                        if (entry != null && entry.Page != null && !entry.Page.IsDisposed)
+                        {
+                            string refreshedTitle = DescribePageTitle(entry.Page);
+                            if (!string.IsNullOrWhiteSpace(refreshedTitle)) entry.Title = refreshedTitle;
+                        }
+                    }
+                }
+            }
             if (activePageEntry != null && pageTitleLabel != null)
             {
                 pageTitleLabel.Text = BuildBreadcrumb(ActiveBranch, activePageEntry);
@@ -16377,6 +16955,16 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             UpdateEndpointText();
             UpdateAutoStopButton();
             UpdateLanShareButton();
+            PageBranch cachedLanBranch;
+            if (pageBranches != null && pageBranches.TryGetValue("lanShare", out cachedLanBranch) &&
+                cachedLanBranch != null && cachedLanBranch.Stack.Count > 0)
+            {
+                var cachedLanPage = cachedLanBranch.Stack[0].Page as LanShareForm;
+                if (cachedLanPage != null && !cachedLanPage.IsDisposed)
+                {
+                    cachedLanPage.ApplyLanguage();
+                }
+            }
             UpdateSidebarToggleText();
             UpdatePinButtonText();
             UpdateStaticToolTips();
@@ -16438,6 +17026,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 {
                     try { proxy.Dispose(); } catch { }
                 }
+                if (cloudflareTunnelManager != null)
+                {
+                    try { cloudflareTunnelManager.Dispose(); } catch { }
+                    cloudflareTunnelManager = null;
+                }
+                StopIdleLan();
                 StopOnDemandProxy();
                 if (proxyEngineJob != null)
                 {
@@ -16522,7 +17116,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         internal sealed class ServerState
         {
-            public string ModelId = "Qwen4-35B-A3B";
+            public string ModelId = "";
+            public bool? Vision, Tools, Reasoning;
             public string Status = "";
             public string LoadError = "";
             public long CompletedRequests, Queued;
@@ -17786,6 +18381,337 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 itemBoldFont.Dispose();
                 subFont.Dispose();
                 hintFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class EffectiveParamsChip : Control
+    {
+        internal string DisplayText = "";
+        private bool pressed;
+        private float hoverT;
+        private float pressT;
+
+        internal int MeasureB3Width(float scale)
+        {
+            string text = string.IsNullOrEmpty(DisplayText) ? "—" : DisplayText;
+            using (Font f = B3Fonts.ScaledTextPx(11.5f, FontStyle.Regular, scale))
+            {
+                Size sz = UiText.Measure(text, f, new Size(900, 24),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                return sz.Width + (int)Math.Round(16f * scale);
+            }
+        }
+
+        public EffectiveParamsChip()
+        {
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.SupportsTransparentBackColor |
+                     ControlStyles.Selectable |
+                     ControlStyles.ResizeRedraw, true);
+            BackColor = Color.Transparent;
+            TabStop = true;
+            AccessibleRole = AccessibleRole.PushButton;
+            Cursor = Cursors.Hand;
+        }
+
+        private void AnimatePress(bool down)
+        {
+            UiMotion.Animate(this, "params-press", pressT, down ? 1f : 0f,
+                down ? UiMotion.PressDownMs : UiMotion.PressUpMs,
+                delegate(float value)
+                {
+                    pressT = UiMotion.Clamp01(value);
+                    Invalidate();
+                });
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            if (Enabled)
+            {
+                UiMotion.Animate(this, "params-hover", hoverT, 1f, UiMotion.HoverInMs, delegate(float value)
+                {
+                    hoverT = value;
+                    Invalidate();
+                });
+            }
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            pressed = false;
+            UiMotion.Animate(this, "params-hover", hoverT, 0f, UiMotion.HoverOutMs, delegate(float value)
+            {
+                hoverT = value;
+                Invalidate();
+            });
+            AnimatePress(false);
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Enabled)
+            {
+                pressed = true;
+                AnimatePress(true);
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                pressed = false;
+                AnimatePress(false);
+            }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            float scale = UiScale.For(this);
+            RectangleF br = new RectangleF(0f, 0f, Math.Max(1f, Width - 0.5f), Math.Max(1f, Height - 0.5f));
+            float hoverLook = hoverT;
+            if (Enabled && (hoverLook > 0.01f || pressT > 0.01f))
+            {
+                Color hbg = UiMotion.Blend(DashboardPalette.WorkspaceBack, DashboardPalette.GhostHoverBack, hoverLook);
+                if (pressT > 0.01f) hbg = UiMotion.Blend(hbg, DashboardPalette.GhostPressedBack, pressT);
+                using (GraphicsPath hp = CardPanel.RoundRectF(br, 4f * scale))
+                using (var hb = new SolidBrush(hbg))
+                {
+                    g.FillPath(hb, hp);
+                }
+            }
+            string text = string.IsNullOrEmpty(DisplayText) ? "—" : DisplayText;
+            Color fg = !Enabled
+                ? DashboardPalette.DisabledFore
+                : UiMotion.Blend(DashboardPalette.Muted, DashboardPalette.Ink, hoverLook * 0.7f);
+            using (Font f = B3Fonts.ScaledTextPx(11.5f, FontStyle.Regular, scale))
+            {
+                int pad = (int)Math.Round(8f * scale);
+                Rectangle tr = new Rectangle(pad, 0, Math.Max(1, Width - pad * 2), Height);
+                TextRenderer.DrawText(g, text, f, tr, fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
+                    TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            }
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(g, ClientRectangle, DashboardPalette.Ink, DashboardPalette.WorkspaceBack);
+        }
+    }
+
+    internal sealed class EffectiveParamsPopup : Form
+    {
+        private readonly Control anchor;
+        private readonly string title;
+        private readonly string[] labels;
+        private readonly string[] values;
+        private readonly string note;
+        private readonly float scale;
+        private readonly Font titleFont;
+        private readonly Font rowFont;
+        private readonly Font noteFont;
+        private readonly int labelLeft;
+        private readonly int valueLeft;
+        private readonly int titleTop;
+        private readonly int rowTop;
+        private readonly int rowHeight;
+        private readonly int noteTop;
+        private bool readyToClose;
+
+        private int S(float value) { return Math.Max(1, (int)Math.Round(value * scale)); }
+
+        public EffectiveParamsPopup(Control anchor, string title, string[] labels, string[] values, string note)
+        {
+            this.anchor = anchor;
+            this.title = title ?? "";
+            this.labels = labels ?? new string[0];
+            this.values = values ?? new string[0];
+            this.note = note ?? "";
+            scale = UiScale.For(anchor);
+            Text = "当前生效参数";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = DashboardPalette.CardBack;
+            DoubleBuffered = true;
+            KeyPreview = true;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            titleFont = B3Fonts.ScaledTextPx(12.5f, FontStyle.Bold, scale);
+            rowFont = B3Fonts.ScaledTextPx(12f, FontStyle.Regular, scale);
+            noteFont = B3Fonts.ScaledTextPx(10.5f, FontStyle.Regular, scale);
+
+            int labelW = 0;
+            int valueW = 0;
+            int titleW;
+            int noteW;
+            using (Graphics g = anchor.CreateGraphics())
+            {
+                Size titleSize = TextRenderer.MeasureText(g, this.title, titleFont, new Size(1200, 100),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                titleW = titleSize.Width;
+                Size noteSize = TextRenderer.MeasureText(g, this.note, noteFont, new Size(1200, 100),
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                noteW = noteSize.Width;
+                for (int i = 0; i < this.labels.Length; i++)
+                {
+                    Size ls = TextRenderer.MeasureText(g, this.labels[i], rowFont, new Size(600, 100),
+                        TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                    if (ls.Width > labelW) labelW = ls.Width;
+                    string value = i < this.values.Length ? this.values[i] : "";
+                    Size vs = TextRenderer.MeasureText(g, value, rowFont, new Size(900, 100),
+                        TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                    if (vs.Width > valueW) valueW = vs.Width;
+                }
+            }
+            Rectangle work = Screen.FromControl(anchor).WorkingArea;
+            int pad = S(16);
+            int colGap = S(18);
+            int width = Math.Max(S(240), Math.Max(titleW, Math.Max(noteW, labelW + colGap + valueW)) + pad * 2);
+            width = Math.Min(width, Math.Max(S(220), work.Width - S(16)));
+            labelLeft = pad;
+            valueLeft = Math.Min(pad + labelW + colGap, Math.Max(pad + S(70), width - pad - valueW));
+            titleTop = S(12);
+            int titleH = titleFont.Height;
+            int dividerY = titleTop + titleH + S(8);
+            rowTop = dividerY + S(10);
+            rowHeight = Math.Max(rowFont.Height + S(7), S(21));
+            noteTop = rowTop + rowHeight * this.labels.Length + S(2);
+            int height = noteTop + noteFont.Height + S(11);
+            ClientSize = new Size(width, height);
+            UpdateRegion();
+
+            Point below = anchor.PointToScreen(new Point(0, anchor.Height + S(4)));
+            int x = Math.Max(work.Left + S(4), Math.Min(below.X, work.Right - width - S(4)));
+            int y = below.Y;
+            if (y + height > work.Bottom - S(4))
+                y = anchor.PointToScreen(Point.Empty).Y - S(4) - height;
+            y = Math.Max(work.Top + S(4), Math.Min(work.Bottom - height - S(4), y));
+            Location = new Point(x, y);
+            Shown += delegate { readyToClose = true; Activate(); };
+        }
+
+        private void UpdateRegion()
+        {
+            if (Width <= 0 || Height <= 0) return;
+            using (GraphicsPath path = CardPanel.RoundRect(new Rectangle(0, 0, Width, Height), S(8)))
+            {
+                Region old = Region;
+                Region = new Region(path);
+                if (old != null) old.Dispose();
+            }
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            UpdateRegion();
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            if (readyToClose && !IsCursorOverAnchor()) Close();
+        }
+
+        private bool IsCursorOverAnchor()
+        {
+            if (anchor == null || anchor.IsDisposed) return false;
+            try
+            {
+                return anchor.RectangleToScreen(anchor.ClientRectangle).Contains(Cursor.Position);
+            }
+            catch { return false; }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Escape)
+            {
+                Close();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            g.Clear(BackColor);
+            using (var border = new Pen(DashboardPalette.Line, Math.Max(1f, scale)))
+            using (GraphicsPath outline = CardPanel.RoundRectF(
+                new RectangleF(0.5f * scale, 0.5f * scale, Width - scale, Height - scale), 8f * scale))
+            {
+                g.DrawPath(border, outline);
+            }
+            int padRight = S(14);
+            TextRenderer.DrawText(g, title, titleFont,
+                new Rectangle(labelLeft, titleTop, Math.Max(1, Width - labelLeft - padRight), titleFont.Height),
+                DashboardPalette.Ink,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            int dividerY = titleTop + titleFont.Height + S(8);
+            using (var line = new Pen(DashboardPalette.InnerLine, Math.Max(1f, scale)))
+                g.DrawLine(line, labelLeft, dividerY, Width - labelLeft, dividerY);
+            for (int i = 0; i < labels.Length; i++)
+            {
+                int rowY = rowTop + i * rowHeight;
+                TextRenderer.DrawText(g, labels[i], rowFont,
+                    new Rectangle(labelLeft, rowY, Math.Max(1, valueLeft - labelLeft - S(8)), rowHeight),
+                    DashboardPalette.Muted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                string value = i < values.Length ? values[i] : "";
+                TextRenderer.DrawText(g, value, rowFont,
+                    new Rectangle(valueLeft, rowY, Math.Max(1, Width - valueLeft - padRight), rowHeight),
+                    DashboardPalette.Ink,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            }
+            TextRenderer.DrawText(g, note, noteFont,
+                new Rectangle(labelLeft, noteTop, Math.Max(1, Width - labelLeft - padRight), noteFont.Height + S(4)),
+                DashboardPalette.Muted,
+                TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                titleFont.Dispose();
+                rowFont.Dispose();
+                noteFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -22844,7 +23770,6 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             prepared.VerifiedVersion, prepared.Tag, prepared.Sha256,
                             installedIdentity.Sha256);
                     }
-                    CleanupBackups(updates, backup, 1);
                 }
                 catch (Exception ex)
                 {
@@ -22852,7 +23777,17 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         ? pending : (backup != null && Directory.Exists(backup) ? backup : null);
                     try
                     {
-                        if (restorePending != null) RollBack(root, restorePending);
+                        if (restorePending != null)
+                        {
+                            // Keep failed rollback journals distinguishable even if
+                            // restoring the very first entry fails before new fills.
+                            if (restorePending == backup)
+                            {
+                                try { File.WriteAllText(Path.Combine(backup, "rollback-started"), ""); }
+                                catch { }
+                            }
+                            RollBack(root, restorePending);
+                        }
                         if (prepared.VerifiedOfficialInstall)
                             OfficialInstallCredentialStore.Restore(root,
                                 hadPreviousCredential ? previousCredential : null);
@@ -22867,6 +23802,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     }
                     throw new IOException("更新未完成，已恢复安装前的文件：" + ex.Message, ex);
                 }
+                // All installation and credential writes have committed. Cleanup
+                // remains under the install lock but must never trigger rollback.
+                CleanupBackups(updates, backup);
             }
             try
             {
@@ -23356,28 +24294,57 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             return total;
         }
 
-        private static void CleanupBackups(string updates, string current, int keep)
+        private static void CleanupBackups(string updates, string current)
         {
             try
             {
-                var backups = new List<DirectoryInfo>(
-                    new DirectoryInfo(updates).GetDirectories("backup-*"));
-                backups.Sort(delegate(DirectoryInfo left, DirectoryInfo right)
+                if (OfflinePathGuard.HasReparsePointInAncestors(updates)) return;
+                foreach (string path in Directory.GetDirectories(updates, "backup-*"))
                 {
-                    return right.CreationTimeUtc.CompareTo(left.CreationTimeUtc);
-                });
-                int kept = 0;
-                foreach (DirectoryInfo backup in backups)
-                {
-                    kept++;
-                    if (string.Equals(backup.FullName, current, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (kept <= keep + 1) continue;
-                    try { backup.Delete(true); } catch { }
+                    try
+                    {
+                        Guid id;
+                        string name = Path.GetFileName(path);
+                        string link;
+                        if (!name.StartsWith("backup-", StringComparison.OrdinalIgnoreCase) ||
+                            !Guid.TryParseExact(name.Substring(7), "N", out id) ||
+                            OfflinePathGuard.HasReparsePointInTree(path, out link)) continue;
+                        if (!string.Equals(path, current, StringComparison.OrdinalIgnoreCase) &&
+                            !IsCompletedEngineBackup(path)) continue;
+                        // Leave the journals intact if a locked engine file prevents
+                        // deletion, so the next successful update can retry.
+                        string old = Path.Combine(path, "old");
+                        if (Directory.Exists(old)) Directory.Delete(old, true);
+                        Directory.Delete(path, true);
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
                 }
             }
-            catch
-            {
-            }
+            catch { } // Cleanup is best effort after commit.
+        }
+
+        private static bool IsCompletedEngineBackup(string path)
+        {
+            // A rollback moves replaced files back into new. Never prune those
+            // folders or arbitrary user directories matching the backup prefix.
+            string incoming = Path.Combine(path, "new");
+            if (!Directory.Exists(incoming) || Directory.GetFileSystemEntries(incoming).Length != 0 ||
+                !Directory.Exists(Path.Combine(path, "old")) ||
+                Directory.GetFileSystemEntries(path).Length != 4) return false;
+            string[] release = File.ReadAllLines(Path.Combine(path, "release.txt"));
+            if (release.Length != 2 || string.IsNullOrWhiteSpace(release[0]) ||
+                !System.Text.RegularExpressions.Regex.IsMatch(release[1], "^[0-9a-fA-F]{64}$")) return false;
+            var entries = new HashSet<string>(File.ReadAllLines(Path.Combine(path, "install.txt")));
+            if (!entries.Contains("bin") || !entries.Contains("serve")) return false;
+            var allowed = new HashSet<string>(PackageDirectories);
+            allowed.UnionWith(PackageFiles);
+            allowed.Add(RuntimeEnvironment.Selector);
+            allowed.Add(EngineChannelDetector.SourceRecordName);
+            if (!entries.IsSubsetOf(allowed)) return false;
+            foreach (string item in Directory.GetFileSystemEntries(Path.Combine(path, "old")))
+                if (!allowed.Contains(Path.GetFileName(item))) return false;
+            return true;
         }
 
         private static void MergeMissing(string source, string destination)
@@ -23477,6 +24444,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         public readonly string Alias;
         public readonly string SizeText;
         public readonly string FormatText;
+        public readonly string SourceFolder;
         public readonly bool IsCurrent;
         public event EventHandler Activated;
 
@@ -23507,12 +24475,13 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         }
 
         public ModelRow(string path, string name, string alias, string sizeText,
-            bool isCurrent)
+            bool isCurrent, string sourceFolder = null)
         {
             ModelPath = path;
             ModelName = name;
             Alias = alias;
             SizeText = sizeText;
+            SourceFolder = sourceFolder ?? "";
             IsCurrent = isCurrent;
             FormatText = "BASALTMF";
             try
@@ -23593,7 +24562,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 DashboardPalette.Ink,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(e.Graphics, SizeText + "   ·   " + FormatText, UiScale.FontFor(this, detailFont),
+            string detail = SizeText + "   ·   " + FormatText;
+            if (!string.IsNullOrWhiteSpace(SourceFolder))
+                detail += "   ·   " + SourceFolder;
+            TextRenderer.DrawText(e.Graphics, detail, UiScale.FontFor(this, detailFont),
                 new Rectangle(pad, (int)Math.Round(27 * scale), Width - pad * 2 - (int)Math.Round(52 * scale), (int)Math.Round(15 * scale)),
                 DashboardPalette.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
@@ -23649,6 +24621,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private string modelsFolder;
         private readonly Label folderLabel;
         private readonly Label changeFolderLink;
+        private readonly Label manageFoldersLink;
         private readonly Label statusLabel;
         private readonly Label emptyLabel;
         private readonly UiBufferedPanel listPanel;
@@ -23702,7 +24675,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             folderLabel = new Label();
             folderLabel.AutoSize = false;
             folderLabel.Location = new Point(14, 24);
-            folderLabel.Size = new Size(374, 16);
+            folderLabel.Size = new Size(234, 20);
             folderLabel.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
             folderLabel.ForeColor = Color.FromArgb(110, 123, 138);
             folderLabel.BackColor = Color.Transparent;
@@ -23712,16 +24685,31 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
             changeFolderLink = new Label();
             changeFolderLink.AutoSize = false;
-            changeFolderLink.Location = new Point(394, 24);
-            changeFolderLink.Size = new Size(68, 16);
-            changeFolderLink.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
+            changeFolderLink.Location = new Point(364, 24);
+            changeFolderLink.Size = new Size(104, 20);
+            changeFolderLink.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular, GraphicsUnit.Point);
             changeFolderLink.ForeColor = DashboardPalette.Accent;
             changeFolderLink.BackColor = Color.Transparent;
             changeFolderLink.TextAlign = ContentAlignment.MiddleRight;
             changeFolderLink.Cursor = Cursors.Hand;
-            changeFolderLink.Text = UiLanguage.T("更换目录", "Change folder");
+            changeFolderLink.Text = UiLanguage.T("更换主目录", "Change primary");
+            changeFolderLink.AccessibleName = changeFolderLink.Text;
             changeFolderLink.Click += delegate { ChangeModelsFolder(); };
             listCard.Controls.Add(changeFolderLink);
+
+            manageFoldersLink = new Label();
+            manageFoldersLink.AutoSize = false;
+            manageFoldersLink.Location = new Point(254, 24);
+            manageFoldersLink.Size = new Size(104, 20);
+            manageFoldersLink.Font = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Regular, GraphicsUnit.Point);
+            manageFoldersLink.ForeColor = DashboardPalette.Accent;
+            manageFoldersLink.BackColor = Color.Transparent;
+            manageFoldersLink.TextAlign = ContentAlignment.MiddleRight;
+            manageFoldersLink.Cursor = Cursors.Hand;
+            manageFoldersLink.Text = UiLanguage.T("管理目录…", "Manage folders…");
+            manageFoldersLink.AccessibleName = manageFoldersLink.Text;
+            manageFoldersLink.Click += delegate { ManageModelFolders(); };
+            listCard.Controls.Add(manageFoldersLink);
 
             statusLabel = new Label();
             statusLabel.AutoSize = false;
@@ -23798,8 +24786,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 int w = width - 2, h = Math.Max(200, height - 76);
                 PlaceInPage(listCard, 1, 16, w, h);
-                PlaceInPage(folderLabel, 16, 28, w - 154, 20);
-                PlaceInPage(changeFolderLink, w - 122, 28, 106, 20);
+                PlaceInPage(folderLabel, 16, 26, w - 276, 20);
+                PlaceInPage(manageFoldersLink, w - 254, 26, 120, 20);
+                PlaceInPage(changeFolderLink, w - 128, 26, 112, 20);
                 PlaceInPage(statusLabel, w - 248, 8, 232, 18);
                 PlaceInPage(listPanel, 12, 46, w - 38, h - 56);
                 PlaceInPage(listScroll, w - 20, 46, 8, h - 56);
@@ -23821,6 +24810,23 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             string startFolder = modelsFolder;
             LoadModels(startFolder, preloadedModels, preloadedHadBasaltFile);
             SyncButtonBackgrounds(this);
+        }
+
+        private void ManageModelFolders()
+        {
+            bool changed;
+            using (var dialog = new ModelDirectoriesDialog(modelsFolder))
+            {
+                dialog.ShowDialog(UiPrompt.TopOwner(this));
+                changed = dialog.Changed;
+            }
+            if (changed)
+            {
+                SetupWizardForm.InvalidateModelScanCache();
+                BasaltModelInspector.InvalidateCache();
+                FolderChanged = true;
+                LoadModels(modelsFolder);
+            }
         }
 
         private void ChangeModelsFolder()
@@ -23887,7 +24893,13 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             emptyLabel.Visible = false;
             listPanel.Visible = false;
             listScroll.Configure(0, listPanel.ClientSize.Height, 0);
-            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+            List<string> scanFolders = ModelDirectories.GetScanFoldersForPrimary(folder);
+            bool anyExistingFolder = false;
+            for (int fi = 0; fi < scanFolders.Count; fi++)
+            {
+                if (Directory.Exists(scanFolders[fi])) { anyExistingFolder = true; break; }
+            }
+            if (!anyExistingFolder)
             {
                 emptyLabel.Text = UiLanguage.T("模型目录不存在，请先创建目录并放入 .basalt 模型。",
                     "Create the missing folder and add .basalt models.");
@@ -23895,6 +24907,10 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 emptyLabel.BringToFront();
                 return;
             }
+            folderLabel.Text = scanFolders.Count > 1
+                ? (string.IsNullOrWhiteSpace(folder) ? scanFolders[0] : folder) +
+                    UiLanguage.T(" 等 " + scanFolders.Count + " 个目录", " + " + (scanFolders.Count - 1) + " more")
+                : (string.IsNullOrWhiteSpace(folder) ? scanFolders[0] : folder);
 
             var rows = new List<ModelRow>();
             bool hadBasaltFile = preloadedHadBasaltFile ?? false;
@@ -23902,17 +24918,22 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             {
                 if (!preloadedHadBasaltFile.HasValue)
                 {
-                    foreach (string path in Directory.GetFiles(folder, "*.basalt",
-                        SearchOption.TopDirectoryOnly))
+                    for (int fi = 0; fi < scanFolders.Count && !hadBasaltFile; fi++)
                     {
-                        hadBasaltFile = true;
-                        break;
+                        if (!Directory.Exists(scanFolders[fi])) continue;
+                        foreach (string path in Directory.GetFiles(scanFolders[fi], "*.basalt",
+                            SearchOption.TopDirectoryOnly))
+                        {
+                            hadBasaltFile = true;
+                            break;
+                        }
                     }
                 }
-                // ScanModels reads first-level files, validates the header,
-                // and expands each file into every alias the presets already
-                // use for it. Selecting a different alias of the same file is
-                // a real switch because it carries another cache and tuning.
+                // ScanModels reads first-level files across the primary and every
+                // extra scan folder, validates the header, and expands each file
+                // into every alias the presets already use for it. Selecting a
+                // different alias of the same file is a real switch because it
+                // carries another cache and tuning.
                 List<SetupModelEntry> entries = preloadedModels ?? SetupWizardForm.ScanModels(root);
                 foreach (SetupModelEntry entry in entries)
                 {
@@ -23922,7 +24943,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                         Path.GetFileNameWithoutExtension(entry.Path),
                         entry.Alias,
                         FormatSize(entry.Size),
-                        isCurrent);
+                        isCurrent,
+                        scanFolders.Count > 1 ? Path.GetFileName(Path.GetDirectoryName(entry.Path) ?? "") : "");
                     row.Width = Math.Max(100, listPanel.ClientSize.Width);
                     row.Margin = new Padding(0, 0, 0, 6);
                     row.MouseWheel += ListMouseWheel;

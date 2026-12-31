@@ -51,8 +51,8 @@ namespace BasaltLauncher
                 Bounds = new Rectangle(17, 45, 348, 39),
                 BackColor = Color.Transparent,
                 ForeColor = DashboardPalette.Muted,
-                Text = UiLanguage.T("点击主界面左侧的“运行记录”，可查看最近 30 次运行的\r\n解码速度、显存和内存占用。",
-                    "Use Run history on the left of the main window to see speed and hardware usage for your last 30 runs.")
+                Text = UiLanguage.T("点击主界面左侧的“运行记录”，可查看近期运行的\r\n解码速度、显存和内存占用。",
+                    "Use Run history on the left of the main window to see speed and hardware usage for recent runs.")
             });
 
             remember = new ChoiceCheck(UiLanguage.T("以后不再提醒", "Don't show again")) {

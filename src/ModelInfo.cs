@@ -96,6 +96,13 @@ namespace BasaltLauncher
         private static readonly Dictionary<string, CachedModelEntry> InspectCache =
             new Dictionary<string, CachedModelEntry>(StringComparer.OrdinalIgnoreCase);
 
+        internal static BasaltModelInfo InspectCached(string path)
+        {
+            BasaltModelInfo cached;
+            if (TryGetCached(path, out cached)) return cached;
+            return Inspect(path);
+        }
+
         internal static void InvalidateCache(string path = null)
         {
             lock (InspectCacheLock)
@@ -257,6 +264,11 @@ namespace BasaltLauncher
 
         internal static BasaltModelInfo Inspect(string path)
         {
+            return InspectFresh(path);
+        }
+
+        internal static BasaltModelInfo InspectFresh(string path)
+        {
             BasaltModelInfo info = InspectFile(path, false);
             if (!string.IsNullOrWhiteSpace(path))
             {
@@ -279,12 +291,9 @@ namespace BasaltLauncher
 
         internal static bool HasValidHeader(string path)
         {
-            BasaltModelInfo cached;
-            if (TryGetCached(path, out cached) && cached.Valid)
-            {
-                return true;
-            }
-            return InspectFile(path, true).Valid;
+            bool valid = InspectFile(path, true).Valid;
+            if (!valid && !string.IsNullOrWhiteSpace(path)) InvalidateCache(path);
+            return valid;
         }
 
         private sealed class SectionRange
@@ -346,7 +355,7 @@ namespace BasaltLauncher
                     return Fail(result, "模型文件过小", BasaltModelProblem.TooSmall,
                         Path.GetFileName(path));
 
-                var root = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                var root = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                 streams.Add(root);
                 byte[] header = ReadHeader(root);
                 if (header == null || Encoding.ASCII.GetString(header, 0, 8) != "BASALTMF")
@@ -433,7 +442,7 @@ namespace BasaltLauncher
                                 return Fail(result, "模型分片被截断：" + partName,
                                     BasaltModelProblem.TruncatedPart, partName);
                             var partStream = new FileStream(partPath, FileMode.Open, FileAccess.Read,
-                                FileShare.ReadWrite);
+                                FileShare.Read | FileShare.Delete);
                             streams.Add(partStream);
                             byte[] partHeader = ReadHeader(partStream);
                             if (partHeader == null ||

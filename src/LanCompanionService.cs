@@ -62,6 +62,8 @@ namespace BasaltLauncher
         internal int ApiPort;
         internal string ApiKey;
         internal string ModelName;
+        internal long ModelContext;
+        internal bool? SupportsVision, SupportsTools, SupportsReasoning;
         internal bool Running;
         internal bool LanActive;
         internal string HostName;
@@ -80,6 +82,7 @@ namespace BasaltLauncher
     /// </summary>
     internal sealed class LanCompanionService : IDisposable
     {
+        internal Func<string, string, string> KaeloRoute;
         internal const int PreferredPresencePort = 18082;
         internal const int LastPresencePort = 18090;
         internal const int PreferredDiscoveryPort = 18082;
@@ -557,6 +560,17 @@ namespace BasaltLauncher
                     return;
                 }
 
+                if (method == "GET" && rawTarget == "/v1/lan/kaelo-route")
+                {
+                    string id, nonce;
+                    headers.TryGetValue("X-Kaelo-Device", out id);
+                    headers.TryGetValue("X-Kaelo-Nonce", out nonce);
+                    var route = KaeloRoute;
+                    string reply = route == null ? null : route(id, nonce);
+                    await WriteJsonResponseAsync(stream, reply == null ? "404 Not Found" : "200 OK",
+                        reply ?? "{\"error\":\"route_unavailable\"}").ConfigureAwait(false);
+                    return;
+                }
                 if (method == "GET" && (path == "/v1/lan/info" || path == "/v1/info"))
                 {
                     string json = BuildInfoJson(state, false, false);
@@ -1106,6 +1120,13 @@ namespace BasaltLauncher
             dict["info_path"] = "/v1/lan/info";
             dict["model"] = state.ModelName ?? "";
             dict["running"] = state.Running;
+            if (state.Running && !string.IsNullOrWhiteSpace(state.ModelName))
+            {
+                if (state.ModelContext > 0) dict["model_context"] = state.ModelContext;
+                if (state.SupportsVision.HasValue) dict["supports_vision"] = state.SupportsVision.Value;
+                if (state.SupportsTools.HasValue) dict["supports_tools"] = state.SupportsTools.Value;
+                if (state.SupportsReasoning.HasValue) dict["supports_reasoning"] = state.SupportsReasoning.Value;
+            }
             dict["lan_active"] = state.LanActive;
             dict["auth_required"] = true;
             dict["pairing"] = true;

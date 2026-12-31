@@ -129,6 +129,36 @@ namespace BasaltLauncher
             }
         }
 
+        // Only a live, unambiguous version probe may drive a provisional upstream
+        // estimate. Never use a saved sidebar version or grant update privileges.
+        internal bool CanPreviewInstalledEngine
+        {
+            get
+            {
+                var ch = EngineChannel;
+                Version version;
+                return ch != null && ch.State == EngineChannelState.InstalledUnconfirmed &&
+                    ch.Kind == EngineChannelKind.Unknown && OfficialEngineRecovery.IsEligibleCandidate(ch) &&
+                    Version.TryParse(ch.ProbeVersion.Trim().TrimStart('v', 'V'), out version);
+            }
+        }
+
+        internal ModelFitHardwareContext ForVersionPreview()
+        {
+            var preview = (ModelFitHardwareContext)MemberwiseClone();
+            preview.EngineVersion = EngineChannel.ProbeVersion.Trim().TrimStart('v', 'V');
+            // This snapshot never leaves the advisor. No path, credentials or file identity.
+            preview.EngineChannel = new EngineChannelSnapshot
+            {
+                Kind = EngineChannelKind.OfficialBlackwell,
+                State = EngineChannelState.Confirmed,
+                HasEngine = true,
+                CompatibleVersion = preview.EngineVersion,
+                RawVersion = preview.EngineVersion
+            };
+            return preview;
+        }
+
         internal EngineChannelKind PreviewRecommendedChannel()
         {
             if (EngineChannel != null && EngineChannel.HasEngine) return EngineChannel.Kind;
@@ -333,6 +363,25 @@ namespace BasaltLauncher
             ModelCatalogEntry entry,
             ModelFitHardwareContext ctx,
             long installedBytesAlready = 0)
+        {
+            if (entry != null && ctx != null && ctx.CanPreviewInstalledEngine)
+            {
+                var preview = ctx.ForVersionPreview();
+                var estimate = EvaluateCore(entry, preview, installedBytesAlready);
+                estimate.EngineCompatible = false;
+                estimate.EngineUnverified = true;
+                estimate.EngineAssessmentText = UiLanguage.T(
+                    "按 Basalt v" + preview.EngineVersion + " 预估，尚未确认引擎渠道",
+                    "Estimated for Basalt v" + preview.EngineVersion + " · channel unconfirmed");
+                if (estimate.Tier == ModelFitTier.Incompatible || string.IsNullOrEmpty(estimate.HardwareAssessmentText))
+                    estimate.EngineAssessmentText += " · " + estimate.ReasonText;
+                return estimate;
+            }
+            return EvaluateCore(entry, ctx, installedBytesAlready);
+        }
+
+        private static ModelFitAssessment EvaluateCore(ModelCatalogEntry entry,
+            ModelFitHardwareContext ctx, long installedBytesAlready)
         {
             var result = new ModelFitAssessment();
             if (entry == null)
