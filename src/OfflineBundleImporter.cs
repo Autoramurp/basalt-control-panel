@@ -561,10 +561,51 @@ namespace BasaltLauncher
             string manifestPrefix;
             using (ZipArchive archive = ZipFile.OpenRead(archivePath))
             {
-                if (FindArchiveManifestEntry(archive, out manifestPrefix) == null)
+                ZipArchiveEntry manifestEntry = FindArchiveManifestEntry(archive, out manifestPrefix);
+                if (manifestEntry == null)
                 {
                     throw new InvalidDataException("压缩包内未找到 manifest.json。");
                 }
+                const long maxManifestBytes = 8L * 1024L * 1024L;
+                string manifestJson;
+                using (Stream msSrc = manifestEntry.Open())
+                using (var msBuf = new MemoryStream())
+                {
+                    byte[] tmp = new byte[64 * 1024];
+                    long readTotal = 0;
+                    int n;
+                    while ((n = msSrc.Read(tmp, 0, tmp.Length)) > 0)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        readTotal += n;
+                        if (readTotal > maxManifestBytes)
+                        {
+                            throw new InvalidDataException("离线包 manifest.json 体积超出安全上限。");
+                        }
+                        msBuf.Write(tmp, 0, n);
+                    }
+                    manifestJson = Encoding.UTF8.GetString(msBuf.ToArray());
+                }
+                OfflineBundleManifest manifest;
+                string manifestErr;
+                if (!OfflineBundleManifest.TryParse(manifestJson, out manifest, out manifestErr))
+                {
+                    throw new InvalidDataException("离线包 manifest.json 校验失败：" + manifestErr);
+                }
+
+                var allowedSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                allowedSizes[OfflineBundleManifest.FileName] = maxManifestBytes;
+                for (int i = 0; i < manifest.Files.Count; i++)
+                {
+                    OfflineBundleFileEntry f = manifest.Files[i];
+                    if (f == null || string.IsNullOrWhiteSpace(f.Path) || f.Size < 0)
+                    {
+                        throw new InvalidDataException("离线包清单包含无效文件条目。");
+                    }
+                    string relPath = f.Path.Replace('\\', '/').TrimStart('/');
+                    allowedSizes[relPath] = f.Size;
+                }
+
                 int total = Math.Max(1, archive.Entries.Count);
                 for (int i = 0; i < archive.Entries.Count; i++)
                 {
@@ -575,6 +616,19 @@ namespace BasaltLauncher
                     {
                         continue;
                     }
+                    if (!string.IsNullOrEmpty(manifestPrefix) &&
+                        !norm.StartsWith(manifestPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException("离线压缩包包含清单目录之外的未登记条目：" + norm);
+                    }
+                    string rel = string.IsNullOrEmpty(manifestPrefix)
+                        ? norm
+                        : norm.Substring(manifestPrefix.Length);
+                    long maxAllowedSize;
+                    if (!allowedSizes.TryGetValue(rel, out maxAllowedSize))
+                    {
+                        throw new InvalidDataException("离线压缩包包含未在 manifest.json 中声明的文件：" + rel);
+                    }
                     string outPath = OfflinePathGuard.SafeCombine(fullDest, norm);
                     string outDir = Path.GetDirectoryName(outPath);
                     if (!string.IsNullOrWhiteSpace(outDir)) Directory.CreateDirectory(outDir);
@@ -582,10 +636,16 @@ namespace BasaltLauncher
                     using (var dst = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None))
                     {
                         byte[] buf = new byte[1024 * 1024];
+                        long written = 0;
                         int read;
                         while ((read = src.Read(buf, 0, buf.Length)) > 0)
                         {
                             cancel.ThrowIfCancellationRequested();
+                            written += read;
+                            if (written > maxAllowedSize)
+                            {
+                                throw new InvalidDataException("离线压缩包条目解压体积超出清单声明大小：" + rel);
+                            }
                             dst.Write(buf, 0, read);
                         }
                     }
@@ -606,14 +666,43 @@ namespace BasaltLauncher
             Action<OfflineBundleImportProgress> progress, CancellationToken cancel, out string error)
         {
             error = "";
+            var declaredFullPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var targets = new List<OfflineBundleFileEntry>();
             for (int i = 0; i < manifest.Files.Count; i++)
             {
                 OfflineBundleFileEntry f = manifest.Files[i];
+                if (f != null && !string.IsNullOrWhiteSpace(f.Path))
+                {
+                    declaredFullPaths.Add(Path.GetFullPath(OfflinePathGuard.SafeCombine(bundleDir, f.Path)));
+                }
                 if (!f.Required && !(includeModels && string.Equals(f.Role, OfflineBundleFileRole.Model, StringComparison.OrdinalIgnoreCase)))
                     continue;
                 targets.Add(f);
             }
+
+            // Reject any undeclared files inside execution-critical subdirectories
+            // (e.g. an unlisted .whl dropped into wheels/ to hijack uv pip install).
+            string[] guardedDirs = { "wheels", "runtime", "engine" };
+            for (int d = 0; d < guardedDirs.Length; d++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                string dirPath = OfflinePathGuard.SafeCombine(bundleDir, guardedDirs[d]);
+                if (!Directory.Exists(dirPath)) continue;
+                string[] existingFiles = Directory.GetFiles(dirPath, "*", SearchOption.AllDirectories);
+                for (int j = 0; j < existingFiles.Length; j++)
+                {
+                    string fullFile = Path.GetFullPath(existingFiles[j]);
+                    if (!declaredFullPaths.Contains(fullFile))
+                    {
+                        string rel = fullFile.Length > bundleDir.Length
+                            ? fullFile.Substring(bundleDir.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                            : Path.GetFileName(fullFile);
+                        error = UiLanguage.T("离线包包含未在清单中声明的多余文件：", "Bundle contains undeclared file: ") + rel;
+                        return false;
+                    }
+                }
+            }
+
             for (int i = 0; i < targets.Count; i++)
             {
                 cancel.ThrowIfCancellationRequested();

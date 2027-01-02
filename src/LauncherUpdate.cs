@@ -564,6 +564,15 @@ namespace BasaltLauncher
             return selection;
         }
 
+        private static bool IsTrustedAssetHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            return string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(host, "release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(host, "github-releases.githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static bool IsValidAssetUrl(string url, string tag, string fileName)
         {
             if (string.IsNullOrWhiteSpace(url)) return false;
@@ -572,6 +581,7 @@ namespace BasaltLauncher
             if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
                 return false;
             if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
+            if (!IsTrustedAssetHost(uri.Host)) return false;
             string last = "";
             try
             {

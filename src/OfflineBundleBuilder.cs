@@ -809,19 +809,23 @@ namespace BasaltLauncher
             AddManifestFile(manifest, staging, "runtime/" + uvFile, OfflineBundleFileRole.RuntimeUvWheel, true);
 
             // 2. Target architecture Python 3.13 standalone archive
-            string pyUrl, pyFileName, pyVersion;
-            ResolvePythonStandaloneUrl(hostUvExe, spec.TargetArchitecture, cancel, out pyUrl, out pyFileName, out pyVersion);
+            string pyUrl, pyFileName, pyVersion, pySha256;
+            ResolvePythonStandaloneUrl(hostUvExe, spec.TargetArchitecture, cancel,
+                out pyUrl, out pyFileName, out pyVersion, out pySha256);
             manifest.PythonVersion = pyVersion;
             var pyEndpoints = new List<DownloadEndpoint>();
             string mirrorUrl = ConvertPythonStandaloneToMirror(pyUrl);
-            if (!DownloadMirrors.PreferOfficial && !string.IsNullOrWhiteSpace(mirrorUrl))
+            if (!DownloadMirrors.PreferOfficial &&
+                !string.IsNullOrWhiteSpace(mirrorUrl) &&
+                !string.IsNullOrWhiteSpace(pySha256))
             {
                 pyEndpoints.Add(new DownloadEndpoint("npmmirror Python 镜像", mirrorUrl, true));
             }
             pyEndpoints.Add(new DownloadEndpoint("astral.sh GitHub", pyUrl, false));
             string pyDest = Path.Combine(runtimeDir, pyFileName);
             Report(progress, 4, 52, UiLanguage.T("正在下载目标 Python " + pyVersion + "…", "Downloading Python " + pyVersion + "…"), pyFileName);
-            FileDownloader.Download(pyEndpoints, pyDest, null, -1, cancel, null);
+            FileDownloader.Download(pyEndpoints, pyDest,
+                string.IsNullOrWhiteSpace(pySha256) ? null : pySha256, -1, cancel, null);
             AddManifestFile(manifest, staging, "runtime/" + pyFileName, OfflineBundleFileRole.RuntimePythonArchive, true);
 
             // 3. Target architecture VC++ redistributable (verified Microsoft Authenticode signature)
@@ -840,12 +844,33 @@ namespace BasaltLauncher
             AddManifestFile(manifest, staging, "runtime/" + vcName, OfflineBundleFileRole.RuntimeVcRedist, true);
         }
 
+        private static string NormalizeSha256Hex(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string trimmed = raw.Trim();
+            if (trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            {
+                trimmed = trimmed.Substring(7).Trim();
+            }
+            if (trimmed.Length != 64) return "";
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char c = trimmed[i];
+                bool hex = (c >= '0' && c <= '9') ||
+                    (c >= 'a' && c <= 'f') ||
+                    (c >= 'A' && c <= 'F');
+                if (!hex) return "";
+            }
+            return trimmed.ToLowerInvariant();
+        }
+
         private static void ResolvePythonStandaloneUrl(string hostUvExe, WindowsArchitectureKind arch,
-            CancellationToken cancel, out string url, out string fileName, out string version)
+            CancellationToken cancel, out string url, out string fileName, out string version, out string sha256)
         {
             url = "";
             fileName = "";
             version = "3.13";
+            sha256 = "";
             RuntimeEnvironment.CommandResult res = RuntimeEnvironment.RunCommand(
                 hostUvExe, "python list 3.13 --only-downloads --all-arches --output-format json",
                 Environment.CurrentDirectory, null, 60000, null, cancel);
@@ -870,6 +895,8 @@ namespace BasaltLauncher
                     if (!string.Equals(variant, "default", StringComparison.OrdinalIgnoreCase)) continue;
                     url = map.ContainsKey("url") ? Convert.ToString(map["url"]) : "";
                     version = map.ContainsKey("version") ? Convert.ToString(map["version"]) : "3.13";
+                    string rawSha = map.ContainsKey("sha256") ? Convert.ToString(map["sha256"]) : "";
+                    sha256 = NormalizeSha256Hex(rawSha);
                     if (!string.IsNullOrWhiteSpace(url))
                     {
                         Uri uri = new Uri(url);
