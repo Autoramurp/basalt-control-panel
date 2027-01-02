@@ -19113,14 +19113,6 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 DialogResult = DialogResult.Cancel;
                 Close();
             };
-            close.MouseEnter += delegate
-            {
-                if (!ContainsFocus)
-                {
-                    Activate();
-                    close.Focus();
-                }
-            };
             Controls.Add(close);
             CancelButton = close;
             KeyPreview = true;
@@ -19274,12 +19266,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             if (!info.Installed)
             {
                 copyStatus.ForeColor = DashboardPalette.Warning;
-                copyStatus.Text = "未检测到 " + name + "，请先安装软件后再试。";
+                copyStatus.Text = UiLanguage.T(
+                    "未检测到 " + name + "，请先安装软件后再试。",
+                    name + " was not found. Install it first and try again.");
                 return;
             }
 
             copyStatus.ForeColor = DashboardPalette.Muted;
-            copyStatus.Text = "正在配置 " + name + "…";
+            copyStatus.Text = UiLanguage.T("正在配置 " + name + "…", "Configuring " + name + "...");
             Application.DoEvents();
 
             var outcome = AgentPresets.Configure(kind,
@@ -19289,7 +19283,9 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             if (outcome.Applied && !AgentPresets.IsBasaltServiceReachable())
             {
                 copyStatus.ForeColor = DashboardPalette.Warning;
-                copyStatus.Text = name + " 配置已写入；Basalt 服务未启动，请先启动服务再测试连接。";
+                copyStatus.Text = UiLanguage.T(
+                    name + " 配置已写入；Basalt 服务未启动，请先启动服务再测试连接。",
+                    name + " configured; start the Basalt service before testing.");
             }
             else
             {
@@ -19313,12 +19309,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             if (!info.HasBasalt)
             {
                 copyStatus.ForeColor = DashboardPalette.Warning;
-                copyStatus.Text = "当前没有可取消的 " + name + " Basalt 配置。";
+                copyStatus.Text = UiLanguage.T(
+                    "当前没有可取消的 " + name + " Basalt 配置。",
+                    "No Basalt configuration found for " + name + ".");
                 return;
             }
 
             copyStatus.ForeColor = DashboardPalette.Muted;
-            copyStatus.Text = "正在取消 " + name + " 接入…";
+            copyStatus.Text = UiLanguage.T("正在取消 " + name + " 接入…", "Disconnecting " + name + "...");
             Application.DoEvents();
 
             var outcome = AgentPresets.Undo(kind);
@@ -19355,7 +19353,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             key.Location = new Point(14, y);
             key.Size = new Size(70, 26);
             key.Font = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Bold, GraphicsUnit.Point);
-            key.ForeColor = Color.FromArgb(136, 148, 162);
+            key.ForeColor = DashboardPalette.Muted;
             key.BackColor = Color.Transparent;
             key.Text = label;
             key.TextAlign = ContentAlignment.MiddleLeft;
@@ -19366,7 +19364,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             val.Location = new Point(84, y);
             val.Size = new Size(canCopy ? 270 : 330, 26);
             val.Font = new Font("Microsoft YaHei UI", 8.6F, FontStyle.Regular, GraphicsUnit.Point);
-            val.ForeColor = Color.FromArgb(232, 237, 243);
+            val.ForeColor = DashboardPalette.Ink;
             val.BackColor = Color.Transparent;
             val.Text = value;
             val.TextAlign = ContentAlignment.MiddleLeft;
@@ -19378,23 +19376,48 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 return;
             }
 
+            string defaultCopyText = UiLanguage.T("复制", "Copy");
             var copy = new FlatButton();
-            copy.Text = UiLanguage.T("复制", "Copy");
+            copy.Text = defaultCopyText;
             copy.Location = new Point(370, y - 1);
             copy.Size = new Size(54, 26);
             copy.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
             copy.B3Variant = B3ButtonVariant.SubtleCard;
             copy.BackColor = Color.Transparent;
             copy.Cursor = Cursors.Hand;
+            System.Windows.Forms.Timer resetTimer = null;
+            copy.Disposed += delegate
+            {
+                if (resetTimer != null)
+                {
+                    resetTimer.Stop();
+                    resetTimer.Dispose();
+                    resetTimer = null;
+                }
+            };
             copy.Click += delegate
             {
                 try
                 {
                     Clipboard.SetText(value ?? "");
+                    copyStatus.ForeColor = DashboardPalette.Green;
                     copyStatus.Text = UiLanguage.T("已复制：", "Copied: ") + label;
+                    copy.Text = UiLanguage.T("✓ 已复制", "✓ Copied");
+                    if (resetTimer == null)
+                    {
+                        resetTimer = new System.Windows.Forms.Timer { Interval = 1600 };
+                        resetTimer.Tick += delegate
+                        {
+                            resetTimer.Stop();
+                            if (!copy.IsDisposed) copy.Text = defaultCopyText;
+                        };
+                    }
+                    resetTimer.Stop();
+                    resetTimer.Start();
                 }
                 catch
                 {
+                    copyStatus.ForeColor = DashboardPalette.Warning;
                     copyStatus.Text = UiLanguage.T("复制失败", "Copy failed");
                 }
             };
@@ -25367,6 +25390,17 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             using (var pen = new Pen(borderColor, stroke))
             {
                 g.FillPath(brush, path);
+                if (B3Style && !UiTheme.IsLight && !SystemInformation.HighContrast &&
+                    rect.Width > radius * 2f + 4f && rect.Height > stroke * 4f)
+                {
+                    float hlY = rect.Top + stroke;
+                    float hlLeft = rect.Left + radius;
+                    float hlRight = rect.Right - radius;
+                    using (var hlPen = new Pen(Color.FromArgb(18, 255, 252, 245), Math.Max(1f, stroke * 0.9f)))
+                    {
+                        g.DrawLine(hlPen, hlLeft, hlY, hlRight, hlY);
+                    }
+                }
                 g.DrawPath(pen, path);
                 Edge.Paint(g, path, e.ClipRectangle);
             }

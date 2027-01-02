@@ -57,7 +57,7 @@ namespace BasaltLauncher
                 DashboardPalette.Accent);
             statusDot.TextAlign = ContentAlignment.MiddleCenter;
 
-            titleLabel = MakeLabel(this, "配置进度", 24, 7, 120, 18, 7.0F, false,
+            titleLabel = MakeLabel(this, UiLanguage.T("配置进度", "Setup progress"), 24, 7, 120, 18, 7.0F, false,
                 DashboardPalette.Muted);
 
             percentLabel = MakeLabel(this, "", 330, 7, 146, 18, 7.4F, true,
@@ -77,7 +77,7 @@ namespace BasaltLauncher
             };
             Controls.Add(closeButton);
             tip = B3Visuals.CreateToolTip();
-            tip.SetToolTip(closeButton, "关闭进度窗口，安装会继续在后台进行");
+            tip.SetToolTip(closeButton, UiLanguage.T("关闭进度窗口，安装会继续在后台进行", "Close this panel; setup continues in the background"));
 
             headerLabel = MakeLabel(this, "", 12, 24, 460, 32, 8.8F, true,
                 DashboardPalette.Ink);
@@ -101,14 +101,14 @@ namespace BasaltLauncher
                 DashboardPalette.Muted);
             previousLabel.AutoEllipsis = false;
 
-            footerLabel = MakeLabel(this, "关闭窗口后任务继续在后台运行", 12, 164, 296, 16,
+            footerLabel = MakeLabel(this, UiLanguage.T("关闭窗口后任务继续在后台运行", "Setup continues in the background if closed"), 12, 164, 296, 16,
                 6.8F, false, DashboardPalette.Muted);
 
-            failureHint = MakeLabel(this, "详细记录已写入运行日志", 12, 164, 168, 16,
+            failureHint = MakeLabel(this, UiLanguage.T("详细记录已写入运行日志", "Details were written to the run log"), 12, 164, 168, 16,
                 6.8F, false, DashboardPalette.Muted);
             failureHint.Visible = false;
 
-            retryButton = MakeButton("重试", 188, 164, 74);
+            retryButton = MakeButton(UiLanguage.T("重试", "Retry"), 188, 164, 74);
             retryButton.B3Variant = B3ButtonVariant.Primary;
             retryButton.Click += delegate
             {
@@ -116,14 +116,14 @@ namespace BasaltLauncher
                 if (handler != null) handler(this, EventArgs.Empty);
             };
 
-            dismissButton = MakeButton("返回", 272, 164, 60);
+            dismissButton = MakeButton(UiLanguage.T("返回", "Back"), 272, 164, 60);
             dismissButton.Click += delegate
             {
                 EventHandler handler = DismissRequested;
                 if (handler != null) handler(this, EventArgs.Empty);
             };
 
-            pauseButton = MakeButton("暂停", 318, 164, 86);
+            pauseButton = MakeButton(UiLanguage.T("暂停", "Pause"), 318, 164, 86);
             pauseButton.Click += delegate
             {
                 if (paused)
@@ -138,7 +138,7 @@ namespace BasaltLauncher
                 }
             };
 
-            cancelButton = MakeButton("取消", 412, 164, 84);
+            cancelButton = MakeButton(UiLanguage.T("取消", "Cancel"), 412, 164, 84);
             cancelButton.B3Variant = B3ButtonVariant.Danger;
             cancelButton.Click += delegate
             {
@@ -170,8 +170,9 @@ namespace BasaltLauncher
                 // A fresh progress update means the operation is running again.
                 paused = false;
             }
-            titleLabel.Text = failed ? "配置失败"
-                : (completed ? "配置完成" : (paused ? "已暂停" : "配置进度"));
+            titleLabel.Text = failed ? UiLanguage.T("配置失败", "Setup failed")
+                : (completed ? UiLanguage.T("配置完成", "Setup complete")
+                    : (paused ? UiLanguage.T("已暂停", "Paused") : UiLanguage.T("配置进度", "Setup progress")));
             titleLabel.ForeColor = failed
                 ? DashboardPalette.Red
                 : (completed ? DashboardPalette.Green
@@ -181,7 +182,7 @@ namespace BasaltLauncher
                 : (completed ? DashboardPalette.Green
                     : (paused ? DashboardPalette.Warning : DashboardPalette.Accent));
             percentLabel.Text = percent.HasValue
-                ? (failed ? "失败 · " : "") + percent.Value + "%"
+                ? (failed ? UiLanguage.T("失败 · ", "Failed · ") : "") + percent.Value + "%"
                 : "";
             percentLabel.ForeColor = failed
                 ? DashboardPalette.Red
@@ -201,11 +202,13 @@ namespace BasaltLauncher
             footerLabel.Visible = !showFailureActions;
             failureHint.Visible = showFailureActions;
             footerLabel.Text = completed
-                ? "配置已完成，窗口即将关闭"
-                : (paused ? "已暂停，下载进度会保留" : "关闭窗口后任务继续在后台运行");
+                ? UiLanguage.T("配置已完成，窗口即将关闭", "Setup complete; closing shortly")
+                : (paused
+                    ? UiLanguage.T("已暂停，下载进度会保留", "Paused; download progress is kept")
+                    : UiLanguage.T("关闭窗口后任务继续在后台运行", "Setup continues in the background if closed"));
             pauseButton.Visible = !failed && !completed && pausable;
             cancelButton.Visible = !failed && !completed && pausable;
-            pauseButton.Text = paused ? "继续" : "暂停";
+            pauseButton.Text = paused ? UiLanguage.T("继续", "Resume") : UiLanguage.T("暂停", "Pause");
             bar.ShowProgress(percent);
             bar.Visible = true;
             bar.FailureTint = failed;
@@ -223,12 +226,12 @@ namespace BasaltLauncher
         internal void SetPaused(bool value)
         {
             paused = value;
-            pauseButton.Text = value ? "继续" : "暂停";
+            pauseButton.Text = value ? UiLanguage.T("继续", "Resume") : UiLanguage.T("暂停", "Pause");
             if (value)
             {
-                titleLabel.Text = "已暂停";
+                titleLabel.Text = UiLanguage.T("已暂停", "Paused");
                 titleLabel.ForeColor = DashboardPalette.Warning;
-                footerLabel.Text = "已暂停，下载进度会保留";
+                footerLabel.Text = UiLanguage.T("已暂停，下载进度会保留", "Paused; download progress is kept");
             }
             pauseButton.Visible = pausable && !failed;
             cancelButton.Visible = pausable && !failed;

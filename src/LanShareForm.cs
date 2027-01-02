@@ -21,7 +21,7 @@ namespace BasaltLauncher
             {
                 return string.IsNullOrWhiteSpace(InterfaceName)
                     ? Address
-                    : Address + "  ·  " + InterfaceName + (Virtual ? "（虚拟/VPN）" : "");
+                    : Address + "  ·  " + InterfaceName + (Virtual ? UiLanguage.T("（虚拟/VPN）", " (Virtual/VPN)") : "");
             }
         }
     }

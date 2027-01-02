@@ -111,8 +111,9 @@ namespace BasaltLauncher
                 return;
             }
             float zoom = UiScale.For(card);
-            int reach = Math.Max(1, Math.Min((int)(118 * zoom), card.Width / 2));
-            int height = Math.Max(1, Math.Min((int)(61 * zoom), card.Height));
+            int spotRadius = Math.Max(1, (int)(108 * zoom));
+            int reach = Math.Max(1, Math.Min(spotRadius, Math.Max(1, card.Width / 2)));
+            int height = Math.Max(1, Math.Min(spotRadius, Math.Max(1, card.Height)));
             if (tracking && point == center && radius == reach && depth == height) return;
             InvalidateSpot(card);
             center = point;

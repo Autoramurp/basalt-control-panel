@@ -570,6 +570,59 @@ namespace BasaltLauncher
             base.OnMouseDown(e);
         }
 
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Right)
+            {
+                ShowQuickMenu();
+            }
+        }
+
+        private void ShowQuickMenu()
+        {
+            string[] labels =
+            {
+                UiLanguage.T("全部信息", "All metrics"),
+                UiLanguage.T("仅速度", "Speed only"),
+                UiLanguage.T("仅硬件", "Hardware only"),
+                UiLanguage.T("精简模式", "Compact"),
+                UiLanguage.T("隐藏悬浮窗", "Hide overlay")
+            };
+            int selectedIndex = mode == PerformanceOverlayMode.Speed ? 1
+                : (mode == PerformanceOverlayMode.Hardware ? 2
+                : (mode == PerformanceOverlayMode.Compact ? 3 : 0));
+            OptionPopup.ShowToggle(this, labels, new string[0], selectedIndex, delegate(int index)
+            {
+                if (index < 0 || index >= labels.Length) return;
+                if (index == 4)
+                {
+                    if (previewActive)
+                    {
+                        previewEnabled = false;
+                    }
+                    else
+                    {
+                        PerformanceOverlayPreference.Save(false, opacityPercent, mode);
+                    }
+                    ApplyPreference();
+                    return;
+                }
+                PerformanceOverlayMode next = index == 1 ? PerformanceOverlayMode.Speed
+                    : (index == 2 ? PerformanceOverlayMode.Hardware
+                    : (index == 3 ? PerformanceOverlayMode.Compact : PerformanceOverlayMode.All));
+                if (previewActive)
+                {
+                    previewMode = next;
+                }
+                else
+                {
+                    PerformanceOverlayPreference.Save(true, opacityPercent, next);
+                }
+                ApplyPreference();
+            }, this);
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             Cursor = Cursors.SizeAll;
