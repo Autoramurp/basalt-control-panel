@@ -310,11 +310,23 @@ namespace BasaltLauncher
             TrayHost.Shown(this);
             if (cloakedForFirstFrame)
             {
-                // Synchronously paint and uncloak before subclass Shown handlers
-                // run so the first visible frame is always 100% populated.
-                firstVisiblePainted = UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+                if (TrayHost.Background)
+                {
+                    // The window was immediately tucked into the system tray
+                    // (for example on --minimized startup). Drop the DWM cloak
+                    // while hidden so later tray restore paints cleanly without
+                    // ever flashing a frame at boot.
+                    UiMotion.SetWindowCloaked(Handle, false);
+                    cloakedForFirstFrame = false;
+                }
+                else
+                {
+                    // Synchronously paint and uncloak before subclass Shown handlers
+                    // run so the first visible frame is always 100% populated.
+                    firstVisiblePainted = UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+                }
             }
-            else if (!firstVisiblePainted && IsHandleCreated && Visible)
+            else if (!firstVisiblePainted && IsHandleCreated && Visible && !TrayHost.Background)
             {
                 firstVisiblePainted = true;
                 UiMotion.PaintWindowSynchronously(this);

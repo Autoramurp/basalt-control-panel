@@ -3302,8 +3302,15 @@ internal static class RuntimeChecks
                     opacityValue.Visible && opacityValue.Enabled,
                     "B3-III: overlay sub-row labels remain visible and Enabled while interactive rows are disabled");
                 int baselineHeight = settings.ClientSize.Height;
-                Assert(Math.Abs(baselineHeight - (int)Math.Round(528f * ss)) <= 3,
-                    "SettingsForm opens at the 528px logical height (got " + baselineHeight + ")");
+                Assert(Math.Abs(baselineHeight - (int)Math.Round(598f * ss)) <= 3,
+                    "SettingsForm opens at the 598px logical height (got " + baselineHeight + ")");
+                var launchSwitch = (B3ToggleSwitch)typeof(SettingsForm).GetField("launchAtStartupSwitch", instFlags).GetValue(settings);
+                var autoStartSwitch = (B3ToggleSwitch)typeof(SettingsForm).GetField("autoStartServiceSwitch", instFlags).GetValue(settings);
+                Assert(launchSwitch != null && autoStartSwitch != null &&
+                    launchSwitch.Parent == startupCard && autoStartSwitch.Parent == startupCard &&
+                    !launchSwitch.Checked && !autoStartSwitch.Checked &&
+                    launchSwitch.Bottom <= autoStartSwitch.Top && autoStartSwitch.Bottom <= webSwitch.Top,
+                    "Settings places launch-at-startup and auto-start-service toggles (default off) above open-web inside startupCard");
                 int switchTopFixed = overlaySwitch.Top;
                 int modeTopFixed = modePicker.Top;
                 int sliderTopFixed = opacitySlider.Top;
@@ -24719,7 +24726,8 @@ private static string[] BenchFixtureLines(string profile)
                     ServerEndpointPortChecks();
                     StartupCancellationChecks(Path.Combine(root, "startup-cancel"));
                     LegacyCachePaths(Path.Combine(root, "legacy-cache"));
-                    Console.WriteLine("PASS suite Startup: items=7 [diagnostics, structured diagnostics, model validation, watchdog, port probe, cancellation, legacy cache paths] elapsed=" +
+                    WindowsStartupAndAutoStartChecks(Path.Combine(root, "windows-startup"));
+                    Console.WriteLine("PASS suite Startup: items=8 [diagnostics, structured diagnostics, model validation, watchdog, port probe, cancellation, legacy cache paths, windows startup & auto-start] elapsed=" +
                         suiteWatch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s");
                     return 0;
                 }
@@ -24798,6 +24806,7 @@ private static string[] BenchFixtureLines(string profile)
                 B3IVCachedPageAutoSleepChecks(Path.Combine(root, "b3-iv-cached-page-sleep"));
                 B3IVWakeUiChecks(Path.Combine(root, "b3-iv-wake-ui"));
                 OnDemandWakeProxyChecks(Path.Combine(root, "on-demand-wake"));
+                WindowsStartupAndAutoStartChecks(Path.Combine(root, "windows-startup"));
                 Console.WriteLine("PASS B3 only");
                 return 0;
             }
@@ -24810,6 +24819,7 @@ private static string[] BenchFixtureLines(string profile)
             StartupProgressAnimationChecks();
             ServerEndpointPortChecks();
             StartupCancellationChecks(Path.Combine(root, "startup-cancel"));
+            WindowsStartupAndAutoStartChecks(Path.Combine(root, "windows-startup"));
             if (Environment.GetEnvironmentVariable("BASALT_TEST_WIZARD_DOWNLOAD_ONLY") == "1")
             {
                 WizardModelDownloadRoundTripChecks(Path.Combine(root, "wizard-download"));
@@ -28130,6 +28140,286 @@ private static string[] BenchFixtureLines(string profile)
             UiLanguage.SetCommitted(origCommittedEnglish);
             UiLanguage.English = origEnglish;
             UiTheme.ApplyCommitted(origTheme);
+        }
+    }
+
+    private sealed class MockStartupRegistryStore : IStartupRegistryStore
+    {
+        internal readonly Dictionary<string, string> Values =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        internal bool FailWrites;
+        internal bool FailDeletes;
+        internal int WriteCount;
+        internal int DeleteCount;
+
+        public bool TryReadValue(string valueName, out string value, out string error)
+        {
+            error = "";
+            if (!Values.TryGetValue(valueName, out value)) value = null;
+            return true;
+        }
+
+        public bool TryWriteValue(string valueName, string value, out string error)
+        {
+            WriteCount++;
+            if (FailWrites)
+            {
+                error = "simulated registry write denied";
+                return false;
+            }
+            error = "";
+            Values[valueName] = value ?? "";
+            return true;
+        }
+
+        public bool TryDeleteValue(string valueName, out string error)
+        {
+            DeleteCount++;
+            if (FailDeletes)
+            {
+                error = "simulated registry delete denied";
+                return false;
+            }
+            error = "";
+            Values.Remove(valueName);
+            return true;
+        }
+    }
+
+    private static void WindowsStartupAndAutoStartChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        IStartupRegistryStore origStore = WindowsStartup.StoreOverride;
+        string origCwd = Environment.CurrentDirectory;
+        var instFlags = BindingFlags.NonPublic | BindingFlags.Instance;
+        try
+        {
+            // 1. Command-line parsing, quoting, and HKCU Run mock registry lifecycle.
+            Assert(WindowsStartup.HasMinimizedArgument(new[] { "--minimized" }) &&
+                WindowsStartup.HasMinimizedArgument(new[] { "--offline", "--MINIMIZED" }) &&
+                WindowsStartup.HasMinimizedArgument(new[] { "/minimized" }) &&
+                !WindowsStartup.HasMinimizedArgument(new[] { "--offline" }) &&
+                !WindowsStartup.HasMinimizedArgument(null),
+                "WindowsStartup parses --minimized / /minimized flags accurately");
+
+            string exeDir = Path.Combine(root, "Basalt App 安装");
+            Directory.CreateDirectory(exeDir);
+            string exePath = Path.Combine(exeDir, "Basalt控制台.exe");
+            string cmd = WindowsStartup.BuildCommandLine(exePath);
+            Assert(cmd == "\"" + Path.GetFullPath(exePath) + "\" --minimized" &&
+                WindowsStartup.CommandMatchesExecutable(cmd, exePath) &&
+                WindowsStartup.CommandHasMinimizedArg(cmd),
+                "WindowsStartup builds quoted Run command with --minimized");
+
+            var store = new MockStartupRegistryStore();
+            WindowsStartup.StoreOverride = store;
+            Assert(!WindowsStartup.IsLaunchAtStartupEnabled(exePath),
+                "Launch at startup defaults to off");
+
+            string err;
+            Assert(WindowsStartup.TrySetLaunchAtStartup(true, exePath, out err) &&
+                WindowsStartup.IsLaunchAtStartupEnabled(exePath) &&
+                store.Values[WindowsStartup.RegistryValueName] == cmd,
+                "Enabling launch at startup writes HKCU Run value with --minimized");
+
+            // Moving portable exe updates existing entry cleanly; manually deleted entry is not resurrected.
+            string movedDir = Path.Combine(root, "Basalt Moved");
+            Directory.CreateDirectory(movedDir);
+            string movedExe = Path.Combine(movedDir, "Basalt控制台.exe");
+            Assert(WindowsStartup.SyncRegisteredPathIfPresent(movedExe) &&
+                WindowsStartup.CommandMatchesExecutable(store.Values[WindowsStartup.RegistryValueName], movedExe) &&
+                WindowsStartup.CommandHasMinimizedArg(store.Values[WindowsStartup.RegistryValueName]),
+                "SyncRegisteredPathIfPresent refreshes relocated executable path");
+
+            Assert(WindowsStartup.TrySetLaunchAtStartup(false, movedExe, out err) &&
+                !WindowsStartup.IsLaunchAtStartupEnabled(movedExe) &&
+                !store.Values.ContainsKey(WindowsStartup.RegistryValueName),
+                "Disabling launch at startup deletes HKCU Run entry");
+            Assert(!WindowsStartup.SyncRegisteredPathIfPresent(movedExe) &&
+                !store.Values.ContainsKey(WindowsStartup.RegistryValueName),
+                "SyncRegisteredPathIfPresent never resurrects a deleted Run entry");
+
+            // 2. Working directory hardening against System32 CWD.
+            string otherDir = Path.Combine(root, "SimulatedSystem32");
+            Directory.CreateDirectory(otherDir);
+            Environment.CurrentDirectory = otherDir;
+            Assert(string.Equals(LauncherStorage.ResolveExecutableDirectory(exePath),
+                    Path.GetFullPath(exeDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase),
+                "ResolveExecutableDirectory resolves from exe location even when CWD differs");
+            Assert(LauncherStorage.NormalizeWorkingDirectory(exePath) &&
+                string.Equals(Environment.CurrentDirectory.TrimEnd('\\'),
+                    Path.GetFullPath(exeDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase),
+                "NormalizeWorkingDirectory anchors CWD to executable directory");
+
+            // 3. SettingsForm toggles (default off), atomic save, rollback on registry failure, and compact scroll layout.
+            string cfgRoot = Path.Combine(root, "cfg-root");
+            string fallbackDir = Path.Combine(root, "cfg-fallback");
+            Directory.CreateDirectory(cfgRoot);
+            Directory.CreateDirectory(fallbackDir);
+            LauncherStorage.ConfigureForTests(cfgRoot, fallbackDir, LauncherInstallationState.Portable, null, null);
+            try
+            {
+                string prefsFile = LauncherStorage.PrefsWritePath;
+                store.Values.Clear();
+                store.WriteCount = 0;
+                store.DeleteCount = 0;
+                store.FailWrites = false;
+
+                using (var settings = new SettingsForm(false, true, 100, false, false))
+                {
+                    settings.StartPosition = FormStartPosition.Manual;
+                    settings.Location = new Point(-3200, -3200);
+                    settings.ShowInTaskbar = false;
+                    settings.Show();
+                    Application.DoEvents();
+
+                    var launchSw = (B3ToggleSwitch)typeof(SettingsForm).GetField("launchAtStartupSwitch", instFlags).GetValue(settings);
+                    var autoSvcSw = (B3ToggleSwitch)typeof(SettingsForm).GetField("autoStartServiceSwitch", instFlags).GetValue(settings);
+                    var scrollBar = (DarkScrollBar)typeof(SettingsForm).GetField("cardsScrollBar", instFlags).GetValue(settings);
+                    var saveBtn = (FlatButton)typeof(SettingsForm).GetField("saveButton", instFlags).GetValue(settings);
+                    var statusLbl = (Label)typeof(SettingsForm).GetField("statusLabel", instFlags).GetValue(settings);
+
+                    Assert(!settings.SelectedLaunchAtStartup && !settings.SelectedAutoStartService &&
+                        !launchSw.Checked && !autoSvcSw.Checked && !scrollBar.Visible,
+                        "SettingsForm initializes both startup switches off and hides scrollbar at standalone height");
+
+                    // Toggle without saving: dirty, no registry/disk mutation.
+                    launchSw.GetType().GetMethod("SetChecked", instFlags).Invoke(launchSw, new object[] { true, false, true });
+                    autoSvcSw.GetType().GetMethod("SetChecked", instFlags).Invoke(autoSvcSw, new object[] { true, false, true });
+                    Assert(settings.SelectedLaunchAtStartup && settings.SelectedAutoStartService &&
+                        (bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null) &&
+                        store.WriteCount == 0,
+                        "Toggling startup switches marks draft dirty without mutating registry before Save");
+
+                    // Registry failure keeps INI clean and reports error.
+                    store.FailWrites = true;
+                    bool savedOnFail = (bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null);
+                    Assert(!savedOnFail &&
+                        (bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null) &&
+                        statusLbl.ForeColor == DashboardPalette.Red &&
+                        !File.Exists(prefsFile),
+                        "Registry write failure aborts SaveSettings cleanly without partial INI write");
+
+                    // Succeed on retry.
+                    store.FailWrites = false;
+                    bool savedOk = (bool)typeof(SettingsForm).GetMethod("SaveSettings", instFlags).Invoke(settings, null);
+                    Assert(savedOk &&
+                        !(bool)typeof(SettingsForm).GetMethod("HasUnsavedChanges", instFlags).Invoke(settings, null) &&
+                        LauncherStorage.ReadValue(prefsFile, WindowsStartup.LaunchAtStartupPrefKey) == "1" &&
+                        LauncherStorage.ReadValue(prefsFile, WindowsStartup.AutoStartServicePrefKey) == "1" &&
+                        store.Values.ContainsKey(WindowsStartup.RegistryValueName) &&
+                        WindowsStartup.CommandHasMinimizedArg(store.Values[WindowsStartup.RegistryValueName]),
+                        "SaveSettings persists both flags and writes HKCU Run --minimized command");
+
+                    // Compact hosted viewport (800x500 -> ~600x424 pageHost) activates DarkScrollBar and pins footer inside bounds.
+                    using (var hostForm = new ControlForm())
+                    {
+                        ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", instFlags).GetValue(hostForm)).Stop();
+                        typeof(ControlForm).GetField("setupOpen", instFlags).SetValue(hostForm, true);
+                        var compactSettings = new SettingsForm(false, true, 100, false, false, false, false);
+                        compactSettings.AttachToHost(hostForm, false);
+                        compactSettings.Size = new Size(600, 424);
+                        compactSettings.RaiseLoad();
+                        typeof(SettingsForm).GetMethod("LayoutSettingsRows", instFlags).Invoke(compactSettings, new object[] { false });
+                        var compactScroll = (DarkScrollBar)typeof(SettingsForm).GetField("cardsScrollBar", instFlags).GetValue(compactSettings);
+                        var compactSurface = (Control)typeof(SettingsForm).GetField("cardsSurface", instFlags).GetValue(compactSettings);
+                        var compactSave = (FlatButton)typeof(SettingsForm).GetField("saveButton", instFlags).GetValue(compactSettings);
+                        var compactClose = (FlatButton)typeof(SettingsForm).GetField("closeButton", instFlags).GetValue(compactSettings);
+                        Assert(compactScroll.Visible && compactScroll.Maximum > 0 &&
+                            compactSave.Bottom <= compactSettings.ClientSize.Height &&
+                            compactClose.Bottom <= compactSettings.ClientSize.Height &&
+                            compactSave.Right <= compactSettings.ClientSize.Width,
+                            "Compact 800x500 hosted SettingsForm activates DarkScrollBar and keeps footer buttons unclipped");
+                        typeof(SettingsForm).GetMethod("ApplyCardsScroll", instFlags).Invoke(compactSettings, new object[] { 15 });
+                        Assert(compactSurface.Top == -Math.Min(15, compactScroll.Maximum) &&
+                            compactScroll.Value == Math.Min(15, compactScroll.Maximum),
+                            "Compact hosted SettingsForm scrolls card surface smoothly");
+                        compactSettings.DetachFromHost();
+                        compactSettings.Dispose();
+                    }
+                }
+
+                // 4. Auto-start service: missing runtime error tolerance & lightweight standby when sleep/wake is active.
+                string svcRoot = Path.Combine(root, "svc-root");
+                Directory.CreateDirectory(svcRoot);
+                LauncherStorage.WriteValue(LauncherStorage.PathsWritePath, "basalt_root", svcRoot);
+                LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+                {
+                    new KeyValuePair<string, string>(WindowsStartup.AutoStartServicePrefKey, "1"),
+                    new KeyValuePair<string, string>("auto_stop_seconds", "300"),
+                    new KeyValuePair<string, string>("on_demand_wake", "1")
+                });
+                int testPort = AllocateFreePort(ServerEndpoint.Port);
+                ServerEndpoint.Configure(testPort, testPort);
+                try
+                {
+                    using (var cf = new ControlForm(true))
+                    {
+                        ((System.Windows.Forms.Timer)typeof(ControlForm).GetField("pollTimer", instFlags).GetValue(cf)).Stop();
+                        typeof(ControlForm).GetField("root", instFlags).SetValue(cf, svcRoot);
+                        typeof(ControlForm).GetField("initialRefreshComplete", instFlags).SetValue(cf, true);
+
+                        // Missing runtime -> non-blocking error in footer/detail, no modal exception.
+                        var runAuto = typeof(ControlForm).GetMethod("RunAutoStartServiceOnLaunchAsync", instFlags);
+                        ((Task)runAuto.Invoke(cf, null)).GetAwaiter().GetResult();
+                        var footer = (Label)typeof(ControlForm).GetField("footerLabel", instFlags).GetValue(cf);
+                        Assert(footer.ForeColor == DashboardPalette.Red &&
+                            footer.Text.IndexOf("basalt.exe", StringComparison.OrdinalIgnoreCase) >= 0,
+                            "Auto-start reports missing runtime non-blockingly in footer");
+
+                        // Populate minimal valid runtime + venv + model + config -> enters lightweight standby without spawning engine.
+                        Directory.CreateDirectory(Path.Combine(svcRoot, "bin"));
+                        Directory.CreateDirectory(Path.Combine(svcRoot, "serve"));
+                        Directory.CreateDirectory(Path.Combine(svcRoot, ".venv", "Scripts"));
+                        File.WriteAllBytes(Path.Combine(svcRoot, "bin", "basalt.exe"), MakeNativePe(CurrentPeMachine()));
+                        File.WriteAllText(Path.Combine(svcRoot, "serve", "server.py"), "# stub");
+                        File.WriteAllText(Path.Combine(svcRoot, ".venv", "pyvenv.cfg"), "home = C:\\Python\r\n");
+                        File.WriteAllText(Path.Combine(svcRoot, ".venv", "Scripts", "python.exe"), "stub");
+                        string modelPath = CreateModel(Path.Combine(svcRoot, "models", "autostart.basalt"),
+                            "qwen4exp", 131072, false, true, true);
+                        typeof(ControlForm).GetField("selectedModelPath", instFlags).SetValue(cf, modelPath);
+                        typeof(ControlForm).GetField("selectedModelAlias", instFlags).SetValue(cf, "autostart");
+
+                        // Occupied fixed port -> non-blocking port conflict error.
+                        var occupied = new TcpListener(IPAddress.Loopback, testPort);
+                        occupied.Start();
+                        try
+                        {
+                            ((Task)runAuto.Invoke(cf, null)).GetAwaiter().GetResult();
+                            Assert(footer.ForeColor == DashboardPalette.Red &&
+                                footer.Text.IndexOf(testPort.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal) >= 0,
+                                "Auto-start reports occupied fixed port non-blockingly");
+                        }
+                        finally
+                        {
+                            occupied.Stop();
+                        }
+
+                        // Free port + sleep/wake active -> lightweight standby (OnDemandProxy listening, engine not spawned).
+                        ((Task)runAuto.Invoke(cf, null)).GetAwaiter().GetResult();
+                        bool isStandby = (bool)typeof(ControlForm).GetMethod("IsStandbySleeping", instFlags).Invoke(cf, null);
+                        bool isRunning = (bool)typeof(ControlForm).GetField("running", instFlags).GetValue(cf);
+                        Assert(isStandby && !isRunning,
+                            "Auto-start enters lightweight standby when idle sleep + wake-on-request is enabled");
+                        typeof(ControlForm).GetMethod("StopOnDemandProxy", instFlags).Invoke(cf, null);
+                    }
+                }
+                finally
+                {
+                    ServerEndpoint.Configure(0, ServerEndpoint.DefaultPort);
+                }
+            }
+            finally
+            {
+                LauncherStorage.ResetForTests();
+            }
+
+            Console.WriteLine("PASS Windows startup registry, CWD hardening, settings layout and auto-start standby checks");
+        }
+        finally
+        {
+            WindowsStartup.StoreOverride = origStore;
+            try { Environment.CurrentDirectory = origCwd; } catch { }
         }
     }
 }

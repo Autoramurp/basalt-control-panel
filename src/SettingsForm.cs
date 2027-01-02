@@ -10,6 +10,10 @@ namespace BasaltLauncher
     {
         private bool openWebOnStart;
         private bool originalOpenWebOnStart;
+        private bool launchAtStartup;
+        private bool originalLaunchAtStartup;
+        private bool autoStartService;
+        private bool originalAutoStartService;
         private bool english;
         private bool closeToTray;
         private bool performanceOverlay;
@@ -40,6 +44,11 @@ namespace BasaltLauncher
         private bool originalOnDemandWake;
 
         private readonly Label headerTitle;
+        private readonly SettingsScrollPanel cardsViewport;
+        private readonly SettingsScrollPanel cardsSurface;
+        private readonly DarkScrollBar cardsScrollBar;
+        private int scrollOffset;
+        private int cardsContentHeight;
         private readonly CardPanel overlayCard;
         private readonly CardPanel sleepCard;
         private readonly CardPanel startupCard;
@@ -49,6 +58,10 @@ namespace BasaltLauncher
         private int[] startupDividers = new int[0];
         private int[] uiDividers = new int[0];
 
+        private readonly Label launchAtStartupHeading;
+        private readonly B3ToggleSwitch launchAtStartupSwitch;
+        private readonly Label autoStartServiceHeading;
+        private readonly B3ToggleSwitch autoStartServiceSwitch;
         private readonly Label openWebHeading;
         private readonly B3ToggleSwitch openWebSwitch;
         private readonly Label autoStopHeading;
@@ -88,6 +101,24 @@ namespace BasaltLauncher
         private readonly FlatButton closeButton;
         private readonly FlatButton saveButton;
         private readonly FeedbackButton feedbackLink;
+
+        private sealed class SettingsScrollPanel : Panel
+        {
+            internal SettingsScrollPanel()
+            {
+                SetStyle(ControlStyles.OptimizedDoubleBuffer |
+                         ControlStyles.AllPaintingInWmPaint |
+                         ControlStyles.ResizeRedraw |
+                         ControlStyles.UserPaint, true);
+                BackColor = Color.Transparent;
+                DoubleBuffered = true;
+            }
+
+            protected override void OnPaintBackground(PaintEventArgs e)
+            {
+                B3Backdrop.PaintSurface(e.Graphics, this, DashboardPalette.WorkspaceBack);
+            }
+        }
 
         private sealed class FeedbackButton : Control
         {
@@ -230,6 +261,8 @@ namespace BasaltLauncher
         internal SetupSelect AutoStopUnitSelectForTests { get { return autoStopUnitSelect; } }
 
         public bool SelectedOpenWebOnStart { get { return openWebOnStart; } }
+        public bool SelectedLaunchAtStartup { get { return launchAtStartup; } }
+        public bool SelectedAutoStartService { get { return autoStartService; } }
         public bool SelectedEnglish { get { return english; } }
         public bool SelectedCloseToTray { get { return closeToTray; } }
         public bool SelectedPerformanceOverlay { get { return performanceOverlay; } }
@@ -257,10 +290,19 @@ namespace BasaltLauncher
         }
 
         public SettingsForm(bool currentEnglish, bool currentCloseToTray, int currentZoom,
-            bool currentPerformanceOverlay = false, bool? currentOpenWebOnStart = null)
+            bool currentPerformanceOverlay = false, bool? currentOpenWebOnStart = null,
+            bool? currentLaunchAtStartup = null, bool? currentAutoStartService = null)
         {
             openWebOnStart = currentOpenWebOnStart.HasValue ? currentOpenWebOnStart.Value : ReadOpenWebPref();
             originalOpenWebOnStart = openWebOnStart;
+            launchAtStartup = currentLaunchAtStartup.HasValue
+                ? currentLaunchAtStartup.Value
+                : WindowsStartup.IsLaunchAtStartupEnabled(Application.ExecutablePath);
+            originalLaunchAtStartup = launchAtStartup;
+            autoStartService = currentAutoStartService.HasValue
+                ? currentAutoStartService.Value
+                : WindowsStartup.ReadAutoStartServicePref();
+            originalAutoStartService = autoStartService;
             english = currentEnglish;
             closeToTray = currentCloseToTray;
             performanceOverlay = currentPerformanceOverlay;
@@ -289,7 +331,7 @@ namespace BasaltLauncher
             originalOnDemandWake = onDemandWake;
 
             Text = UiLanguage.T("设置", "Settings");
-            ClientSize = new Size(900, 492);
+            ClientSize = new Size(900, 598);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -317,13 +359,54 @@ namespace BasaltLauncher
             headerTitle.Text = UiLanguage.T("设置", "Settings");
             Controls.Add(headerTitle);
 
+            cardsViewport = new SettingsScrollPanel();
+            cardsViewport.Name = "cardsViewport";
+            cardsViewport.AutoScroll = false;
+            Controls.Add(cardsViewport);
+
+            cardsSurface = new SettingsScrollPanel();
+            cardsSurface.Name = "cardsSurface";
+            cardsViewport.Controls.Add(cardsSurface);
+
+            cardsScrollBar = new DarkScrollBar();
+            cardsScrollBar.Name = "cardsScrollBar";
+            cardsScrollBar.Visible = false;
+            cardsScrollBar.ValueChanged += delegate { ApplyCardsScroll(cardsScrollBar.Value); };
+            Controls.Add(cardsScrollBar);
+
             // Card 2: Idle auto-stop & wake-on-request (dedicated card between overlay and service)
             sleepCard = MakeCard("sleepCard", delegate { return sleepDividers; });
-            Controls.Add(sleepCard);
+            cardsSurface.Controls.Add(sleepCard);
 
-            // Card 3: Service & window behavior
+            // Card 3: Startup, service & window behavior
             startupCard = MakeCard("startupCard", delegate { return startupDividers; });
-            Controls.Add(startupCard);
+            cardsSurface.Controls.Add(startupCard);
+
+            launchAtStartupHeading = MakeRowLabel("launchAtStartupHeading", UiLanguage.T("开机自启", "Start with Windows"), false);
+            launchAtStartupSwitch = new B3ToggleSwitch();
+            launchAtStartupSwitch.Name = "launchAtStartupSwitch";
+            launchAtStartupSwitch.ShowStateLabel = false;
+            launchAtStartupSwitch.SetLabels(UiLanguage.T("开启", "On"), UiLanguage.T("关闭", "Off"));
+            launchAtStartupSwitch.AccessibleName = launchAtStartupHeading.Text;
+            launchAtStartupSwitch.CheckedChanged += delegate
+            {
+                if (!syncingControls) launchAtStartup = launchAtStartupSwitch.Checked;
+            };
+            startupCard.Controls.Add(launchAtStartupHeading);
+            startupCard.Controls.Add(launchAtStartupSwitch);
+
+            autoStartServiceHeading = MakeRowLabel("autoStartServiceHeading", UiLanguage.T("启动后自动运行服务", "Auto-start service on launch"), false);
+            autoStartServiceSwitch = new B3ToggleSwitch();
+            autoStartServiceSwitch.Name = "autoStartServiceSwitch";
+            autoStartServiceSwitch.ShowStateLabel = false;
+            autoStartServiceSwitch.SetLabels(UiLanguage.T("开启", "On"), UiLanguage.T("关闭", "Off"));
+            autoStartServiceSwitch.AccessibleName = autoStartServiceHeading.Text;
+            autoStartServiceSwitch.CheckedChanged += delegate
+            {
+                if (!syncingControls) autoStartService = autoStartServiceSwitch.Checked;
+            };
+            startupCard.Controls.Add(autoStartServiceHeading);
+            startupCard.Controls.Add(autoStartServiceSwitch);
 
             openWebHeading = MakeRowLabel("openWebHeading", UiLanguage.T("服务启动时打开 Web UI", "Open Web UI on start"), false);
             openWebSwitch = new B3ToggleSwitch();
@@ -498,7 +581,7 @@ namespace BasaltLauncher
 
             // Card 4: Appearance
             uiCard = MakeCard("uiCard", delegate { return uiDividers; });
-            Controls.Add(uiCard);
+            cardsSurface.Controls.Add(uiCard);
 
             languageHeading = MakeRowLabel("languageHeading", UiLanguage.T("语言", "Language"), false);
             languageSelect = new SetupSelect();
@@ -540,7 +623,7 @@ namespace BasaltLauncher
 
             // Card 1: Performance overlay (always expanded)
             overlayCard = MakeCard("overlayCard", delegate { return overlayDividers; });
-            Controls.Add(overlayCard);
+            cardsSurface.Controls.Add(overlayCard);
 
             overlayHeading = MakeRowLabel("overlayHeading", UiLanguage.T("性能悬浮窗", "Performance overlay"), false);
             overlaySwitch = new B3ToggleSwitch();
@@ -644,7 +727,9 @@ namespace BasaltLauncher
             CancelButton = closeButton;
 
             // Tab order across the 4 visually ordered cards:
-            // performance overlay -> idle stop & wake -> service & close -> appearance -> footer actions.
+            // performance overlay -> idle stop & wake -> startup, service & close -> appearance -> footer actions.
+            cardsViewport.TabIndex = 0;
+            cardsSurface.TabIndex = 0;
             overlayCard.TabIndex = 0;
             overlaySwitch.TabIndex = 0;
             overlayModePicker.TabIndex = 1;
@@ -655,21 +740,26 @@ namespace BasaltLauncher
             autoStopUnitSelect.TabIndex = 2;
             onDemandWakeSwitch.TabIndex = 3;
             startupCard.TabIndex = 2;
-            openWebSwitch.TabIndex = 0;
-            portMode.TabIndex = 1;
-            portInput.TabIndex = 2;
-            closePicker.TabIndex = 3;
+            launchAtStartupSwitch.TabIndex = 0;
+            autoStartServiceSwitch.TabIndex = 1;
+            openWebSwitch.TabIndex = 2;
+            portMode.TabIndex = 3;
+            portInput.TabIndex = 4;
+            closePicker.TabIndex = 5;
             uiCard.TabIndex = 3;
             languageSelect.TabIndex = 0;
             zoomSelect.TabIndex = 1;
             themePicker.TabIndex = 2;
-            feedbackLink.TabIndex = 4;
-            closeButton.TabIndex = 5;
-            saveButton.TabIndex = 6;
+            feedbackLink.TabIndex = 1;
+            closeButton.TabIndex = 2;
+            saveButton.TabIndex = 3;
 
+            launchAtStartupSwitch.SetCheckedSilent(launchAtStartup);
+            autoStartServiceSwitch.SetCheckedSilent(autoStartService);
             openWebSwitch.SetCheckedSilent(openWebOnStart);
             autoStopSwitch.SetCheckedSilent(autoStopEnabled);
             onDemandWakeSwitch.SetCheckedSilent(onDemandWake);
+            AttachScrollHelpers(this);
             UpdateAutoStopControls();
             SetLanguageChoice(english);
             SetZoomChoice(zoomPercent);
@@ -944,9 +1034,103 @@ namespace BasaltLauncher
             }
         }
 
+        private void AttachScrollHelpers(Control root)
+        {
+            if (root == null) return;
+            if (root != cardsScrollBar)
+            {
+                root.MouseWheel += HandleCardsWheel;
+            }
+            if (root != this && root != cardsViewport && root != cardsSurface && root != cardsScrollBar &&
+                root.TabStop)
+            {
+                root.Enter += HandleControlFocused;
+            }
+            for (int i = 0; i < root.Controls.Count; i++)
+            {
+                AttachScrollHelpers(root.Controls[i]);
+            }
+        }
+
+        private void HandleCardsWheel(object sender, MouseEventArgs e)
+        {
+            if (cardsScrollBar == null || !cardsScrollBar.Visible) return;
+            int step = Math.Max(S(36f), (int)Math.Round(Math.Abs(e.Delta) / 120.0 * S(44f)));
+            int delta = e.Delta > 0 ? -step : step;
+            ApplyCardsScroll(scrollOffset + delta);
+            var handled = e as HandledMouseEventArgs;
+            if (handled != null) handled.Handled = true;
+        }
+
+        private void HandleControlFocused(object sender, EventArgs e)
+        {
+            var ctrl = sender as Control;
+            if (ctrl == null || cardsViewport == null || cardsSurface == null ||
+                cardsScrollBar == null || !cardsScrollBar.Visible)
+            {
+                return;
+            }
+            if (!IsDescendantOf(ctrl, cardsSurface)) return;
+            EnsureControlVisible(ctrl);
+        }
+
+        private static bool IsDescendantOf(Control child, Control ancestor)
+        {
+            Control cur = child;
+            while (cur != null)
+            {
+                if (cur == ancestor) return true;
+                cur = cur.Parent;
+            }
+            return false;
+        }
+
+        private void EnsureControlVisible(Control target)
+        {
+            if (target == null || cardsViewport == null || cardsSurface == null) return;
+            int top = 0;
+            Control cur = target;
+            while (cur != null && cur != cardsSurface)
+            {
+                top += cur.Top;
+                cur = cur.Parent;
+            }
+            if (cur != cardsSurface) return;
+            int bottom = top + target.Height;
+            int pad = S(6f);
+            int viewTop = scrollOffset;
+            int viewBottom = scrollOffset + cardsViewport.ClientSize.Height;
+            if (top - pad < viewTop)
+            {
+                ApplyCardsScroll(top - pad);
+            }
+            else if (bottom + pad > viewBottom)
+            {
+                ApplyCardsScroll(bottom + pad - cardsViewport.ClientSize.Height);
+            }
+        }
+
+        private void ApplyCardsScroll(int offset)
+        {
+            if (cardsViewport == null || cardsSurface == null || cardsScrollBar == null) return;
+            CloseActivePopup();
+            int max = Math.Max(0, cardsContentHeight - cardsViewport.ClientSize.Height);
+            int next = Math.Max(0, Math.Min(max, offset));
+            scrollOffset = next;
+            if (cardsSurface.Top != -scrollOffset)
+            {
+                cardsSurface.Top = -scrollOffset;
+            }
+            if (cardsScrollBar.Value != scrollOffset)
+            {
+                cardsScrollBar.Value = scrollOffset;
+            }
+        }
+
         private void LayoutSettingsRows(bool updateWindowHeight)
         {
-            if (headerTitle == null || overlayCard == null || sleepCard == null ||
+            if (headerTitle == null || cardsViewport == null || cardsSurface == null ||
+                cardsScrollBar == null || overlayCard == null || sleepCard == null ||
                 startupCard == null || uiCard == null || saveButton == null ||
                 WindowState == FormWindowState.Minimized)
             {
@@ -954,25 +1138,29 @@ namespace BasaltLauncher
             }
             float scale = IsHandleCreated ? EffectiveScale : 1f;
             int padX = IsHostedInWindow ? S(1f) : S(20f);
-            int cardW = Math.Max(S(320f), ClientSize.Width - padX * 2);
-            int cardPadX = S(17f);
-            int innerW = Math.Max(S(240f), cardW - cardPadX * 2);
-            int innerRight = cardPadX + innerW;
+            int fullCardW = Math.Max(S(320f), ClientSize.Width - padX * 2);
 
             // 4 balanced cards:
             // 1. Performance overlay (3 rows)
             // 2. Idle auto-stop & wake-on-request (2 rows)
-            // 3. Service & close behavior (3 rows)
+            // 3. Startup, service & close behavior (5 rows)
             // 4. Appearance (3 rows)
-            const int logicalHeight = 528;
+            const int logicalHeight = 598;
             if (updateWindowHeight)
             {
                 UpdateDesignHeight(logicalHeight);
             }
             float logicalClientHeight = scale > 0.05f ? ClientSize.Height / scale : logicalHeight;
             headerTitle.Visible = !IsHostedInWindow;
-            bool compact = logicalClientHeight > 0 && logicalClientHeight < (IsHostedInWindow ? 468f : 520f);
+            bool compact = logicalClientHeight > 0 && logicalClientHeight < (IsHostedInWindow ? 500f : 560f);
             int firstY = IsHostedInWindow ? S(2f) : S(compact ? 28f : 44f);
+            int btnH = S(IsHostedInWindow ? (compact ? 30f : 32f) : 30f);
+            int btnW = S(76f);
+            int btnGap = S(9f);
+            int bottomPad = S(IsHostedInWindow ? 4f : (compact ? 10f : 14f));
+            int footerGap = S(IsHostedInWindow ? 8f : (compact ? 8f : 12f));
+            int btnY = Math.Max(firstY + S(80f), ClientSize.Height - btnH - bottomPad);
+            int viewportH = Math.Max(S(80f), btnY - firstY - footerGap);
 
             int cardGap = S(compact ? 6f : 7f);
             int vPad = S(2f);
@@ -980,27 +1168,53 @@ namespace BasaltLauncher
             int subRowH = S(compact ? 28f : 33f);
             if (IsHostedInWindow)
             {
-                // Nine standard rows and two secondary rows share the space above the footer.
-                int budget = ClientSize.Height - firstY - S(54f) - cardGap * 3 - vPad * 8;
-                rowH = Math.Max(S(29f), Math.Min(S(40f), (budget + S(4f)) / 11));
+                // Eleven standard rows and two secondary rows share the viewport above
+                // the footer. Keep rows comfortably readable and activate DarkScrollBar
+                // automatically when the window is shrunk near its 800x500 minimum.
+                int budget = viewportH - cardGap * 3 - vPad * 8;
+                rowH = Math.Max(S(29f), Math.Min(S(40f), (budget + S(4f)) / 13));
                 subRowH = Math.Max(S(28f), rowH - S(2f));
             }
             int pickH = S(compact ? 24f : 27f);
             int inputH = S(compact ? 23f : 26f);
             int dropH = S(compact ? 24f : 27f);
 
+            int overlayH = vPad * 2 + rowH + subRowH * 2;
+            int sleepH = vPad * 2 + rowH * 2;
+            int startupH = vPad * 2 + rowH * 5;
+            int uiH = vPad * 2 + rowH * 3;
+            cardsContentHeight = overlayH + cardGap + sleepH + cardGap + startupH + cardGap + uiH;
+
+            bool needsScroll = cardsContentHeight > viewportH;
+            int scrollW = S(10f);
+            int scrollGap = S(4f);
+            int cardW = needsScroll
+                ? Math.Max(S(280f), fullCardW - scrollW - scrollGap)
+                : fullCardW;
+            int cardPadX = S(17f);
+            int innerW = Math.Max(S(240f), cardW - cardPadX * 2);
+            int innerRight = cardPadX + innerW;
+
             SuspendLayout();
+            cardsViewport.SuspendLayout();
+            cardsSurface.SuspendLayout();
             overlayCard.SuspendLayout();
             sleepCard.SuspendLayout();
             startupCard.SuspendLayout();
             uiCard.SuspendLayout();
             try
             {
-                headerTitle.SetBounds(padX, S(compact ? 0f : 4f), cardW, S(compact ? 26f : 36f));
+                headerTitle.SetBounds(padX, S(compact ? 0f : 4f), fullCardW, S(compact ? 26f : 36f));
+
+                int maxScroll = Math.Max(0, cardsContentHeight - viewportH);
+                scrollOffset = needsScroll ? Math.Max(0, Math.Min(maxScroll, scrollOffset)) : 0;
+                cardsViewport.SetBounds(padX, firstY, cardW, viewportH);
+                cardsScrollBar.SetBounds(cardsViewport.Right + scrollGap, firstY, scrollW, viewportH);
+                cardsScrollBar.Configure(maxScroll, viewportH, scrollOffset);
+                cardsSurface.SetBounds(0, -scrollOffset, cardW, cardsContentHeight);
 
                 // Card 1: Performance overlay (always expanded)
-                int overlayH = vPad * 2 + rowH + subRowH * 2;
-                overlayCard.SetBounds(padX, firstY, cardW, overlayH);
+                overlayCard.SetBounds(0, 0, cardW, overlayH);
                 int ovR1 = vPad;
                 int ovR2 = ovR1 + rowH;
                 int ovR3 = ovR2 + subRowH;
@@ -1018,8 +1232,7 @@ namespace BasaltLauncher
                 opacityHeading.SetBounds(subPad, ovR3, Math.Max(S(36f), sliderX - subPad - S(8f)), subRowH);
 
                 // Card 2: Idle auto-stop / sleep & wake-on-request
-                int sleepH = vPad * 2 + rowH * 2;
-                sleepCard.SetBounds(padX, overlayCard.Bottom + cardGap, cardW, sleepH);
+                sleepCard.SetBounds(0, overlayCard.Bottom + cardGap, cardW, sleepH);
                 int slR1 = vPad;
                 int slR2 = slR1 + rowH;
                 sleepDividers = new[] { slR2 };
@@ -1038,20 +1251,22 @@ namespace BasaltLauncher
                 autoStopHeading.SetBounds(cardPadX, slR1, Math.Max(S(40f), autoStopSwitch.Left - cardPadX - rowGap), rowH);
                 LayoutWakeToggleRow(cardPadX, slR2, innerRight, rowH, scale);
 
-                // Card 3: Service & window close behavior
-                int startupH = vPad * 2 + rowH * 3;
-                startupCard.SetBounds(padX, sleepCard.Bottom + cardGap, cardW, startupH);
+                // Card 3: Startup, service & window close behavior
+                startupCard.SetBounds(0, sleepCard.Bottom + cardGap, cardW, startupH);
                 int stR1 = vPad;
                 int stR2 = stR1 + rowH;
                 int stR3 = stR2 + rowH;
-                startupDividers = new[] { stR2, stR3 };
-                LayoutToggleRow(openWebHeading, openWebSwitch, cardPadX, stR1, innerRight, rowH, scale);
-                LayoutPortRow(cardPadX, stR2, innerRight, rowH, inputH);
-                LayoutPickerRow(closeHeading, closePicker, cardPadX, stR3, innerRight, rowH, pickH, scale);
+                int stR4 = stR3 + rowH;
+                int stR5 = stR4 + rowH;
+                startupDividers = new[] { stR2, stR3, stR4, stR5 };
+                LayoutToggleRow(launchAtStartupHeading, launchAtStartupSwitch, cardPadX, stR1, innerRight, rowH, scale);
+                LayoutToggleRow(autoStartServiceHeading, autoStartServiceSwitch, cardPadX, stR2, innerRight, rowH, scale);
+                LayoutToggleRow(openWebHeading, openWebSwitch, cardPadX, stR3, innerRight, rowH, scale);
+                LayoutPortRow(cardPadX, stR4, innerRight, rowH, inputH);
+                LayoutPickerRow(closeHeading, closePicker, cardPadX, stR5, innerRight, rowH, pickH, scale);
 
                 // Card 4: Appearance (language, zoom, theme aligned cleanly on the right column)
-                int uiH = vPad * 2 + rowH * 3;
-                uiCard.SetBounds(padX, startupCard.Bottom + cardGap, cardW, uiH);
+                uiCard.SetBounds(0, startupCard.Bottom + cardGap, cardW, uiH);
                 int uiR1 = vPad;
                 int uiR2 = uiR1 + rowH;
                 int uiR3 = uiR2 + rowH;
@@ -1066,15 +1281,7 @@ namespace BasaltLauncher
                 zoomSelect.SetBounds(innerRight - dropW, uiR2 + (rowH - dropH) / 2, dropW, dropH);
                 zoomHeading.SetBounds(cardPadX, uiR2, Math.Max(S(40f), zoomSelect.Left - cardPadX - S(10f)), rowH);
 
-                int footerTop = uiCard.Bottom;
-                int btnH = S(IsHostedInWindow ? (compact ? 30f : 32f) : 30f);
-                int btnW = S(76f);
-                int btnGap = S(9f);
-                int minBtnY = footerTop + S(compact ? 8f : 12f);
-                int btnY = IsHostedInWindow
-                    ? Math.Max(minBtnY, ClientSize.Height - btnH - S(4f))
-                    : minBtnY;
-                saveButton.SetBounds(padX + cardW - btnW, btnY, btnW, btnH);
+                saveButton.SetBounds(padX + fullCardW - btnW, btnY, btnW, btnH);
                 closeButton.SetBounds(saveButton.Left - btnGap - btnW, btnY, btnW, btnH);
                 int linkW = TextRenderer.MeasureText(feedbackLink.Text, feedbackLink.Font).Width + feedbackLink.Font.Height * 2;
                 feedbackLink.SetBounds(padX, btnY, linkW, btnH);
@@ -1086,6 +1293,8 @@ namespace BasaltLauncher
                 sleepCard.Invalidate(false);
                 startupCard.Invalidate(false);
                 uiCard.Invalidate(false);
+                cardsSurface.Invalidate(false);
+                cardsViewport.Invalidate(false);
                 Invalidate(false);
             }
             finally
@@ -1094,6 +1303,8 @@ namespace BasaltLauncher
                 startupCard.ResumeLayout(false);
                 sleepCard.ResumeLayout(false);
                 overlayCard.ResumeLayout(false);
+                cardsSurface.ResumeLayout(false);
+                cardsViewport.ResumeLayout(false);
                 ResumeLayout(false);
             }
         }
@@ -1181,6 +1392,8 @@ namespace BasaltLauncher
             ForeColor = DashboardPalette.Ink;
             if (headerTitle != null) headerTitle.ForeColor = DashboardPalette.Ink;
             Color ink = DashboardPalette.Ink;
+            if (launchAtStartupHeading != null) launchAtStartupHeading.ForeColor = ink;
+            if (autoStartServiceHeading != null) autoStartServiceHeading.ForeColor = ink;
             if (openWebHeading != null) openWebHeading.ForeColor = ink;
             if (portHeading != null) portHeading.ForeColor = ink;
             if (closeHeading != null) closeHeading.ForeColor = ink;
@@ -1246,6 +1459,20 @@ namespace BasaltLauncher
         private void UpdateToolTips()
         {
             if (tip == null) return;
+            string launchTip = UiLanguage.T(
+                "登录 Windows 后在后台静默启动并直接最小化到系统托盘（通过当前用户注册表实现，无需管理员权限）",
+                "Launch silently minimized to the system tray on Windows sign-in (uses current-user registry, no admin privileges required)");
+            if (launchAtStartupHeading != null) tip.SetToolTip(launchAtStartupHeading, launchTip);
+            if (launchAtStartupSwitch != null) tip.SetToolTip(launchAtStartupSwitch, launchTip);
+            string autoStartTip = SleepWakePolicySelected
+                ? UiLanguage.T(
+                    "控制台启动后优先进入按需待命模式（监听端口不占显存，收到请求自动唤醒模型）",
+                    "Automatically enter lightweight standby on launch (listens on the port without allocating VRAM; wakes on request)")
+                : UiLanguage.T(
+                    "控制台启动后自动拉起后台服务；若开启“空闲自动休眠 + 请求自动唤醒”，则会优先以轻量待命模式运行",
+                    "Automatically start the background service on launch; prefers lightweight standby when idle auto-sleep and wake-on-request are enabled");
+            if (autoStartServiceHeading != null) tip.SetToolTip(autoStartServiceHeading, autoStartTip);
+            if (autoStartServiceSwitch != null) tip.SetToolTip(autoStartServiceSwitch, autoStartTip);
             string webTip = UiLanguage.T(
                 "服务成功启动后，使用默认浏览器打开 Web UI",
                 "Open the Web UI in your default browser after the service starts");
@@ -1535,6 +1762,8 @@ namespace BasaltLauncher
         {
             return portMode.Checked != (originalPortText.Length != 0) ||
                 (portMode.Checked && portInput.Text.Trim() != originalPortText) ||
+                launchAtStartup != originalLaunchAtStartup ||
+                autoStartService != originalAutoStartService ||
                 openWebOnStart != originalOpenWebOnStart ||
                 english != originalEnglish ||
                 closeToTray != originalCloseToTray ||
@@ -1552,8 +1781,12 @@ namespace BasaltLauncher
             syncingControls = true;
             try
             {
+                launchAtStartup = originalLaunchAtStartup;
+                autoStartService = originalAutoStartService;
                 openWebOnStart = originalOpenWebOnStart;
                 ResetPortChoice();
+                launchAtStartupSwitch.SetCheckedSilent(originalLaunchAtStartup);
+                autoStartServiceSwitch.SetCheckedSilent(originalAutoStartService);
                 openWebSwitch.SetCheckedSilent(originalOpenWebOnStart);
                 UiLanguage.English = originalEnglish;
                 SetLanguageChoice(originalEnglish);
@@ -1599,6 +1832,12 @@ namespace BasaltLauncher
         {
             Text = UiLanguage.T("设置", "Settings");
             headerTitle.Text = Text;
+            launchAtStartupHeading.Text = UiLanguage.T("开机自启", "Start with Windows");
+            launchAtStartupSwitch.SetLabels(UiLanguage.T("开启", "On"), UiLanguage.T("关闭", "Off"));
+            launchAtStartupSwitch.AccessibleName = launchAtStartupHeading.Text;
+            autoStartServiceHeading.Text = UiLanguage.T("启动后自动运行服务", "Auto-start service on launch");
+            autoStartServiceSwitch.SetLabels(UiLanguage.T("开启", "On"), UiLanguage.T("关闭", "Off"));
+            autoStartServiceSwitch.AccessibleName = autoStartServiceHeading.Text;
             openWebHeading.Text = UiLanguage.T("服务启动时打开 Web UI", "Open Web UI on start");
             portHeading.Text = PortLabel();
             portMode.SetLabels(UiLanguage.T("手动", "Manual"), UiLanguage.T("自动", "Auto"));
@@ -1686,6 +1925,7 @@ namespace BasaltLauncher
                 : (themeMode == UiThemeMode.Light ? "light" : "dark");
             bool saveClosePreference = TrayHost.ClosePreferenceKnown ||
                 closeToTray != originalCloseToTray;
+            bool launchAtStartupChanged = launchAtStartup != originalLaunchAtStartup;
 
             var updates = new List<KeyValuePair<string, string>>();
             if (portChanged)
@@ -1693,6 +1933,8 @@ namespace BasaltLauncher
                 updates.Add(new KeyValuePair<string, string>("fixed_server_port", fixedPort.ToString(CultureInfo.InvariantCulture)));
                 updates.Add(new KeyValuePair<string, string>("server_port", nextPort.ToString(CultureInfo.InvariantCulture)));
             }
+            updates.Add(new KeyValuePair<string, string>(WindowsStartup.LaunchAtStartupPrefKey, launchAtStartup ? "1" : "0"));
+            updates.Add(new KeyValuePair<string, string>(WindowsStartup.AutoStartServicePrefKey, autoStartService ? "1" : "0"));
             updates.Add(new KeyValuePair<string, string>("open_web_on_start", openWebOnStart ? "1" : "0"));
             updates.Add(new KeyValuePair<string, string>("auto_stop_minutes",
                 selectedAutoStopMin.ToString(CultureInfo.InvariantCulture)));
@@ -1712,6 +1954,28 @@ namespace BasaltLauncher
                 updates.Add(new KeyValuePair<string, string>("close_to_tray_prompted", "1"));
             }
 
+            if (launchAtStartupChanged && !LauncherStorage.CanWrite(LauncherStorage.PrefsWritePath))
+            {
+                statusLabel.ForeColor = DashboardPalette.Red;
+                statusLabel.Text = UiLanguage.T(
+                    "无法保存设置，请检查配置目录是否可写后重试。",
+                    "Could not save settings. Check folder permissions and retry.");
+                return false;
+            }
+
+            if (launchAtStartupChanged)
+            {
+                string startupError;
+                if (!WindowsStartup.TrySetLaunchAtStartup(launchAtStartup, Application.ExecutablePath, out startupError))
+                {
+                    statusLabel.ForeColor = DashboardPalette.Red;
+                    statusLabel.Text = UiLanguage.T(
+                        "无法更新开机自启设置：" + (string.IsNullOrWhiteSpace(startupError) ? "注册表拒绝访问" : startupError),
+                        "Could not update startup registry: " + (string.IsNullOrWhiteSpace(startupError) ? "access denied" : startupError));
+                    return false;
+                }
+            }
+
             bool written = false;
             try
             {
@@ -1723,6 +1987,12 @@ namespace BasaltLauncher
             }
             if (!written)
             {
+                if (launchAtStartupChanged)
+                {
+                    string ignored;
+                    try { WindowsStartup.TrySetLaunchAtStartup(originalLaunchAtStartup, Application.ExecutablePath, out ignored); }
+                    catch { }
+                }
                 statusLabel.ForeColor = DashboardPalette.Red;
                 statusLabel.Text = UiLanguage.T(
                     "无法保存设置，请检查配置目录是否可写后重试。",
@@ -1765,6 +2035,8 @@ namespace BasaltLauncher
             originalOnDemandWake = selectedOnDemandWake;
             onDemandWakeSwitch.SetCheckedSilent(onDemandWake);
             SyncAutoStopLabels();
+            originalLaunchAtStartup = launchAtStartup;
+            originalAutoStartService = autoStartService;
             originalOpenWebOnStart = openWebOnStart;
             originalEnglish = english;
             originalCloseToTray = closeToTray;

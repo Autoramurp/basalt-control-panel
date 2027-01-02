@@ -65,11 +65,16 @@ namespace BasaltLauncher
         [STAThread]
         private static int Main(string[] args)
         {
+            // Anchor working directory to the executable folder before any
+            // path resolution so Windows Run-key launches (default CWD: System32)
+            // always resolve configs, docs and child processes accurately.
+            LauncherStorage.NormalizeWorkingDirectory(Application.ExecutablePath);
             int maintenanceExitCode;
             if (TryRunMaintenanceCommand(args, out maintenanceExitCode))
             {
                 return maintenanceExitCode;
             }
+            bool startMinimized = WindowsStartup.HasMinimizedArgument(args);
             TryEnablePerMonitorDpi();
             try
             {
@@ -93,7 +98,10 @@ namespace BasaltLauncher
                 if (!created)
                 {
                     OfflineStartupOptions incoming = OfflineStartupOptions.Parse(args, Application.ExecutablePath);
-                    BringExistingToFront(incoming.ForceOffline);
+                    if (!startMinimized || incoming.ForceOffline)
+                    {
+                        BringExistingToFront(incoming.ForceOffline);
+                    }
                     return 0;
                 }
 
@@ -123,12 +131,17 @@ namespace BasaltLauncher
                     };
                 DiagnosticsLog.Info(DiagnosticsArea.Startup, "启动控制台", "版本",
                     "Basalt 控制台 " + LauncherUpdateChecker.CurrentVersion +
-                    " · 会话 " + DiagnosticsLog.SessionId);
+                    " · 会话 " + DiagnosticsLog.SessionId +
+                    (startMinimized ? " · 静默启动" : ""));
                 TryCleanStaleUpdateStaging();
-                using (var main = new ControlForm())
+                using (var main = new ControlForm(startMinimized))
                 using (var pointer = new CardPointer())
                 using (var tray = new TrayHost(main))
                 {
+                    if (startMinimized)
+                    {
+                        tray.PrepareStartMinimized();
+                    }
                     UiSyncContext.Ensure();
                     Application.AddMessageFilter(new UiSyncContextFilter());
                     Application.Run(main);
@@ -535,6 +548,10 @@ namespace BasaltLauncher
         private string modelId = "Qwen4-35B-A3B";
         private string modelDisplayName = "Qwen4-35B-A3B-NVFP4";
         private string selectedModelPath;
+        private readonly bool launchedMinimized;
+        private bool autoStartService;
+        private bool autoStartInProgress;
+        internal Func<bool, Task> AutoStartServiceOverride;
         private bool openWebOnStart;
         private bool lanShareEnabled;
         private string lanApiKey;
@@ -823,15 +840,21 @@ namespace BasaltLauncher
         private long pendingPoolWorkerCompletedBaseline = -1;
         private string stopReasonHint = "manual_stop";
 
-        public ControlForm()
+        public ControlForm(bool startMinimized = false)
         {
             UiSyncContext.Ensure();
+            launchedMinimized = startMinimized;
             launcherDir = LauncherStorage.LauncherDirectory;
             prefsPath = LauncherStorage.PrefsWritePath;
             pathsPath = LauncherStorage.PathsWritePath;
             root = ResolveBasaltRoot();
             LoadPreferences();
             LoadAutoStopPreference();
+            if (WindowsStartup.ReadLaunchAtStartupPref())
+            {
+                try { WindowsStartup.SyncRegisteredPathIfPresent(Application.ExecutablePath); }
+                catch { }
+            }
             openBrowserUrlHandler = BuildWebUiUrl;
             Program.OpenBrowserUrlProvider = openBrowserUrlHandler;
             Text = "Basalt 控制台";
@@ -1576,8 +1599,19 @@ namespace BasaltLauncher
                 string storageNotice = LauncherStorage.ConsumeStartupNotice();
                 if (!string.IsNullOrWhiteSpace(storageNotice))
                 {
-                    UiPrompt.Show(this, storageNotice, "数据目录",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    if (launchedMinimized)
+                    {
+                        DiagnosticsLog.Warn(DiagnosticsArea.Config, "数据目录", "静默启动提示", storageNotice, "");
+                        footerLabel.Text = UiLanguage.T(
+                            "数据目录初始化有警告，详情请查看运行日志。",
+                            "Storage initialization reported a warning; see the run log.");
+                        footerLabel.ForeColor = DashboardPalette.Warning;
+                    }
+                    else
+                    {
+                        UiPrompt.Show(this, storageNotice, "数据目录",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
                 }
                 try
                 {
@@ -1596,7 +1630,8 @@ namespace BasaltLauncher
                         ? OfflineMode.StartupOptions.AutoImportBundleDir : "";
                     bool explicitBundle = OfflineMode.StartupOptions != null &&
                         !string.IsNullOrWhiteSpace(OfflineMode.StartupOptions.ExplicitBundleDir);
-                    if (!string.IsNullOrWhiteSpace(autoBundle) && (NeedsSetup() || explicitBundle))
+                    if (!string.IsNullOrWhiteSpace(autoBundle) && (NeedsSetup() || explicitBundle) &&
+                        !launchedMinimized)
                     {
                         using (var importDlg = new OfflineBundleImportDialog(autoBundle, root))
                         {
@@ -1621,8 +1656,19 @@ namespace BasaltLauncher
                     }
                     if (NeedsSetup())
                     {
-                        await ShowSetupWizardAsync();
-                        if (NeedsSetup()) startupHealthy = false;
+                        if (launchedMinimized)
+                        {
+                            startupHealthy = false;
+                            footerLabel.Text = UiLanguage.T(
+                                "运行环境尚未完成配置，打开控制台后请点“配置向导”。",
+                                "Setup is incomplete. Open the console and run the Setup Wizard.");
+                            footerLabel.ForeColor = DashboardPalette.Warning;
+                        }
+                        else
+                        {
+                            await ShowSetupWizardAsync();
+                            if (NeedsSetup()) startupHealthy = false;
+                        }
                     }
                     // The overlay is optional and independent of the service;
                     // create it after the first-run wizard so it cannot cover
@@ -1678,6 +1724,17 @@ namespace BasaltLauncher
                     if (!IsDisposed && !Disposing) UpdateLanShareButton();
                 }
                 StartBackgroundCacheWarmup();
+                if (autoStartService && !IsDisposed && !Disposing)
+                {
+                    BeginInvoke(new Action(async delegate
+                    {
+                        try { await RunAutoStartServiceOnLaunchAsync(); }
+                        catch (Exception ex)
+                        {
+                            ReportAutoStartFailure(ex.Message);
+                        }
+                    }));
+                }
                 if (!OfflineMode.IsEnabled)
                 {
                     await CheckForUpdatesAsync(false);
@@ -4998,7 +5055,9 @@ namespace BasaltLauncher
                         TrayHost.CloseToTray,
                         UiZoom.Percent,
                         PerformanceOverlayPreference.Enabled,
-                        openWebOnStart);
+                        openWebOnStart,
+                        WindowsStartup.IsLaunchAtStartupEnabled(Application.ExecutablePath),
+                        autoStartService);
                     settingsPage = dialog;
                     dialog.PortLocked = delegate { return busy || running || IsOnDemandProxyActive(); };
                     dialog.AutoStopPolicyLocked = busy;
@@ -5014,6 +5073,7 @@ namespace BasaltLauncher
                         bool previousWake = onDemandWakeEnabled;
                         bool previousSleepWakePolicy = IsSleepWakePolicyActive();
                         openWebOnStart = saved.SelectedOpenWebOnStart;
+                        autoStartService = saved.SelectedAutoStartService;
                         onDemandWakeEnabled = saved.SelectedOnDemandWake;
                         if (saved.SelectedAutoStopSeconds != previousAutoStopSec)
                         {
@@ -7552,7 +7612,7 @@ namespace BasaltLauncher
                     Contexts[selectedContext].Label, timedOut, exitCode, startupLogOffset, startupLogStart,
                     lastStage, waited);
                 RecordStartupFailure(failure);
-                if (autoWakeInProgress)
+                if (autoWakeInProgress || autoStartInProgress)
                 {
                     lastWakeFailureMessage = failure != null ? failure.Cause : null;
                 }
@@ -7587,7 +7647,7 @@ namespace BasaltLauncher
                     failure.Advice.Add(UiLanguage.T("用配置向导的“在线修复”检查运行时",
                         "Check the runtime with the setup wizard"));
                     RecordStartupFailure(failure);
-                    if (autoWakeInProgress)
+                    if (autoWakeInProgress || autoStartInProgress)
                     {
                         lastWakeFailureMessage = failure.Cause;
                     }
@@ -8801,6 +8861,170 @@ namespace BasaltLauncher
             }
         }
 
+        private void ReportAutoStartFailure(string detail)
+        {
+            if (IsDisposed || Disposing) return;
+            string reason = string.IsNullOrWhiteSpace(detail)
+                ? UiLanguage.T("未知错误，详情请查看运行日志。", "Unknown error; see the run log.")
+                : detail.Trim();
+            string message = UiLanguage.T("自动启动服务失败：", "Auto-start service failed: ") + reason;
+            DiagnosticsLog.Warn(DiagnosticsArea.Service, "自动启动服务", "失败", reason, "");
+            SetError(message);
+            if (footerLabel != null && !footerLabel.IsDisposed)
+            {
+                footerLabel.Text = message;
+                footerLabel.ForeColor = DashboardPalette.Red;
+            }
+            if (TrayHost.Background)
+            {
+                TrayHost.Notify(message, ToolTipIcon.Warning);
+            }
+        }
+
+        private bool TryValidateAutoStartPrerequisites(out string error)
+        {
+            error = null;
+            if (!File.Exists(RuntimeLayout.Engine(root)))
+            {
+                error = UiLanguage.T("运行环境不完整，找不到 basalt.exe，请在配置向导中检查。",
+                    "Runtime incomplete: basalt.exe not found. Check Setup Wizard.");
+                return false;
+            }
+            if (!RuntimeLayout.HasServer(root))
+            {
+                error = UiLanguage.T("运行环境不完整，缺少 serve/server.py，请在配置向导中检查。",
+                    "Runtime incomplete: serve/server.py missing. Check Setup Wizard.");
+                return false;
+            }
+            string python = RuntimeEnvironment.Python(root);
+            if (string.IsNullOrWhiteSpace(python) || !File.Exists(python))
+            {
+                error = UiLanguage.T("运行环境不完整，找不到 Python 环境，请在配置向导中安装。",
+                    "Runtime incomplete: Python environment not found. Install via Setup Wizard.");
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(selectedModelPath))
+            {
+                EnsureModelFallback();
+            }
+            if (string.IsNullOrWhiteSpace(selectedModelPath))
+            {
+                error = UiLanguage.T("未找到可用 .basalt 模型，请先选择或添加模型。",
+                    "No usable .basalt model found. Select or add a model first.");
+                return false;
+            }
+            BasaltModelInfo selectedInfo = ContextPresets.Inspect(selectedModelPath);
+            string engineVersion = ValidationEngineVersion();
+            ModelValidationResult modelCheck = ModelValidation.Describe(selectedInfo, root,
+                selectedModelPath, engineVersion, ValidationEngineChannel());
+            if (!modelCheck.Usable)
+            {
+                error = !string.IsNullOrWhiteSpace(modelCheck.Cause)
+                    ? modelCheck.Cause
+                    : UiLanguage.T("所选模型不可用，请重新选择模型。", "Selected model is not usable.");
+                return false;
+            }
+            selectedContext = CorrectSelectedContext(selectedInfo);
+            liveContextTokens = 0;
+            UpdateContextSelection();
+            string configPath = Path.Combine(root, Contexts[selectedContext].Config);
+            try
+            {
+                SetupWizardForm.EnsureConfigs(root, selectedModelPath,
+                    string.IsNullOrWhiteSpace(selectedModelAlias)
+                        ? Path.GetFileNameWithoutExtension(selectedModelPath)
+                        : selectedModelAlias);
+            }
+            catch (Exception ex)
+            {
+                error = UiLanguage.T("配置文件修复失败：", "Could not prepare config file: ") + ex.Message;
+                return false;
+            }
+            string configError;
+            if (!LauncherConfig.IsUsableConfig(configPath, out configError))
+            {
+                error = UiLanguage.T("启动配置不可用：", "Launch config is invalid: ") + configError;
+                return false;
+            }
+            return true;
+        }
+
+        private async Task RunAutoStartServiceOnLaunchAsync()
+        {
+            if (!autoStartService || IsDisposed || Disposing || busy || running ||
+                IsStandbySleeping() || setupOpen)
+            {
+                return;
+            }
+
+            if (AutoStartServiceOverride != null)
+            {
+                await AutoStartServiceOverride(IsSleepWakePolicyActive());
+                return;
+            }
+
+            string prereqError;
+            if (!TryValidateAutoStartPrerequisites(out prereqError))
+            {
+                ReportAutoStartFailure(prereqError);
+                return;
+            }
+
+            // When idle auto-sleep + wake-on-request is enabled, prefer entering
+            // lightweight standby (listening on the API port with zero VRAM/RAM
+            // model allocation) instead of occupying full GPU resources at login.
+            if (IsSleepWakePolicyActive())
+            {
+                if (ServerEndpoint.FixedPort != 0 && !ServerEndpoint.IsFree(ServerEndpoint.FixedPort))
+                {
+                    ReportAutoStartFailure(UiLanguage.T(
+                        "固定端口 " + ServerEndpoint.FixedPort + " 已被占用，请在设置中更改端口或关闭占用程序。",
+                        "Fixed port " + ServerEndpoint.FixedPort + " is already in use. Change it in Settings or free the port."));
+                    return;
+                }
+                if (ServerEndpoint.FixedPort == 0 && ServerEndpoint.AvailablePort() == 0)
+                {
+                    ReportAutoStartFailure(UiLanguage.T(
+                        ServerEndpoint.PoolLabel + " 端口均已被占用，请释放端口或在设置中手动指定端口。",
+                        "All ports in " + ServerEndpoint.PoolLabel + " are in use. Free a port or set a manual port in Settings."));
+                    return;
+                }
+                if (!EnsureOnDemandProxyRunning())
+                {
+                    ReportAutoStartFailure(UiLanguage.T(
+                        "无法在端口 " + ServerEndpoint.Port + " 启动按需待命代理，请检查端口是否被占用。",
+                        "Could not bind the on-demand standby proxy on port " + ServerEndpoint.Port + ". Check port conflicts."));
+                    return;
+                }
+                SetStopped();
+                footerLabel.Text = UiLanguage.T(
+                    "已自动进入按需待命 · 端口 " + ServerEndpoint.Port + " 监听中，收到请求自动唤醒",
+                    "Auto-started in standby · Port " + ServerEndpoint.Port + " listening, wakes on request");
+                footerLabel.ForeColor = DashboardPalette.Accent;
+                UpdatePageHeaderStatus();
+                DiagnosticsLog.Info(DiagnosticsArea.Service, "自动启动服务", "按需待命",
+                    "端口 " + ServerEndpoint.Port);
+                return;
+            }
+
+            if (ServerEndpoint.FixedPort != 0 && !ServerEndpoint.IsFree(ServerEndpoint.FixedPort))
+            {
+                ReportAutoStartFailure(UiLanguage.T(
+                    "固定端口 " + ServerEndpoint.FixedPort + " 已被占用，请在设置中更改端口或关闭占用程序。",
+                    "Fixed port " + ServerEndpoint.FixedPort + " is already in use. Change it in Settings or free the port."));
+                return;
+            }
+            if (ServerEndpoint.FixedPort == 0 && ServerEndpoint.AvailablePort() == 0)
+            {
+                ReportAutoStartFailure(UiLanguage.T(
+                    ServerEndpoint.PoolLabel + " 端口均已被占用，请释放端口或在设置中手动指定端口。",
+                    "All ports in " + ServerEndpoint.PoolLabel + " are in use. Free a port or set a manual port in Settings."));
+                return;
+            }
+
+            await StartServiceAsync(false, true);
+        }
+
         private async Task ToggleServiceAsync()
         {
             if (busy)
@@ -8817,14 +9041,15 @@ namespace BasaltLauncher
             }
         }
 
-        private async Task StartServiceAsync(bool triggeredByProxyWake = false)
+        private async Task StartServiceAsync(bool triggeredByProxyWake = false, bool triggeredByAutoStart = false)
         {
+            bool nonBlockingAuto = triggeredByProxyWake || triggeredByAutoStart;
 #if BASALT_GPU_SIMULATION
             if (GpuInfo.SimulationMode)
             {
                 footerLabel.Text = "GPU 模拟测试：不会启动 Basalt 服务";
                 footerLabel.ForeColor = DashboardPalette.Warning;
-                if (!triggeredByProxyWake)
+                if (!nonBlockingAuto)
                 {
                     UiPrompt.Show(this,
                         "当前是 GPU 模拟测试版本。第二张 RTX 5060 Ti 只用于界面验证，不会启动真实服务。",
@@ -8870,6 +9095,11 @@ namespace BasaltLauncher
                     TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
                     return;
                 }
+                if (triggeredByAutoStart)
+                {
+                    ReportAutoStartFailure(UiLanguage.T("运行环境不完整，找不到 basalt.exe。", "Runtime incomplete: basalt.exe not found."));
+                    return;
+                }
                 FailStart("无法启动", "运行环境不完整，找不到 basalt.exe。",
                     "点左侧“配置向导”，安装或在线修复 Basalt 运行时",
                     "确认 Basalt 目录选择正确");
@@ -8882,6 +9112,11 @@ namespace BasaltLauncher
                     lastWakeFailureMessage = UiLanguage.T("运行环境不完整，缺少 serve/server.py。", "Runtime incomplete: serve/server.py missing.");
                     SetError(lastWakeFailureMessage);
                     TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
+                    return;
+                }
+                if (triggeredByAutoStart)
+                {
+                    ReportAutoStartFailure(UiLanguage.T("运行环境不完整，缺少 serve/server.py。", "Runtime incomplete: serve/server.py missing."));
                     return;
                 }
                 FailStart("无法启动", "运行环境不完整，缺少 serve/server.py 服务入口。",
@@ -8897,6 +9132,11 @@ namespace BasaltLauncher
                     lastWakeFailureMessage = UiLanguage.T("运行环境不完整，找不到 Python。", "Runtime incomplete: Python not found.");
                     SetError(lastWakeFailureMessage);
                     TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
+                    return;
+                }
+                if (triggeredByAutoStart)
+                {
+                    ReportAutoStartFailure(UiLanguage.T("运行环境不完整，找不到 Python。", "Runtime incomplete: Python not found."));
                     return;
                 }
                 FailStart("无法启动", "运行环境不完整，找不到 Python。",
@@ -8917,6 +9157,11 @@ namespace BasaltLauncher
                     TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
                     return;
                 }
+                if (triggeredByAutoStart)
+                {
+                    ReportAutoStartFailure(UiLanguage.T("没有可用模型。", "No usable model selected."));
+                    return;
+                }
                 FailStart("无法启动", "没有可用模型。",
                     "把 .basalt 模型放进 models 文件夹",
                     "打开“配置向导”选择模型");
@@ -8934,6 +9179,11 @@ namespace BasaltLauncher
                     lastWakeFailureMessage = modelCheck.Cause;
                     SetError(lastWakeFailureMessage);
                     TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
+                    return;
+                }
+                if (triggeredByAutoStart)
+                {
+                    ReportAutoStartFailure(modelCheck.Cause);
                     return;
                 }
                 ShowModelValidationFailure(modelCheck, "无法启动");
@@ -8964,6 +9214,11 @@ namespace BasaltLauncher
                     TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + ex.Message, ToolTipIcon.Error);
                     return;
                 }
+                if (triggeredByAutoStart)
+                {
+                    ReportAutoStartFailure(UiLanguage.T("配置文件修复失败：", "Could not prepare config file: ") + ex.Message);
+                    return;
+                }
                 ShowConfigFailure("配置失败", "配置文件修复失败：" + ex.Message);
                 return;
             }
@@ -8976,11 +9231,17 @@ namespace BasaltLauncher
                     TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + configError, ToolTipIcon.Error);
                     return;
                 }
+                if (triggeredByAutoStart)
+                {
+                    ReportAutoStartFailure(UiLanguage.T("启动配置不可用：", "Launch config is invalid: ") + configError);
+                    return;
+                }
                 ShowConfigFailure("配置失败", "启动配置不可用：" + configError);
                 return;
             }
 
             autoWakeInProgress = triggeredByProxyWake;
+            autoStartInProgress = triggeredByAutoStart;
             OnDemandProxy existingProxy;
             lock (onDemandProxyGate) { existingProxy = onDemandProxy; }
             if (existingProxy != null) existingProxy.ClearWakeFailureCooldown();
@@ -8995,6 +9256,11 @@ namespace BasaltLauncher
                     TrayHost.Notify(UiLanguage.T(
                         "收到请求，正在自动唤醒模型（" + StartupModelLabel() + "）…",
                         "Request received, waking model (" + StartupModelLabel() + ")…"), ToolTipIcon.Info);
+                }
+                else if (triggeredByAutoStart)
+                {
+                    SetBusy(UiLanguage.T("自动启动 ", "Auto-starting ") + Contexts[selectedContext].Label);
+                    startButton.Text = UiLanguage.T("启动中…", "Starting…");
                 }
                 else
                 {
@@ -9039,6 +9305,10 @@ namespace BasaltLauncher
                         SetError(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage);
                         TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + lastWakeFailureMessage, ToolTipIcon.Error);
                     }
+                    else if (triggeredByAutoStart)
+                    {
+                        ReportAutoStartFailure(lastWakeFailureMessage);
+                    }
                     else
                     {
                         SetError("启动失败 · 原因与建议见弹窗。");
@@ -9058,6 +9328,17 @@ namespace BasaltLauncher
                             "模型已自动唤醒就绪（" + StartupModelLabel() + " · 耗时 " + elapsedText + "）",
                             "Model woken and ready (" + StartupModelLabel() + " · " + elapsedText + ")"), ToolTipIcon.Info);
                     }
+                    else if (triggeredByAutoStart)
+                    {
+                        footerLabel.Text = UiLanguage.T(
+                            "已自动启动服务 · 端口 " + ServerEndpoint.Port,
+                            "Service auto-started · Port " + ServerEndpoint.Port);
+                        footerLabel.ForeColor = DashboardPalette.Green;
+                        if (openWebOnStart && !launchedMinimized)
+                        {
+                            Program.OpenBrowserDeferred();
+                        }
+                    }
                     else if (openWebOnStart)
                     {
                         Program.OpenBrowserDeferred();
@@ -9073,6 +9354,11 @@ namespace BasaltLauncher
                     SetError(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + ex.Message);
                     TrayHost.Notify(UiLanguage.T("自动唤醒失败：", "Auto-wake failed: ") + ex.Message, ToolTipIcon.Error);
                 }
+                else if (triggeredByAutoStart)
+                {
+                    DiagnosticsLog.Error(DiagnosticsArea.Service, "自动启动服务", "异常", ex.Message, ex.ToString());
+                    ReportAutoStartFailure(ex.Message);
+                }
                 else
                 {
                     ShowStartupException(ex);
@@ -9082,6 +9368,7 @@ namespace BasaltLauncher
             finally
             {
                 autoWakeInProgress = false;
+                autoStartInProgress = false;
                 activeStartupAttempt = null;
                 SetOperationBusy(false);
                 SetContextButtonsEnabled(true);
@@ -9525,6 +9812,11 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 selectedModelPath, ValidationEngineVersion(), ValidationEngineChannel());
             if (!modelCheck.Usable)
             {
+                if (autoWakeInProgress || autoStartInProgress)
+                {
+                    lastWakeFailureMessage = modelCheck.Cause;
+                    return StartupOutcome.Failed;
+                }
                 ShowModelValidationFailure(modelCheck, "无法启动");
                 return StartupOutcome.Failed;
             }
@@ -16108,6 +16400,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             prefsLoadFailed = false;
             yarnSelection = "";
+            autoStartService = false;
             openWebOnStart = false;
             lanShareEnabled = false;
             lanApiKey = null;
@@ -16143,6 +16436,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                     {
                         string value = line.Substring("open_web_on_start=".Length).Trim();
                         openWebOnStart = value == "1" ||
+                            value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (line.StartsWith("auto_start_service=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string value = line.Substring("auto_start_service=".Length).Trim();
+                        autoStartService = value == "1" ||
                             value.Equals("true", StringComparison.OrdinalIgnoreCase);
                     }
                     else if (line.StartsWith("main_window_topmost=", StringComparison.OrdinalIgnoreCase))
@@ -16685,6 +16984,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 var values = new List<KeyValuePair<string, string>>();
                 values.Add(new KeyValuePair<string, string>("open_web_on_start",
                     openWebOnStart ? "1" : "0"));
+                values.Add(new KeyValuePair<string, string>("auto_start_service",
+                    autoStartService ? "1" : "0"));
                 values.Add(new KeyValuePair<string, string>("main_window_topmost",
                     mainWindowTopMost ? "1" : "0"));
                 values.Add(new KeyValuePair<string, string>("lan_share",

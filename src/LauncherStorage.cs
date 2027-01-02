@@ -177,15 +177,78 @@ namespace BasaltLauncher
             return new LauncherStorageLayoutEngine(root, legacyFallback, state, null, null);
         }
 
-        private static string ComputeLauncherDirectory()
+        internal static string ResolveExecutableDirectory(string executablePath = null)
         {
-            string directory = AppDomain.CurrentDomain.BaseDirectory;
+            string directory = "";
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(executablePath))
+                {
+                    directory = Path.GetDirectoryName(Path.GetFullPath(executablePath.Trim().Trim('"')));
+                }
+            }
+            catch
+            {
+                directory = "";
+            }
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                try
+                {
+                    var entry = System.Reflection.Assembly.GetEntryAssembly();
+                    if (entry != null && !string.IsNullOrWhiteSpace(entry.Location))
+                    {
+                        directory = Path.GetDirectoryName(Path.GetFullPath(entry.Location));
+                    }
+                }
+                catch
+                {
+                    directory = "";
+                }
+            }
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                directory = AppDomain.CurrentDomain.BaseDirectory;
+            }
             if (string.IsNullOrWhiteSpace(directory))
             {
                 directory = Environment.CurrentDirectory;
             }
             string full = Path.GetFullPath(directory);
             return full.Length > 3 ? full.TrimEnd('\\') : full;
+        }
+
+        /// <summary>
+        /// Anchors Environment.CurrentDirectory to the executable directory at
+        /// startup so Windows Run-key launches (which default to System32) never
+        /// lose relative configs, docs or child-process paths.
+        /// </summary>
+        internal static bool NormalizeWorkingDirectory(string executablePath = null)
+        {
+            try
+            {
+                string dir = ResolveExecutableDirectory(executablePath);
+                if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                {
+                    if (!string.Equals(
+                            Environment.CurrentDirectory.TrimEnd('\\', '/'),
+                            dir.TrimEnd('\\', '/'),
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        Environment.CurrentDirectory = dir;
+                    }
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static string ComputeLauncherDirectory()
+        {
+            return ResolveExecutableDirectory(null);
         }
 
         private static string ComputeLegacyFallbackDirectory()

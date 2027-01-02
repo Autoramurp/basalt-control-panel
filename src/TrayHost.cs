@@ -19,7 +19,7 @@ namespace BasaltLauncher
         private readonly List<FormWindowState> minimizedStates = new List<FormWindowState>();
         private readonly List<Form> stackOrder = new List<Form>();
         private Form active;
-        private bool restoring, hiding, exiting, trayHintShown, minimizingStack;
+        private bool restoring, hiding, exiting, trayHintShown, minimizingStack, startMinimizedPending;
         private bool mainWasMaximized;
         internal static bool CloseToTray = true;
         internal static bool ClosePreferenceKnown { get; private set; }
@@ -547,6 +547,21 @@ namespace BasaltLauncher
             }
         }
 
+        /// <summary>
+        /// Arms the tray host before Application.Run(main) so a --minimized
+        /// launch starts directly inside the system tray without flashing a
+        /// visible window or showing a startup balloon tip.
+        /// </summary>
+        internal void PrepareStartMinimized()
+        {
+            if (main == null || main.IsDisposed) return;
+            startMinimizedPending = true;
+            if (!hidden.Contains(main)) hidden.Add(main);
+            active = main;
+            icon.Visible = true;
+            Update(main, UiLanguage.T("后台运行中", "Running in background"));
+        }
+
         internal static void Shown(ScaledForm form)
         {
             if (!Background || instance.restoring) return;
@@ -556,6 +571,14 @@ namespace BasaltLauncher
             host.hiding = true;
             try { ShowWindow(form.Handle, 0); }
             finally { host.hiding = false; }
+            if (host.startMinimizedPending && form == host.main)
+            {
+                host.startMinimizedPending = false;
+                var scaled = form as ScaledForm;
+                Update(form, scaled != null && !string.IsNullOrEmpty(scaled.TrayStatus)
+                    ? scaled.TrayStatus : UiLanguage.T("后台运行中", "Running in background"));
+                return;
+            }
             Update(form, form.Text);
             var notice = form as NoticeDialog;
             if (notice != null)
@@ -714,6 +737,8 @@ namespace BasaltLauncher
                 var popup = GetLastActivePopup(target.Handle);
                 SetForegroundWindow(popup != IntPtr.Zero && IsWindowVisible(popup) ? popup : target.Handle);
                 if (IsWindowEnabled(target.Handle)) target.Activate();
+                startMinimizedPending = false;
+                if (!main.IsDisposed && main.IsHandleCreated) main.Invalidate(true);
             }
             finally { restoring = false; }
         }
