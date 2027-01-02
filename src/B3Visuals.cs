@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -161,6 +162,66 @@ namespace BasaltLauncher
         internal static Color ScrollThumbHover { get { return Light ? Color.FromArgb(142, 76, 84, 96) : Color.FromArgb(152, 168, 186, 212); } }
         internal static Color ScrollThumbDrag { get { return Light ? Color.FromArgb(228, 216, 130, 22) : Color.FromArgb(236, 240, 158, 50); } }
 
+        private struct ThemeTokenPair
+        {
+            internal readonly Color Light;
+            internal readonly Color Dark;
+
+            internal ThemeTokenPair(Color light, Color dark)
+            {
+                Light = light;
+                Dark = dark;
+            }
+        }
+
+        private static readonly ThemeTokenPair[] BidirectionalTokens = new[]
+        {
+            new ThemeTokenPair(Color.FromArgb(245, 244, 241), Color.FromArgb(12, 16, 23)),   // WorkspaceBack
+            new ThemeTokenPair(Color.FromArgb(236, 234, 229), Color.FromArgb(17, 23, 33)),   // SidebarBack
+            new ThemeTokenPair(Color.FromArgb(253, 253, 251), Color.FromArgb(22, 29, 41)),   // CardBack
+            new ThemeTokenPair(Color.FromArgb(255, 255, 255), Color.FromArgb(31, 40, 54)),   // ButtonBack
+            new ThemeTokenPair(Color.FromArgb(25, 28, 33), Color.FromArgb(238, 242, 247)),   // Ink
+            new ThemeTokenPair(Color.FromArgb(67, 73, 84), Color.FromArgb(196, 206, 219)),   // Text
+            new ThemeTokenPair(Color.FromArgb(116, 124, 136), Color.FromArgb(134, 148, 166)), // Muted
+            new ThemeTokenPair(Color.FromArgb(226, 224, 218), Color.FromArgb(40, 50, 66)),   // Line
+            new ThemeTokenPair(Color.FromArgb(203, 200, 192), Color.FromArgb(54, 67, 86)),   // Stroke
+            new ThemeTokenPair(Color.FromArgb(230, 228, 222), Color.FromArgb(33, 42, 56)),   // Track
+            new ThemeTokenPair(Color.FromArgb(232, 144, 32), Color.FromArgb(240, 158, 50)),  // PrimaryFill
+            new ThemeTokenPair(Color.FromArgb(34, 20, 4), Color.FromArgb(28, 18, 6)),        // OnPrimary
+            new ThemeTokenPair(Color.FromArgb(184, 98, 6), Color.FromArgb(243, 172, 70)),    // Accent / Warning
+            new ThemeTokenPair(Color.FromArgb(15, 133, 138), Color.FromArgb(62, 201, 184)),  // Second
+            new ThemeTokenPair(Color.FromArgb(18, 130, 88), Color.FromArgb(76, 212, 154)),   // Green
+            new ThemeTokenPair(Color.FromArgb(196, 61, 57), Color.FromArgb(242, 139, 136)),  // Red
+            new ThemeTokenPair(Color.FromArgb(196, 106, 8), Color.FromArgb(246, 180, 76)),   // SpeedLive
+            new ThemeTokenPair(Color.FromArgb(42, 48, 58), Color.FromArgb(245, 248, 252)),   // SpeedIdle
+            new ThemeTokenPair(Color.FromArgb(46, 125, 150), Color.FromArgb(110, 186, 208)), // ResourceTrend
+            new ThemeTokenPair(Color.FromArgb(239, 238, 234), Color.FromArgb(18, 24, 35)),   // DisabledBack
+            new ThemeTokenPair(Color.FromArgb(221, 219, 213), Color.FromArgb(32, 42, 58)),   // DisabledBorder
+            new ThemeTokenPair(Color.FromArgb(148, 152, 160), Color.FromArgb(93, 107, 126))  // DisabledFore
+        };
+
+        /// <summary>
+        /// Remaps a B3 token stored while the opposite theme was active (for example,
+        /// Light Ink RGB(25,28,33) assigned to a Label before switching to Dark mode)
+        /// into its corresponding active-theme token so dynamic text never goes invisible.
+        /// </summary>
+        internal static bool TryRemapOppositeThemeToken(Color c, out Color mapped)
+        {
+            bool lightNow = Light;
+            for (int i = 0; i < BidirectionalTokens.Length; i++)
+            {
+                Color opposite = lightNow ? BidirectionalTokens[i].Dark : BidirectionalTokens[i].Light;
+                if (opposite.R == c.R && opposite.G == c.G && opposite.B == c.B)
+                {
+                    Color target = lightNow ? BidirectionalTokens[i].Light : BidirectionalTokens[i].Dark;
+                    mapped = Color.FromArgb(c.A, target);
+                    return true;
+                }
+            }
+            mapped = c;
+            return false;
+        }
+
         /// <summary>
         /// True when the RGB value is already one of the current B3-III tokens.
         /// Legacy mappers (UiTheme.Surface/Border/Ink) return these untouched so
@@ -210,6 +271,10 @@ namespace BasaltLauncher
     {
         private static string uiFamily;
         private static string textFamily;
+        private static readonly object CacheGate = new object();
+        private static readonly Dictionary<string, Font> PixelCache =
+            new Dictionary<string, Font>(StringComparer.Ordinal);
+        private const int MaxCachedFonts = 256;
 
         private static string ResolveUiFamily()
         {
@@ -265,6 +330,67 @@ namespace BasaltLauncher
         internal static Font ScaledNumericPx(float px, FontStyle style, float scale)
         {
             return new Font(ResolveUiFamily(), Math.Max(1f, px * scale), style, GraphicsUnit.Pixel);
+        }
+
+        /// <summary>
+        /// Returns a long-lived cached pixel-sized Font for hot OnPaint paths to avoid
+        /// creating and destroying native HFONT handles every animation frame.
+        /// Callers must NOT dispose the returned Font.
+        /// </summary>
+        internal static Font CachedTextPx(float px, FontStyle style, float scale)
+        {
+            return CachedFamilyPx(ResolveTextFamily(), Math.Max(1f, px * scale), style);
+        }
+
+        internal static Font CachedNumericPx(float px, FontStyle style, float scale)
+        {
+            return CachedFamilyPx(ResolveUiFamily(), Math.Max(1f, px * scale), style);
+        }
+
+        internal static Font CachedFamilyPx(string family, float pixelSize, FontStyle style)
+        {
+            float clamped = Math.Max(1f, pixelSize);
+            int quarterPx = (int)Math.Round(clamped * 4f);
+            string key = (family ?? "Microsoft YaHei UI") + "|" + quarterPx + "|" + ((int)style);
+            lock (CacheGate)
+            {
+                Font cached;
+                if (PixelCache.TryGetValue(key, out cached)) return cached;
+                Font created = new Font(family ?? "Microsoft YaHei UI", quarterPx * 0.25f, style, GraphicsUnit.Pixel);
+                if (PixelCache.Count < MaxCachedFonts)
+                {
+                    PixelCache[key] = created;
+                }
+                return created;
+            }
+        }
+    }
+
+    internal static class B3Focus
+    {
+        /// <summary>
+        /// Paints a crisp rounded keyboard focus ring matching the B3 design language.
+        /// Only draws when Windows keyboard focus cues are active so mouse clicks remain quiet.
+        /// </summary>
+        internal static void Paint(Graphics g, bool focused, bool showFocusCues,
+            RectangleF bounds, float radius, float scale)
+        {
+            if (!focused || !showFocusCues || bounds.Width <= 2f || bounds.Height <= 2f) return;
+            float s = scale > 0.05f ? scale : 1f;
+            float inset = Math.Max(1f, 1.25f * s);
+            RectangleF inner = new RectangleF(
+                bounds.X + inset, bounds.Y + inset,
+                Math.Max(1f, bounds.Width - inset * 2f),
+                Math.Max(1f, bounds.Height - inset * 2f));
+            float r = Math.Max(2f, Math.Min(radius, Math.Min(inner.Width, inner.Height) * 0.5f));
+            Color ringColor = DashboardPalette.Focus;
+            using (GraphicsPath path = CardPanel.RoundRectF(inner, r))
+            using (var halo = new Pen(Color.FromArgb(46, ringColor), Math.Max(2.5f, 3.0f * s)))
+            using (var core = new Pen(Color.FromArgb(220, ringColor), Math.Max(1.25f, 1.4f * s)))
+            {
+                g.DrawPath(halo, path);
+                g.DrawPath(core, path);
+            }
         }
     }
 
@@ -687,7 +813,12 @@ namespace BasaltLauncher
         private static void DrawRoundedBox(Graphics g, Pen pen, float ox, float oy,
             float sx, float sy, float x, float y, float w, float h)
         {
-            g.DrawRectangle(pen, ox + x * sx, oy + y * sy, w * sx, h * sy);
+            RectangleF rect = new RectangleF(ox + x * sx, oy + y * sy, w * sx, h * sy);
+            float radius = Math.Max(1.0f, Math.Min(rect.Width, rect.Height) * 0.24f);
+            using (GraphicsPath path = CardPanel.RoundRectF(rect, radius))
+            {
+                g.DrawPath(pen, path);
+            }
         }
 
         private static PointF P(float ox, float oy, float sx, float sy, float x, float y)
@@ -1013,23 +1144,34 @@ namespace BasaltLauncher
             {
                 ToolTip self = sender as ToolTip;
                 string text = self == null ? "" : (self.GetToolTip(e.AssociatedControl) ?? "");
-                using (var font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular, GraphicsUnit.Point))
-                {
-                    Size measured = UiText.Measure(text, font, new Size(340, 2000),
-                        TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl);
-                    e.ToolTipSize = new Size(Math.Max(28, measured.Width + 18), Math.Max(22, measured.Height + 12));
-                }
+                float scale = e.AssociatedControl != null ? UiScale.For(e.AssociatedControl) : UiZoom.Factor;
+                if (scale <= 0.1f) scale = 1f;
+                Font font = B3Fonts.CachedTextPx(11.3f, FontStyle.Regular, scale);
+                int maxW = Math.Max(180, (int)Math.Round(340f * scale));
+                int padX = Math.Max(8, (int)Math.Round(9f * scale));
+                int padY = Math.Max(5, (int)Math.Round(6f * scale));
+                Size measured = UiText.Measure(text, font, new Size(maxW, (int)Math.Round(2000f * scale)),
+                    TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl);
+                e.ToolTipSize = new Size(Math.Max((int)Math.Round(28f * scale), measured.Width + padX * 2),
+                    Math.Max((int)Math.Round(22f * scale), measured.Height + padY * 2));
             };
             tip.Draw += delegate(object sender, DrawToolTipEventArgs e)
             {
                 Rectangle rect = e.Bounds;
+                float scale = e.AssociatedControl != null ? UiScale.For(e.AssociatedControl) : UiZoom.Factor;
+                if (scale <= 0.1f) scale = 1f;
+                int padX = Math.Max(8, (int)Math.Round(9f * scale));
+                int padY = Math.Max(5, (int)Math.Round(6f * scale));
+                Font font = B3Fonts.CachedTextPx(11.3f, FontStyle.Regular, scale);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
                 using (var bg = new SolidBrush(DashboardPalette.CardBack))
-                using (var border = new Pen(DashboardPalette.Line, 1f))
-                using (var font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular, GraphicsUnit.Point))
+                using (var border = new Pen(DashboardPalette.Line, Math.Max(1f, scale)))
                 {
                     e.Graphics.FillRectangle(bg, rect);
                     e.Graphics.DrawRectangle(border, rect.X, rect.Y, Math.Max(0, rect.Width - 1), Math.Max(0, rect.Height - 1));
-                    Rectangle textRect = new Rectangle(rect.X + 9, rect.Y + 6, Math.Max(1, rect.Width - 18), Math.Max(1, rect.Height - 12));
+                    Rectangle textRect = new Rectangle(rect.X + padX, rect.Y + padY,
+                        Math.Max(1, rect.Width - padX * 2), Math.Max(1, rect.Height - padY * 2));
                     TextRenderer.DrawText(e.Graphics, e.ToolTipText ?? "", font, textRect,
                         DashboardPalette.Ink,
                         TextFormatFlags.WordBreak | TextFormatFlags.Left | TextFormatFlags.VerticalCenter |

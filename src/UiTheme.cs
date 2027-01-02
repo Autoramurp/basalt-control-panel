@@ -307,6 +307,11 @@ namespace BasaltLauncher
             {
                 return darkColor;
             }
+            Color remappedSurface;
+            if (DashboardPalette.TryRemapOppositeThemeToken(darkColor, out remappedSurface))
+            {
+                return remappedSurface;
+            }
             // Keep crisp white / already-light surfaces in Light mode.
             if (IsLight && min >= 235)
             {
@@ -380,6 +385,11 @@ namespace BasaltLauncher
             {
                 return darkColor;
             }
+            Color remappedBorder;
+            if (DashboardPalette.TryRemapOppositeThemeToken(darkColor, out remappedBorder))
+            {
+                return remappedBorder;
+            }
             // Bright amber focus borders map to B3 Accent.
             if (r >= 200 && g >= 130 && b <= 110)
             {
@@ -433,6 +443,11 @@ namespace BasaltLauncher
             if (DashboardPalette.IsPaletteToken(darkColor))
             {
                 return darkColor;
+            }
+            Color remappedInk;
+            if (DashboardPalette.TryRemapOppositeThemeToken(darkColor, out remappedInk))
+            {
+                return remappedInk;
             }
 
             // Dark text used on bright accent buttons maps to OnAccent.

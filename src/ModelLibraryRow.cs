@@ -245,13 +245,13 @@ namespace BasaltLauncher
             string displayTitle = Group.HasMultipleVariants ? Group.DisplayName : Entry.DisplayName;
             string sourceText = CompactSourceLabel(Entry.Repository);
 
-            using (Font nameFont = MakeFont(10.0f, FontStyle.Bold, scale))
-            using (Font nameHoverFont = MakeFont(10.0f, FontStyle.Bold | FontStyle.Underline, scale))
-            using (Font descFont = MakeFont(7.7f, FontStyle.Regular, scale))
-            using (Font metaFont = MakeFont(7.4f, FontStyle.Regular, scale))
-            using (Font sourceFont = MakeFont(7.3f, hoverSource ? FontStyle.Underline : FontStyle.Regular, scale))
-            using (Font badgeFont = MakeFont(7.0f, FontStyle.Bold, scale))
-            using (Font rightFont = MakeFont(7.4f, FontStyle.Regular, scale))
+            Font nameFont = MakeFont(10.0f, FontStyle.Bold, scale);
+            Font nameHoverFont = MakeFont(10.0f, FontStyle.Bold | FontStyle.Underline, scale);
+            Font descFont = MakeFont(7.7f, FontStyle.Regular, scale);
+            Font metaFont = MakeFont(7.4f, FontStyle.Regular, scale);
+            Font sourceFont = MakeFont(7.3f, hoverSource ? FontStyle.Underline : FontStyle.Regular, scale);
+            Font badgeFont = MakeFont(7.0f, FontStyle.Bold, scale);
+            Font rightFont = MakeFont(7.4f, FontStyle.Regular, scale);
             using (var nameBrush = new SolidBrush(hoverTitle ? DashboardPalette.Accent : DashboardPalette.Ink))
             using (var descBrush = new SolidBrush(DashboardPalette.Muted))
             using (var sizeBrush = new SolidBrush(DashboardPalette.Text))
@@ -407,8 +407,7 @@ namespace BasaltLauncher
 
         private static Font MakeFont(float points, FontStyle style, float scale)
         {
-            return new Font("Microsoft YaHei UI", points * (96f / 72f) * scale, style,
-                GraphicsUnit.Pixel);
+            return B3Fonts.CachedFamilyPx("Microsoft YaHei UI", points * (96f / 72f) * scale, style);
         }
     }
 }

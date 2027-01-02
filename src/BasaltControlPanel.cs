@@ -18532,17 +18532,14 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             Color fg = !Enabled
                 ? DashboardPalette.DisabledFore
                 : UiMotion.Blend(DashboardPalette.Muted, DashboardPalette.Ink, hoverLook * 0.7f);
-            using (Font f = B3Fonts.ScaledTextPx(11.5f, FontStyle.Regular, scale))
-            {
-                int pad = (int)Math.Round(8f * scale);
-                Rectangle tr = new Rectangle(pad, 0, Math.Max(1, Width - pad * 2), Height);
-                TextRenderer.DrawText(g, text, f, tr, fg,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
-                    TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-            }
-            if (Focused && ShowFocusCues)
-                ControlPaint.DrawFocusRectangle(g, ClientRectangle, DashboardPalette.Ink, DashboardPalette.WorkspaceBack);
+            Font f = B3Fonts.CachedTextPx(11.5f, FontStyle.Regular, scale);
+            int pad = (int)Math.Round(8f * scale);
+            Rectangle tr = new Rectangle(pad, 0, Math.Max(1, Width - pad * 2), Height);
+            TextRenderer.DrawText(g, text, f, tr, fg,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
+                TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            B3Focus.Paint(g, Focused, ShowFocusCues, br, 4f * scale, scale);
         }
     }
 
@@ -18910,33 +18907,32 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 : (PendingRestart || OverrideActive
                     ? DashboardPalette.Accent
                     : UiMotion.Blend(DashboardPalette.Muted, DashboardPalette.Ink, hoverLook * 0.7f));
-            using (Font bf = B3Fonts.ScaledTextPx(11.5f, FontStyle.Regular, scale))
+            Font bf = B3Fonts.CachedTextPx(11.5f, FontStyle.Regular, scale);
+            int iconS = (int)Math.Round(12f * scale);
+            int dotSpace = PendingRestart ? (int)Math.Round(9f * scale) : 0;
+            int textPad = (int)Math.Round(4f * scale);
+            int maxTW = Math.Max(1, Width - iconS - dotSpace - textPad * 2 - 2);
+            Size tsz = TextRenderer.MeasureText(g, label, bf, new Size(maxTW, Height),
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            int tw = Math.Min(maxTW, tsz.Width + 2);
+            TextRenderer.DrawText(g, label, bf,
+                new Rectangle(textPad, 0, tw, Height), fg,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            float curX = textPad + tw;
+            if (PendingRestart)
             {
-                int iconS = (int)Math.Round(12f * scale);
-                int dotSpace = PendingRestart ? (int)Math.Round(9f * scale) : 0;
-                int textPad = (int)Math.Round(4f * scale);
-                int maxTW = Math.Max(1, Width - iconS - dotSpace - textPad * 2 - 2);
-                Size tsz = TextRenderer.MeasureText(g, label, bf, new Size(maxTW, Height),
-                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                int tw = Math.Min(maxTW, tsz.Width + 2);
-                TextRenderer.DrawText(g, label, bf,
-                    new Rectangle(textPad, 0, tw, Height), fg,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                float curX = textPad + tw;
-                if (PendingRestart)
+                float ds = Math.Max(4f, 5f * scale);
+                using (var dotBrush = new SolidBrush(DashboardPalette.Warning))
                 {
-                    float ds = Math.Max(4f, 5f * scale);
-                    using (var dotBrush = new SolidBrush(DashboardPalette.Warning))
-                    {
-                        g.FillEllipse(dotBrush, curX + 2f * scale, (Height - ds) / 2f, ds, ds);
-                    }
-                    curX += dotSpace;
+                    g.FillEllipse(dotBrush, curX + 2f * scale, (Height - ds) / 2f, ds, ds);
                 }
-                float ix = curX + (int)Math.Round(3f * scale);
-                B3Icons.Draw(g, expanded ? B3Icon.Up : B3Icon.Down,
-                    new RectangleF(ix, (Height - iconS) / 2f + 0.5f, iconS, iconS), fg);
+                curX += dotSpace;
             }
+            float ix = curX + (int)Math.Round(3f * scale);
+            B3Icons.Draw(g, expanded ? B3Icon.Up : B3Icon.Down,
+                new RectangleF(ix, (Height - iconS) / 2f + 0.5f, iconS, iconS), fg);
+            B3Focus.Paint(g, Focused, ShowFocusCues, br, 4f * scale, scale);
         }
     }
 
@@ -25732,6 +25728,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 TextRenderer.DrawText(g, Text, Font, plainTextRect, fore,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
                     TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                B3Focus.Paint(g, Focused, ShowFocusCues, rect, radius, scale);
                 return;
             }
             if (iconOnly)
@@ -25739,6 +25736,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 RectangleF iconBox = new RectangleF((Width - iconSize) / 2f,
                     (Height - iconSize) / 2f, iconSize, iconSize);
                 DrawIcon(g, Icon, iconBox, fore, scale);
+                B3Focus.Paint(g, Focused, ShowFocusCues, rect, radius, scale);
                 return;
             }
             Size textSize = TextRenderer.MeasureText(g, Text, Font,
@@ -25761,6 +25759,7 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             TextRenderer.DrawText(g, Text, Font, textRect, fore,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            B3Focus.Paint(g, Focused, ShowFocusCues, rect, radius, scale);
         }
 
         private void PaintB3(Graphics g, float scale)
@@ -25909,37 +25908,35 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             float fontPx = Height >= (int)Math.Round(35f * scale) ? 13.5f : 12.5f;
             FontStyle fs = (B3Variant == B3ButtonVariant.Primary || B3Variant == B3ButtonVariant.Stop) ? FontStyle.Bold : FontStyle.Regular;
             if (B3Variant == B3ButtonVariant.Link && Enabled && hoverT > 0.25f) fs |= FontStyle.Underline;
-            Font font = B3Fonts.ScaledTextPx(fontPx, fs, scale);
-            try
+            Font font = B3Fonts.CachedTextPx(fontPx, fs, scale);
+            const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+            Size textSize = TextRenderer.MeasureText(g, Text, font, new Size(Math.Max(10, Width - 12), Height), flags);
+            if (vec == B3Icon.None)
             {
-                const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
-                Size textSize = TextRenderer.MeasureText(g, Text, font, new Size(Math.Max(10, Width - 12), Height), flags);
-                if (vec == B3Icon.None)
-                {
-                    TextRenderer.DrawText(g, Text, font, new Rectangle(S(4), 0, Math.Max(1, Width - S(8)), Height), fg,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | flags);
-                    return;
-                }
+                TextRenderer.DrawText(g, Text, font, new Rectangle(S(4), 0, Math.Max(1, Width - S(8)), Height), fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | flags);
+            }
+            else
+            {
                 float iconSize = (vec == B3Icon.Play || vec == B3Icon.Stop ? 13f : 15f) * scale;
                 if (string.IsNullOrEmpty(Text))
                 {
                     iconSize = 19f * scale;
                     B3Icons.Draw(g, vec, new RectangleF((Width - iconSize) / 2f,
                         (Height - iconSize) / 2f, iconSize, iconSize), fg);
-                    return;
                 }
-                int gap = (int)Math.Round(7f * scale);
-                int total = (int)Math.Round(iconSize) + gap + textSize.Width;
-                int startX = Math.Max((int)Math.Round(8f * scale), (Width - total) / 2);
-                B3Icons.Draw(g, vec, new RectangleF(startX, (Height - iconSize) / 2f, iconSize, iconSize), fg);
-                int tx = startX + (int)Math.Round(iconSize) + gap;
-                TextRenderer.DrawText(g, Text, font, new Rectangle(tx, 0, Math.Max(1, Width - tx - S(6)), Height), fg,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | flags);
+                else
+                {
+                    int gap = (int)Math.Round(7f * scale);
+                    int total = (int)Math.Round(iconSize) + gap + textSize.Width;
+                    int startX = Math.Max((int)Math.Round(8f * scale), (Width - total) / 2);
+                    B3Icons.Draw(g, vec, new RectangleF(startX, (Height - iconSize) / 2f, iconSize, iconSize), fg);
+                    int tx = startX + (int)Math.Round(iconSize) + gap;
+                    TextRenderer.DrawText(g, Text, font, new Rectangle(tx, 0, Math.Max(1, Width - tx - S(6)), Height), fg,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | flags);
+                }
             }
-            finally
-            {
-                font.Dispose();
-            }
+            B3Focus.Paint(g, Focused, ShowFocusCues, rect, radius, scale);
         }
 
         private static void DrawIcon(Graphics g, FlatIcon icon, RectangleF box, Color color, float scale)
