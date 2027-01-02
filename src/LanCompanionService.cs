@@ -527,6 +527,13 @@ namespace BasaltLauncher
 
                 if (method == "OPTIONS")
                 {
+                    // Never grant wildcard CORS to pairing endpoints; native Kaelo clients do not send browser preflights.
+                    if (path.StartsWith("/v1/lan/pair", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await WriteJsonResponseAsync(stream, "403 Forbidden",
+                            "{\"ok\":false,\"error\":\"cors_disallowed\"}").ConfigureAwait(false);
+                        return;
+                    }
                     await WriteCorsPreflightAsync(stream).ConfigureAwait(false);
                     return;
                 }
@@ -534,6 +541,13 @@ namespace BasaltLauncher
                 LanCompanionState state = SafeState();
                 // First-party pairing endpoints are reachable before the API key is known:
                 // they never disclose the key until the console operator approves the request.
+                if (path.StartsWith("/v1/lan/pair", StringComparison.OrdinalIgnoreCase) &&
+                    IsBrowserCrossOriginRequest(headers))
+                {
+                    await WriteJsonResponseAsync(stream, "403 Forbidden",
+                        "{\"ok\":false,\"error\":\"cross_origin_disallowed\"}").ConfigureAwait(false);
+                    return;
+                }
                 if (method == "POST" && path == "/v1/lan/pair/request")
                 {
                     await HandlePairRequestAsync(stream, remoteIp, state, headers, leftover).ConfigureAwait(false);
@@ -632,6 +646,24 @@ namespace BasaltLauncher
             }
         }
 
+        private static bool IsBrowserCrossOriginRequest(Dictionary<string, string> headers)
+        {
+            if (headers == null) return false;
+            string origin;
+            if (headers.TryGetValue("Origin", out origin) && !string.IsNullOrWhiteSpace(origin))
+            {
+                return true;
+            }
+            string fetchSite;
+            if (headers.TryGetValue("Sec-Fetch-Site", out fetchSite) &&
+                (string.Equals(fetchSite, "cross-site", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(fetchSite, "same-site", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+            return false;
+        }
+
         private async Task HandlePairRequestAsync(NetworkStream stream, string remoteIp,
             LanCompanionState state, Dictionary<string, string> headers, byte[] leftover)
         {
@@ -695,7 +727,8 @@ namespace BasaltLauncher
             }
 
             DateTime now = DateTime.UtcNow;
-            string responseJson;
+            string responseJson = null;
+            bool queueFull = false;
             lock (sync)
             {
                 PrunePairRequestsLocked(now);
@@ -713,27 +746,39 @@ namespace BasaltLauncher
                 }
                 if (existing == null)
                 {
-                    if (pairRequests.Count >= MaxTrackedPairRequests) RemoveOldestPairRequestLocked();
-                    LanPairRequest request = new LanPairRequest
+                    if (pairRequests.Count >= MaxTrackedPairRequests && !RemoveOldestEvictablePairRequestLocked())
                     {
-                        RequestId = NewPairToken(16),
-                        RemoteIp = remoteIp ?? "",
-                        App = app,
-                        ClientId = clientId,
-                        DisplayName = name,
-                        DeviceModel = deviceModel,
-                        Os = os,
-                        AppVersion = appVersion,
-                        VerifyCode = NewVerifyCode(),
-                        Status = "pending",
-                        Prompted = false,
-                        CreatedUtc = now,
-                        ExpiresUtc = now.AddSeconds(PairingPendingTtlSeconds)
-                    };
-                    pairRequests[request.RequestId] = request;
-                    existing = request;
+                        queueFull = true;
+                    }
+                    else
+                    {
+                        LanPairRequest request = new LanPairRequest
+                        {
+                            RequestId = NewPairToken(16),
+                            RemoteIp = remoteIp ?? "",
+                            App = app,
+                            ClientId = clientId,
+                            DisplayName = name,
+                            DeviceModel = deviceModel,
+                            Os = os,
+                            AppVersion = appVersion,
+                            VerifyCode = NewVerifyCode(),
+                            Status = "pending",
+                            Prompted = false,
+                            CreatedUtc = now,
+                            ExpiresUtc = now.AddSeconds(PairingPendingTtlSeconds)
+                        };
+                        pairRequests[request.RequestId] = request;
+                        existing = request;
+                    }
                 }
-                responseJson = BuildPairPendingJson(existing, state, now);
+                if (!queueFull) responseJson = BuildPairPendingJson(existing, state, now);
+            }
+            if (queueFull)
+            {
+                await WriteJsonResponseAsync(stream, "429 Too Many Requests",
+                    "{\"ok\":false,\"error\":\"pairing_busy\"}").ConfigureAwait(false);
+                return;
             }
             await WriteJsonResponseAsync(stream, "200 OK", responseJson).ConfigureAwait(false);
         }
@@ -770,6 +815,8 @@ namespace BasaltLauncher
                 else if (string.Equals(request.Status, "approved", StringComparison.OrdinalIgnoreCase))
                 {
                     json = BuildPairApprovedJson(request, state, now);
+                    // Single-use delivery: remove approved record immediately so plaintext API key cannot be re-fetched.
+                    pairRequests.Remove(request.RequestId);
                 }
                 else if (string.Equals(request.Status, "denied", StringComparison.OrdinalIgnoreCase))
                 {
@@ -808,19 +855,26 @@ namespace BasaltLauncher
             for (int i = 0; i < expired.Count; i++) pairRequests.Remove(expired[i]);
         }
 
-        private void RemoveOldestPairRequestLocked()
+        private bool RemoveOldestEvictablePairRequestLocked()
         {
             string oldestKey = null;
             DateTime oldestTime = DateTime.MaxValue;
             foreach (var kv in pairRequests)
             {
-                if (kv.Value != null && kv.Value.CreatedUtc < oldestTime)
+                LanPairRequest req = kv.Value;
+                if (req == null) continue;
+                // Never evict an active prompted dialog or an approved session awaiting pickup.
+                if (req.Prompted || string.Equals(req.Status, "approved", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (req.CreatedUtc < oldestTime)
                 {
-                    oldestTime = kv.Value.CreatedUtc;
+                    oldestTime = req.CreatedUtc;
                     oldestKey = kv.Key;
                 }
             }
-            if (oldestKey != null) pairRequests.Remove(oldestKey);
+            if (oldestKey == null) return false;
+            pairRequests.Remove(oldestKey);
+            return true;
         }
 
         private string BuildPairPendingJson(LanPairRequest request, LanCompanionState state, DateTime now)
@@ -1303,10 +1357,6 @@ namespace BasaltLauncher
         {
             string resp =
                 "HTTP/1.1 204 No Content\r\n" +
-                "Access-Control-Allow-Origin: *\r\n" +
-                "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n" +
-                "Access-Control-Allow-Headers: Authorization, Content-Type\r\n" +
-                "Access-Control-Max-Age: 600\r\n" +
                 "Content-Length: 0\r\n" +
                 "Connection: close\r\n\r\n";
             byte[] bytes = Latin1.GetBytes(resp);
@@ -1320,7 +1370,6 @@ namespace BasaltLauncher
             string head =
                 "HTTP/1.1 " + status + "\r\n" +
                 "Content-Type: application/json; charset=utf-8\r\n" +
-                "Access-Control-Allow-Origin: *\r\n" +
                 "Cache-Control: no-store\r\n" +
                 "Content-Length: " + body.Length.ToString(CultureInfo.InvariantCulture) + "\r\n" +
                 "Connection: close\r\n\r\n";

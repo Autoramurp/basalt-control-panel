@@ -153,13 +153,29 @@ namespace BasaltLauncher
                 var headers = new List<string>();
                 for (int i = 1; i < lines.Length; i++)
                 {
-                    if (lines[i].Length > 0) headers.Add(lines[i]);
+                    if (lines[i].Length == 0) continue;
+                    if (lines[i][0] == ' ' || lines[i][0] == '\t')
+                    {
+                        await RejectAsync(clientStream, "400 Bad Request").ConfigureAwait(false);
+                        return;
+                    }
+                    headers.Add(lines[i]);
+                }
+
+                if (HeaderCount(headers, "Host") != 1 ||
+                    HeaderCount(headers, "Origin") > 1 ||
+                    HeaderCount(headers, "Sec-Fetch-Site") > 1 ||
+                    HeaderCount(headers, "Content-Length") > 1 ||
+                    HeaderCount(headers, "Transfer-Encoding") > 1)
+                {
+                    await RejectAsync(clientStream, "400 Bad Request").ConfigureAwait(false);
+                    return;
                 }
 
                 // Only this relay's own page may talk to it. The Host header
                 // pins the loopback authority (blocks DNS rebinding) and the
-                // Origin / Sec-Fetch-Site checks keep other websites from
-                // borrowing the injected key.
+                // Origin / Sec-Fetch-Site checks keep other websites and other
+                // local dev ports (same-site) from borrowing the injected key.
                 string host = HeaderValue(headers, "Host");
                 if (host == null || !IsRelayHost(host)) 
                 {
@@ -168,7 +184,8 @@ namespace BasaltLauncher
                 }
                 string fetchSite = HeaderValue(headers, "Sec-Fetch-Site");
                 if (fetchSite != null &&
-                    string.Equals(fetchSite, "cross-site", StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(fetchSite, "same-origin", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(fetchSite, "none", StringComparison.OrdinalIgnoreCase))
                 {
                     await RejectAsync(clientStream, "403 Forbidden").ConfigureAwait(false);
                     return;
@@ -341,6 +358,22 @@ namespace BasaltLauncher
                 string.Equals(name, "Authorization", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static int HeaderCount(List<string> headers, string name)
+        {
+            int count = 0;
+            for (int i = 0; i < headers.Count; i++)
+            {
+                int colon = headers[i].IndexOf(':');
+                if (colon <= 0) continue;
+                if (string.Equals(headers[i].Substring(0, colon).Trim(), name,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    count++;
+                }
+            }
+            return count;
+        }
+
         private static string HeaderValue(List<string> headers, string name)
         {
             for (int i = 0; i < headers.Count; i++)
@@ -475,8 +508,13 @@ namespace BasaltLauncher
                     await WriteLatin1Async(destination, line + "\r\n").ConfigureAwait(false);
                     int semi = line.IndexOf(';');
                     string hex = (semi >= 0 ? line.Substring(0, semi) : line).Trim();
-                    int size = Convert.ToInt32(hex, 16);
-                    if (size < 0) throw new IOException("Invalid chunk size");
+                    int size;
+                    if (string.IsNullOrEmpty(hex) ||
+                        !int.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out size) ||
+                        size < 0)
+                    {
+                        throw new IOException("Invalid chunk size");
+                    }
                     if (size == 0)
                     {
                         while (true)

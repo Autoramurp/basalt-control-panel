@@ -733,7 +733,11 @@ namespace BasaltLauncher
         // Redaction
         // ---------------------------------------------------------------
         private static readonly Regex CredentialPair = new Regex(
-            @"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|token|secret|password|passwd|pwd|authorization|x-api-key|cookie|signature|sig)[""']*\s*([:=])\s*(""[^""]*""|'[^']*'|[^\s,;&}]+)",
+            @"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|tunnel[_-]?token|ticket|token|secret|password|passwd|pwd|authorization|x-api-key|cookie|signature|sig)[""']*\s*([:=])\s*(""[^""]*""|'[^']*'|[^\s,;&}]+)",
+            RegexOptions.Compiled);
+
+        private static readonly Regex UriSecretParam = new Regex(
+            @"(?i)([?&](?:key|api[_-]?key|ticket|token)=)([^&\s""']+)",
             RegexOptions.Compiled);
 
         private static readonly Regex Bearer = new Regex(
@@ -743,7 +747,7 @@ namespace BasaltLauncher
             @"(?i)\b(https?|socks5?|ftp)://[^/\s:@]+:[^/\s@]+@", RegexOptions.Compiled);
 
         private static readonly Regex KnownKey = new Regex(
-            @"\b(hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})",
+            @"\b(hf_[A-Za-z0-9]{16,}|(?:bsk|bkd|sk)-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|eyJ[A-Za-z0-9_\-=]{24,})",
             RegexOptions.Compiled);
 
         internal static string Redact(string value)
@@ -755,6 +759,7 @@ namespace BasaltLauncher
                 text = Bearer.Replace(text, "Bearer ***");
                 text = Regex.Replace(text, @"(?im)\b(authorization|cookie|set-cookie)\s*:[^\r\n]*", "$1: ***");
                 text = Regex.Replace(text, @"(?i)(--(?:api-key|token|password|secret)\s+)(""[^""]*""|'[^']*'|\S+)", "$1***");
+                text = UriSecretParam.Replace(text, "$1***");
                 text = CredentialPair.Replace(text, delegate(Match match)
                 {
                     return match.Groups[1].Value + match.Groups[2].Value + "***";

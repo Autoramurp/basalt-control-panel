@@ -324,10 +324,15 @@ namespace BasaltLauncher
                     if (lines[i].Length > 0) headers.Add(lines[i]);
                 }
 
+                bool isLoopback = IsLoopbackClient(client);
+
                 // Built-in wake status endpoint (never triggers wake, never refreshes idle timer).
                 if (method == "GET" && string.Equals(pathOnly, WakeStatusPath, StringComparison.OrdinalIgnoreCase))
                 {
-                    await WriteWakeStatusJsonAsync(clientStream).ConfigureAwait(false);
+                    string statusKey = SafeGetLanApiKey();
+                    bool redactStatus = ListenAnyAddress && !isLoopback &&
+                        !string.IsNullOrEmpty(statusKey) && !HasValidBearer(headers, statusKey);
+                    await WriteWakeStatusJsonAsync(clientStream, redactStatus).ConfigureAwait(false);
                     return;
                 }
 
@@ -375,8 +380,9 @@ namespace BasaltLauncher
                     }
 
                     // When LAN sharing is enabled with an API key, verify Bearer auth before waking
-                    // protected API routes so unauthenticated LAN scans cannot wake VRAM.
-                    if (RequiresPreWakeAuth(method, pathOnly))
+                    // so unauthenticated LAN scans on any route (including GET / or unknown paths)
+                    // cannot wake VRAM. Loopback requests still allow local Web UI navigation.
+                    if (RequiresPreWakeAuth(method, pathOnly, isLoopback))
                     {
                         string expectedKey = SafeGetLanApiKey();
                         if (!string.IsNullOrEmpty(expectedKey) && !HasValidBearer(headers, expectedKey))
@@ -648,16 +654,19 @@ namespace BasaltLauncher
             return new OnDemandWakeStatus { State = "sleeping", Progress = 0 };
         }
 
-        private async Task WriteWakeStatusJsonAsync(NetworkStream stream)
+        private async Task WriteWakeStatusJsonAsync(NetworkStream stream, bool redactDetails)
         {
             OnDemandWakeStatus st = SafeGetStatus();
             string state = string.IsNullOrEmpty(st.State) ? "sleeping" : st.State;
             int progress = Math.Max(0, Math.Min(100, st.Progress));
+            string stage = redactDetails ? "" : (st.Stage ?? "");
+            string model = redactDetails ? "" : (st.Model ?? "");
+            string error = redactDetails ? "" : (st.Error ?? "");
             string json = "{\"state\":\"" + EscapeJson(state) +
                 "\",\"progress\":" + progress.ToString(CultureInfo.InvariantCulture) +
-                ",\"stage\":\"" + EscapeJson(st.Stage ?? "") +
-                "\",\"model\":\"" + EscapeJson(st.Model ?? "") +
-                "\",\"error\":\"" + EscapeJson(st.Error ?? "") + "\"}";
+                ",\"stage\":\"" + EscapeJson(stage) +
+                "\",\"model\":\"" + EscapeJson(model) +
+                "\",\"error\":\"" + EscapeJson(error) + "\"}";
             await WriteStatusAsync(stream, "200 OK", "application/json; charset=utf-8", json).ConfigureAwait(false);
         }
 
@@ -766,10 +775,30 @@ namespace BasaltLauncher
                 purpose.IndexOf("preview", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        private bool RequiresPreWakeAuth(string method, string pathOnly)
+        private static bool IsLoopbackClient(TcpClient client)
+        {
+            try
+            {
+                var remote = client != null && client.Client != null
+                    ? client.Client.RemoteEndPoint as IPEndPoint
+                    : null;
+                if (remote == null || remote.Address == null) return false;
+                IPAddress addr = remote.Address;
+                if (addr.IsIPv4MappedToIPv6) addr = addr.MapToIPv4();
+                return IPAddress.IsLoopback(addr);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool RequiresPreWakeAuth(string method, string pathOnly, bool isLoopback)
         {
             if (!ListenAnyAddress) return false;
             if (method == "OPTIONS") return false;
+            // Remote (non-loopback) LAN clients must authenticate before waking VRAM on any route.
+            if (!isLoopback) return true;
             if (pathOnly.StartsWith("/v1/", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(pathOnly, "/v1", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(pathOnly, "/metrics", StringComparison.OrdinalIgnoreCase) ||
