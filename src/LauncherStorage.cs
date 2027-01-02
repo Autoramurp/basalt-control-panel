@@ -310,28 +310,33 @@ namespace BasaltLauncher
             return LauncherStorageLayoutEngine.CanWriteFileActual(file);
         }
 
+        private static readonly object IniGate = new object();
+
         internal static string ReadValue(string file, string key)
         {
-            try
+            lock (IniGate)
             {
-                if (string.IsNullOrWhiteSpace(file) || !File.Exists(file)) return "";
-                foreach (string raw in File.ReadAllLines(file))
+                try
                 {
-                    string line = raw.Trim();
-                    if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
-                    int split = line.IndexOf('=');
-                    if (split <= 0) continue;
-                    if (string.Equals(line.Substring(0, split).Trim(), key,
-                            StringComparison.OrdinalIgnoreCase))
+                    if (string.IsNullOrWhiteSpace(file) || !File.Exists(file)) return "";
+                    foreach (string raw in File.ReadAllLines(file))
                     {
-                        return line.Substring(split + 1).Trim();
+                        string line = raw.Trim();
+                        if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                        int split = line.IndexOf('=');
+                        if (split <= 0) continue;
+                        if (string.Equals(line.Substring(0, split).Trim(), key,
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            return line.Substring(split + 1).Trim();
+                        }
                     }
                 }
+                catch
+                {
+                }
+                return "";
             }
-            catch
-            {
-            }
-            return "";
         }
 
         internal static bool WriteValue(string file, string key, string value)
@@ -355,129 +360,132 @@ namespace BasaltLauncher
             System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string, string>> values)
         {
             if (string.IsNullOrWhiteSpace(file) || values == null) return false;
-            try
+            lock (IniGate)
             {
-                string directory = Path.GetDirectoryName(file);
-                if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
-
-                var updates = new System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<string, string>>();
-                var remaining = new System.Collections.Generic.Dictionary<string, string>(
-                    StringComparer.OrdinalIgnoreCase);
-                foreach (var pair in values)
-                {
-                    if (string.IsNullOrWhiteSpace(pair.Key)) continue;
-                    string key = pair.Key.Trim();
-                    if (remaining.ContainsKey(key)) continue;
-                    remaining[key] = pair.Value ?? "";
-                    updates.Add(new System.Collections.Generic.KeyValuePair<string, string>(key, pair.Value ?? ""));
-                }
-                if (updates.Count == 0) return true;
-
-                // Preserve the original byte encoding (including BOM) and every
-                // untouched line. Migrated files keep their exact bytes until a
-                // normal user save, and normal saves never reserialize values.
-                string originalText = null;
-                System.Text.Encoding encoding = new System.Text.UTF8Encoding(false);
-                bool hasPreamble = false;
-                if (File.Exists(file))
-                {
-                    byte[] originalBytes = File.ReadAllBytes(file);
-                    originalText = DecodeIniText(originalBytes, out encoding, out hasPreamble);
-                }
-
-                var lines = new System.Collections.Generic.List<string>();
-                if (originalText != null)
-                {
-                    using (var reader = new StringReader(originalText))
-                    {
-                        string item;
-                        while ((item = reader.ReadLine()) != null) lines.Add(item);
-                    }
-                }
-                for (int i = 0; i < lines.Count; i++)
-                {
-                    string line = (lines[i] ?? "").Trim();
-                    if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
-                    int split = line.IndexOf('=');
-                    if (split <= 0) continue;
-                    string key = line.Substring(0, split).Trim();
-                    string value;
-                    if (!remaining.TryGetValue(key, out value)) continue;
-                    // Preserve any surrounding spacing before/after the key.
-                    string rawLine = lines[i] ?? "";
-                    int rawSplit = rawLine.IndexOf('=');
-                    string prefix = rawSplit > 0 ? rawLine.Substring(0, rawSplit + 1) : (key + "=");
-                    lines[i] = prefix + value;
-                    remaining.Remove(key);
-                }
-                foreach (var pair in updates)
-                {
-                    if (remaining.ContainsKey(pair.Key))
-                    {
-                        lines.Add(pair.Key + "=" + pair.Value);
-                        remaining.Remove(pair.Key);
-                    }
-                }
-
-                bool useLfOnly = originalText != null &&
-                    originalText.IndexOf("\r\n", StringComparison.Ordinal) < 0 &&
-                    originalText.IndexOf('\n') >= 0;
-                string newline = useLfOnly ? "\n" : "\r\n";
-                string joined = string.Join(newline, lines.ToArray());
-                if (lines.Count > 0 || originalText == null) joined += newline;
-                byte[] output = encoding.GetBytes(joined);
-                if (hasPreamble)
-                {
-                    byte[] preamble = encoding.GetPreamble();
-                    if (preamble.Length > 0)
-                    {
-                        byte[] withPreamble = new byte[preamble.Length + output.Length];
-                        Buffer.BlockCopy(preamble, 0, withPreamble, 0, preamble.Length);
-                        Buffer.BlockCopy(output, 0, withPreamble, preamble.Length, output.Length);
-                        output = withPreamble;
-                    }
-                }
-
-                string tmp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    using (var stream = new FileStream(tmp, FileMode.CreateNew,
-                        FileAccess.Write, FileShare.None))
+                    string directory = Path.GetDirectoryName(file);
+                    if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+
+                    var updates = new System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<string, string>>();
+                    var remaining = new System.Collections.Generic.Dictionary<string, string>(
+                        StringComparer.OrdinalIgnoreCase);
+                    foreach (var pair in values)
                     {
-                        stream.Write(output, 0, output.Length);
-                        stream.Flush(true);
+                        if (string.IsNullOrWhiteSpace(pair.Key)) continue;
+                        string key = pair.Key.Trim();
+                        if (remaining.ContainsKey(key)) continue;
+                        remaining[key] = pair.Value ?? "";
+                        updates.Add(new System.Collections.Generic.KeyValuePair<string, string>(key, pair.Value ?? ""));
                     }
+                    if (updates.Count == 0) return true;
+
+                    // Preserve the original byte encoding (including BOM) and every
+                    // untouched line. Migrated files keep their exact bytes until a
+                    // normal user save, and normal saves never reserialize values.
+                    string originalText = null;
+                    System.Text.Encoding encoding = new System.Text.UTF8Encoding(false);
+                    bool hasPreamble = false;
                     if (File.Exists(file))
                     {
-                        try
-                        {
-                            File.Replace(tmp, file, null);
-                        }
-                        catch (PlatformNotSupportedException)
-                        {
-                            File.Copy(tmp, file, true);
-                            File.Delete(tmp);
-                        }
-                        catch (IOException)
-                        {
-                            File.Copy(tmp, file, true);
-                            File.Delete(tmp);
-                        }
+                        byte[] originalBytes = File.ReadAllBytes(file);
+                        originalText = DecodeIniText(originalBytes, out encoding, out hasPreamble);
                     }
-                    else
+
+                    var lines = new System.Collections.Generic.List<string>();
+                    if (originalText != null)
                     {
-                        File.Move(tmp, file);
+                        using (var reader = new StringReader(originalText))
+                        {
+                            string item;
+                            while ((item = reader.ReadLine()) != null) lines.Add(item);
+                        }
                     }
+                    for (int i = 0; i < lines.Count; i++)
+                    {
+                        string line = (lines[i] ?? "").Trim();
+                        if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                        int split = line.IndexOf('=');
+                        if (split <= 0) continue;
+                        string key = line.Substring(0, split).Trim();
+                        string value;
+                        if (!remaining.TryGetValue(key, out value)) continue;
+                        // Preserve any surrounding spacing before/after the key.
+                        string rawLine = lines[i] ?? "";
+                        int rawSplit = rawLine.IndexOf('=');
+                        string prefix = rawSplit > 0 ? rawLine.Substring(0, rawSplit + 1) : (key + "=");
+                        lines[i] = prefix + value;
+                        remaining.Remove(key);
+                    }
+                    foreach (var pair in updates)
+                    {
+                        if (remaining.ContainsKey(pair.Key))
+                        {
+                            lines.Add(pair.Key + "=" + pair.Value);
+                            remaining.Remove(pair.Key);
+                        }
+                    }
+
+                    bool useLfOnly = originalText != null &&
+                        originalText.IndexOf("\r\n", StringComparison.Ordinal) < 0 &&
+                        originalText.IndexOf('\n') >= 0;
+                    string newline = useLfOnly ? "\n" : "\r\n";
+                    string joined = string.Join(newline, lines.ToArray());
+                    if (lines.Count > 0 || originalText == null) joined += newline;
+                    byte[] output = encoding.GetBytes(joined);
+                    if (hasPreamble)
+                    {
+                        byte[] preamble = encoding.GetPreamble();
+                        if (preamble.Length > 0)
+                        {
+                            byte[] withPreamble = new byte[preamble.Length + output.Length];
+                            Buffer.BlockCopy(preamble, 0, withPreamble, 0, preamble.Length);
+                            Buffer.BlockCopy(output, 0, withPreamble, preamble.Length, output.Length);
+                            output = withPreamble;
+                        }
+                    }
+
+                    string tmp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        using (var stream = new FileStream(tmp, FileMode.CreateNew,
+                            FileAccess.Write, FileShare.None))
+                        {
+                            stream.Write(output, 0, output.Length);
+                            stream.Flush(true);
+                        }
+                        if (File.Exists(file))
+                        {
+                            try
+                            {
+                                File.Replace(tmp, file, null);
+                            }
+                            catch (PlatformNotSupportedException)
+                            {
+                                File.Copy(tmp, file, true);
+                                File.Delete(tmp);
+                            }
+                            catch (IOException)
+                            {
+                                File.Copy(tmp, file, true);
+                                File.Delete(tmp);
+                            }
+                        }
+                        else
+                        {
+                            File.Move(tmp, file);
+                        }
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    }
+                    return true;
                 }
-                finally
+                catch
                 {
-                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    return false;
                 }
-                return true;
-            }
-            catch
-            {
-                return false;
             }
         }
 

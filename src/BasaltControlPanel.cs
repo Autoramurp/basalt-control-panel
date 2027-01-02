@@ -11429,12 +11429,16 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                             List<string> scanFolders = ModelDirectories.GetScanFolders(menuRoot, null, false);
                             for (int fi = 0; fi < scanFolders.Count && !hadBasaltFile; fi++)
                             {
-                                if (!Directory.Exists(scanFolders[fi])) continue;
-                                foreach (string p in Directory.GetFiles(scanFolders[fi], "*.basalt", SearchOption.TopDirectoryOnly))
+                                try
                                 {
-                                    hadBasaltFile = true;
-                                    break;
+                                    if (!Directory.Exists(scanFolders[fi])) continue;
+                                    foreach (string p in Directory.GetFiles(scanFolders[fi], "*.basalt", SearchOption.TopDirectoryOnly))
+                                    {
+                                        hadBasaltFile = true;
+                                        break;
+                                    }
                                 }
+                                catch { }
                             }
                         }
                         catch { }
@@ -11459,13 +11463,24 @@ private async Task<StartupOutcome> StartServerInternalAsync(
                 details[count] = "";
                 OptionPopup.ShowToggle(anchor, labels, details, selected, async delegate(int index)
                 {
-                    if (index < 0 || index > count || busy || IsDisposed || Disposing ||
-                        navigationRevision != navRevision || root != menuRoot) return;
-                    if (index == count)
-                        await ManageModelFoldersAsync(currentPath, currentAlias, preloaded, hadBasaltFile);
-                    else
-                        await SwitchModelAsync(preloaded[index].Path, preloaded[index].Alias);
+                    try
+                    {
+                        if (index < 0 || index > count || busy || IsDisposed || Disposing ||
+                            navigationRevision != navRevision || root != menuRoot) return;
+                        if (index == count)
+                            await ManageModelFoldersAsync(currentPath, currentAlias, preloaded, hadBasaltFile);
+                        else
+                            await SwitchModelAsync(preloaded[index].Path, preloaded[index].Alias);
+                    }
+                    catch (Exception ex)
+                    {
+                        DiagnosticsLog.Error("ui", "model_switch_menu", "select", "选择模型菜单项失败", ex);
+                    }
                 }, this);
+            }
+            catch (Exception ex)
+            {
+                DiagnosticsLog.Error("ui", "model_switch_menu", "open", "展开模型切换菜单失败", ex);
             }
             finally
             {
@@ -11783,17 +11798,24 @@ private async Task<StartupOutcome> StartServerInternalAsync(
 
         private async void OnUpdateNoticeClicked(object sender, EventArgs e)
         {
-            // Top-right update pill triggers in-app one-click update directly,
-            // matching the bottom-left Engine / Console update buttons instead
-            // of opening GitHub in an external browser.
-            if (basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag))
+            try
             {
-                await OnUpdateButtonClickAsync();
-                return;
+                // Top-right update pill triggers in-app one-click update directly,
+                // matching the bottom-left Engine / Console update buttons instead
+                // of opening GitHub in an external browser.
+                if (basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag))
+                {
+                    await OnUpdateButtonClickAsync();
+                    return;
+                }
+                if (pendingLauncherUpdate != null && !string.IsNullOrWhiteSpace(pendingLauncherUpdate.Tag))
+                {
+                    await OnLauncherUpdateButtonClickAsync();
+                }
             }
-            if (pendingLauncherUpdate != null && !string.IsNullOrWhiteSpace(pendingLauncherUpdate.Tag))
+            catch (Exception ex)
             {
-                await OnLauncherUpdateButtonClickAsync();
+                DiagnosticsLog.Error("ui", "update_notice_click", "click", "处理更新提示点击失败", ex);
             }
         }
 

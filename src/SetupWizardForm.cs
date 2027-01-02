@@ -852,13 +852,27 @@ namespace BasaltLauncher
                 }
                 var aliases = ReadModelAliases(root);
                 var files = new List<KeyValuePair<string, long>>();
+                var folderRanks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int folderIndex = 0; folderIndex < folders.Count; folderIndex++)
                 {
                     string folder = folders[folderIndex];
-                    if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) continue;
-                    foreach (string path in Directory.GetFiles(folder, "*.basalt", SearchOption.TopDirectoryOnly))
+                    if (string.IsNullOrWhiteSpace(folder)) continue;
+                    string[] candidates;
+                    try
                     {
+                        if (!Directory.Exists(folder)) continue;
+                        candidates = Directory.GetFiles(folder, "*.basalt", SearchOption.TopDirectoryOnly);
+                    }
+                    catch
+                    {
+                        // A single inaccessible extra folder (e.g. disconnected removable/network drive)
+                        // must not wipe out models discovered in the primary or other healthy folders.
+                        continue;
+                    }
+                    for (int ci = 0; ci < candidates.Length; ci++)
+                    {
+                        string path = candidates[ci];
                         try
                         {
                             string full = Path.GetFullPath(path);
@@ -868,6 +882,7 @@ namespace BasaltLauncher
                                 continue;
                             }
                             seen.Add(full);
+                            folderRanks[full] = folderIndex;
                             files.Add(new KeyValuePair<string, long>(full,
                                 new FileInfo(full).Length));
                         }
@@ -878,6 +893,10 @@ namespace BasaltLauncher
                 }
                 files.Sort(delegate(KeyValuePair<string, long> a, KeyValuePair<string, long> b)
                 {
+                    int rankA, rankB;
+                    if (!folderRanks.TryGetValue(a.Key, out rankA)) rankA = int.MaxValue;
+                    if (!folderRanks.TryGetValue(b.Key, out rankB)) rankB = int.MaxValue;
+                    if (rankA != rankB) return rankA.CompareTo(rankB);
                     int byFolder = string.Compare(Path.GetDirectoryName(a.Key),
                         Path.GetDirectoryName(b.Key), StringComparison.OrdinalIgnoreCase);
                     if (byFolder != 0) return byFolder;
@@ -899,16 +918,20 @@ namespace BasaltLauncher
                         result.Add(new SetupModelEntry(file.Key, alias, file.Value));
                     }
                 }
+                result.Sort(delegate(SetupModelEntry a, SetupModelEntry b)
+                {
+                    int byName = string.Compare(a.Alias, b.Alias, StringComparison.OrdinalIgnoreCase);
+                    if (byName != 0) return byName;
+                    int rankA, rankB;
+                    if (!folderRanks.TryGetValue(a.Path, out rankA)) rankA = int.MaxValue;
+                    if (!folderRanks.TryGetValue(b.Path, out rankB)) rankB = int.MaxValue;
+                    if (rankA != rankB) return rankA.CompareTo(rankB);
+                    return string.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
+                });
             }
             catch
             {
             }
-            result.Sort(delegate(SetupModelEntry a, SetupModelEntry b)
-            {
-                int byName = string.Compare(a.Alias, b.Alias, StringComparison.OrdinalIgnoreCase);
-                if (byName != 0) return byName;
-                return string.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
-            });
             if (signature != null && folders.Count > 0)
             {
                 string key = ModelScanCacheKey(root, folders);
