@@ -18561,6 +18561,12 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         private readonly int rowHeight;
         private readonly int noteTop;
         private bool readyToClose;
+        private bool openedAbove;
+        private bool dwmRoundedCorners;
+        private bool layeredEntrance;
+        private bool cloakedForFirstFrame;
+        private bool windowShown;
+        private Point targetLocation;
 
         private int S(float value) { return Math.Max(1, (int)Math.Round(value * scale)); }
 
@@ -18631,15 +18637,98 @@ private async Task<StartupOutcome> StartServerInternalAsync(
             int x = Math.Max(work.Left + S(4), Math.Min(below.X, work.Right - width - S(4)));
             int y = below.Y;
             if (y + height > work.Bottom - S(4))
+            {
                 y = anchor.PointToScreen(Point.Empty).Y - S(4) - height;
+                openedAbove = true;
+            }
             y = Math.Max(work.Top + S(4), Math.Min(work.Bottom - height - S(4), y));
             Location = new Point(x, y);
             Shown += delegate { readyToClose = true; Activate(); };
         }
 
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
+                if (UiMotion.Enabled)
+                {
+                    cp.ExStyle |= 0x00080000; // WS_EX_LAYERED for smooth flyout fade
+                    layeredEntrance = true;
+                }
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            UiMotion.DisableWindowTransitions(Handle);
+            dwmRoundedCorners = UiMotion.ApplyRoundedCorners(Handle, false);
+            if (dwmRoundedCorners && Region != null)
+            {
+                Region old = Region;
+                Region = null;
+                old.Dispose();
+            }
+            if (layeredEntrance)
+            {
+                UiMotion.SetWindowAlpha(Handle, 0);
+                cloakedForFirstFrame = false;
+            }
+            else if (!windowShown)
+            {
+                cloakedForFirstFrame = UiMotion.SetWindowCloaked(Handle, true);
+            }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            windowShown = true;
+            if (layeredEntrance)
+            {
+                targetLocation = Location;
+                int dropOffset = Math.Max(2, (int)Math.Round(6f * scale));
+                Rectangle work = Screen.FromControl(this).WorkingArea;
+                int startY = openedAbove
+                    ? Math.Min(work.Bottom - Height, targetLocation.Y + dropOffset)
+                    : Math.Max(work.Top, targetLocation.Y - dropOffset);
+                Location = new Point(targetLocation.X, startY);
+                UiMotion.PaintWindowSynchronously(this);
+                UiMotion.Animate(this, "params-popup-entrance", 0f, 1f, UiMotion.PopupEntranceMs,
+                    delegate(float t)
+                    {
+                        if (IsDisposed || !IsHandleCreated) return;
+                        byte alpha = (byte)Math.Round(255f * t);
+                        int y = (int)Math.Round(startY + (targetLocation.Y - startY) * t);
+                        if (Location.Y != y) Location = new Point(targetLocation.X, y);
+                        UiMotion.SetWindowAlpha(Handle, alpha);
+                    }, UiMotionCurve.Windows11Decelerate, true);
+            }
+            else
+            {
+                UiMotion.PaintAndRevealCloakedWindow(this, ref cloakedForFirstFrame);
+            }
+            base.OnShown(e);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            UiMotion.Stop(this, "params-popup-entrance");
+            UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            cloakedForFirstFrame = false;
+            base.OnHandleDestroyed(e);
+        }
+
         private void UpdateRegion()
         {
-            if (Width <= 0 || Height <= 0) return;
+            if (dwmRoundedCorners || Width <= 0 || Height <= 0) return;
             using (GraphicsPath path = CardPanel.RoundRect(new Rectangle(0, 0, Width, Height), S(8)))
             {
                 Region old = Region;
@@ -18728,6 +18817,8 @@ private async Task<StartupOutcome> StartServerInternalAsync(
         {
             if (disposing)
             {
+                UiMotion.Stop(this, "params-popup-entrance");
+                UiMotion.ClearCloakIfNeeded(this, ref cloakedForFirstFrame);
                 titleFont.Dispose();
                 rowFont.Dispose();
                 noteFont.Dispose();

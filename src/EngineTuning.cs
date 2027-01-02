@@ -5949,6 +5949,8 @@ internal static class GpuMemory
         private bool cloakedForFirstFrame;
         private bool windowShown;
         private bool layeredEntrance;
+        private bool openedAbove;
+        private bool dwmRoundedCorners;
         private Point targetLocation;
         private int topRow;
         private int visibleRows;
@@ -6052,11 +6054,20 @@ internal static class GpuMemory
                     Math.Min(below.X, bounds.Right - Width));
                 int allY;
                 if (belowAvailable >= fullHeight)
+                {
                     allY = below.Y;
+                    openedAbove = false;
+                }
                 else if (aboveAvailable >= fullHeight)
+                {
                     allY = anchorTop - gap - Height;
+                    openedAbove = true;
+                }
                 else
+                {
                     allY = Math.Max(bounds.Top, Math.Min(bounds.Bottom - Height, below.Y));
+                    openedAbove = allY + Height <= anchorTop;
+                }
                 minAnimationY = bounds.Top;
                 Location = new Point(allX, allY);
             }
@@ -6089,6 +6100,7 @@ internal static class GpuMemory
 
                 int x = Math.Max(bounds.Left,
                     Math.Min(below.X, bounds.Right - Width));
+                openedAbove = !placeBelow;
                 int y = placeBelow ? below.Y : anchorTop - gap - Height;
                 y = Math.Max(bounds.Top, Math.Min(bounds.Bottom - Height, y));
                 minAnimationY = bounds.Top;
@@ -6160,6 +6172,13 @@ internal static class GpuMemory
         {
             base.OnHandleCreated(e);
             UiMotion.DisableWindowTransitions(Handle);
+            dwmRoundedCorners = UiMotion.ApplyRoundedCorners(Handle, false);
+            if (dwmRoundedCorners && Region != null)
+            {
+                Region old = Region;
+                Region = null;
+                old.Dispose();
+            }
             if (layeredEntrance)
             {
                 UiMotion.SetWindowAlpha(Handle, 0);
@@ -6178,10 +6197,11 @@ internal static class GpuMemory
             if (layeredEntrance)
             {
                 targetLocation = Location;
-                int dropOffset = Math.Max(2, (int)Math.Round(4f * scale));
+                int dropOffset = Math.Max(2, (int)Math.Round(6f * scale));
                 Rectangle work = Screen.FromControl(this).WorkingArea;
-                int startY = Math.Max(Math.Max(work.Top, minAnimationY),
-                    targetLocation.Y - dropOffset);
+                int startY = openedAbove
+                    ? Math.Min(work.Bottom - Height, targetLocation.Y + dropOffset)
+                    : Math.Max(Math.Max(work.Top, minAnimationY), targetLocation.Y - dropOffset);
                 Location = new Point(targetLocation.X, startY);
                 UiMotion.PaintWindowSynchronously(this);
                 UiMotion.Animate(this, "popup-entrance", 0f, 1f, UiMotion.PopupEntranceMs,
@@ -6277,7 +6297,7 @@ internal static class GpuMemory
 
         private void UpdateRegion()
         {
-            if (Width <= 0 || Height <= 0)
+            if (dwmRoundedCorners || Width <= 0 || Height <= 0)
             {
                 return;
             }

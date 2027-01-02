@@ -327,11 +327,10 @@ namespace BasaltLauncher
                 return;
             }
 
-            // All interface springs are critically damped: they preserve
-            // velocity when retargeted mid-flight, but never overshoot or
-            // bounce, which is what made toggles and selectors look jumpy.
+            // Allow critically damped (1.0) springs for structural transitions and
+            // subtle underdamped micro-elasticity (0.70-0.95) for small toggles/pills.
             double clampedResponse = Math.Max(0.05, response);
-            double clampedDamping = Math.Max(1.0, Math.Min(2.0, dampingFraction));
+            double clampedDamping = Math.Max(0.70, Math.Min(2.0, dampingFraction));
             double restEps = Math.Max(0.0001, epsilon);
             double restVel = restEps * 6.0;
 
@@ -623,14 +622,132 @@ namespace BasaltLauncher
         [DllImport("winmm.dll")]
         private static extern uint timeEndPeriod(uint uPeriod);
 
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        private struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmDeviceName;
+            public short dmSpecVersion;
+            public short dmDriverVersion;
+            public short dmSize;
+            public short dmDriverExtra;
+            public int dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel;
+            public int dmPelsWidth;
+            public int dmPelsHeight;
+            public int dmDisplayFlags;
+            public int dmDisplayFrequency;
+            public int dmICMMethod;
+            public int dmICMIntent;
+            public int dmMediaType;
+            public int dmDitherType;
+            public int dmReserved1;
+            public int dmReserved2;
+            public int dmPanningWidth;
+            public int dmPanningHeight;
+        }
+
+        private const int EnumCurrentSettings = -1;
+        private const int DwmwaWindowCornerPreference = 33;
+        private const int DwmwcpRound = 2;
+        private const int DwmwcpRoundSmall = 3;
+
+        private static int cachedRefreshHz;
+
+        private static int DetectRefreshHz()
+        {
+            if (cachedRefreshHz > 0) return cachedRefreshHz;
+            int hz = 60;
+            try
+            {
+                DEVMODE dm = new DEVMODE();
+                dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+                if (EnumDisplaySettings(null, EnumCurrentSettings, ref dm) &&
+                    dm.dmDisplayFrequency >= 60 && dm.dmDisplayFrequency <= 360)
+                {
+                    hz = dm.dmDisplayFrequency;
+                }
+            }
+            catch
+            {
+            }
+            cachedRefreshHz = Math.Max(60, Math.Min(165, hz));
+            return cachedRefreshHz;
+        }
+
+        /// <summary>
+        /// Applies native hardware anti-aliased rounded corners on Windows 11 (Build 22000+).
+        /// Returns false on Windows 10 so callers can fall back to Region clipping.
+        /// </summary>
+        internal static bool ApplyRoundedCorners(IntPtr handle, bool smallRadius = false)
+        {
+            if (handle == IntPtr.Zero) return false;
+            try
+            {
+                Version os = Environment.OSVersion.Version;
+                if (os.Major < 10 || (os.Major == 10 && os.Build < 22000)) return false;
+                int preference = smallRadius ? DwmwcpRoundSmall : DwmwcpRound;
+                return DwmSetWindowAttribute(handle, DwmwaWindowCornerPreference, ref preference, sizeof(int)) == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static readonly float[] SrgbToLinear = BuildSrgbToLinearLut();
+
+        private static float[] BuildSrgbToLinearLut()
+        {
+            float[] lut = new float[256];
+            for (int i = 0; i < 256; i++)
+            {
+                double s = i / 255.0;
+                lut[i] = (float)(s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4));
+            }
+            return lut;
+        }
+
+        private static int LinearToSrgbByte(float linear)
+        {
+            if (linear <= 0f) return 0;
+            if (linear >= 1f) return 255;
+            double s = linear <= 0.0031308f
+                ? linear * 12.92
+                : 1.055 * Math.Pow(linear, 1.0 / 2.4) - 0.055;
+            int b = (int)Math.Round(s * 255.0);
+            if (b < 0) return 0;
+            if (b > 255) return 255;
+            return b;
+        }
+
         internal static Color Blend(Color from, Color to, float amount)
         {
             float t = Math.Max(0f, Math.Min(1f, amount));
-            return Color.FromArgb(
-                (int)Math.Round(from.A + (to.A - from.A) * t),
-                (int)Math.Round(from.R + (to.R - from.R) * t),
-                (int)Math.Round(from.G + (to.G - from.G) * t),
-                (int)Math.Round(from.B + (to.B - from.B) * t));
+            if (t <= 0f) return from;
+            if (t >= 1f) return to;
+            float inv = 1f - t;
+            int a = (int)Math.Round(from.A * inv + to.A * t);
+            int r = LinearToSrgbByte(SrgbToLinear[from.R] * inv + SrgbToLinear[to.R] * t);
+            int g = LinearToSrgbByte(SrgbToLinear[from.G] * inv + SrgbToLinear[to.G] * t);
+            int b = LinearToSrgbByte(SrgbToLinear[from.B] * inv + SrgbToLinear[to.B] * t);
+            return Color.FromArgb(a, r, g, b);
         }
 
         internal static float Clamp01(float value)
@@ -726,9 +843,8 @@ namespace BasaltLauncher
         }
 
         /// <summary>
-        /// Keeps ordinary color/hover tweens on the standard ~60 Hz timer and
-        /// only switches to the high-resolution 8 ms timer while a full-surface
-        /// snapshot transition or window zoom is running.
+        /// Adapts timer cadence to the display refresh rate (60Hz-165Hz) and engages
+        /// the 1ms system timer resolution while high-refresh or high-precision animations run.
         /// </summary>
         private static void RefreshTickerMode()
         {
@@ -746,12 +862,14 @@ namespace BasaltLauncher
                     break;
                 }
             }
-            int interval = highPrecision ? 15 : 16;
+            int refreshHz = DetectRefreshHz();
+            int nativeMs = Math.Max(6, Math.Min(15, (int)Math.Floor(1000.0 / refreshHz)));
+            int interval = highPrecision ? nativeMs : (refreshHz >= 90 ? Math.Max(8, nativeMs) : 16);
             if (Ticker.Interval != interval)
             {
                 Ticker.Interval = interval;
             }
-            if (highPrecision)
+            if (highPrecision || refreshHz >= 90)
             {
                 BeginHighResTimer();
             }

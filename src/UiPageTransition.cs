@@ -68,10 +68,11 @@ namespace BasaltLauncher
     internal sealed class UiPageTransitionOverlay : Control
     {
         private const float InitialProgress = 0f;
-        internal const float EntranceOffset = 5f;
+        internal const float EntranceOffset = 9f;
         private const int WmNcHitTest = 0x0084;
         private const int HtTransparent = -1;
 
+        private readonly Bitmap oldFrame;
         private readonly Bitmap frame;
         private readonly Color background;
         private readonly float entranceOffset;
@@ -79,8 +80,9 @@ namespace BasaltLauncher
         private float progress = InitialProgress;
 
         internal UiPageTransitionOverlay(Bitmap frame, Color background,
-            float entranceOffset = EntranceOffset, int cornerRadius = 0)
+            float entranceOffset = EntranceOffset, int cornerRadius = 0, Bitmap oldFrame = null)
         {
+            this.oldFrame = oldFrame;
             this.frame = frame;
             this.background = background;
             this.entranceOffset = entranceOffset;
@@ -114,11 +116,36 @@ namespace BasaltLauncher
             base.WndProc(ref m);
         }
 
+        private static void DrawWithAlpha(Graphics graphics, Bitmap bmp, float x, float y,
+            int width, int height, float alpha)
+        {
+            if (bmp == null || alpha <= 0.005f) return;
+            if (alpha >= 0.995f)
+            {
+                graphics.DrawImage(bmp, new RectangleF(x, y, width, height));
+                return;
+            }
+            var cm = new ColorMatrix { Matrix33 = Math.Max(0f, Math.Min(1f, alpha)) };
+            using (var attrs = new ImageAttributes())
+            {
+                attrs.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                PointF[] dest = new[]
+                {
+                    new PointF(x, y),
+                    new PointF(x + width, y),
+                    new PointF(x, y + height)
+                };
+                graphics.DrawImage(bmp, dest, new RectangleF(0f, 0f, bmp.Width, bmp.Height),
+                    GraphicsUnit.Pixel, attrs);
+            }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics graphics = e.Graphics;
             graphics.CompositingQuality = CompositingQuality.HighSpeed;
             graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            graphics.InterpolationMode = InterpolationMode.Bilinear;
             graphics.SmoothingMode = SmoothingMode.None;
 
             int width = Math.Max(1, ClientSize.Width);
@@ -136,25 +163,25 @@ namespace BasaltLauncher
             }
             try
             {
-                // Keep the new content ~80% legible from frame 0 while rising
-                // smoothly into place; progress is already eased with the
-                // Windows 11 decelerate curve.
                 float remaining = 1f - progress;
-                int offset = (int)Math.Round(entranceOffset * remaining);
-                if (offset > 0)
+                float enterOffset = entranceOffset * remaining;
+
+                if (oldFrame != null)
                 {
-                    using (var strip = new SolidBrush(background))
-                        graphics.FillRectangle(strip, 0, 0, width, offset);
+                    // True dual-snapshot cross-fade preserves dark-mode radial backdrop glows
+                    // continuously without flattening them under a solid color veil.
+                    B3Backdrop.PaintSurface(graphics, this, background);
+                    float oldAlpha = UiMotion.Clamp01(1f - progress * 1.35f);
+                    float exitOffset = -entranceOffset * 0.45f * UiMotion.Clamp01(progress * 1.25f);
+                    DrawWithAlpha(graphics, oldFrame, 0f, exitOffset, width, height, oldAlpha);
+                    float newAlpha = UiMotion.Clamp01(progress * 1.15f);
+                    DrawWithAlpha(graphics, frame, 0f, enterOffset, width, height, newAlpha);
                 }
-                if (frame.Width == width && frame.Height == height)
-                    graphics.DrawImageUnscaled(frame, 0, offset);
                 else
-                    graphics.DrawImage(frame, new Rectangle(0, offset, width, height));
-                int opacity = (int)Math.Round(52f * remaining * remaining);
-                if (opacity > 0)
                 {
-                    using (var shade = new SolidBrush(Color.FromArgb(opacity, background)))
-                        graphics.FillRectangle(shade, 0, 0, width, height);
+                    B3Backdrop.PaintSurface(graphics, this, background);
+                    float newAlpha = 0.28f + 0.72f * progress;
+                    DrawWithAlpha(graphics, frame, 0f, enterOffset, width, height, newAlpha);
                 }
             }
             finally
@@ -167,7 +194,8 @@ namespace BasaltLauncher
         {
             if (disposing)
             {
-                frame.Dispose();
+                if (oldFrame != null) oldFrame.Dispose();
+                if (frame != null) frame.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -369,14 +397,16 @@ namespace BasaltLauncher
             {
                 surface = host;
             }
-            // A rapid second switch applies the final page immediately instead
-            // of restarting from a dim first frame, which used to read as a
-            // flash when tabbing quickly.
-            bool interrupted = IsRunning(host);
-            Finish(host);
             Size size = surface.ClientSize;
-            bool canAnimate = animate && !interrupted && UiMotion.Enabled && duration > 0 &&
+            bool canAnimate = animate && UiMotion.Enabled && duration > 0 &&
                 host.IsHandleCreated && host.Visible && size.Width > 0 && size.Height > 0;
+
+            Bitmap oldFrame = null;
+            if (canAnimate)
+            {
+                oldFrame = CaptureSurface(surface);
+            }
+            Finish(host);
 
             bool started = false;
             Bitmap newFrame = null;
@@ -400,13 +430,18 @@ namespace BasaltLauncher
                 }
                 if (newFrame != null)
                 {
-                    state = AttachOverlay(host, surface, newFrame);
+                    state = AttachOverlay(host, surface, newFrame, oldFrame);
                     newFrame = null;
+                    oldFrame = null;
                     started = true;
                 }
             }
             finally
             {
+                if (oldFrame != null)
+                {
+                    oldFrame.Dispose();
+                }
                 if (newFrame != null)
                 {
                     newFrame.Dispose();
@@ -450,7 +485,7 @@ namespace BasaltLauncher
                     frame = CaptureSurface(surface);
                     if (frame != null)
                     {
-                        state = AttachOverlay(host, surface, frame);
+                        state = AttachOverlay(host, surface, frame, null);
                         frame = null;
                     }
                 }
@@ -486,15 +521,15 @@ namespace BasaltLauncher
             return host != null ? host.BackColor : back;
         }
 
-        private static ActiveState AttachOverlay(Control host, Control surface, Bitmap frame)
+        private static ActiveState AttachOverlay(Control host, Control surface, Bitmap frame, Bitmap oldFrame)
         {
             int width = Math.Max(1, surface.ClientSize.Width);
             int height = Math.Max(1, surface.ClientSize.Height);
             Color background = ResolveOverlayBackground(host, surface);
-            float offset = Math.Max(3f, Math.Min(10f,
+            float offset = Math.Max(4f, Math.Min(16f,
                 UiPageTransitionOverlay.EntranceOffset * UiScale.For(surface)));
             int radius = surface is CardPanel ? ((CardPanel)surface).Radius : 0;
-            var overlay = new UiPageTransitionOverlay(frame, background, offset, radius);
+            var overlay = new UiPageTransitionOverlay(frame, background, offset, radius, oldFrame);
             // Cover the complete content surface instead of letting WinForms
             // dock layout shrink the overlay below any docked children.
             overlay.Dock = DockStyle.None;
