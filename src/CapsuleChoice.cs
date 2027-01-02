@@ -152,19 +152,20 @@ namespace BasaltLauncher
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
+            bool animate = UiMotion.Enabled;
             if (e.KeyCode == Keys.Left)
             {
-                SetSelected(Math.Max(0, selectedIndex - 1), false);
+                SetSelected(Math.Max(0, selectedIndex - 1), animate);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.Right)
             {
-                SetSelected(Math.Min(labels.Length - 1, selectedIndex + 1), false);
+                SetSelected(Math.Min(labels.Length - 1, selectedIndex + 1), animate);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
             {
-                SetSelected((selectedIndex + 1) % labels.Length, false);
+                SetSelected((selectedIndex + 1) % labels.Length, animate);
                 e.Handled = true;
                 e.SuppressKeyPress = true;
             }
@@ -228,25 +229,23 @@ namespace BasaltLauncher
                 e.Graphics.FillPath(fill, path);
             }
 
-            using (var font = UiScale.CreateFont(
-                       "Microsoft YaHei UI", 8.5F, FontStyle.Bold, scale))
+            Font font = B3Fonts.CachedFamilyPx("Microsoft YaHei UI", 8.5F * (96f / 72f) * scale, FontStyle.Bold);
+            TextFormatFlags flags = TextFormatFlags.HorizontalCenter |
+                                    TextFormatFlags.VerticalCenter |
+                                    TextFormatFlags.SingleLine |
+                                    TextFormatFlags.NoPrefix;
+            Color unselectedInk = DashboardPalette.Text;
+            Color selectedInk = DashboardPalette.Accent;
+            for (int i = 0; i < count; i++)
             {
-                TextFormatFlags flags = TextFormatFlags.HorizontalCenter |
-                                        TextFormatFlags.VerticalCenter |
-                                        TextFormatFlags.SingleLine |
-                                        TextFormatFlags.NoPrefix;
-                Color unselectedInk = DashboardPalette.Text;
-                Color selectedInk = DashboardPalette.Accent;
-                for (int i = 0; i < count; i++)
-                {
-                    int segLeft = (int)Math.Round(inset + i * thumbWidth);
-                    int segRight = (int)Math.Round(inset + (i + 1) * thumbWidth);
-                    Rectangle area = new Rectangle(segLeft, 0, Math.Max(1, segRight - segLeft), Height);
-                    float proximity = UiMotion.Clamp01(1f - Math.Abs(slideT - i));
-                    Color color = UiMotion.Blend(unselectedInk, selectedInk, proximity);
-                    TextRenderer.DrawText(e.Graphics, labels[i], font, area, color, flags);
-                }
+                int segLeft = (int)Math.Round(inset + i * thumbWidth);
+                int segRight = (int)Math.Round(inset + (i + 1) * thumbWidth);
+                Rectangle area = new Rectangle(segLeft, 0, Math.Max(1, segRight - segLeft), Height);
+                float proximity = UiMotion.Clamp01(1f - Math.Abs(slideT - i));
+                Color color = UiMotion.Blend(unselectedInk, selectedInk, proximity);
+                TextRenderer.DrawText(e.Graphics, labels[i], font, area, color, flags);
             }
+            B3Focus.Paint(e.Graphics, Focused, ShowFocusCues, track, radius, scale);
         }
     }
 }

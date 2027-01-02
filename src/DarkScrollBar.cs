@@ -22,12 +22,15 @@ namespace BasaltLauncher
         private float wheelTarget;
         private bool wheelAnimating;
         private bool dragging;
+        private bool trackHover;
         private bool hover;
+        private float trackHoverT;
         private float hoverT;
         private float dragT;
         private float scrollGlowT;
         private int dragStart;
         private int dragStartValue;
+        private int wheelDeltaRemainder;
 
         internal bool LineMode;
         internal event EventHandler ValueChanged;
@@ -104,6 +107,16 @@ namespace BasaltLauncher
             }
         }
 
+        private void AnimateTrackHover(bool active)
+        {
+            UiMotion.Animate(this, "scroll-track-hover", trackHoverT, active ? 1f : 0f,
+                active ? UiMotion.HoverInMs : UiMotion.HoverOutMs, delegate(float amount)
+                {
+                    trackHoverT = amount;
+                    Invalidate();
+                });
+        }
+
         private void AnimateHover(bool active)
         {
             UiMotion.Animate(this, "scroll-hover", hoverT, active ? 1f : 0f,
@@ -126,7 +139,7 @@ namespace BasaltLauncher
 
         private void PulseScrollGlow()
         {
-            if (!Visible || !IsHandleCreated || dragging || hover) return;
+            if (!Visible || !IsHandleCreated || dragging || hover || trackHover) return;
             if (!UiMotion.Enabled) return;
             scrollGlowT = 1f;
             Invalidate();
@@ -236,7 +249,7 @@ namespace BasaltLauncher
             float maxThick = Math.Max(2f * s, crossDim - 2f * s);
             float idleThick = Math.Min(maxThick, 3.2f * s);
             float activeThick = Math.Min(maxThick, 5.4f * s);
-            float interactT = Math.Max(hoverT, dragT);
+            float interactT = Math.Max(Math.Max(trackHoverT, hoverT), dragT);
 
             // Track fades in softly only on hover/drag — completely clean at rest.
             if (interactT > 0.01f)
@@ -274,7 +287,7 @@ namespace BasaltLauncher
                 : new RectangleF(thumbOffset, thumbHit.Y, thumbThick, thumbHit.Height);
             float thumbR = Math.Min(thumbRect.Width, thumbRect.Height) * 0.5f;
 
-            float toneT = Math.Max(hoverT, scrollGlowT * 0.55f);
+            float toneT = Math.Max(Math.Max(hoverT, trackHoverT * 0.55f), scrollGlowT * 0.55f);
             Color thumbColor = UiMotion.Blend(DashboardPalette.ScrollThumbIdle, DashboardPalette.ScrollThumbHover, toneT);
             thumbColor = UiMotion.Blend(thumbColor, DashboardPalette.ScrollThumbDrag, dragT);
 
@@ -299,10 +312,12 @@ namespace BasaltLauncher
             if (thumb.Contains(e.Location))
             {
                 dragging = true;
+                trackHover = true;
                 hover = true;
                 dragStart = position;
                 dragStartValue = value;
                 Capture = true;
+                AnimateTrackHover(true);
                 AnimateHover(true);
                 AnimateDrag(true);
                 Invalidate();
@@ -319,6 +334,11 @@ namespace BasaltLauncher
             base.OnMouseMove(e);
             if (!dragging)
             {
+                if (!trackHover)
+                {
+                    trackHover = true;
+                    AnimateTrackHover(true);
+                }
                 bool nextHover = ThumbBounds.Contains(e.Location);
                 if (nextHover != hover)
                 {
@@ -344,7 +364,13 @@ namespace BasaltLauncher
                 dragging = false;
                 Capture = false;
                 AnimateDrag(false);
-                bool stillOver = ThumbBounds.Contains(e.Location);
+                bool insideControl = ClientRectangle.Contains(e.Location);
+                if (trackHover != insideControl)
+                {
+                    trackHover = insideControl;
+                    AnimateTrackHover(trackHover);
+                }
+                bool stillOver = insideControl && ThumbBounds.Contains(e.Location);
                 if (hover != stillOver)
                 {
                     hover = stillOver;
@@ -357,8 +383,17 @@ namespace BasaltLauncher
         protected override void OnMouseEnter(EventArgs e)
         {
             base.OnMouseEnter(e);
-            hover = true;
-            AnimateHover(true);
+            if (!trackHover)
+            {
+                trackHover = true;
+                AnimateTrackHover(true);
+            }
+            bool overThumb = ThumbBounds.Contains(PointToClient(Cursor.Position));
+            if (overThumb != hover)
+            {
+                hover = overThumb;
+                AnimateHover(hover);
+            }
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -366,8 +401,16 @@ namespace BasaltLauncher
             base.OnMouseLeave(e);
             if (!dragging)
             {
-                hover = false;
-                AnimateHover(false);
+                if (trackHover)
+                {
+                    trackHover = false;
+                    AnimateTrackHover(false);
+                }
+                if (hover)
+                {
+                    hover = false;
+                    AnimateHover(false);
+                }
             }
         }
 
@@ -383,8 +426,37 @@ namespace BasaltLauncher
             int distance = LineMode
                 ? (lines > 0 ? Math.Max(1, lines) : Math.Max(1, viewport - 1))
                 : (lines > 0 ? Math.Max(24, lines * 24) : Math.Max(24, viewport));
-            float baseTarget = wheelAnimating ? wheelTarget : value;
-            SmoothScrollTo(baseTarget - Math.Sign(e.Delta) * distance);
+            if ((wheelDeltaRemainder > 0 && e.Delta < 0) || (wheelDeltaRemainder < 0 && e.Delta > 0))
+            {
+                wheelDeltaRemainder = 0;
+            }
+            wheelDeltaRemainder += e.Delta;
+            int detents = wheelDeltaRemainder / 120;
+            if (detents == 0 && Math.Abs(e.Delta) >= 120)
+            {
+                detents = Math.Sign(e.Delta);
+                wheelDeltaRemainder = 0;
+            }
+            else if (detents != 0)
+            {
+                wheelDeltaRemainder -= detents * 120;
+            }
+            else if (!LineMode)
+            {
+                // Smooth sub-detent touchpad scrolling in pixel mode.
+                float fractional = (e.Delta / 120f) * distance;
+                wheelDeltaRemainder = 0;
+                float baseT = wheelAnimating ? wheelTarget : value;
+                SmoothScrollTo(baseT - fractional);
+                var handledFrac = e as HandledMouseEventArgs;
+                if (handledFrac != null) handledFrac.Handled = true;
+                return;
+            }
+            if (detents != 0)
+            {
+                float baseTarget = wheelAnimating ? wheelTarget : value;
+                SmoothScrollTo(baseTarget - detents * distance);
+            }
 
             var handled = e as HandledMouseEventArgs;
             if (handled != null)

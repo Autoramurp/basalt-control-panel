@@ -181,6 +181,8 @@ namespace BasaltLauncher
                     graphics.DrawEllipse(rim, thumbX - radius, center - radius, diameter, diameter);
                 }
             }
+            B3Focus.Paint(graphics, Focused, ShowFocusCues,
+                new RectangleF(0f, 0f, Width, Height), 5f * scale, scale);
         }
 
         private void AnimatePress(bool down)
@@ -261,24 +263,25 @@ namespace BasaltLauncher
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
+            bool animate = UiMotion.Enabled;
             if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Down)
             {
-                SetValue(value - 5, false);
+                SetValue(value - 5, animate);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.Right || e.KeyCode == Keys.Up)
             {
-                SetValue(value + 5, false);
+                SetValue(value + 5, animate);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.Home)
             {
-                SetValue(minimum, false);
+                SetValue(minimum, animate);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.End)
             {
-                SetValue(maximum, false);
+                SetValue(maximum, animate);
                 e.Handled = true;
             }
             base.OnKeyDown(e);

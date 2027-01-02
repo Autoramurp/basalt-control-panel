@@ -347,6 +347,7 @@ namespace BasaltLauncher
             }
             if (compact || icon == B3Icon.None && string.IsNullOrEmpty(Text))
             {
+                B3Focus.Paint(g, Focused, ShowFocusCues, new RectangleF(0f, 0f, Width, Height), 7f * scale, scale);
                 return;
             }
 
@@ -355,64 +356,50 @@ namespace BasaltLauncher
 
             if (!string.IsNullOrEmpty(badgeText))
             {
-                Font bf = B3Fonts.ScaledTextPx(9f, FontStyle.Bold, scale);
-                try
+                Font bf = B3Fonts.CachedTextPx(9f, FontStyle.Bold, scale);
+                Size bSize = TextRenderer.MeasureText(g, badgeText, bf,
+                    new Size(1000, Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                int padH = Math.Max(2, (int)Math.Round(3f * scale));
+                int bw = bSize.Width + padH * 2;
+                int bh = Math.Max(14, (int)Math.Round(16f * scale));
+                int bx = rightLimit - bw;
+                int by = (Height - bh) / 2;
+                Color bc = badgeColor.IsEmpty ? DashboardPalette.Accent : badgeColor;
+                if (!Enabled) bc = DashboardPalette.DisabledFore;
+                Color bbg = DashboardPalette.Mix(bc, DashboardPalette.SidebarBack, 0.14f);
+                RectangleF pill = new RectangleF(bx, by, bw, bh);
+                using (GraphicsPath pp = CardPanel.RoundRectF(pill, bh / 2f))
+                using (var pf = new SolidBrush(bbg))
                 {
-                    Size bSize = TextRenderer.MeasureText(g, badgeText, bf,
-                        new Size(1000, Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
-                    int padH = Math.Max(2, (int)Math.Round(3f * scale));
-                    int bw = bSize.Width + padH * 2;
-                    int bh = Math.Max(14, (int)Math.Round(16f * scale));
-                    int bx = rightLimit - bw;
-                    int by = (Height - bh) / 2;
-                    Color bc = badgeColor.IsEmpty ? DashboardPalette.Accent : badgeColor;
-                    if (!Enabled) bc = DashboardPalette.DisabledFore;
-                    Color bbg = DashboardPalette.Mix(bc, DashboardPalette.SidebarBack, 0.14f);
-                    RectangleF pill = new RectangleF(bx, by, bw, bh);
-                    using (GraphicsPath pp = CardPanel.RoundRectF(pill, bh / 2f))
-                    using (var pf = new SolidBrush(bbg))
-                    {
-                        g.FillPath(pf, pp);
-                    }
-                    TextRenderer.DrawText(g, badgeText, bf,
-                        new Rectangle(bx, by, bw, bh), bc,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                        TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                    rightLimit = bx - Math.Max(2, (int)Math.Round(2f * scale));
+                    g.FillPath(pf, pp);
                 }
-                finally
-                {
-                    bf.Dispose();
-                }
+                TextRenderer.DrawText(g, badgeText, bf,
+                    new Rectangle(bx, by, bw, bh), bc,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                rightLimit = bx - Math.Max(2, (int)Math.Round(2f * scale));
             }
 
             float textPx = UiLanguage.English
                 ? (string.IsNullOrEmpty(badgeText) ? (12f + 1f * LayoutInterpolation) : (11.2f + 0.4f * LayoutInterpolation))
                 : (13f + 1f * LayoutInterpolation);
             int availTextW = Math.Max(1, rightLimit - textX);
-            Font tf = B3Fonts.ScaledTextPx(textPx, selected ? FontStyle.Bold : FontStyle.Regular, scale);
-            try
+            Font tf = B3Fonts.CachedTextPx(textPx, selected ? FontStyle.Bold : FontStyle.Regular, scale);
+            if (UiLanguage.English && !string.IsNullOrEmpty(Text))
             {
-                if (UiLanguage.English && !string.IsNullOrEmpty(Text))
+                Size measured = TextRenderer.MeasureText(g, Text, tf,
+                    new Size(1000, Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                if (measured.Width > availTextW && textPx > 8.6f)
                 {
-                    Size measured = TextRenderer.MeasureText(g, Text, tf,
-                        new Size(1000, Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                    if (measured.Width > availTextW && textPx > 8.6f)
-                    {
-                        tf.Dispose();
-                        float shrunk = Math.Max(8.6f, textPx * ((float)availTextW / Math.Max(1, measured.Width)) * 0.94f);
-                        tf = B3Fonts.ScaledTextPx(shrunk, selected ? FontStyle.Bold : FontStyle.Regular, scale);
-                    }
+                    float shrunk = Math.Max(8.6f, textPx * ((float)availTextW / Math.Max(1, measured.Width)) * 0.94f);
+                    tf = B3Fonts.CachedTextPx(shrunk, selected ? FontStyle.Bold : FontStyle.Regular, scale);
                 }
-                Rectangle textRect = new Rectangle(textX, 0, availTextW, Height);
-                TextRenderer.DrawText(g, Text, tf, textRect, fg,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             }
-            finally
-            {
-                tf.Dispose();
-            }
+            Rectangle textRect = new Rectangle(textX, 0, availTextW, Height);
+            TextRenderer.DrawText(g, Text, tf, textRect, fg,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            B3Focus.Paint(g, Focused, ShowFocusCues, new RectangleF(0f, 0f, Width, Height), 7f * scale, scale);
         }
 
         protected override void Dispose(bool disposing)
@@ -1591,6 +1578,7 @@ namespace BasaltLauncher
         private bool isChecked;
         private float toggleT;
         private float hoverT;
+        private float pressT;
         private bool pointerDown;
         private string onLabel = "开启";
         private string offLabel = "关闭";
@@ -1617,6 +1605,16 @@ namespace BasaltLauncher
             SetChecked(value, false, false);
         }
 
+        private void AnimatePress(bool down)
+        {
+            UiMotion.Animate(this, "b3toggle-press", pressT, down ? 1f : 0f,
+                down ? 85 : 130, delegate(float v)
+                {
+                    pressT = UiMotion.Clamp01(v);
+                    Invalidate();
+                });
+        }
+
         private void SetChecked(bool value, bool animate, bool raiseEvent)
         {
             if (isChecked == value)
@@ -1632,7 +1630,7 @@ namespace BasaltLauncher
             isChecked = value;
             if (animate && UiMotion.CanAnimate(this))
             {
-                UiMotion.Spring(this, "b3toggle", toggleT, value ? 1f : 0f, 0.18f, 1.0f,
+                UiMotion.Spring(this, "b3toggle", toggleT, value ? 1f : 0f, 0.20f, 0.88f,
                     delegate(float v)
                     {
                         toggleT = UiMotion.Clamp01(v);
@@ -1672,20 +1670,13 @@ namespace BasaltLauncher
             {
                 return (int)Math.Round(42f * scale);
             }
-            Font font = B3Fonts.ScaledTextPx(12.5f, FontStyle.Regular, scale);
-            try
-            {
-                int onW = UiText.Measure(onLabel, font, new Size(500, Height),
-                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
-                int offW = UiText.Measure(offLabel, font, new Size(500, Height),
-                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
-                int labelW = Math.Max(onW, offW);
-                return (int)Math.Round(((UseFullSizeTrack ? 38f : 30f) + 9f + 6f) * scale) + labelW;
-            }
-            finally
-            {
-                font.Dispose();
-            }
+            Font font = B3Fonts.CachedTextPx(12.5f, FontStyle.Regular, scale);
+            int onW = UiText.Measure(onLabel, font, new Size(500, Height),
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+            int offW = UiText.Measure(offLabel, font, new Size(500, Height),
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+            int labelW = Math.Max(onW, offW);
+            return (int)Math.Round(((UseFullSizeTrack ? 38f : 30f) + 9f + 6f) * scale) + labelW;
         }
 
         protected override void OnMouseEnter(EventArgs e)
@@ -1704,6 +1695,7 @@ namespace BasaltLauncher
         protected override void OnMouseLeave(EventArgs e)
         {
             pointerDown = false;
+            AnimatePress(false);
             UiMotion.Animate(this, "b3toggle-hover", hoverT, 0f, UiMotion.HoverOutMs, delegate(float v)
             {
                 hoverT = v;
@@ -1718,6 +1710,7 @@ namespace BasaltLauncher
             {
                 if (CanFocus) Focus();
                 pointerDown = true;
+                AnimatePress(true);
             }
             base.OnMouseDown(e);
         }
@@ -1727,6 +1720,7 @@ namespace BasaltLauncher
             bool toggle = e.Button == MouseButtons.Left && Enabled && pointerDown &&
                 ClientRectangle.Contains(e.Location);
             pointerDown = false;
+            AnimatePress(false);
             if (toggle)
             {
                 SetChecked(!isChecked, true, true);
@@ -1736,7 +1730,11 @@ namespace BasaltLauncher
 
         protected override void OnMouseCaptureChanged(EventArgs e)
         {
-            if (!Capture) pointerDown = false;
+            if (!Capture)
+            {
+                pointerDown = false;
+                AnimatePress(false);
+            }
             base.OnMouseCaptureChanged(e);
         }
 
@@ -1745,7 +1743,7 @@ namespace BasaltLauncher
             base.OnKeyDown(e);
             if (Enabled && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter))
             {
-                SetChecked(!isChecked, false, true);
+                SetChecked(!isChecked, UiMotion.Enabled, true);
                 e.Handled = true;
                 e.SuppressKeyPress = true;
             }
@@ -1757,7 +1755,13 @@ namespace BasaltLauncher
         protected override void OnEnabledChanged(EventArgs e)
         {
             Cursor = Enabled ? Cursors.Hand : Cursors.Default;
-            if (!Enabled) { pointerDown = false; hoverT = 0f; }
+            if (!Enabled)
+            {
+                pointerDown = false;
+                hoverT = 0f;
+                pressT = 0f;
+                UiMotion.Stop(this, "b3toggle-press");
+            }
             Invalidate();
             base.OnEnabledChanged(e);
         }
@@ -1814,7 +1818,10 @@ namespace BasaltLauncher
 
             float knobD = (compactTrack ? 13f : 15f) * scale;
             float knobInset = (trackH - knobD) / 2f;
-            float knobX = trackX + knobInset + (trackW - knobD - knobInset * 2f) * t;
+            float stretch = Enabled ? (compactTrack ? 2.6f : 3.2f) * scale * pressT : 0f;
+            float knobW = knobD + stretch;
+            float travel = Math.Max(0f, trackW - knobW - knobInset * 2f);
+            float knobX = trackX + knobInset + travel * t;
             float knobY = trackY + knobInset;
             Color offKnob = Enabled
                 ? UiMotion.Blend(DashboardPalette.ToggleOffKnob, DashboardPalette.ToggleOffKnobHover, h)
@@ -1822,29 +1829,32 @@ namespace BasaltLauncher
             Color onKnob = Enabled ? DashboardPalette.ToggleOnKnob : DashboardPalette.Mix(DashboardPalette.Ink, DashboardPalette.CardBack, 0.55f);
             Color knobColor = UiMotion.Blend(offKnob, onKnob, t);
             using (var kb = new SolidBrush(knobColor))
-                g.FillEllipse(kb, knobX, knobY, knobD, knobD);
-
-            if (!ShowStateLabel)
             {
-                return;
+                if (stretch > 0.1f)
+                {
+                    using (GraphicsPath kp = CardPanel.RoundRectF(new RectangleF(knobX, knobY, knobW, knobD), knobD * 0.5f))
+                        g.FillPath(kb, kp);
+                }
+                else
+                {
+                    g.FillEllipse(kb, knobX, knobY, knobD, knobD);
+                }
             }
-            string stateText = isChecked ? onLabel : offLabel;
-            Color textColor = !Enabled
-                ? DashboardPalette.DisabledFore
-                : (isChecked ? DashboardPalette.Accent : DashboardPalette.Muted);
-            Font font = B3Fonts.ScaledTextPx(12.5f, FontStyle.Regular, scale);
-            try
+
+            if (ShowStateLabel)
             {
+                string stateText = isChecked ? onLabel : offLabel;
+                Color textColor = !Enabled
+                    ? DashboardPalette.DisabledFore
+                    : (isChecked ? DashboardPalette.Accent : DashboardPalette.Muted);
+                Font font = B3Fonts.CachedTextPx(12.5f, FontStyle.Regular, scale);
                 int textX = (int)Math.Round(trackX + trackW + gap);
                 TextRenderer.DrawText(g, stateText, font,
                     new Rectangle(textX, 0, Math.Max(1, Width - textX), Height), textColor,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                     TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
             }
-            finally
-            {
-                font.Dispose();
-            }
+            B3Focus.Paint(g, Focused, ShowFocusCues, new RectangleF(0f, 0f, Width, Height), 5f * scale, scale);
         }
     }
 
@@ -1859,6 +1869,14 @@ namespace BasaltLauncher
         private int hoverIndex = -1;
         private bool pointerDown;
         private int downIndex = -1;
+        private bool pillAnimating;
+        private float pillFromX;
+        private float pillFromW;
+        private float pillTargetX;
+        private float pillTargetW;
+        private float pillCurrentX;
+        private float pillCurrentW;
+        private float hoverT;
 
         public event EventHandler SelectedIndexChanged;
 
@@ -1889,14 +1907,60 @@ namespace BasaltLauncher
             if (options == null || options.Length == 0) return;
             labels = (string[])options.Clone();
             if (selectedIndex >= labels.Length) selectedIndex = labels.Length - 1;
+            StopPillMotion();
             Invalidate();
+        }
+
+        private void StopPillMotion()
+        {
+            pillAnimating = false;
+            UiMotion.Stop(this, "b3seg-pill");
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            StopPillMotion();
+            base.OnSizeChanged(e);
         }
 
         public void SetSelected(int index, bool raiseEvent)
         {
             int next = Math.Max(0, Math.Min(labels.Length - 1, index));
             if (selectedIndex == next) return;
+            int previous = selectedIndex;
             selectedIndex = next;
+            if (UiMotion.CanAnimate(this) && Width > 4 && Height > 4)
+            {
+                float scale = UiScale.For(this);
+                RectangleF[] rects = SegmentRects(scale);
+                if (previous >= 0 && previous < rects.Length && next >= 0 && next < rects.Length)
+                {
+                    pillFromX = pillAnimating ? pillCurrentX : rects[previous].X;
+                    pillFromW = pillAnimating ? pillCurrentW : rects[previous].Width;
+                    pillTargetX = rects[next].X;
+                    pillTargetW = rects[next].Width;
+                    pillCurrentX = pillFromX;
+                    pillCurrentW = pillFromW;
+                    pillAnimating = true;
+                    UiMotion.Spring(this, "b3seg-pill", 0f, 1f, 0.22f, 0.88f, delegate(float progress)
+                    {
+                        pillCurrentX = pillFromX + (pillTargetX - pillFromX) * progress;
+                        pillCurrentW = Math.Max(4f, pillFromW + (pillTargetW - pillFromW) * progress);
+                        if (Math.Abs(1f - progress) <= 0.002f &&
+                            Math.Abs(pillCurrentX - pillTargetX) <= 0.35f)
+                        {
+                            pillAnimating = false;
+                            pillCurrentX = pillTargetX;
+                            pillCurrentW = pillTargetW;
+                        }
+                        Invalidate();
+                    });
+                }
+            }
+            else
+            {
+                StopPillMotion();
+            }
             Invalidate();
             if (raiseEvent && SelectedIndexChanged != null)
             {
@@ -1906,25 +1970,18 @@ namespace BasaltLauncher
 
         public int MeasureIdealWidth(float scale)
         {
-            Font font = B3Fonts.ScaledTextPx(12f, FontStyle.Bold, scale);
-            try
+            Font font = B3Fonts.CachedTextPx(12f, FontStyle.Bold, scale);
+            int pad = (int)Math.Round(3f * scale);
+            int gap = (int)Math.Round(2f * scale);
+            int segPad = (int)Math.Round(20f * scale);
+            int total = pad * 2 + gap * Math.Max(0, labels.Length - 1);
+            for (int i = 0; i < labels.Length; i++)
             {
-                int pad = (int)Math.Round(3f * scale);
-                int gap = (int)Math.Round(2f * scale);
-                int segPad = (int)Math.Round(20f * scale);
-                int total = pad * 2 + gap * Math.Max(0, labels.Length - 1);
-                for (int i = 0; i < labels.Length; i++)
-                {
-                    Size sz = UiText.Measure(labels[i] ?? "", font,
-                        new Size(1000, Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                    total += sz.Width + segPad;
-                }
-                return total;
+                Size sz = UiText.Measure(labels[i] ?? "", font,
+                    new Size(1000, Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                total += sz.Width + segPad;
             }
-            finally
-            {
-                font.Dispose();
-            }
+            return total;
         }
 
         private RectangleF[] SegmentRects(float scale)
@@ -1940,21 +1997,14 @@ namespace BasaltLauncher
             // "最小化到托盘" never clips when paired with a short option.
             float[] weights = new float[count];
             float weightSum = 0f;
-            Font font = B3Fonts.ScaledTextPx(12f, FontStyle.Bold, scale);
-            try
+            Font font = B3Fonts.CachedTextPx(12f, FontStyle.Bold, scale);
+            float segPad = 14f * scale;
+            for (int i = 0; i < count; i++)
             {
-                float segPad = 14f * scale;
-                for (int i = 0; i < count; i++)
-                {
-                    Size sz = UiText.Measure(labels[i] ?? "", font,
-                        new Size(1000, Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                    weights[i] = Math.Max(20f * scale, sz.Width + segPad);
-                    weightSum += weights[i];
-                }
-            }
-            finally
-            {
-                font.Dispose();
+                Size sz = UiText.Measure(labels[i] ?? "", font,
+                    new Size(1000, Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                weights[i] = Math.Max(20f * scale, sz.Width + segPad);
+                weightSum += weights[i];
             }
 
             float x = pad;
@@ -1983,7 +2033,18 @@ namespace BasaltLauncher
             int next = Enabled ? HitSegment(e.Location) : -1;
             if (next != hoverIndex)
             {
+                bool hadHover = hoverIndex >= 0 && hoverIndex != selectedIndex;
                 hoverIndex = next;
+                bool hasHover = hoverIndex >= 0 && hoverIndex != selectedIndex;
+                if (hasHover != hadHover)
+                {
+                    UiMotion.Animate(this, "b3seg-hover", hoverT, hasHover ? 1f : 0f,
+                        hasHover ? UiMotion.HoverInMs : UiMotion.HoverOutMs, delegate(float v)
+                        {
+                            hoverT = v;
+                            Invalidate();
+                        });
+                }
                 Invalidate();
             }
             base.OnMouseMove(e);
@@ -1993,7 +2054,16 @@ namespace BasaltLauncher
         {
             pointerDown = false;
             downIndex = -1;
-            if (hoverIndex != -1) { hoverIndex = -1; Invalidate(); }
+            if (hoverIndex != -1)
+            {
+                hoverIndex = -1;
+                UiMotion.Animate(this, "b3seg-hover", hoverT, 0f, UiMotion.HoverOutMs, delegate(float v)
+                {
+                    hoverT = v;
+                    Invalidate();
+                });
+                Invalidate();
+            }
             base.OnMouseLeave(e);
         }
 
@@ -2057,7 +2127,14 @@ namespace BasaltLauncher
         protected override void OnEnabledChanged(EventArgs e)
         {
             Cursor = Enabled ? Cursors.Hand : Cursors.Default;
-            if (!Enabled) { hoverIndex = -1; pointerDown = false; downIndex = -1; }
+            if (!Enabled)
+            {
+                hoverIndex = -1;
+                hoverT = 0f;
+                pointerDown = false;
+                downIndex = -1;
+                StopPillMotion();
+            }
             Invalidate();
             base.OnEnabledChanged(e);
         }
@@ -2093,69 +2170,70 @@ namespace BasaltLauncher
             }
 
             RectangleF[] rects = SegmentRects(scale);
-            Font normalF = B3Fonts.ScaledTextPx(12f, FontStyle.Regular, scale);
-            Font activeF = B3Fonts.ScaledTextPx(12f, FontStyle.Bold, scale);
-            try
+            Font normalF = B3Fonts.CachedTextPx(12f, FontStyle.Regular, scale);
+            Font activeF = B3Fonts.CachedTextPx(12f, FontStyle.Bold, scale);
+
+            // Paint hover highlight behind non-selected hovered segment.
+            if (Enabled && hoverIndex >= 0 && hoverIndex < rects.Length && hoverIndex != selectedIndex && hoverT > 0.01f)
             {
-                for (int i = 0; i < labels.Length; i++)
+                Color hoverFill = UiMotion.Blend(trackBg, DashboardPalette.Mix(DashboardPalette.Ink, trackBg, 0.06f), hoverT);
+                using (GraphicsPath hp = CardPanel.RoundRectF(rects[hoverIndex], 5f * scale))
+                using (var hfill = new SolidBrush(hoverFill))
                 {
-                    bool isSel = i == selectedIndex;
-                    RectangleF sr = rects[i];
-                    if (isSel)
-                    {
-                        Color pillBg = Enabled
-                            ? (UiTheme.IsLight
-                                ? DashboardPalette.ButtonBack
-                                : DashboardPalette.Mix(DashboardPalette.PrimaryFill, DashboardPalette.ButtonBack, 0.16f))
-                            : DashboardPalette.Mix(DashboardPalette.ButtonBack, DashboardPalette.CardBack, 0.65f);
-                        using (GraphicsPath pp = CardPanel.RoundRectF(sr, 5f * scale))
-                        using (var pfill = new SolidBrush(pillBg))
-                        {
-                            g.FillPath(pfill, pp);
-                            if (Enabled)
-                            {
-                                Color pillEdge = UiTheme.IsLight
-                                    ? DashboardPalette.Stroke
-                                    : DashboardPalette.Mix(DashboardPalette.PrimaryFill, DashboardPalette.Stroke, 0.34f);
-                                using (var pedge = new Pen(pillEdge, Math.Max(1f, scale * 0.9f)))
-                                {
-                                    g.DrawPath(pedge, pp);
-                                }
-                            }
-                        }
-                    }
-                    else if (Enabled && i == hoverIndex)
-                    {
-                        using (GraphicsPath hp = CardPanel.RoundRectF(sr, 5f * scale))
-                        using (var hfill = new SolidBrush(DashboardPalette.Mix(DashboardPalette.Ink, trackBg, 0.06f)))
-                        {
-                            g.FillPath(hfill, hp);
-                        }
-                    }
-
-                    Color fg;
-                    if (!Enabled)
-                    {
-                        fg = isSel
-                            ? DashboardPalette.Mix(DashboardPalette.Accent, DashboardPalette.Muted, 0.35f)
-                            : DashboardPalette.DisabledFore;
-                    }
-                    else
-                    {
-                        fg = isSel ? DashboardPalette.Accent : DashboardPalette.Text;
-                    }
-
-                    Rectangle ir = Rectangle.Round(sr);
-                    TextRenderer.DrawText(g, labels[i] ?? "", isSel ? activeF : normalF, ir, fg,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                        TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    g.FillPath(hfill, hp);
                 }
             }
-            finally
+
+            // Paint spring-animated selected capsule pill smoothly across proportional widths.
+            if (selectedIndex >= 0 && selectedIndex < rects.Length)
             {
-                normalF.Dispose();
-                activeF.Dispose();
+                RectangleF selRect = rects[selectedIndex];
+                RectangleF pillRect = pillAnimating
+                    ? new RectangleF(pillCurrentX, selRect.Y, Math.Max(4f, pillCurrentW), selRect.Height)
+                    : selRect;
+                Color pillBg = Enabled
+                    ? (UiTheme.IsLight
+                        ? DashboardPalette.ButtonBack
+                        : DashboardPalette.Mix(DashboardPalette.PrimaryFill, DashboardPalette.ButtonBack, 0.16f))
+                    : DashboardPalette.Mix(DashboardPalette.ButtonBack, DashboardPalette.CardBack, 0.65f);
+                using (GraphicsPath pp = CardPanel.RoundRectF(pillRect, 5f * scale))
+                using (var pfill = new SolidBrush(pillBg))
+                {
+                    g.FillPath(pfill, pp);
+                    if (Enabled)
+                    {
+                        Color pillEdge = UiTheme.IsLight
+                            ? DashboardPalette.Stroke
+                            : DashboardPalette.Mix(DashboardPalette.PrimaryFill, DashboardPalette.Stroke, 0.34f);
+                        using (var pedge = new Pen(pillEdge, Math.Max(1f, scale * 0.9f)))
+                        {
+                            g.DrawPath(pedge, pp);
+                        }
+                    }
+                }
             }
+
+            for (int i = 0; i < labels.Length; i++)
+            {
+                bool isSel = i == selectedIndex;
+                Color fg;
+                if (!Enabled)
+                {
+                    fg = isSel
+                        ? DashboardPalette.Mix(DashboardPalette.Accent, DashboardPalette.Muted, 0.35f)
+                        : DashboardPalette.DisabledFore;
+                }
+                else
+                {
+                    fg = isSel ? DashboardPalette.Accent : DashboardPalette.Text;
+                }
+
+                Rectangle ir = Rectangle.Round(rects[i]);
+                TextRenderer.DrawText(g, labels[i] ?? "", isSel ? activeF : normalF, ir, fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            }
+            B3Focus.Paint(g, Focused, ShowFocusCues, outer, 7f * scale, scale);
         }
     }
 
@@ -2390,6 +2468,7 @@ namespace BasaltLauncher
                         dividerX, gy + gh - 0.8f * scale);
                 }
             }
+            B3Focus.Paint(g, Focused, ShowFocusCues, rect, 4f * scale, scale);
         }
     }
 

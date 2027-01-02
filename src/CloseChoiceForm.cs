@@ -211,7 +211,7 @@ namespace BasaltLauncher
             base.OnKeyDown(e);
             if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
             {
-                SetChecked(!isChecked, false);
+                SetChecked(!isChecked, UiMotion.Enabled);
                 e.Handled = true;
                 e.SuppressKeyPress = true;
             }
@@ -308,6 +308,9 @@ namespace BasaltLauncher
                 new Rectangle(textX, 0, Math.Max(0, Width - textX - S(2)), Height), textColor,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            float scale = UiScale.For(this);
+            B3Focus.Paint(graphics, Focused, ShowFocusCues,
+                new RectangleF(0f, 0f, Width, Height), 4f * scale, scale);
         }
 
         private int S(float value)

@@ -58,6 +58,7 @@ namespace BasaltLauncher
         private string pendingGridTip = "";
         private Point gridTipLocation;
         private int gridTipRow = -1;
+        private int gridWheelRemainder;
         private int gridTipCol = -1;
         private bool logLayoutBusy;
         private bool narrowColumns;
@@ -284,8 +285,21 @@ namespace BasaltLauncher
             {
                 HideGridTip();
                 if (vScroll == null || !vScroll.Visible) return;
-                vScroll.Value = vScroll.Value -
-                    Math.Sign(e.Delta) * Math.Max(1, grid.DisplayedRowCount(false) - 1);
+                if ((gridWheelRemainder > 0 && e.Delta < 0) || (gridWheelRemainder < 0 && e.Delta > 0))
+                {
+                    gridWheelRemainder = 0;
+                }
+                gridWheelRemainder += e.Delta;
+                int stepLines = SystemInformation.MouseWheelScrollLines;
+                int linesPerDetent = stepLines > 0
+                    ? Math.Max(1, stepLines)
+                    : Math.Max(1, grid.DisplayedRowCount(false) - 1);
+                int detents = gridWheelRemainder / 120;
+                if (detents != 0)
+                {
+                    gridWheelRemainder -= detents * 120;
+                    vScroll.Value = vScroll.Value - detents * linesPerDetent;
+                }
             };
             tableCard.Controls.Add(grid);
 
